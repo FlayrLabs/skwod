@@ -46,9 +46,7 @@ fn backoff_ms(attempt: u32) -> u64 {
 /// Reject plaintext `ws://` to a NON-loopback host (mirrors `client.rs::is_insecure_remote`): the
 /// token would otherwise cross a real network in the clear. Only loopback literals stay allowed.
 fn is_insecure_ws_remote(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("ws://") else { return false };
-    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("");
-    !(host == "localhost" || host == "127.0.0.1" || host == "::1")
+    crate::client::plaintext_to_remote(url, "ws")
 }
 
 /// Build the WS handshake request carrying the bearer token in the `Authorization` header rather

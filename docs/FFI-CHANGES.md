@@ -856,3 +856,15 @@ second process and no such lock).
 | Server `PUT /api/voice/config` | 409 on a skwod that runs its own call server with none saved (a 0.50 owner app shows its "couldn't save" sentence). |
 | Server `DELETE /api/voice/config` *new* | Owner, device-signed. |
 | Server `POST /api/channels/:id/voice-token` | No call server: **503** `{ code: "voice_off" \| "voice_starting", reason }`, after the permission checks. Was 403 (no credentials yet) or 200 with `url: null` (credentials, call server down). A 0.50 app shows its generic sentence for both the 403 and the 503; for the `url: null` case it used to say "Calls aren't set up on this Skwod." Its own gate (`configured: false`) still comes first in all of them, except when answering a ring. |
+
+## Build 52
+
+| Function | What changed |
+|---|---|
+| `p2p_set_in_front(in_front: bool)` *new free function* | The app is in front and active (or not). While in front, a replacement behind a front waits at most ~10 s after failures; coming back to the front starts from the short wait. Defaults to `true`. |
+| `SkwodClient.voice_token` | The call-server URL is checked in the core (`call_url.rs`): global unicast addresses, the core's own tunnel URL, or a name whose every answer is global; anything else is `CoreError.Voice { code: "other" }`. The URL returned is the normalized one. |
+| `SkwodClient.list_channels` | Leaves out a channel the host marks `can_read: false` (new field in the server's channel list; absent from older hosts). |
+| `SkwodClient.set_rotation_key(key: String?)` *new* | The key of a session rotation whose answer is still outstanding (the one stored with the record before `rotate_session`); `None` once the fresh token is stored. `change_password` and the reset register (`reset_devices`, `reset_devices_forgot_pin`) send it as `x-skwod-rotation-key`, so the host keeps the unused successor. |
+| `P2pSession.logout(timeout_ms, rotation_key: String?)` / `P2pSession.end_session(unregister_push, timeout_ms, rotation_key: String?)` | New last argument: the outstanding rotation's key, sent with the sign-out over the member connection (the host then also ends the unused successor). `None` as before. |
+| `rotate_session` | A build 52 host answers a repeat with the same key with the SAME token. |
+| `set_hosted_here(base_url: String?)` *new free function* | The base URL of the skwod this device runs itself (a loopback address with no path), or `None` to clear. The Mac host manager calls it with its own server's proven address and clears it when the child goes. Only for that base does `voice_token` accept a call server on this device's loopback; a base that merely looks like loopback (a p2p front whose session lookup missed, a port-forward) does not count. |

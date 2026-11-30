@@ -3593,3 +3593,12 @@ fn a_server_name_refuses_separators_and_ignorables() {
     assert!(checked_server_name("❤️ crew").is_ok());
     assert!(checked_server_name("Weekend ✌️").is_ok());
 }
+
+/// Build 52: a channel the host marks unreadable is not listed; an older host's entry (no
+/// `can_read`) still is.
+#[test]
+fn unreadable_channels_are_left_out_of_the_listing() {
+    assert!(!listed_readable(&serde_json::json!({ "channel_id": "c1", "can_read": false })));
+    assert!(listed_readable(&serde_json::json!({ "channel_id": "c1", "can_read": true })));
+    assert!(listed_readable(&serde_json::json!({ "channel_id": "c1" })), "older host: listed");
+}

@@ -55,6 +55,12 @@
 #   apps/android/skwod-release.keystore     Android apk signing (+ keystore.properties)
 #   apps/android/update_publisher_key.pem   Ed25519 over build number + SHA256(apk) (public half: Updater.kt)
 #   login keychain                          "Developer ID Application: Flayr Labs LLC" + notary profile skwod-notary
+# Build 52: never with STATIC_ONLY in the environment. A partial dependency check (no cargo deny,
+# no npm audit) must not be able to stand in for the release gate, whatever exported it.
+if [ -n "${STATIC_ONLY:-}" ] && [ "${STATIC_ONLY}" != "0" ]; then
+  echo "✗ STATIC_ONLY=${STATIC_ONLY} is set: the release gate does not run partially. Unset it and run again." >&2
+  exit 2
+fi
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 YML="$HERE/apps/apple/project.yml"

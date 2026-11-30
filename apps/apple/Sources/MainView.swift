@@ -993,6 +993,8 @@ private struct DrawerList: View {
                     Spacer()
                 }
                 .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 8)
+                // Build 52: the connection strip's place, so it covers none of the list.
+                Color.clear.frame(height: ConnectionBanner.reserved(app))
 
                 ScrollView {
                 VStack(alignment: .leading, spacing: 3) {

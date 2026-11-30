@@ -379,3 +379,28 @@ async fn who_is_in_a_private_voice_channel_reaches_only_those_who_may_see_it() {
     assert_eq!(got["payload"]["channel_id"], w.channel.as_str(), "the private room's change was skipped: {got}");
     assert!(ids(&got["payload"]).is_empty());
 }
+
+/// Build 52: the channel list says, per channel, whether the asker may read it (`can_read`), so
+/// the apps leave out a channel that would only open to an error.
+#[tokio::test]
+async fn the_channel_list_says_which_channels_the_member_may_read() {
+    let state = test_state().await;
+    let w = world(&state).await;
+    let (_, body) = send(&w.app, "POST", &format!("/api/servers/{}/channels", w.server), Some(&w.owner),
+                         Some(json!({ "name_ciphertext": b64(b"staff"), "type": "text" }))).await;
+    let staff = body["channel_id"].as_str().unwrap().to_string();
+    let (status, res) = send(&w.app, "PUT", &format!("/api/channels/{staff}/overrides"), Some(&w.owner),
+                             Some(json!({ "user_id": w.member_id, "allow": 0, "deny": crate::perms::READ_MESSAGES }))).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let readable = |list: &Value, id: &str| {
+        list["channels"].as_array().unwrap().iter().find(|c| c["channel_id"] == id).map(|c| c["can_read"].as_bool())
+    };
+    let (_, member_list) = send(&w.app, "GET", &format!("/api/servers/{}/channels", w.server), Some(&w.member), None).await;
+    assert_eq!(readable(&member_list, &staff), Some(Some(false)));
+    assert_eq!(readable(&member_list, &w.channel), Some(Some(true)));
+    let (_, owner_list) = send(&w.app, "GET", &format!("/api/servers/{}/channels", w.server), Some(&w.owner), None).await;
+    assert_eq!(readable(&owner_list, &staff), Some(Some(true)));
+    // Reading it really is refused.
+    let (status, _) = send(&w.app, "GET", &format!("/api/channels/{staff}/messages"), Some(&w.member), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

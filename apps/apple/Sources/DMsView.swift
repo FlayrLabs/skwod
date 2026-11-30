@@ -127,6 +127,7 @@ struct DMChatView: View {
             onCancelCompose: { if editing != nil { draft = "" }; replyingTo = nil; editing = nil },
             conversationId: convo.conversationId,
             syncStatus: FetchRetryRule.status(failures: fetchFailures, stripShowing: ConnectionBanner.shows(app)),
+            stripReserved: ConnectionBanner.reserved(app),
             onRetrySync: { fetchFailures = 0; Task { await refresh() } },
             onPullToRefresh: { await refresh() },
             headerActions: {

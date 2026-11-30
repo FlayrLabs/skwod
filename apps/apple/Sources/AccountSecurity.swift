@@ -262,7 +262,7 @@ extension AppState {
         if let removed, !removed.isEmpty, removed == deviceId, let w = current {
             UserDefaults.standard.set(true, forKey: Self.removedFlag(w.id))
             stopped = .removed
-            inboxTask?.cancel()
+            stopInboxSync()
             await logSecurity(kind: "this_device_removed", title: "This device was removed",
                               message: "Another of your devices removed this one from your account.",
                               atMs: Int64(Date().timeIntervalSince1970 * 1000))

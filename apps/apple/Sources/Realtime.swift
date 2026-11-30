@@ -70,6 +70,11 @@ final class Realtime: NSObject, ObservableObject {
     private var announcedAt: TimeInterval?
     private var closedByUs = true
     private var reconnectDelay: TimeInterval = 1
+    /// Build 52: the app is in front and active (`ReconnectWait`): the wait between attempts is
+    /// capped at about 10 s, and coming back starts again from the short one.
+    var inFront = true {
+        didSet { if inFront, !oldValue { reconnectDelay = ReconnectWait.onFront(reconnectDelay) } }
+    }
     private var pingTask: Task<Void, Never>?
     /// Closed on purpose while the app is in the background (iOS); `reconnectNow` reopens it.
     private var suspended = false
@@ -306,7 +311,7 @@ final class Realtime: NSObject, ObservableObject {
     private func scheduleReconnect() {
         guard !closedByUs, !suspended else { return }
         let delay = reconnectDelay
-        reconnectDelay = min(reconnectDelay * 2, 60)
+        reconnectDelay = ReconnectWait.next(after: reconnectDelay, inFront: inFront)
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !self.closedByUs, !self.suspended, self.task == nil else { return }

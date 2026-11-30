@@ -354,7 +354,7 @@ async fn rotating_a_token_keeps_the_sign_in_and_the_push_registration() {
 
 /// Build 51: a rotation whose answer was lost is asked for again — only by whoever holds the key it
 /// was asked with, only within the old token's grace (not extended), only while what it issued is
-/// unused; what was issued and never held is gone.
+/// unused. Build 52: it is answered the same token again (nothing was issued twice).
 #[tokio::test]
 async fn a_lost_rotation_can_be_asked_for_again_with_its_key_only() {
     let state = test_state().await;
@@ -383,11 +383,11 @@ async fn a_lost_rotation_can_be_asked_for_again_with_its_key_only() {
     assert_eq!(rotate(old.clone(), None).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(rotate(old.clone(), Some("x".repeat(64))).await.0, StatusCode::UNAUTHORIZED);
 
-    // The client, with its key: a fresh token; the one it never received is gone; no more grace.
+    // The client, with its key: the token it never received; no more grace.
     let (st, fresh) = rotate(old.clone(), Some(key.clone())).await;
     assert_eq!(st, StatusCode::OK);
     let fresh = fresh.unwrap();
-    assert_eq!(me(&lost).await, StatusCode::UNAUTHORIZED, "never held: gone");
+    assert_eq!(fresh, lost, "the same answer again");
     assert_eq!(expiry(&state, &old).await.unwrap(), grace, "the old token's grace is not extended");
     let live: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE superseded = 0").fetch_one(&state.db).await.unwrap();
     assert_eq!(live, 1, "one live token for the sign-in");
@@ -410,20 +410,19 @@ async fn a_lost_rotation_can_be_asked_for_again_with_its_key_only() {
 async fn a_repeated_rotation_keeps_the_push_registration() {
     let state = test_state().await;
     let app = crate::api::router(state.clone());
-    let (user, old) = signup(&app, "pusher").await;
+    let (_, old) = signup(&app, "pusher").await;
     let reg = json!({ "provider": "gateway", "gateway": "https://push.example.org", "apns_token": "ab".repeat(32), "voip_token": null, "topic": "io.skwod.app" });
     assert_eq!(send(&app, "POST", "/api/push/register", Some(&old), Some(reg)).await.0, StatusCode::OK);
-    sqlx::query("UPDATE sessions SET superseded = 1, rotation_key = $1, successor_hash = $2, expires_at = $3 WHERE token_hash = $4")
-        .bind(crate::auth::token_hash(&"k".repeat(64))).bind(crate::auth::token_hash("lost")).bind(now_ms() + 60_000).bind(crate::auth::token_hash(&old)).execute(&state.db).await.unwrap();
-    sqlx::query("INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, last_used_at, origin_at) VALUES ('lost', $1, $2, $3, $4, $3, $3)")
-        .bind(&user).bind(crate::auth::token_hash("lost")).bind(now_ms()).bind(now_ms() + 1_000_000).execute(&state.db).await.unwrap();
-    sqlx::query("UPDATE push_registrations SET session_hash = $1").bind(crate::auth::token_hash("lost")).execute(&state.db).await.unwrap();
-    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM push_registrations").fetch_one(&state.db).await.unwrap();
-    let req = Request::builder().method("POST").uri("/api/auth/rotate").header("authorization", format!("Bearer {old}"))
-        .header(crate::auth::ROTATION_KEY_HEADER, "k".repeat(64)).body(Body::empty()).unwrap();
-    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
-    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM push_registrations").fetch_one(&state.db).await.unwrap();
-    assert_eq!((before, after), (1, 1));
+    let rotate = || {
+        let req = Request::builder().method("POST").uri("/api/auth/rotate").header("authorization", format!("Bearer {old}"))
+            .header(crate::auth::ROTATION_KEY_HEADER, "k".repeat(64)).body(Body::empty()).unwrap();
+        app.clone().oneshot(req)
+    };
+    assert_eq!(rotate().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(rotate().await.unwrap().status(), StatusCode::OK);
+    let regs: Vec<Vec<u8>> = sqlx::query_scalar("SELECT session_hash FROM push_registrations").fetch_all(&state.db).await.unwrap();
+    let live: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM sessions WHERE superseded = 0").fetch_all(&state.db).await.unwrap();
+    assert_eq!(regs, live, "one registration, on the one live token");
 }
 
 /// Any number of rotations of one token at the same moment: one goes on, and what is recorded (key
@@ -480,9 +479,11 @@ async fn racing_rotations_issue_one_token() {
     }
 }
 
-/// The unheld successor is itself rotated while the old token's key asks again: one of the two
-/// goes on, the other is refused and harms nothing — one live session, the winner's. (A rotation
-/// marks what it rotates superseded, never used.)
+/// The successor is itself rotated (so it was held: the answer had arrived) while the old token's
+/// key asks again — a late duplicate. The successor's own rotation always goes on; the duplicate
+/// is answered the same successor when it comes first, and refused after: either way one live
+/// session, the one the successor's rotation issued. (A rotation marks what it rotates
+/// superseded, never used.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repeated_rotation_racing_the_successors_own_leaves_one_session() {
     let state = crate::tests::test_state_concurrent().await;
@@ -500,7 +501,7 @@ async fn a_repeated_rotation_racing_the_successors_own_leaves_one_session() {
         })
     };
     let postgres = std::env::var_os("SKWOD_TEST_POSTGRES").is_some();
-    let (mut retries_won, mut successors_won) = (0, 0);
+    let (mut retries_first, mut successors_first) = (0, 0);
     for round in 0..16 {
         let (user, old) = signup(&app, &format!("both{round}")).await;
         let key = "k".repeat(64);
@@ -508,12 +509,11 @@ async fn a_repeated_rotation_racing_the_successors_own_leaves_one_session() {
         assert_eq!(st, StatusCode::OK);
         let s = s.unwrap();
         let other = "n".repeat(64);
-        // On PostgreSQL the order is forced on the first rounds: a row lock holds one of them
-        // between what it read and what it writes.
+        // On PostgreSQL the order is forced on the first rounds: both queue for the account's row
+        // lock (`auth::lock_account`), which this test holds, in the order they were started.
         let (retry, own) = if postgres && round < 4 {
-            let held = crate::auth::token_hash(if round % 2 == 0 { &old } else { &s });
             let mut lock = state.db.begin().await.unwrap();
-            sqlx::query("UPDATE sessions SET last_used_at = last_used_at WHERE token_hash = $1").bind(&held).execute(&mut *lock).await.unwrap();
+            sqlx::query("UPDATE users SET updated_at = updated_at WHERE id = $1").bind(&user).execute(&mut *lock).await.unwrap();
             let waiting = |n: i64| {
                 let db = state.db.clone();
                 async move {
@@ -525,21 +525,23 @@ async fn a_repeated_rotation_racing_the_successors_own_leaves_one_session() {
                     panic!("nobody waits for the lock");
                 }
             };
-            let retry = rotate(old.clone(), key.clone());
-            waiting(1).await;
-            let own = if round % 2 == 0 {
-                // The retry has read the successor as unused; the successor is rotated; it goes on.
-                let own = rotate(s.clone(), other.clone()).await.unwrap();
-                lock.rollback().await.unwrap();
-                own
-            } else {
-                // Both wait for the successor's row, the retry first.
+            let (retry, own) = if round % 2 == 0 {
+                let retry = rotate(old.clone(), key.clone());
+                waiting(1).await;
                 let own = rotate(s.clone(), other.clone());
                 waiting(2).await;
-                lock.rollback().await.unwrap();
-                own.await.unwrap()
+                (retry, own)
+            } else {
+                let own = rotate(s.clone(), other.clone());
+                waiting(1).await;
+                let retry = rotate(old.clone(), key.clone());
+                waiting(2).await;
+                (retry, own)
             };
-            (retry.await.unwrap(), own)
+            lock.rollback().await.unwrap();
+            let (retry, own) = (retry.await.unwrap(), own.await.unwrap());
+            assert_eq!(retry.0 == StatusCode::OK, round % 2 == 0, "round {round}: the forced order decides");
+            (retry, own)
         } else {
             let (a, b) = if round % 2 == 0 {
                 let a = rotate(old.clone(), key.clone());
@@ -552,14 +554,21 @@ async fn a_repeated_rotation_racing_the_successors_own_leaves_one_session() {
         };
         let live: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM sessions WHERE user_id = $1 AND superseded = 0").bind(&user).fetch_all(&state.db).await.unwrap();
         assert_eq!(live.len(), 1, "round {round}: {retry:?} {own:?}");
-        let (won, lost) = if retry.0 == StatusCode::OK { retries_won += 1; (&retry, &own) } else { successors_won += 1; (&own, &retry) };
-        assert_eq!((won.0, lost.0), (StatusCode::OK, StatusCode::UNAUTHORIZED), "round {round}");
-        let token = won.1.clone().unwrap();
-        assert_eq!(live[0], crate::auth::token_hash(&token), "the winner's");
+        assert_eq!(own.0, StatusCode::OK, "round {round}");
+        match retry.0 {
+            StatusCode::OK => {
+                retries_first += 1;
+                assert_eq!(retry.1.as_deref(), Some(s.as_str()), "the same answer as the first time");
+            }
+            StatusCode::UNAUTHORIZED => successors_first += 1,
+            other => panic!("round {round}: {other}"),
+        }
+        let token = own.1.clone().unwrap();
+        assert_eq!(live[0], crate::auth::token_hash(&token), "the successor's own rotation's");
         assert_eq!(send(&app, "GET", "/api/auth/me", Some(&token), None).await.0, StatusCode::OK);
     }
-    eprintln!("retry won {retries_won}, the successor's own rotation {successors_won}");
-    if postgres { assert!(retries_won > 0 && successors_won > 0, "both orders were seen: {retries_won} {successors_won}"); }
+    eprintln!("the duplicate first {retries_first}, the successor's own rotation first {successors_first}");
+    if postgres { assert!(retries_first > 0 && successors_first > 0, "both orders were seen: {retries_first} {successors_first}"); }
 }
 
 #[tokio::test]

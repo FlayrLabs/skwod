@@ -58,6 +58,11 @@ class Realtime(private val model: AppModel) {
     @Volatile var focusedTopic: String? = null
     /** Whether the app is foregrounded; background messages always notify. */
     @Volatile var appActive = false
+        set(value) {
+            // Build 52 ([ReconnectWait]): back in front, the next wait is the short one again.
+            if (value && !field) reconnectDelayMs = ReconnectWait.onFront(reconnectDelayMs)
+            field = value
+        }
 
     private val http = OkHttpClient.Builder()
         .pingInterval(30, TimeUnit.SECONDS)   // keeps the socket alive + detects dead peers
@@ -246,7 +251,7 @@ class Realtime(private val model: AppModel) {
     private fun scheduleReconnect() {
         if (closedByUs) return
         val delay = reconnectDelayMs
-        reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(60_000)
+        reconnectDelayMs = ReconnectWait.next(reconnectDelayMs, inFront = appActive)
         Thread {
             Thread.sleep(delay)
             if (!closedByUs && ws == null) open()

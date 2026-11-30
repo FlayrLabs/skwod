@@ -3,9 +3,13 @@
 //!
 //! - **p2p (iroh) request** → the peer's node id (`node:<id>`), authenticated by the QUIC
 //!   handshake. No IP is involved or known to this layer at all.
-//! - **TCP request from a trusted proxy** (loopback, or a peer in `SKWOD_TRUSTED_PROXIES`) → the
-//!   RIGHTMOST `X-Forwarded-For` hop: the address the trusted proxy itself observed. Anything to
-//!   the left is client-supplied and ignored.
+//! - **TCP request from a trusted proxy** (a peer in `SKWOD_TRUSTED_PROXIES`) → the RIGHT-MOST
+//!   `X-Forwarded-For` hop that is NOT itself a trusted proxy: what the outermost trusted proxy
+//!   observed (a chain of trusted proxies is walked from the right). Every header line counts, in
+//!   order: a client can send its own line and a proxy then adds another (or appends to the last).
+//!   Anything to the left of the hop taken is client-supplied and ignored. Fail closed: when any
+//!   line is not visible ASCII or any entry is not an address (`ip`, `ip:port`, `[v6]` or
+//!   `[v6]:port`), the whole header is ignored and the peer is used.
 //! - **any other TCP request** → the socket peer address. `X-Forwarded-For` is ignored entirely
 //!   (it used to be trusted blindly — one request with a forged header per attempt defeated every
 //!   per-IP limit).
@@ -108,20 +112,44 @@ fn bucket(ip: IpAddr) -> String {
     }
 }
 
-pub(crate) fn tcp_client_key(peer: Option<IpAddr>, forwarded_for: Option<&str>, trusted: &[IpNet]) -> String {
+pub(crate) fn tcp_client_key(peer: Option<IpAddr>, forwarded_for: &[&str], trusted: &[IpNet]) -> String {
     let Some(peer) = peer.map(canonical) else { return "unknown".to_string() };
     // Only a proxy the operator NAMED is believed (`SKWOD_TRUSTED_PROXIES`). Loopback is not
     // trusted by default: any local process could otherwise pick its own rate-limit bucket per
     // request. A reverse proxy on the same machine is configured as `127.0.0.1,::1`.
-    if trusted.iter().any(|n| n.contains(peer)) {
-        if let Some(hop) = forwarded_for
-            .and_then(|v| v.rsplit(',').next())
-            .and_then(|h| h.trim().parse::<IpAddr>().ok())
-        {
-            return bucket(hop);
-        }
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|n| n.contains(canonical(ip)));
+    if !is_trusted(peer) {
+        return bucket(peer);
     }
-    bucket(peer)
+    // Every line, in order, as one list. Fail closed: if ANY entry is not an address, the header
+    // is ignored entirely and the peer is used — a client must not be able to make part of the
+    // header disappear (so that a forged entry becomes the right-most one) by sending garbage.
+    let hops: Option<Vec<IpAddr>> = forwarded_for.iter().flat_map(|line| line.split(',')).map(|h| forwarded_hop(h.trim())).collect();
+    let Some(hops) = hops else { return bucket(peer) };
+    // From the right, past every trusted proxy.
+    let mut last_trusted = peer;
+    for ip in hops.into_iter().rev() {
+        if !is_trusted(ip) {
+            return bucket(ip);
+        }
+        last_trusted = ip;
+    }
+    // Every hop is a trusted proxy (or there was none): the left-most one seen.
+    bucket(last_trusted)
+}
+
+/// One `X-Forwarded-For` hop: an address, optionally with a port (`1.2.3.4:5678`,
+/// `[2001:db8::1]:443`, `[2001:db8::1]`). Nothing else (names, `unknown`, obfuscated ids).
+fn forwarded_hop(hop: &str) -> Option<IpAddr> {
+    if let Ok(ip) = hop.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Some(rest) = hop.strip_prefix('[') {
+        let (v6, after) = rest.split_once(']')?;
+        let ok = after.is_empty() || after.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok());
+        return ok.then(|| v6.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6)).flatten();
+    }
+    hop.parse::<SocketAddr>().ok().filter(SocketAddr::is_ipv4).map(|a| a.ip())
 }
 
 #[axum::async_trait]
@@ -135,8 +163,14 @@ impl FromRequestParts<AppState> for ClientKey {
             return Ok(Self { key: format!("node:{}", peer.node), p2p: Some(caller) });
         }
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-        let xff = parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-        Ok(Self { key: tcp_client_key(peer, xff, &state.trusted_proxies), p2p: None })
+        // A line that is not visible ASCII is not dropped (what was after it would then count as
+        // the proxy's): it makes the whole header unusable, and the peer is used.
+        let lines: Option<Vec<&str>> = parts.headers.get_all("x-forwarded-for").iter().map(|v| v.to_str().ok()).collect();
+        let key = match lines {
+            Some(lines) => tcp_client_key(peer, &lines, &state.trusted_proxies),
+            None => tcp_client_key(peer, &["not an address"], &state.trusted_proxies),
+        };
+        Ok(Self { key, p2p: None })
     }
 }
 
@@ -230,23 +264,47 @@ mod tests {
     #[test]
     fn untrusted_peer_cannot_spoof_forwarded_for() {
         // The old behaviour: a direct client rotating X-Forwarded-For got a fresh bucket each time.
-        assert_eq!(tcp_client_key(ip("203.0.113.7"), Some("1.2.3.4"), &[]), "203.0.113.7");
-        assert_eq!(tcp_client_key(ip("203.0.113.7"), Some("9.9.9.9, 8.8.8.8"), &[]), "203.0.113.7");
+        assert_eq!(tcp_client_key(ip("203.0.113.7"), &["1.2.3.4"], &[]), "203.0.113.7");
+        assert_eq!(tcp_client_key(ip("203.0.113.7"), &["9.9.9.9, 8.8.8.8"], &[]), "203.0.113.7");
     }
 
     #[test]
     fn trusted_proxy_uses_rightmost_hop() {
         // Client-supplied junk on the left, the proxy-observed address on the right.
         let trusted = parse_trusted_proxies("172.16.0.0/12, 10.1.2.3, 127.0.0.1");
-        assert_eq!(tcp_client_key(ip("127.0.0.1"), Some("6.6.6.6, 198.51.100.4"), &trusted), "198.51.100.4");
-        assert_eq!(tcp_client_key(ip("172.18.0.5"), Some("198.51.100.4"), &trusted), "198.51.100.4");
-        assert_eq!(tcp_client_key(ip("10.1.2.3"), Some("198.51.100.4"), &trusted), "198.51.100.4");
-        assert_eq!(tcp_client_key(ip("10.1.2.4"), Some("198.51.100.4"), &trusted), "10.1.2.4");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["6.6.6.6, 198.51.100.4"], &trusted), "198.51.100.4");
+        assert_eq!(tcp_client_key(ip("172.18.0.5"), &["198.51.100.4"], &trusted), "198.51.100.4");
+        assert_eq!(tcp_client_key(ip("10.1.2.3"), &["198.51.100.4"], &trusted), "198.51.100.4");
+        assert_eq!(tcp_client_key(ip("10.1.2.4"), &["198.51.100.4"], &trusted), "10.1.2.4");
         // No / unparsable header from a trusted proxy → fall back to the proxy itself.
-        assert_eq!(tcp_client_key(ip("127.0.0.1"), None, &trusted), "127.0.0.1");
-        assert_eq!(tcp_client_key(ip("127.0.0.1"), Some("not-an-ip"), &trusted), "127.0.0.1");
-        assert_eq!(tcp_client_key(ip("::ffff:127.0.0.1"), Some("198.51.100.4"), &trusted), "198.51.100.4");
-        assert_eq!(tcp_client_key(None, Some("1.2.3.4"), &trusted), "unknown");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &[], &trusted), "127.0.0.1");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["not-an-ip"], &trusted), "127.0.0.1");
+        assert_eq!(tcp_client_key(ip("::ffff:127.0.0.1"), &["198.51.100.4"], &trusted), "198.51.100.4");
+        assert_eq!(tcp_client_key(None, &["1.2.3.4"], &trusted), "unknown");
+    }
+
+    /// Build 52: behind a reverse proxy, which forwarded-address line is used. A client sends
+    /// its own `X-Forwarded-For` LINE and the proxy adds one: the proxy's (the last) counts, not
+    /// the first line, which is all `HeaderMap::get` returned. Chained trusted proxies are walked
+    /// from the right to the right-most address that is not one of them; a port is fine; a hop
+    /// that is no address ends the walk at the peer.
+    #[test]
+    fn the_right_most_untrusted_hop_of_every_line_is_used() {
+        let trusted = parse_trusted_proxies("10.0.0.0/8, 127.0.0.1");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["6.6.6.6", "198.51.100.4"], &trusted), "198.51.100.4", "the proxy's line, not the client's");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["6.6.6.6, 7.7.7.7", "198.51.100.4, 10.0.0.9"], &trusted), "198.51.100.4", "through a second trusted proxy");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["6.6.6.6, 198.51.100.4, 10.0.0.9, 10.0.0.8"], &trusted), "198.51.100.4");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["198.51.100.4:51234"], &trusted), "198.51.100.4", "with a port");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["[2001:db8:aa:bb::9]:443"], &trusted), "2001:db8:aa:bb::/64");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["[2001:db8:aa:bb::9]"], &trusted), "2001:db8:aa:bb::/64");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["6.6.6.6, unknown"], &trusted), "127.0.0.1", "no address: the peer");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["garbage, 6.6.6.6", "198.51.100.4"], &trusted), "127.0.0.1", "garbage anywhere: the peer");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["6.6.6.6", "", "198.51.100.4"], &trusted), "127.0.0.1", "an empty entry too");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["6.6.6.6, 198.51.100.4:99999"], &trusted), "127.0.0.1");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["[::1"], &trusted), "127.0.0.1");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["10.0.0.9, 10.0.0.8"], &trusted), "10.0.0.9", "only trusted hops: the left-most");
+        // An untrusted peer: every line is ignored.
+        assert_eq!(tcp_client_key(ip("203.0.113.7"), &["6.6.6.6", "198.51.100.4"], &trusted), "203.0.113.7");
     }
 
     /// Audit L9: loopback is a peer like any other. A local process cannot choose its own
@@ -254,14 +312,34 @@ mod tests {
     #[test]
     fn loopback_is_not_a_trusted_proxy_unless_the_operator_says_so() {
         for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "127.8.9.10"] {
-            let direct = tcp_client_key(ip(peer), None, &[]);
-            assert_eq!(tcp_client_key(ip(peer), Some("1.2.3.4"), &[]), direct, "{peer}: the header is ignored");
-            assert_eq!(tcp_client_key(ip(peer), Some("5.6.7.8"), &[]), direct, "{peer}: …whatever it says");
+            let direct = tcp_client_key(ip(peer), &[], &[]);
+            assert_eq!(tcp_client_key(ip(peer), &["1.2.3.4"], &[]), direct, "{peer}: the header is ignored");
+            assert_eq!(tcp_client_key(ip(peer), &["5.6.7.8"], &[]), direct, "{peer}: …whatever it says");
         }
         let trusted = parse_trusted_proxies("127.0.0.1, ::1");
-        assert_eq!(tcp_client_key(ip("127.0.0.1"), Some("1.2.3.4"), &trusted), "1.2.3.4");
-        assert_eq!(tcp_client_key(ip("::1"), Some("1.2.3.4"), &trusted), "1.2.3.4");
-        assert_eq!(tcp_client_key(ip("127.8.9.10"), Some("1.2.3.4"), &trusted), "127.8.9.10", "only the address that was named");
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["1.2.3.4"], &trusted), "1.2.3.4");
+        assert_eq!(tcp_client_key(ip("::1"), &["1.2.3.4"], &trusted), "1.2.3.4");
+        assert_eq!(tcp_client_key(ip("127.8.9.10"), &["1.2.3.4"], &trusted), "127.8.9.10", "only the address that was named");
+    }
+
+    /// …and through the extractor: a request with two `X-Forwarded-For` LINES from a trusted
+    /// proxy is keyed by the proxy's line (the last), not the client's.
+    #[tokio::test]
+    async fn the_extractor_reads_every_forwarded_line() {
+        let (_app, db) = crate::tests::test_app().await;
+        let mut state = AppState::new(db, std::env::temp_dir());
+        state.trusted_proxies = std::sync::Arc::new(parse_trusted_proxies("127.0.0.1"));
+        let mut req = axum::http::Request::builder().uri("/").header("x-forwarded-for", "6.6.6.6").header("x-forwarded-for", "198.51.100.4").body(()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        let key = ClientKey::from_request_parts(&mut req.into_parts().0, &state).await.unwrap();
+        assert_eq!(key.key, "198.51.100.4");
+        // Security review: a line that is not visible ASCII is not skipped — the proxy may have
+        // appended its address to it, and the forged line next to it would count. The peer is used.
+        let bad = axum::http::HeaderValue::from_bytes(b"\xff\xfe, 198.51.100.4").unwrap();
+        let mut req = axum::http::Request::builder().uri("/").header("x-forwarded-for", bad).header("x-forwarded-for", "6.6.6.6").body(()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        let key = ClientKey::from_request_parts(&mut req.into_parts().0, &state).await.unwrap();
+        assert_eq!(key.key, "127.0.0.1");
     }
 
     fn node(n: &str, relayed: bool) -> ClientKey {
@@ -373,13 +451,13 @@ mod tests {
 
     #[test]
     fn ipv6_is_bucketed_by_64() {
-        let a = tcp_client_key(ip("2001:db8:aa:bb::1"), None, &[]);
-        let b = tcp_client_key(ip("2001:db8:aa:bb:ffff:1:2:3"), None, &[]);
+        let a = tcp_client_key(ip("2001:db8:aa:bb::1"), &[], &[]);
+        let b = tcp_client_key(ip("2001:db8:aa:bb:ffff:1:2:3"), &[], &[]);
         assert_eq!(a, b, "addresses in one /64 share a bucket");
         assert_eq!(a, "2001:db8:aa:bb::/64");
-        assert_ne!(a, tcp_client_key(ip("2001:db8:aa:bc::1"), None, &[]));
+        assert_ne!(a, tcp_client_key(ip("2001:db8:aa:bc::1"), &[], &[]));
         // Also for the proxy-observed hop.
-        assert_eq!(tcp_client_key(ip("127.0.0.1"), Some("2001:db8:aa:bb::9"), &parse_trusted_proxies("127.0.0.1")), a);
+        assert_eq!(tcp_client_key(ip("127.0.0.1"), &["2001:db8:aa:bb::9"], &parse_trusted_proxies("127.0.0.1")), a);
     }
 
     #[test]

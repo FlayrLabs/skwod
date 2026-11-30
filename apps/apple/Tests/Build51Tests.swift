@@ -388,7 +388,8 @@ final class Build51FrontTests: XCTestCase {
         for answer in [nil, "t2"] { if case .again = await run(answer: answer) {} else { XCTFail("\(answer ?? "lost")") } }
         XCTAssertEqual(token, "t1"); XCTAssertEqual(key, "k")
         writable = true
-        if case .rotated(let r) = await run(answer: "t3") { XCTAssertEqual(r, "t3") } else { XCTFail() }
+        // Build 52: the host answers a repeat with the same token.
+        if case .rotated(let r) = await run(answer: "t2") { XCTAssertEqual(r, "t2") } else { XCTFail() }
         XCTAssertEqual(asked, ["k", "k", "k"], "the same key each time"); XCTAssertNil(key)
         // No key on disk, no request.
         let none = await RotationFlow<String>(storeKey: { nil }, ask: { _ in XCTFail("asked"); return nil }, stillStored: { true }, persist: { _ in nil }).run()
@@ -594,7 +595,10 @@ private final class BindWorld {
         guard !ended, var tok = tokens[t], !tok.expired else { return nil }
         if tok.superseded {
             guard tok.key == k, let s = tok.successor, let unheld = tokens[s], !unheld.used, !unheld.superseded else { return nil }
-            tokens[s] = nil
+            // Build 52 host: a repeat with the key is answered the SAME token (nothing new minted).
+            rotations += 1
+            if loseNext { loseNext = false; return nil }
+            return s
         }
         minted += 1; rotations += 1
         let fresh = "t\(minted)"

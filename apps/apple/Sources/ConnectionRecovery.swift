@@ -43,6 +43,24 @@ enum SessionHealthRule {
         return (failures, .degraded)
     }
 
+    /// Build 52: the failures to carry after a replacement. One that failed carries one, so the
+    /// indicator keeps saying "Reconnecting…" (not the dead connection's remembered path) and
+    /// the next failed probe replaces again; one that worked carries none.
+    static func failuresAfterReplacement(succeeded: Bool) -> Int { succeeded ? 0 : 1 }
+
+    /// Build 52: how often the session is probed while it shows "Reconnecting…" in front — every
+    /// tick, so the core's replacement pacing (about 10 s in front) is what sets the pace.
+    static let reconnectingInterval: TimeInterval = 5
+    /// Build 52 (macOS): how often while the app is not focused (another app in front).
+    static let unfocusedInterval: TimeInterval = 60
+
+    /// Is the periodic probe due on this tick of the connection watch (`tickSeconds` apart)?
+    static func probeDue(tick: Int, tickSeconds: TimeInterval = 5, reconnecting: Bool, inFront: Bool) -> Bool {
+        let interval = !inFront ? unfocusedInterval : reconnecting ? reconnectingInterval : foregroundInterval
+        let every = max(1, Int(interval / tickSeconds))
+        return tick % every == min(2, every - 1)
+    }
+
     /// Is a probe needed now? Not again within `freshFor` of one that answered (unless the user
     /// asked), and never two at once (the caller coalesces those).
     static func shouldProbe(lastOK: Date?, now: Date, userAsked: Bool) -> Bool {
@@ -50,6 +68,43 @@ enum SessionHealthRule {
         guard let lastOK else { return true }
         return now.timeIntervalSince(lastOK) >= freshFor
     }
+}
+
+/// Build 52: how long to wait before dialing a host (or opening the live socket) again after a
+/// failure. While the app is in front and active the wait is capped at about 10 s, so a host
+/// that comes back is found quickly; in the background (macOS: not focused) the longer cap
+/// stands; coming back to the front starts again from the short wait. The replacement of a
+/// connection behind a front follows the same caps in the core (`p2p_set_in_front`).
+enum ReconnectWait {
+    static let first: TimeInterval = 5
+    static let frontCap: TimeInterval = 10
+    static let backgroundCap: TimeInterval = 60
+
+    static func next(after current: TimeInterval, inFront: Bool) -> TimeInterval {
+        min(current * 2, inFront ? frontCap : backgroundCap)
+    }
+
+    /// The wait to use from now on, the app having just come to the front.
+    static func onFront(_ current: TimeInterval) -> TimeInterval { min(current, first) }
+}
+
+/// Build 52: where the connection strip (iPhone, `ConnectionBanner`) sits. It is drawn over the
+/// top of the page under the header; while it is up, the channel list and a conversation start
+/// below it, so it covers no row, and the new-messages bar sits under it. Its Retry is a full
+/// touch target.
+enum ConnectionStripLayout {
+    static let retryTarget: CGFloat = 44
+    /// The gap above the strip (included in what it measures).
+    static let topGap: CGFloat = 8
+
+    /// Room the strip takes at the top of a page: what it measured, never less than its Retry
+    /// target; nothing while it is hidden.
+    static func reserved(measured: CGFloat, showing: Bool) -> CGFloat {
+        showing ? max(measured, topGap + retryTarget) : 0
+    }
+
+    /// Where the new-messages bar (and the sync chip) start, from the top of the message list.
+    static func barTop(reserved: CGFloat) -> CGFloat { reserved + 8 }
 }
 
 /// Build 51: when every conversation catches up with the host. Become-active, wake, a network
@@ -330,6 +385,14 @@ enum SignOutRule {
     /// `confirmed`: the core says the HOST refused the CURRENT token, twice. `sameBind`: the client
     /// that asked is still the one bound. `sameRecord`: the stored record is still that session.
     static func mayEnd(confirmed: Bool, sameBind: Bool, sameRecord: Bool) -> Bool { confirmed && sameBind && sameRecord }
+
+    /// Build 52: is the stored record still the session that was ASKED about? Its token must be
+    /// the very token the asking client was bound (armed) with — not merely "a record is there",
+    /// nor a record that was re-read after the client was bound.
+    static func sameSession(liveToken: String?, boundToken: String?) -> Bool {
+        guard let liveToken, let boundToken, !boundToken.isEmpty else { return false }
+        return liveToken == boundToken
+    }
 }
 
 /// Build 51 (review): changes of the relay setting. OFF takes effect the moment it is chosen
@@ -472,7 +535,7 @@ enum SessionEnd {
     }
     /// …and even then not while another entry of this device uses the very same session.
     static func tellsHost(_ why: SessionEnd, token: String, others: [String]) -> Bool {
-        tellsHost(why) && !token.isEmpty && !others.contains(token)
+        tellsHost(why) && !token.isEmpty && !others.contains { SignOutRule.sameSession(liveToken: $0, boundToken: token) }
     }
 }
 

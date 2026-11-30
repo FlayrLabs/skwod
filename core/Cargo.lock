@@ -5880,7 +5880,7 @@ checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 
 [[package]]
 name = "skwod-core"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "async-compat",
  "base64 0.22.1",
@@ -5899,11 +5899,12 @@ dependencies = [
  "tokio-tungstenite",
  "tracing-subscriber",
  "uniffi",
+ "url",
 ]
 
 [[package]]
 name = "skwod-crypto"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "aes 0.8.4",
  "argon2",
@@ -5928,7 +5929,7 @@ dependencies = [
 
 [[package]]
 name = "skwod-net"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5952,7 +5953,7 @@ dependencies = [
 
 [[package]]
 name = "skwod-sync"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "arti-client",
  "base64 0.22.1",

@@ -296,7 +296,9 @@ object P2PManager {
                 SessionHealthRule.Outcome.REPLACE -> {
                     setQuality(key, ConnectionQuality.Reconnecting)
                     val ok = try { s.reconnect(null); true } catch (_: Exception) { false }
-                    if (ok) { synchronized(probeFailures) { probeFailures[key] = 0 }; refresh(key) }
+                    // Failed: still "Reconnecting…" (build 52), never the old connection's path.
+                    synchronized(probeFailures) { probeFailures[key] = SessionHealthRule.failuresAfterReplacement(ok) }
+                    refresh(key)
                 }
             }
             return HealthOutcome.Unchanged

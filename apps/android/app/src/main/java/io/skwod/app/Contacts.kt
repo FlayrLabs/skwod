@@ -70,7 +70,7 @@ object ContactTrust {
         val warning: Pair<String, Boolean>? get() = when (flag) {
             Flag.IMPERSONATION -> "Possible impersonation. This account's name looks like the name of someone you already know — a contact, or a member of a server you share — but it is a DIFFERENT account. Do not trust it on the strength of the name; compare safety numbers." to true
             Flag.UNUSUAL -> "This name contains unusual or invisible characters, which real usernames here never have. It may be made to look like someone else's name. Treat this account as a stranger." to true
-            Flag.MISMATCH -> "This name doesn't match this account: looking the name up does not lead to it. Don't rely on the name." to true
+            Flag.MISMATCH -> "This name doesn't match this account: looking the name up does not lead to it, or the host gives no answer. Don't rely on the name." to true
             Flag.UNCHECKED -> "This name comes from the host of this Skwod, which has not answered yet whose it is. To be sure who it is, compare safety numbers." to false
             Flag.NONE -> if (unverified) "Unverified: this name is only what the server says. Compare safety numbers, or accept the contact if you know who this is." to false else null
         }
@@ -107,6 +107,16 @@ object ContactTrust {
         }
     }
 
+    /** Build 52: how long a directory lookup may stay unanswered before the name is flagged loud. */
+    const val LOOKUP_PATIENCE_MS = 20_000L
+
+    /**
+     * Has the lookup first asked at [askedSinceMs] gone unanswered too long? Only while this device
+     * is [connected]: offline, nobody could have answered, and every name would turn loud.
+     */
+    fun lookupOverdue(askedSinceMs: Long?, nowMs: Long, connected: Boolean): Boolean =
+        askedSinceMs != null && connected && nowMs - askedSinceMs >= LOOKUP_PATIENCE_MS
+
     /** Does [name] read like someone in the collision set who is a DIFFERENT account? */
     fun collides(userId: String, name: String, book: Map<String, Contact>, roster: Map<String, String> = emptyMap()): Boolean =
         CollisionSet.of(book, roster).collides(userId, name)
@@ -119,7 +129,8 @@ object ContactTrust {
      * shown without a flag only when it leads back to exactly this account — and is then still
      * only "unverified".
      */
-    fun display(userId: String, claimed: String?, book: Map<String, Contact>, others: CollisionSet = CollisionSet.of(book), lookup: WaitingTrust.Lookup? = null): Shown {
+    fun display(userId: String, claimed: String?, book: Map<String, Contact>, others: CollisionSet = CollisionSet.of(book), lookup: WaitingTrust.Lookup? = null,
+                overdue: Boolean = false): Shown {
         val contact = book[userId]
         val level = contact?.level ?: TrustLevel.UNVERIFIED
         val pinned = level != TrustLevel.UNVERIFIED
@@ -136,7 +147,8 @@ object ContactTrust {
             else -> when (lookup) {
                 is WaitingTrust.Lookup.Found -> if (lookup.userId == userId) Flag.NONE else Flag.MISMATCH
                 is WaitingTrust.Lookup.Nobody -> Flag.MISMATCH
-                is WaitingTrust.Lookup.Failed, null -> Flag.UNCHECKED
+                // Build 52: unanswered for too long ([lookupOverdue]) is the loud flag.
+                is WaitingTrust.Lookup.Failed, null -> if (overdue) Flag.MISMATCH else Flag.UNCHECKED
             }
         }
         return Shown(name, level, flag)
@@ -328,6 +340,9 @@ class ContactBook(private val model: AppModel) {
     /** What the directory said for "userId|name" (in memory only: asked again each launch). */
     private val lookups = mutableStateOf<Map<String, WaitingTrust.Lookup>>(emptyMap())
     private val asked = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** Build 52: when each lookup still without an answer was FIRST asked, and a tick that redraws the names when one runs out. */
+    private val unansweredSince = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val overdueTick = mutableStateOf(0)
     private val queue = kotlinx.coroutines.channels.Channel<Pair<String, String>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
     @Volatile private var worker: kotlinx.coroutines.Job? = null
     private var loadedFor: String? = null
@@ -354,7 +369,7 @@ class ContactBook(private val model: AppModel) {
      */
     @Synchronized
     fun load(): Boolean {
-        lookups.value = emptyMap(); asked.clear()
+        lookups.value = emptyMap(); asked.clear(); unansweredSince.clear()
         fun unloaded(): Boolean { state.value = emptyMap(); rosterState.value = emptyMap(); reindex(); loadedFor = null; return false }
         val wid = model.current?.id ?: return unloaded()
         val stored: String?; val storedRoster: String?
@@ -440,6 +455,10 @@ class ContactBook(private val model: AppModel) {
         val last = asked[k]
         val known = lookups.value[k]
         if (known != null && known !is WaitingTrust.Lookup.Failed) return
+        if (unansweredSince.putIfAbsent(k, now) == null) model.launchJob {
+            kotlinx.coroutines.delay(ContactTrust.LOOKUP_PATIENCE_MS + 500)
+            if (unansweredSince.containsKey(k)) overdueTick.value = overdueTick.value + 1
+        }
         if (last != null && now - last < 60_000) return
         asked[k] = now
         queue.trySend(userId to name)
@@ -453,6 +472,9 @@ class ContactBook(private val model: AppModel) {
                     // this book. (Asked again when the name is next shown.)
                     if (model.client !== c) { asked.remove("$id|$claimed"); continue }
                     lookups.value = lookups.value + ("$id|$claimed" to answer)
+                    // Answered — or could not be asked because this device is offline: the clock
+                    // for "unanswered too long" starts again (build 52).
+                    if (answer !is WaitingTrust.Lookup.Failed || !model.connection.isUsable) unansweredSince.remove("$id|$claimed")
                 }
             }
         }
@@ -470,7 +492,9 @@ class ContactBook(private val model: AppModel) {
         // Only a server-claimed name needs the directory cross-check.
         val name = if (level == TrustLevel.UNVERIFIED) raw ?: book[userId]?.name?.takeIf { it.isNotBlank() } else null
         val lookup = if (name == null) null else lookups.value["$userId|$name"].also { ensureChecked(userId, name) }
-        return ContactTrust.display(userId, claimed, book, collisions.value, lookup)
+        overdueTick.value   // (read: redrawn when a lookup runs out of time)
+        val overdue = name != null && ContactTrust.lookupOverdue(unansweredSince["$userId|$name"], System.currentTimeMillis(), model.connection.isUsable)
+        return ContactTrust.display(userId, claimed, book, collisions.value, lookup, overdue)
     }
 
     /** First run: seed the book from the stored conversations ([ContactTrust.migrate]). */

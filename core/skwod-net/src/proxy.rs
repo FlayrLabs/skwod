@@ -989,6 +989,12 @@ pub async fn direct_request(upstream: Arc<dyn Upstream>, method: &str, path: &st
 /// through the loopback port (logout, push unregister: what must reach the host even while the
 /// app is tearing its clients down). Returns the status, or 0 when it did not get one in time.
 pub async fn upstream_request(upstream: Arc<dyn Upstream>, method: &str, path: &str, token: &str, body: Option<String>, timeout: Duration) -> u16 {
+    upstream_request_with(upstream, method, path, token, body, timeout, &[]).await
+}
+
+/// [`upstream_request`] with extra request headers (build 52: the rotation key a sign-out
+/// presents). A header that is not a valid name or value is not sent.
+pub async fn upstream_request_with(upstream: Arc<dyn Upstream>, method: &str, path: &str, token: &str, body: Option<String>, timeout: Duration, extra: &[(&str, &str)]) -> u16 {
     let Ok(method) = hyper::Method::from_bytes(method.as_bytes()) else { return 0 };
     let ask = async {
         let io = upstream.open_http().await.ok()?;
@@ -1003,6 +1009,11 @@ pub async fn upstream_request(upstream: Arc<dyn Upstream>, method: &str, path: &
         h.insert(CONNECTION, HeaderValue::from_static("close"));
         h.insert(hyper::header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).ok()?);
         if has_body { h.insert(hyper::header::CONTENT_TYPE, HeaderValue::from_static("application/json")); }
+        for (name, value) in extra {
+            if let (Ok(name), Ok(value)) = (hyper::header::HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+                h.insert(name, value);
+            }
+        }
         Some(sender.send_request(req).await.ok()?.status().as_u16())
     };
     tokio::time::timeout(timeout, ask).await.ok().flatten().unwrap_or(0)
@@ -1112,6 +1123,65 @@ fn sanitize_request_headers(headers: &mut hyper::HeaderMap) {
     headers.remove("cookie2");
 }
 
+/// Does `path` (under the secret) refer to [`CHALLENGE_PATH`] however it is spelled? Percent
+/// escapes are decoded, case is ignored, empty and `.` segments and one leading `lk` are skipped.
+fn names_challenge_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&decoded).to_ascii_lowercase();
+    let marker = CHALLENGE_PATH.trim_matches('/');
+    let mut segments = decoded.split('/').filter(|s| !s.is_empty() && *s != ".");
+    match segments.next() {
+        Some("lk") => segments.next() == Some(marker),
+        first => first == Some(marker),
+    }
+}
+
+/// Build 52 review (L4): does `path` have a `.` or `..` segment in any spelling? Percent escapes
+/// are decoded twice (`%252e` too), `\\` counts as a separator, and a segment is judged without
+/// a `;…` parameter (`..;`). Such a path is never forwarded: what the host would make of it is
+/// not something the front gets to guess.
+fn has_dot_segment(path: &str) -> bool {
+    fn decode(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        out
+    }
+    let once = decode(path.as_bytes());
+    let twice = decode(&once);
+    [path.as_bytes(), &once[..], &twice[..]].iter().any(|bytes| {
+        bytes
+            .split(|b| *b == b'/' || *b == b'\\')
+            .map(|seg| seg.split(|b| *b == b';').next().unwrap_or_default())
+            .any(|seg| seg == b"." || seg == b"..")
+    })
+}
+
 /// Send one request upstream on a fresh stream.
 async fn forward(upstream: &Arc<dyn Upstream>, livekit: bool, req: Request<Body>) -> Option<Response<Incoming>> {
     let opened = if livekit { upstream.clone().open_livekit().await } else { upstream.clone().open_http().await };
@@ -1150,6 +1220,16 @@ async fn handle(
             return Ok(status(StatusCode::NO_CONTENT));
         }
         return Ok(status(StatusCode::NOT_FOUND));
+    }
+    // Build 52: nothing that names the challenge path in ANY spelling (under `/lk`, doubled
+    // slashes, dot segments, percent-encoded, other case, no trailing slash) is forwarded: a proof
+    // request — or a stale or malformed one — never reaches the host over p2p.
+    if names_challenge_path(rest) {
+        return Ok(status(StatusCode::NOT_FOUND));
+    }
+    // Build 52 review (L4): no `.` / `..` segment, however spelled, is forwarded.
+    if has_dot_segment(rest) {
+        return Ok(status(StatusCode::BAD_REQUEST));
     }
     // Not proved ours (yet): nothing is forwarded and no token is injected.
     if !snap.verified {
@@ -1335,6 +1415,103 @@ mod tests {
         let mute_port = mute.local_addr().unwrap().port();
         tokio::spawn(async move { let mut held = Vec::new(); while let Ok((tcp, _)) = mute.accept().await { held.push(tcp); } });
         assert_eq!(challenge_port(mute_port, &"0".repeat(32), &seen, Duration::from_millis(500)).await, Challenge::Slow);
+    }
+
+    /// Build 52: the front's proof requests never reach a host over p2p. Whatever the spelling of
+    /// the challenge path — under `/lk`, with doubled slashes, percent-encoded, in capitals,
+    /// without its trailing slash or with a nonce that is not one — it is answered here and no
+    /// stream is opened to the host (neither the API's nor the call server's).
+    #[tokio::test]
+    async fn proof_requests_in_any_spelling_never_reach_the_host() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(AtomicUsize);
+        impl Upstream for Counting {
+            fn open_http(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(NetError::Unreachable("test".into())) })
+            }
+            fn open_livekit(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(NetError::Unreachable("test".into())) })
+            }
+        }
+        let upstream = Arc::new(Counting(AtomicUsize::new(0)));
+        let front = LocalProxy::start(upstream.clone()).await.unwrap();
+        let (port, secret) = (front.port(), front.secret());
+        let nonce = "a".repeat(32);
+        let ask = |path: String| {
+            let secret = secret.clone();
+            async move {
+            let mut app = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            app.write_all(format!("GET /{secret}{path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), app.read_to_string(&mut out)).await;
+            out.lines().next().unwrap_or_default().to_string()
+            }
+        };
+        // A request that IS forwarded opens a stream (the check below would see it).
+        assert!(ask("/api/x".into()).await.starts_with("HTTP/1.1 502"));
+        let forwarded = upstream.0.load(Ordering::SeqCst);
+        assert_eq!(forwarded, 1);
+        for path in [
+            format!("/.skwod-proxy-alive/{nonce}"),
+            "/.skwod-proxy-alive/not-a-nonce".to_string(),
+            "/.skwod-proxy-alive".to_string(),
+            "/.skwod-proxy-alive/".to_string(),
+            format!("/lk/.skwod-proxy-alive/{nonce}"),
+            format!("//.skwod-proxy-alive/{nonce}"),
+            format!("/lk//.skwod-proxy-alive/{nonce}"),
+            format!("/%2eskwod-proxy-alive/{nonce}"),
+            format!("/%2Eskwod%2Dproxy%2Dalive/{nonce}"),
+            format!("/.SKWOD-PROXY-ALIVE/{nonce}"),
+            format!("/./.skwod-proxy-alive/{nonce}"),
+            format!("/.skwod-proxy-alive/{nonce}?x=1"),
+        ] {
+            let status = ask(path.clone()).await;
+            assert!(status.starts_with("HTTP/1.1 204") || status.starts_with("HTTP/1.1 404"), "{path}: {status}");
+        }
+        assert_eq!(upstream.0.load(Ordering::SeqCst), forwarded, "no proof request opened a stream to the host");
+    }
+
+    /// Build 52 review (L4): a path with a `.` or `..` segment, in any spelling (percent-encoded
+    /// once or twice, backslashes, under `/lk`), is refused here and never forwarded; ordinary
+    /// paths that merely contain dots still are.
+    #[test]
+    fn dot_segments_are_spotted_in_any_spelling() {
+        for bad in ["/api/../admin", "/..", "/api/./x", "/lk/../api", "/api/%2e%2e/admin", "/api/%2E%2e/x", "/api/.%2e/x",
+                    "/api/%252e%252e/x", "/api/..%2fadmin", "/api/%2e/x", "/api\\..\\x", "/api/..;/x", "/api/%2e%2e%5cx"] {
+            assert!(has_dot_segment(bad), "{bad}");
+        }
+        for ok in ["/api/x", "/api/file.v2.json", "/.well-known/x", "/api/...", "/api/a..b", "/", ""] {
+            assert!(!has_dot_segment(ok), "{ok}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dot_segment_path_never_reaches_the_host() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(AtomicUsize);
+        impl Upstream for Counting {
+            fn open_http(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(NetError::Unreachable("test".into())) })
+            }
+            fn open_livekit(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(NetError::Unreachable("test".into())) })
+            }
+        }
+        let upstream = Arc::new(Counting(AtomicUsize::new(0)));
+        let front = LocalProxy::start(upstream.clone()).await.unwrap();
+        let (port, secret) = (front.port(), front.secret());
+        for path in ["/api/../admin", "/api/%2e%2e/admin", "/lk/%2E%2E/api"] {
+            let mut app = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            app.write_all(format!("GET /{secret}{path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), app.read_to_string(&mut out)).await;
+            assert!(out.starts_with("HTTP/1.1 400"), "{path}: {out}");
+        }
+        assert_eq!(upstream.0.load(Ordering::SeqCst), 0, "nothing was forwarded");
     }
 
     /// Review: a connection that is already sending its first line is never evicted by a flood

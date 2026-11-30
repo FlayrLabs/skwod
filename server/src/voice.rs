@@ -109,7 +109,7 @@ async fn set_voice_config(
     if state.voice.get().bundled && crate::livekit::external_url(&state).await.is_none() {
         return Err(ApiError::Conflict("this skwod has its own call server: there is nothing to set up"));
     }
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     for (name, value) in [("livekit_url", url), ("livekit_api_key", key), ("livekit_api_secret", secret)] {
         sqlx::query(
             "INSERT INTO instance_secrets (name, value, created_at) VALUES ($1, $2, $3)
@@ -434,7 +434,7 @@ pub async fn evict_from_server_rooms(state: &AppState, server_id: &str, user_id:
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
-    let Ok(http) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build() else { return };
+    let Ok(http) = crate::outbound::client().timeout(std::time::Duration::from_secs(5)).build() else { return };
     for channel_id in channels {
         let room = format!("{ROOM_PREFIX}{channel_id}");
         let admin = admin_token(&api_key, &api_secret, json!({ "room": room, "roomAdmin": true }));

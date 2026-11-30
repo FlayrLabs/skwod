@@ -324,6 +324,29 @@ mod tests {
         assert_eq!(ensure_initialized(&db).await.unwrap(), Bootstrap::Initialized);
     }
 
+    /// Build 52: the owner's one-time setup code, once spent, is reported as such by the
+    /// pre-signup check ("claimed"), so a friend who was sent it hears what it is instead of
+    /// "unknown invite". Before the claim it is valid; a made-up code stays "unknown".
+    #[tokio::test]
+    async fn spent_owner_setup_code_is_reported_as_claimed() {
+        use crate::tests::{send, test_app};
+        use serde_json::json;
+        let (app, db) = test_app().await;
+        let Bootstrap::AutoInitialized { join_code } = ensure_initialized(&db).await.unwrap() else { panic!("fresh volume must auto-init") };
+        let check = |code: String| {
+            let app = app.clone();
+            async move { send(&app, "GET", &format!("/api/invites/{code}/check"), None, None).await.1 }
+        };
+        assert_eq!(check(join_code.clone()).await["valid"].as_bool(), Some(true), "unclaimed: it still makes the owner");
+        let body = json!({ "username": "owner", "password": "password123", "join_code": join_code });
+        assert_eq!(send(&app, "POST", "/api/auth/signup", None, Some(body)).await.0, axum::http::StatusCode::OK);
+        let spent = check(join_code.clone()).await;
+        assert_eq!((spent["valid"].as_bool(), spent["reason"].as_str()), (Some(false), Some("claimed")));
+        assert_eq!(spent.as_object().unwrap().len(), 2, "says nothing else");
+        let other = check("SKWD-AAAA-BBBB".into()).await;
+        assert_eq!(other["reason"].as_str(), Some("unknown"), "only the real (spent) code is 'claimed'");
+    }
+
     #[tokio::test]
     async fn run_leaves_a_legacy_open_instance_alone() {
         let (app, db) = crate::tests::test_app().await;

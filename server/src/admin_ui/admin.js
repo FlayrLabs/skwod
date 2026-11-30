@@ -25,7 +25,7 @@ function problem(text) {
 }
 
 const INVITE_TEXT = {
-  owner: ["Your invite", "Open this on your own phone first: the first person to join with it becomes the owner. After that, make invites for friends here or in the app."],
+  owner: ["Your owner setup link (not an invite)", "Open this on your own phone or computer first: the first person to join with it becomes the owner, and then it stops working. It is not an invite, so don't send it to friends. After that, make invites for friends here or in the app."],
   friend: ["Invite a friend", "Send this to a friend. They ask to join, and you approve them in the app."],
   address: ["Server address", "This is your server's address. Press New invite to make a link a friend can ask to join with."],
 };
@@ -83,12 +83,12 @@ function render(st) {
     if (inv.link !== lastInvite) { $("qr").src = "/admin/api/qr.svg?" + Date.now(); lastInvite = inv.link; }
     $("qr").hidden = false; $("copy").hidden = false; $("invite").hidden = false;
   } else if (st.setup_code_hidden) {
-    $("invite-title").textContent = "Your invite";
-    $("invite-help").textContent = "Nobody has claimed this server yet. The owner invite is only shown on the computer that runs the server, because this page is not encrypted: open http://127.0.0.1:3477 there (or through an SSH tunnel).";
+    $("invite-title").textContent = "Your owner setup link (not an invite)";
+    $("invite-help").textContent = "Nobody has claimed this server yet. The owner setup link is only shown on the computer that runs the server, because this page is not encrypted: open http://127.0.0.1:3477 there (or through an SSH tunnel).";
     $("qr").hidden = true; $("copy").hidden = true; $("invite").hidden = true; $("invite-expiry").textContent = "";
   } else if (st.needs_new_code) {
-    $("invite-title").textContent = "Your invite";
-    $("invite-help").textContent = "Nobody has claimed this server yet, and the first invite is only shown once. Press New invite to make another.";
+    $("invite-title").textContent = "Your owner setup link (not an invite)";
+    $("invite-help").textContent = "Nobody has claimed this server yet, and the owner setup link is only shown once. Press New invite to make another.";
     $("qr").hidden = true; $("copy").hidden = true; $("invite").hidden = true; $("invite-expiry").textContent = "";
   }
 }

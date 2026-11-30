@@ -255,7 +255,9 @@ impl skwod_net::proxy::Upstream for MemberSlot {
 /// Build 51 (E): replacements are paced — at least `MIN_GAP` apart after one that worked, and
 /// backing off (5 s doubling to 60 s) after ones that failed — so nothing (window focus, pull to
 /// refresh, a flapping network) can make the app re-dial in a loop. A relay-setting change is
-/// never paced. Pure, tested.
+/// never paced. Build 52: while the app is in front (`p2p_set_in_front`) the backoff is capped
+/// at `FRONT_CAP`, so a host that comes back is found within about 10 s; coming back to the
+/// front starts again from the short wait. Pure, tested.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Pacer {
     last: Option<std::time::Instant>,
@@ -264,12 +266,29 @@ pub(crate) struct Pacer {
 
 impl Pacer {
     pub(crate) const MIN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
+    /// The longest wait after failures while the app is in front (build 52).
+    pub(crate) const FRONT_CAP: std::time::Duration = std::time::Duration::from_secs(10);
 
-    /// How long until another attempt may run (zero: now).
+    /// How long until another attempt may run (zero: now), for where the app is now.
     pub(crate) fn wait(&self, now: std::time::Instant) -> std::time::Duration {
+        self.wait_in(now, in_front())
+    }
+
+    /// `wait`, with the app in front (`in_front`) or not.
+    pub(crate) fn wait_in(&self, now: std::time::Instant, in_front: bool) -> std::time::Duration {
         let Some(last) = self.last else { return std::time::Duration::ZERO };
-        let gap = if self.failures == 0 { Self::MIN_GAP } else { std::time::Duration::from_secs((5u64 << (self.failures - 1).min(4)).min(60)) };
+        let gap = if self.failures == 0 {
+            Self::MIN_GAP
+        } else {
+            let backoff = std::time::Duration::from_secs((5u64 << (self.failures - 1).min(4)).min(60));
+            if in_front { backoff.min(Self::FRONT_CAP) } else { backoff }
+        };
         gap.saturating_sub(now.saturating_duration_since(last))
+    }
+
+    /// The app came back to the front: after failures, the next wait is the short one again.
+    pub(crate) fn back_in_front(&mut self) {
+        self.failures = self.failures.min(1);
     }
 
     pub(crate) fn record(&mut self, now: std::time::Instant, ok: bool) {
@@ -292,6 +311,29 @@ fn install_transport() {
         });
         skwod_sync::client::set_front_transport(t);
     });
+}
+
+/// Build 52: is the app in front and active? Told by the app (`p2p_set_in_front`); until it says
+/// otherwise it counts as in front (a process that never says — the notification extension —
+/// keeps the short waits it is too short-lived to notice).
+static IN_FRONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn in_front() -> bool {
+    IN_FRONT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Build 52: the app is in front and active (`true`) or not. While in front, a connection that
+/// failed is replaced again within about 10 s instead of backing off to a minute; coming back to
+/// the front starts every session's wait again from the short one.
+#[uniffi::export]
+pub fn p2p_set_in_front(in_front: bool) {
+    let was = IN_FRONT.swap(in_front, std::sync::atomic::Ordering::SeqCst);
+    if in_front && !was {
+        let live: Vec<Arc<P2pSession>> = sessions().lock().unwrap_or_else(|e| e.into_inner()).values().filter_map(Weak::upgrade).collect();
+        for s in live {
+            s.pacer.lock().unwrap_or_else(|e| e.into_inner()).back_in_front();
+        }
+    }
 }
 
 /// How long an opt-out may take to be confirmed.
@@ -439,6 +481,14 @@ async fn connect_permitted(cfg: &NetConfig, host: EndpointAddr, permit: &skwod_n
     map.insert(session.proxy.base_url(), Arc::downgrade(&session));
     drop(map);
     Ok(session)
+}
+
+/// Build 52: `POST /api/auth/logout` over the member connection, with the rotation key of an
+/// outstanding rotation when there is one (the host then also ends the unused successor).
+async fn logout_upstream(slot: Arc<dyn skwod_net::proxy::Upstream>, token: &str, timeout: std::time::Duration, rotation_key: Option<&str>) -> u16 {
+    let key = rotation_key.filter(|k| (32..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let extra: Vec<(&str, &str)> = key.map(|k| ("x-skwod-rotation-key", k)).into_iter().collect();
+    skwod_net::proxy::upstream_request_with(slot, "POST", "/api/auth/logout", token, None, timeout, &extra).await
 }
 
 fn relays_changed() -> CoreError {
@@ -596,8 +646,9 @@ impl P2pSession {
     /// Build 51: sign-out. The host is told the session is over — over the member connection
     /// itself, never through the loopback port — and the token the front would inject is cleared
     /// BEFORE this returns, whether or not the host answered within `timeout_ms`. Returns
-    /// whether it did.
-    pub async fn logout(&self, timeout_ms: u32) -> bool {
+    /// whether it did. `rotation_key`: the key of this session's rotation while its answer is
+    /// outstanding (build 52) — with it the host also ends the unused successor.
+    pub async fn logout(&self, timeout_ms: u32, rotation_key: Option<String>) -> bool {
         let token = {
             let _auth = self.auth.lock().await;
             let secret = self.proxy.secret();
@@ -608,7 +659,7 @@ impl P2pSession {
         };
         let Some(token) = token else { return false };
         let timeout = std::time::Duration::from_millis(timeout_ms.clamp(500, 10_000).into());
-        let status = skwod_net::proxy::upstream_request(self.slot.clone(), "POST", "/api/auth/logout", &token, None, timeout).await;
+        let status = logout_upstream(self.slot.clone(), &token, timeout, rotation_key.as_deref()).await;
         (200..300).contains(&status)
     }
 
@@ -617,8 +668,8 @@ impl P2pSession {
     /// re-key re-arms it); then, with the captured token, over the member connection — never the
     /// loopback port — push is unregistered (`unregister_push`) and the host told the session is
     /// over. Each bounded by `timeout_ms`. Returns whether the host acknowledged the logout
-    /// (false also when there was no token).
-    pub async fn end_session(&self, unregister_push: bool, timeout_ms: u32) -> bool {
+    /// (false also when there was no token). `rotation_key`: as for [`P2pSession::logout`].
+    pub async fn end_session(&self, unregister_push: bool, timeout_ms: u32, rotation_key: Option<String>) -> bool {
         let token = {
             let _auth = self.auth.lock().await;
             let secret = self.proxy.secret();
@@ -632,7 +683,7 @@ impl P2pSession {
         if unregister_push {
             let _ = skwod_net::proxy::upstream_request(self.slot.clone(), "POST", "/api/push/unregister", &token, Some("{}".into()), timeout).await;
         }
-        let status = skwod_net::proxy::upstream_request(self.slot.clone(), "POST", "/api/auth/logout", &token, None, timeout).await;
+        let status = logout_upstream(self.slot.clone(), &token, timeout, rotation_key.as_deref()).await;
         (200..300).contains(&status)
     }
 
@@ -1031,18 +1082,52 @@ mod release_tests {
     fn replacements_are_paced() {
         let t0 = std::time::Instant::now();
         let mut p = Pacer::default();
-        assert!(p.wait(t0).is_zero(), "the first one runs at once");
+        assert!(p.wait_in(t0, false).is_zero(), "the first one runs at once");
         p.record(t0, true);
-        assert_eq!(p.wait(t0 + std::time::Duration::from_secs(3)), Pacer::MIN_GAP - std::time::Duration::from_secs(3));
-        assert!(p.wait(t0 + Pacer::MIN_GAP).is_zero());
+        assert_eq!(p.wait_in(t0 + std::time::Duration::from_secs(3), false), Pacer::MIN_GAP - std::time::Duration::from_secs(3));
+        assert!(p.wait_in(t0 + Pacer::MIN_GAP, false).is_zero());
         p.record(t0, false);
-        assert_eq!(p.wait(t0), std::time::Duration::from_secs(5));
+        assert_eq!(p.wait_in(t0, false), std::time::Duration::from_secs(5));
         p.record(t0, false);
-        assert_eq!(p.wait(t0), std::time::Duration::from_secs(10));
+        assert_eq!(p.wait_in(t0, false), std::time::Duration::from_secs(10));
         for _ in 0..10 { p.record(t0, false); }
-        assert_eq!(p.wait(t0), std::time::Duration::from_secs(60), "bounded");
+        assert_eq!(p.wait_in(t0, false), std::time::Duration::from_secs(60), "bounded");
         p.record(t0, true);
-        assert_eq!(p.wait(t0), Pacer::MIN_GAP, "a success resets the backoff");
+        assert_eq!(p.wait_in(t0, false), Pacer::MIN_GAP, "a success resets the backoff");
+    }
+
+    /// Build 52: while the app is in front the wait after failures is capped at about 10 s (a
+    /// host that came back is found within that), the background keeps the 60 s cap, and coming
+    /// back to the front starts again from the short wait.
+    #[test]
+    fn replacements_wait_less_while_in_front() {
+        let t0 = std::time::Instant::now();
+        let mut p = Pacer::default();
+        for _ in 0..10 { p.record(t0, false); }
+        assert_eq!(p.wait_in(t0, false), std::time::Duration::from_secs(60), "background: the long cap");
+        assert_eq!(p.wait_in(t0, true), Pacer::FRONT_CAP, "in front: capped");
+        assert_eq!(Pacer::FRONT_CAP, std::time::Duration::from_secs(10));
+        // Back in front: the short wait again (and the backoff grows from there, still capped).
+        p.back_in_front();
+        assert_eq!(p.wait_in(t0, false), std::time::Duration::from_secs(5));
+        p.record(t0, false);
+        assert_eq!(p.wait_in(t0, true), std::time::Duration::from_secs(10));
+        p.record(t0, false);
+        assert_eq!(p.wait_in(t0, true), Pacer::FRONT_CAP);
+        // A success still waits the minimum gap, wherever the app is.
+        p.record(t0, true);
+        assert_eq!(p.wait_in(t0, true), Pacer::MIN_GAP);
+        p.back_in_front();
+        assert_eq!(p.wait_in(t0, true), Pacer::MIN_GAP, "nothing to reset after a success");
+    }
+
+    /// The app tells the core when it is in front; a session's pacer follows.
+    #[test]
+    fn in_front_flag_round_trips() {
+        p2p_set_in_front(false);
+        assert!(!in_front());
+        p2p_set_in_front(true);
+        assert!(in_front());
     }
 
     /// Build 51 (A): replacing the connection happens behind the front — the base URL and port
@@ -1618,11 +1703,55 @@ mod release_tests {
     async fn end_session_takes_the_token_then_tells_the_host() {
         let host = Host::start(&local(NetConfig::host(SecretKey::generate())), Arc::new(Ok200)).await.unwrap();
         let session = connect_with(&local(NetConfig::member()), host.loopback_addr()).await.unwrap();
-        assert!(!session.end_session(true, 2_000).await, "no token: nothing to tell");
+        assert!(!session.end_session(true, 2_000, None).await, "no token: nothing to tell");
         let c = session.sign_in("tok".into()).await.unwrap();
-        assert!(session.end_session(true, 3_000).await, "the host acknowledged");
+        assert!(session.end_session(true, 3_000, None).await, "the host acknowledged");
         assert_eq!(skwod_sync::client::front_current_token(&session.proxy.secret()), None);
         assert!(!session.rotate_token(c, "late".into()).await, "nothing re-arms it");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Build 52: a sign-out during an outstanding rotation carries its key to the host — over
+    /// the member connection, from both `logout` and `end_session` — and nothing else does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_out_carries_the_outstanding_rotation_key() {
+        struct Heads(Arc<Mutex<Vec<String>>>);
+        impl HostBackend for Heads {
+            fn serve_http(&self, _peer: EndpointId, _relayed: bool, mut io: BiStream) -> Fut<()> {
+                let heads = self.0.clone();
+                Box::pin(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = tokio::io::AsyncReadExt::read(&mut io, &mut buf).await.unwrap_or(0);
+                    heads.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                    let _ = io.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+                    let _ = io.shutdown().await;
+                })
+            }
+            fn authorize_voice(&self, _b: String) -> Fut<bool> { Box::pin(async { false }) }
+            fn authorize_room(&self, _b: String, _r: String, _i: String) -> Fut<bool> { Box::pin(async { false }) }
+            fn livekit(&self) -> Fut<Option<LiveKitTarget>> { Box::pin(async { None }) }
+        }
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let host = Host::start(&local(NetConfig::host(SecretKey::generate())), Arc::new(Heads(heads.clone()))).await.unwrap();
+        let session = connect_with(&local(NetConfig::member()), host.loopback_addr()).await.unwrap();
+        let key = "ab".repeat(32);
+        session.sign_in("one".into()).await.unwrap();
+        assert!(session.logout(3_000, Some(key.clone())).await);
+        session.sign_in("two".into()).await.unwrap();
+        assert!(session.end_session(true, 3_000, Some(key.clone())).await);
+        session.sign_in("three".into()).await.unwrap();
+        assert!(session.logout(3_000, None).await);
+        session.sign_in("four".into()).await.unwrap();
+        assert!(session.logout(3_000, Some("not a key\r\nx: y".into())).await, "a malformed key is not sent");
+        let heads = heads.lock().unwrap().clone();
+        let logouts: Vec<_> = heads.iter().filter(|h| h.starts_with("post /api/auth/logout")).collect();
+        assert_eq!(logouts.len(), 4);
+        let with_key = format!("x-skwod-rotation-key: {key}");
+        assert!(logouts[0].contains(&with_key) && logouts[1].contains(&with_key), "both sign-out paths carry it");
+        assert!(!logouts[2].contains("x-skwod-rotation-key") && !logouts[3].contains("x-skwod-rotation-key"));
+        let unregister = heads.iter().find(|h| h.starts_with("post /api/push/unregister")).unwrap();
+        assert!(!unregister.contains("x-skwod-rotation-key"), "only the sign-out");
         session.disconnect().await;
         host.shutdown().await;
     }
@@ -1708,7 +1837,7 @@ mod release_tests {
         assert_eq!(state.base_url, session.base_url(), "the current URL");
         assert!(skwod_sync::client::is_front_suspect(&state.base_url));
         assert_eq!(skwod_sync::client::front_current_token(&session.proxy.secret()).as_deref(), Some("tok"), "the session followed the secret");
-        assert!(session.logout(3_000).await, "logout reaches the host");
+        assert!(session.logout(3_000, None).await, "logout reaches the host");
         assert_eq!(skwod_sync::client::front_current_token(&session.proxy.secret()), None);
         session.disconnect().await;
         host.shutdown().await;
@@ -1774,7 +1903,7 @@ mod release_tests {
         let refused = |r: String| r.starts_with("HTTP/1.1 503") && r.to_lowercase().contains("x-skwod-front: stale-credential");
         assert!(refused(via("authorization: Bearer stolen\r\n".into()).await), "a client's own token: refused here, never sent on (nor anonymously)");
         *session.slot.voice_bearer.lock().unwrap() = Some("s3ss10n".into());
-        assert!(session.logout(3_000).await, "logout reached the host over the member");
+        assert!(session.logout(3_000, None).await, "logout reached the host over the member");
         assert_eq!(skwod_sync::client::front_current_token(&secret_of(&base)), None, "cleared before logout returned");
         assert!(session.slot.voice_bearer.lock().unwrap().is_none(), "the voice bearer goes with it");
         assert!(refused(via(format!("authorization: Bearer {credential}\r\n")).await), "signed out: refused here, never sent on");

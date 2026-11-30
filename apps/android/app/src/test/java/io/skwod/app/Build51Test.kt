@@ -363,7 +363,10 @@ class Build51Test {
             if (tok.superseded) {
                 val s = tok.successor; val unheld = tokens[s]
                 if (tok.key != k || s == null || unheld == null || unheld.used || unheld.superseded) return null
-                tokens.remove(s)
+                // Build 52 host: a repeat with the key is answered the SAME token (nothing new minted).
+                rotations++
+                if (loseNext) { loseNext = false; return null }
+                return s
             }
             minted++; rotations++
             val fresh = "t$minted"
@@ -541,7 +544,8 @@ class Build51Test {
         for (answer in listOf(null, "t2")) assertEquals(RotationFlow.Outcome.Again, run(answer))
         assertEquals("t1", token); assertEquals("k", key)
         writable = true
-        assertEquals("t3", (run("t3") as RotationFlow.Outcome.Rotated).record)
+        // Build 52: the host answers a repeat with the same token.
+        assertEquals("t2", (run("t2") as RotationFlow.Outcome.Rotated).record)
         assertEquals("the same key each time", listOf("k", "k", "k"), asked); assertEquals(null, key)
         assertEquals("no key on disk, no request", RotationFlow.Outcome.NotDue, RotationFlow<String, String>({ null }, { fail("asked"); null }, { null }).run())
     }

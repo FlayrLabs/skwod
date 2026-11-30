@@ -240,7 +240,9 @@ async fn instance_prove(
                 && tcp.is_some_and(|c| crate::client_key::canonical(c.0.ip()).is_loopback())
                 && !["x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host", "via"].iter().any(|h| headers.contains_key(*h));
             let listed_loopback = state.public_urls.iter().any(|u| normalize_origin(u).as_deref() == Some(origin));
-            let allowed = if canonical_loopback { direct_local || listed_loopback } else { served_origins(&state).iter().any(|o| o == origin) };
+            // Never over p2p, listed or not: a member's loopback front carries its requests to us
+            // over p2p, and a loopback origin proved there would vouch for the member's machine.
+            let allowed = if canonical_loopback { peer.is_none() && (direct_local || listed_loopback) } else { served_origins(&state).iter().any(|o| o == origin) };
             if !allowed {
                 return Err(ApiError::Forbidden);
             }
@@ -938,7 +940,7 @@ async fn create_server(
     let now = now_ms();
     let server_id = new_id();
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "INSERT INTO servers (id, name_ciphertext, description_ciphertext, owner_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -1226,7 +1228,9 @@ async fn list_channels(
     auth: AuthUser,
     Path(server_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    // Any member may list; per-channel READ enforcement happens on message fetch.
+    // Any member may list; per-channel READ enforcement happens on message fetch. Build 52: each
+    // entry says whether the asker may read it (`can_read`), so the apps leave out a channel that
+    // would only open to an error. (Only about the asker: nothing about anyone else's access.)
     effective_permissions(&state, &server_id, &auth.user_id, None).await?;
     let rows: Vec<(String, Option<String>, Vec<u8>, Option<Vec<u8>>, String, i64, i64, Option<String>)> = sqlx::query_as(
         "SELECT id, category_id, name_ciphertext, topic_ciphertext, type, position, is_private, purpose
@@ -1235,10 +1239,17 @@ async fn list_channels(
     .bind(&server_id)
     .fetch_all(&state.db)
     .await?;
+    let mut readable = Vec::with_capacity(rows.len());
+    for (id, ..) in &rows {
+        let p = effective_permissions(&state, &server_id, &auth.user_id, Some(id)).await?;
+        readable.push(perms::has_permission(p, perms::READ_MESSAGES));
+    }
     let channels: Vec<Value> = rows
         .into_iter()
-        .map(|(id, category_id, name, topic, kind, position, is_private, purpose)| {
+        .zip(readable)
+        .map(|((id, category_id, name, topic, kind, position, is_private, purpose), can_read)| {
             json!({
+                "can_read": can_read,
                 "channel_id": id,
                 "purpose": purpose,
                 "category_id": category_id,
@@ -1375,7 +1386,7 @@ async fn put_override(
     }
     let now = now_ms();
     // No natural upsert key (role_id/user_id are nullable): delete-then-insert in a tx.
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "DELETE FROM channel_permission_overrides
          WHERE channel_id = $1 AND (role_id = $2 OR (role_id IS NULL AND $3 IS NULL))
@@ -1822,7 +1833,7 @@ async fn ban_member(
     }
     let reason = body.and_then(|Json(b)| b.reason).filter(|r| !r.trim().is_empty());
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "INSERT INTO server_bans (server_id, user_id, banned_by, reason, created_at) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (server_id, user_id) DO NOTHING",
@@ -2067,7 +2078,7 @@ async fn accept_invite(
     client.limit(&state, "accept_invite", 10)?;
     state.limiter.check(&format!("accept_invite:user:{}", auth.user_id), 10, crate::limiter::MINUTE)?;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     let row: Option<(String, String, String, Option<String>, i64, Option<i64>, i64, Option<i64>, String)> = sqlx::query_as(
         "SELECT id, server_id, kind, reserved_username, requires_approval, max_uses, use_count, expires_at, status
          FROM invites WHERE code = $1",
@@ -2307,6 +2318,9 @@ async fn check_invite(
     let reason = match row {
         Some((status, expires_at, _, _)) if status == "active" && expires_at.is_some_and(|t| t <= now_ms()) => "expired",
         Some((status, _, max_uses, use_count)) if status != "active" || max_uses.is_some_and(|m| use_count >= m) => "used",
+        // The owner's one-time setup link, already used to claim this skwod (build 52): said as
+        // that, so whoever was sent it knows to ask for an invite instead.
+        None if crate::join::is_spent_setup_code(&state, &code).await? => "claimed",
         _ => "unknown",
     };
     Ok(Json(json!({ "valid": false, "reason": reason })))
@@ -2344,7 +2358,7 @@ async fn approve_join_request(
 ) -> Result<Json<Value>, ApiError> {
     require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_INVITES).await?;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     let pending: i64 = sqlx::query_scalar(
         "SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM join_requests WHERE server_id = $1 AND user_id = $2 AND status = 'pending') THEN 1 ELSE 0 END AS BIGINT)",
     )

@@ -23,6 +23,7 @@ use skwod_sync::{ApiClient, Engine, EngineError, LoadOutcome, PeerId};
 uniffi::setup_scaffolding!();
 
 mod cache_lease;
+pub mod call_url;
 mod content;
 mod outbox;
 mod upload;
@@ -479,6 +480,8 @@ pub struct SkwodClient {
     /// only, so `retry_restore` can go on without asking for it again. Never persisted — after
     /// a relaunch the app asks for the recovery key again (`restore_key_backup`).
     pending_restore: Mutex<Option<String>>,
+    /// Build 52: see [`SkwodClient::set_rotation_key`].
+    rotation_key: Mutex<Option<String>>,
     /// One outbox flush at a time (`outbox.rs`).
     outbox_gate: tokio::sync::Mutex<()>,
     /// Where the attached cache lives (for "erase this device").
@@ -646,6 +649,7 @@ impl SkwodClient {
             dm_events: Mutex::new(Vec::new()),
             blocked: Mutex::new(Default::default()),
             pending_restore: Mutex::new(None),
+            rotation_key: Mutex::new(None),
             outbox_gate: tokio::sync::Mutex::new(()),
             cache_path: Mutex::new(None),
             cache_use,
@@ -1103,7 +1107,11 @@ impl SkwodClient {
     pub async fn reset_devices(&self, pin: Option<String>) -> Result<String, CoreError> {
         let _whole = self.cache_use.critical();
         self.require_cache()?;
-        let result = self.engine.lock().await.register_reset(pin.as_deref()).await;
+        let result = {
+            let mut engine = self.engine.lock().await;
+            engine.set_rotation_key(self.rotation_key());
+            engine.register_reset(pin.as_deref()).await
+        };
         self.persist().await;
         Ok(result?)
     }
@@ -1113,7 +1121,11 @@ impl SkwodClient {
     pub async fn reset_devices_forgot_pin(&self) -> Result<String, CoreError> {
         let _whole = self.cache_use.critical();
         self.require_cache()?;
-        let result = self.engine.lock().await.register_reset_forgot_pin().await;
+        let result = {
+            let mut engine = self.engine.lock().await;
+            engine.set_rotation_key(self.rotation_key());
+            engine.register_reset_forgot_pin().await
+        };
         self.persist().await;
         Ok(result?)
     }
@@ -1182,7 +1194,18 @@ impl SkwodClient {
     /// Change the account password: needs the old password and this device (it signs the
     /// request). Every OTHER session of the account is ended; this one carries on.
     pub async fn change_password(&self, old_password: String, new_password: String) -> Result<(), CoreError> {
-        Ok(self.engine.lock().await.change_password(&old_password, &new_password).await?)
+        let mut engine = self.engine.lock().await;
+        engine.set_rotation_key(self.rotation_key());
+        Ok(engine.change_password(&old_password, &new_password).await?)
+    }
+
+    /// Build 52: the key of this session's rotation while its answer is outstanding — what the app
+    /// stored with the record before asking (`rotate_session`), until the fresh token is stored;
+    /// None once it is. A password change and a reset register made meanwhile send it, so the
+    /// host keeps the unused successor (and ends it without the key). Sign-out sends it through
+    /// `P2pSession::logout` / `end_session`, or the app's own https request.
+    pub fn set_rotation_key(&self, key: Option<String>) {
+        *self.rotation_key.lock().unwrap_or_else(|e| e.into_inner()) = key.filter(|k| !k.is_empty());
     }
 
     /// Delete an account on this skwod for good — the signed-in one ("delete all my data"), or,
@@ -2316,9 +2339,28 @@ impl SkwodClient {
         // p2p session + the host's own local SFU (plain ws://, not dialable from here): reach
         // LiveKit through the tunnel instead — signaling via the loopback proxy, media via the
         // loopback forwarder this call starts. An external SFU (wss://) is used as-is.
-        if let Some(session) = p2p::session_for(self.api().base_url()) {
+        let session = p2p::session_for(self.api().base_url());
+        let mut tunnel = None;
+        if let Some(session) = &session {
             if url.as_deref().is_some_and(|u| u.starts_with("ws://")) {
-                url = Some(session.voice_url().await?);
+                let own = session.voice_url().await?;
+                tunnel = Some(own.clone());
+                url = Some(own);
+            }
+        }
+        // Build 52: a call server on this device or its network only when it is the core's own
+        // tunnel (or the skwod's own host) — never an address the host picked (`call_url`). The
+        // apps dial the normalized URL that was checked.
+        if let Some(u) = url.take() {
+            let api = self.api();
+            let hosted = call_url::hosted_here();
+            let route = match &session {
+                Some(_) => call_url::Route::P2p { tunnel: tunnel.as_deref() },
+                None => call_url::Route::Direct { api_base: api.base_url(), hosted_here: hosted.as_deref() },
+            };
+            match call_url::checked(&u, route).await {
+                Some(ok) => url = Some(ok),
+                None => return Err(CoreError::Voice { code: "other".into() }),
             }
         }
         Ok(VoiceToken { token, room, url })
@@ -2901,6 +2943,11 @@ impl SkwodClient {
             Some(cache) => cache.session_put(ENGINE_STATE_KEY, bytes, 0).is_ok(),
             None => memory_only(&self.cache_use, &self.ephemeral_ok),
         }
+    }
+
+    /// The outstanding rotation's key (`set_rotation_key`), if any.
+    fn rotation_key(&self) -> Option<String> {
+        self.rotation_key.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn api(&self) -> ApiClient {
@@ -3562,8 +3609,9 @@ pub fn message_is_hidden(text: String) -> bool {
 /// the old token moves to the new one on the server.
 ///
 /// `rotation_key`: from [`new_rotation_key`], stored by the app BEFORE this call and forgotten once
-/// the fresh token is stored. If the answer is lost, the same call with the same key gets a fresh
-/// token again (within the old one's grace; an older host ignores the key and refuses).
+/// the fresh token is stored. If the answer is lost, the same call with the same key gets the SAME
+/// token again (build 52 host; build 51 issued another), within the old one's grace and while
+/// the token was not used yet; an older host ignores the key and refuses.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn rotate_session(base_url: String, token: String, rotation_key: String) -> Result<AuthSession, CoreError> {
     let v = ApiClient::new(base_url).with_token(token).post_with_header("/api/auth/rotate", serde_json::json!({}), "x-skwod-rotation-key", &rotation_key).await?;
@@ -3583,7 +3631,8 @@ pub fn new_rotation_key() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct InviteCheck {
     pub valid: bool,
-    /// When not valid: `"expired"`, `"used"` (revoked or used up) or `"unknown"`.
+    /// When not valid: `"expired"`, `"used"` (revoked or used up), `"claimed"` (the owner's
+    /// one-time setup code, already spent; build 52 hosts) or `"unknown"`.
     pub reason: Option<String>,
     /// The host has to let the newcomer in.
     pub requires_approval: bool,

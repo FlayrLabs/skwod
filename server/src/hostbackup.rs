@@ -659,7 +659,7 @@ async fn after_restore(restored: &Path, previous: Option<&Path>, now: i64) -> Re
     let pool = sqlite_one(restored, false).await?;
     // Tables are named one by one and each statement stands alone: a backup from an older
     // build does not have all of them yet.
-    for sql in ["DELETE FROM push_registrations", "DELETE FROM sessions", "DELETE FROM one_time_prekeys", "DELETE FROM backup_auth_nonces"] {
+    for sql in AFTER_RESTORE_DELETES {
         let _ = sqlx::query(sql).execute(&pool).await;
     }
     let _ = sqlx::query("INSERT INTO instance_secrets (name, value, created_at) VALUES ('restored_at', ?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value, created_at = excluded.created_at")
@@ -714,14 +714,58 @@ async fn after_restore(restored: &Path, previous: Option<&Path>, now: i64) -> Re
     Ok(reverted)
 }
 
+/// What every restore ends (see [`after_restore`]).
+const AFTER_RESTORE_DELETES: [&str; 4] = ["DELETE FROM push_registrations", "DELETE FROM sessions", "DELETE FROM one_time_prekeys", "DELETE FROM backup_auth_nonces"];
+
+/// What was ended by [`after_restore_in_place`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AfterRestore {
+    pub sessions: u64,
+    pub one_time_prekeys: u64,
+}
+
+/// `skwod after-restore`: the after-restore steps of [`after_restore`] on their own, on the
+/// database the server would open — for a database that was put back some other way: a Postgres
+/// dump restored with `pg_restore`/`psql`, or a SQLite file copied back by hand. Every session
+/// ends (and every push registration), one-time prekeys and recovery challenges are dropped, and
+/// the restore is recorded. Run it with the server STOPPED, before it serves anyone. (What came
+/// back cannot be listed here: there is no copy of the replaced database to compare with.)
+pub async fn after_restore_in_place(db: &crate::state::Db, now: i64) -> Result<AfterRestore, BackupError> {
+    // One transaction: all of it or nothing. Every table exists (the server's migrations ran
+    // when the database was opened).
+    let mut tx = crate::state::begin_write(db).await?;
+    let mut ended = AfterRestore::default();
+    for sql in AFTER_RESTORE_DELETES {
+        let n = sqlx::query(sql).execute(&mut *tx).await?.rows_affected();
+        match sql {
+            "DELETE FROM sessions" => ended.sessions = n,
+            "DELETE FROM one_time_prekeys" => ended.one_time_prekeys = n,
+            _ => {}
+        }
+    }
+    sqlx::query("INSERT INTO instance_secrets (name, value, created_at) VALUES ('restored_at', $1, $2) ON CONFLICT (name) DO UPDATE SET value = excluded.value, created_at = excluded.created_at")
+        .bind(now.to_string().into_bytes())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ended)
+}
+
 /// Check a backup without restoring it: the passphrase opens it, every chunk authenticates,
 /// and the database inside is whole. The archive is STREAMED: attachments, keys and the owner
 /// login are authenticated in memory and never touch the disk; only the database is written —
 /// SQLite has to open it to check it — into a private (0700, randomly named, atomically
 /// created) directory that is removed before returning.
 pub async fn verify(file: &Path, passphrase: &str) -> Result<Summary, BackupError> {
+    verify_in(file, passphrase, &std::env::temp_dir()).await
+}
+
+/// [`verify`] with its scratch directory made under `parent` (tests give each run its own, so
+/// runs at the same time never see each other's `skwod-verify-*` entries).
+pub(crate) async fn verify_in(file: &Path, passphrase: &str, parent: &Path) -> Result<Summary, BackupError> {
     let mut opener = open_archive(file, passphrase)?;
-    let scratch = private_scratch(&std::env::temp_dir(), "skwod-verify-")?;
+    let scratch = private_scratch(parent, "skwod-verify-")?;
     let result = async {
         let mut summary = unpack(&mut opener, &scratch, Unpack::DatabaseOnly)?;
         if !scratch.join(DB_FILE).is_file() || !database_ok(&scratch.join(DB_FILE)).await {
@@ -1165,12 +1209,54 @@ mod tests {
         assert_eq!(written, [DB_FILE]);
         assert_eq!(mode(&target.join(DB_FILE)), 0o600);
 
-        // And the public entry point leaves nothing behind in the temp directory.
-        let before: std::collections::BTreeSet<_> = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with("skwod-verify-")).collect();
-        let checked = verify(&file, PASS).await.unwrap();
+        // And the entry point leaves nothing behind where it worked. (In a directory of this
+        // test's own: the system temp dir is shared with every other test that verifies at the
+        // same moment, whose scratch entries come and go while this one looks.)
+        let parent = tmp.path().join("scratch-parent");
+        std::fs::create_dir(&parent).unwrap();
+        let verifying = |dir: &Path| std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("skwod-verify-")).count();
+        let checked = verify_in(&file, PASS, &parent).await.unwrap();
         assert_eq!((checked.files, checked.owner_login.as_deref()), (3, Some("")), "a login is reported as present, never returned");
-        let after: std::collections::BTreeSet<_> = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with("skwod-verify-")).collect();
-        assert_eq!(before, after);
+        assert_eq!(verifying(&parent), 0, "the scratch directory is removed");
+        let damaged = tmp.path().join("damaged.backup");
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&damaged, &bytes[..bytes.len() - 40]).unwrap();
+        assert!(verify_in(&damaged, PASS, &parent).await.is_err());
+        assert_eq!(verifying(&parent), 0, "…also when the check fails");
+    }
+
+    /// Build 52: `skwod after-restore` runs the after-restore steps on their own — on SQLite and,
+    /// under `SKWOD_TEST_POSTGRES`, on a Postgres database that a dump was put back into.
+    #[tokio::test]
+    async fn after_restore_runs_on_its_own_on_either_database() {
+        let state = crate::tests::test_state().await;
+        let app = crate::api::router(state.clone());
+        let (_, token) = crate::tests::signup(&app, "putback").await;
+        let reg = serde_json::json!({ "provider": "gateway", "gateway": "https://push.example.org", "apns_token": "ab".repeat(32), "voip_token": null, "topic": "io.skwod.app" });
+        assert_eq!(crate::tests::send(&app, "POST", "/api/push/register", Some(&token), Some(reg)).await.0, axum::http::StatusCode::OK);
+        let ended = after_restore_in_place(&state.db, 1234).await.unwrap();
+        assert_eq!(ended.sessions, 1);
+        assert_eq!(crate::tests::send(&app, "GET", "/api/auth/me", Some(&token), None).await.0, axum::http::StatusCode::UNAUTHORIZED, "the session from before the dump is over");
+        let regs: i64 = sqlx::query_scalar("SELECT count(*) FROM push_registrations").fetch_one(&state.db).await.unwrap();
+        assert_eq!(regs, 0);
+        let at: Vec<u8> = sqlx::query_scalar("SELECT value FROM instance_secrets WHERE name = 'restored_at'").fetch_one(&state.db).await.unwrap();
+        assert_eq!(at, b"1234");
+        // Again: idempotent.
+        assert_eq!(after_restore_in_place(&state.db, 1235).await.unwrap(), AfterRestore::default());
+    }
+
+    /// …and through the command on a data folder (SQLite).
+    #[tokio::test]
+    async fn the_after_restore_command_works_on_a_data_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        skwod(&data, "alice").await;
+        let pool = crate::open_db(&data, None).await.unwrap();
+        sqlx::query("INSERT INTO users (id, password_hash, created_at, updated_at) VALUES ('u', 'x', 0, 0)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, last_used_at, origin_at) VALUES ('s', 'u', x'01', 0, 99999999999999, 0, 0)").execute(&pool).await.unwrap();
+        pool.close().await;
+        let ended = crate::after_restore_command(&data, None).await.unwrap();
+        assert_eq!(ended.sessions, 1);
     }
 
     /// An archive is authenticated, so a hostile entry needs the passphrase — but a restore

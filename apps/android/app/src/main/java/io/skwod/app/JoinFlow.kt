@@ -163,7 +163,7 @@ class JoinFlow(private val model: AppModel) {
         if (!InviteLink.isValidCode(code)) return "That doesn't look like an invite code."
         var r = PendingJoinRecord(w.id, w.server, w.username ?: "", code, createdAt = System.currentTimeMillis())
         val result = try { client.joinByCode(code) } catch (e: Exception) {
-            if (!isTransient(e)) return "Couldn't join — check the invite code."
+            if (!isTransient(e)) return if (OwnerSetupLink.isSetupCode(code)) OwnerSetupLink.NOT_AN_INVITE else "Couldn't join — check the invite code."
             // The host did not answer. Keep the code and keep trying; say so.
             put(r); start(r, startedHere = true)
             return null
@@ -219,7 +219,8 @@ class JoinFlow(private val model: AppModel) {
                         // member of is recovered; otherwise the code is simply no good.
                         val before = model.chat.spaces.size
                         model.chat.recoverMemberships()
-                        status = if (model.chat.spaces.size > before) null
+                        // The owner's own setup code (build 52): it made the owner, it joins nothing.
+                        status = if (model.chat.spaces.size > before || OwnerSetupLink.quietJoinFailure(r.code)) null
                             else JoinStatus("Couldn't join with that invite — it may have expired or been used. Ask your host for a fresh one.", problem = true)
                         return
                     }

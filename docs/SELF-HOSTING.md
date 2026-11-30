@@ -385,10 +385,14 @@ one again.
   keys). Plan to go **forward**: if the new version gives trouble, start it again or update to the
   next one. A dump put back is a plain copy, with everything above: sessions that were ended and
   devices that were removed since work again, and one-time prekeys that were already served are
-  served again. There is no tool yet that cleans that up for Postgres, so use a dump only when the
-  database itself is lost. Then tell everyone to change their password and to check their devices
-  (the **Devices** sheet in the app) and remove the ones that should be gone, and remove and ban again whoever
-  should stay out.
+  served again. So after putting a dump back, and **before starting the server**, run
+  `skwod after-restore --database-url <the same url>` (in Docker: `docker run --rm … skwod
+  after-restore --database-url …` with the image you will start). It ends every session and push
+  registration and drops the one-time prekeys and recovery challenges, as `skwod restore` does;
+  everyone signs in again. It cannot list what came back (there is nothing to compare with), so
+  then tell everyone to check their devices (the **Devices** sheet in the app) and remove the ones
+  that should be gone, and remove and ban again whoever should stay out. The same command works on
+  a SQLite data folder (`--data <data>`) that was copied back by hand.
 
 Files in `snapshots/` (and everything a backup or restore writes) are readable by the server's
 user only (`0600`, directories `0700`).
@@ -471,7 +475,7 @@ All optional environment variables of `skwod run`; the defaults suit a group of 
 | `SKWOD_BLOB_FREE_FLOOR_MB` | `1024` | Uploads are refused while the data volume has less free space than this, so attachments cannot fill your disk. |
 | `SKWOD_MESSAGE_QUOTA_MB` | `512` | Message storage one account may hold: the ciphertext of its channel messages, DM rows, reactions and attachment descriptions. `0` = unlimited. One message is at most 256 KiB whatever this says. The same free-space floor applies: below `SKWOD_BLOB_FREE_FLOOR_MB` no new message is stored either. |
 | `SKWOD_INVITE_PENDING_SIGNUPS` | `10` | How many accounts created with one invite may be waiting (admitted to no server) at once. Approve the request, or delete the account, to free a place. |
-| `SKWOD_TRUSTED_PROXIES` | none | Reverse proxies whose `X-Forwarded-For` is believed, as IPs/CIDRs. **Nothing is trusted by default, not even loopback** (it was, before build 45): if you run your own reverse proxy on the same machine, set `127.0.0.1,::1`, or every member shares one rate-limit bucket. The bundled VPS compose file already names its Caddy. |
+| `SKWOD_TRUSTED_PROXIES` | none | Reverse proxies whose `X-Forwarded-For` is believed, as IPs/CIDRs. **Nothing is trusted by default, not even loopback** (it was, before build 45): if you run your own reverse proxy on the same machine, set `127.0.0.1,::1`, or every member shares one rate-limit bucket. The bundled VPS compose file already names its Caddy. The address used is the right-most `X-Forwarded-For` entry (over every header line) that is not itself one of these proxies, so a chain of proxies works when each is listed. A header with anything that is not an address is ignored (the peer is used). |
 | `SKWOD_PUSH_GATEWAYS` | the build's | Push-gateway hosts this skwod will call. Official builds carry the publisher's gateway as the default; a build without one lets the instance owner's own app choose the host, and nobody else. |
 | `SKWOD_SESSION_TTL_SECS` | 30 days | A sign-in ends this long after its **last use**. People who open the app now and then stay signed in. |
 | `SKWOD_SESSION_MAX_SECS` | 1 year | …and at the latest this long after signing in, however active. |

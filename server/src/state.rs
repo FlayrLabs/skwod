@@ -13,6 +13,27 @@ use crate::rt::RealtimeHub;
 /// same code runs on SQLite (default, single-binary self-host) or Postgres (`--database-url`).
 pub type Db = sqlx::Pool<sqlx::Any>;
 
+/// Is `db` a SQLite database (else Postgres)?
+pub fn is_sqlite(db: &Db) -> bool {
+    db.connect_options().database_url.scheme().starts_with("sqlite")
+}
+
+/// Begin a transaction that WRITES (every transaction of this server does).
+///
+/// On SQLite (WAL) it takes the write lock at once (`BEGIN IMMEDIATE`). A plain `BEGIN` is
+/// deferred: a transaction that reads first gets a snapshot, and when it then writes after
+/// another connection committed, SQLite refuses it with `SQLITE_BUSY_SNAPSHOT` (code 517,
+/// "database is locked") straight away — the busy timeout does not apply, the snapshot cannot
+/// be upgraded. Taken up front, the lock is waited for (busy timeout) instead. On Postgres a
+/// plain `BEGIN`: row locks do this job there.
+pub async fn begin_write(db: &Db) -> Result<sqlx::Transaction<'static, sqlx::Any>, sqlx::Error> {
+    if is_sqlite(db) {
+        db.begin_with("BEGIN IMMEDIATE").await
+    } else {
+        db.begin().await
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,

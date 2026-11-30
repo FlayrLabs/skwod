@@ -31,9 +31,23 @@ object SessionHealthRule {
         return if (urgent || n >= FAILURES_BEFORE_REPLACING) 0 to Outcome.REPLACE else n to Outcome.DEGRADED
     }
 
-    /** Is a periodic probe due? (Urgent ones always are; never while the app is in the background.) */
-    fun due(lastProbeAtMs: Long, nowMs: Long, foreground: Boolean, urgent: Boolean): Boolean =
-        urgent || (foreground && nowMs - lastProbeAtMs >= FOREGROUND_INTERVAL_MS)
+    /**
+     * Build 52: the failures to carry after a replacement. One that failed carries one, so the
+     * indicator keeps saying "Reconnecting…" (not the dead connection's remembered path) and the
+     * next failed probe replaces again; one that worked carries none.
+     */
+    fun failuresAfterReplacement(succeeded: Boolean): Int = if (succeeded) 0 else 1
+
+    /** Build 52: how often while the connection shows "Reconnecting…" in front — every tick of the watch. */
+    const val RECONNECTING_INTERVAL_MS = 5_000L
+
+    /**
+     * Is a periodic probe due? (Urgent ones always are; never while the app is in the background.)
+     * [reconnecting]: the connection shows "Reconnecting…" — probed on every tick then, so the
+     * core's replacement pacing (about 10 s in front, build 52) is what sets the pace.
+     */
+    fun due(lastProbeAtMs: Long, nowMs: Long, foreground: Boolean, urgent: Boolean, reconnecting: Boolean = false): Boolean =
+        urgent || (foreground && nowMs - lastProbeAtMs >= if (reconnecting) RECONNECTING_INTERVAL_MS else FOREGROUND_INTERVAL_MS)
 }
 
 /**
@@ -215,6 +229,13 @@ object SignOutRule {
      * that asked is still the one bound. [sameRecord]: the stored record is still that session.
      */
     fun mayEnd(confirmed: Boolean, sameBind: Boolean, sameRecord: Boolean): Boolean = confirmed && sameBind && sameRecord
+
+    /**
+     * Build 52: is the stored record still the session that was ASKED about? Its token must be the
+     * very token the asking client was bound with — not merely "a record is there".
+     */
+    fun sameSession(liveToken: String?, boundToken: String?): Boolean =
+        liveToken != null && !boundToken.isNullOrEmpty() && liveToken == boundToken
 }
 
 /**
@@ -361,13 +382,20 @@ class RecordBox<R>(private val keyOf: (R) -> String, private val settle: (List<R
         true
     }
 
-    /** Change the record [key] as it is now. Null: there is none, [only] refused it, or it could not be written. */
-    fun patch(key: String, durable: Boolean = false, only: (R) -> Boolean = { true }, change: (R) -> R): R? = synchronized(lock) {
+    /**
+     * Change the record [key] as it is now. Null: there is none, [only] refused it, or it could not
+     * be written. [then] gets the changed record INSIDE the lock (build 52): whoever keeps a copy
+     * of the current record sets it there, so two edits can never leave it on the older one.
+     */
+    fun patch(key: String, durable: Boolean = false, only: (R) -> Boolean = { true }, then: (R) -> Unit = {}, change: (R) -> R): R? = synchronized(lock) {
         val now = list.firstOrNull { keyOf(it) == key } ?: return@synchronized null
         if (!only(now)) return@synchronized null
         if (!edit(durable) { all -> all.map { if (keyOf(it) == key) change(it) else it } }) return@synchronized null
-        list.firstOrNull { keyOf(it) == key }
+        list.firstOrNull { keyOf(it) == key }?.also(then)
     }
+
+    /** (Tests: is the caller inside the lock?) */
+    internal fun holdsLock(): Boolean = Thread.holdsLock(lock)
 }
 
 /** Build 51 (review): what tells the host that a session is over. */
@@ -376,7 +404,8 @@ enum class SessionEnd(private val tells: Boolean) {
     MOVED(false), HOST_CHANGED(false), RELAYS_OFF(false), SUPERSEDED(false);
 
     /** …and even then not while another entry of this device uses the very same session. */
-    fun tellsHost(token: String, others: List<String>): Boolean = tells && token.isNotEmpty() && token !in others
+    fun tellsHost(token: String, others: List<String>): Boolean =
+        tells && token.isNotEmpty() && others.none { SignOutRule.sameSession(it, token) }
 }
 
 /**

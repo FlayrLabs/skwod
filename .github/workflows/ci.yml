@@ -64,6 +64,45 @@ jobs:
       - name: test
         run: cargo test --locked
 
+  server-postgres:
+    # The server suite again, on PostgreSQL (`SKWOD_TEST_POSTGRES`, see server/src/tests.rs): every
+    # test gets a database of its own in a throwaway service container. Tests only — clippy ran in
+    # `rust (server)` — and without debug info, to keep it cheap.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          # A throwaway database on the runner's own network: no password, nothing to keep secret.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: --no-sync
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    defaults:
+      run:
+        working-directory: server
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      SKWOD_TEST_POSTGRES: postgres://postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: protoc (libsignal compiles its protobuf definitions)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          channel="$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+      - name: test (PostgreSQL)
+        run: cargo test --locked
+
   push-gateway:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

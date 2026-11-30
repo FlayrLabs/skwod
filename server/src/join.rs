@@ -70,6 +70,18 @@ pub async fn authorize_join(state: &AppState, code: &str) -> Result<JoinAuth, Ap
     Ok(if ok == 1 { JoinAuth::Invite } else { JoinAuth::Invalid })
 }
 
+/// Build 52: is `code` the owner's one-time setup code, already spent (ownership claimed)? The
+/// digest is kept after the claim, so the pre-signup check can say "already claimed" to someone
+/// who was sent the owner link instead of an invite. Never true before the claim.
+pub async fn is_spent_setup_code(state: &AppState, code: &str) -> Result<bool, ApiError> {
+    if !owner_claimed(state).await? {
+        return Ok(false);
+    }
+    let admin_hash: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT value FROM instance_secrets WHERE name = 'admin_setup_code'").fetch_optional(&state.db).await?;
+    Ok(admin_hash.is_some_and(|hash| Sha256::digest(code.as_bytes()).as_slice().ct_eq(&hash)))
+}
+
 /// Claim instance ownership for `user_id` as part of an in-progress signup transaction. Returns
 /// `true` iff this INSERT actually created the `owner_user_id` row — i.e. this signup is the one
 /// that won ownership. A concurrent second bootstrap signup hits `ON CONFLICT DO NOTHING`, gets

@@ -203,7 +203,7 @@ fn retry_pause(kind: Kind) -> Duration {
 async fn post_wake(policy: &Policy, gateway: &str, target: &Target, kind: Kind) -> Outcome {
     // Re-validate what the database holds: the policy may be stricter now than at registration.
     let Ok(base) = validate_gateway_url(gateway, policy) else { return Outcome::Failed };
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::outbound::client()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))

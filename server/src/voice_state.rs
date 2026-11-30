@@ -244,7 +244,7 @@ async fn is_member(state: &AppState, server_id: &str, user_id: &str) -> bool {
 async fn fetch_listing(state: &AppState) -> Result<Option<Listing>, ()> {
     let Some((api_key, api_secret, url)) = crate::voice::livekit_admin(state).await else { return Ok(None) };
     let Some(base) = crate::voice::livekit_http_base(&url) else { return Ok(None) };
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
+    let mut builder = crate::outbound::client().timeout(Duration::from_secs(5));
     if url.starts_with("ws://") {
         builder = builder.no_proxy();
     }

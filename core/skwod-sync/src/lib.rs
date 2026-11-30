@@ -24,6 +24,6 @@ pub use engine::{
 };
 pub use engine::{
     ChannelDelete, ChannelPage, ChannelPlaintext, DmConversation, DmOp, DmOpKind, Engine, EngineError, EventSink, InboundDm, InboundMessage, InboundReport, InboxOutcome, LoadOutcome, PageCursor, PairPoll, PeerId, Reaction,
-    SecurityNotice, SystemEvent, Traffic, MAX_GROUP_DM, MAX_REPORT_EXCERPT, MAX_TEXT, PAGE, PAIR_NONCE_MISMATCH, SELF_AUTHOR, SYSTEM_AUTHOR, SYSTEM_TAG,
+    SecurityNotice, SystemEvent, Traffic, MAX_GROUP_DM, MAX_REPORT_EXCERPT, MAX_TEXT, PAGE, PAIR_NONCE_MISMATCH, ROTATION_KEY_HEADER, SELF_AUTHOR, SYSTEM_AUTHOR, SYSTEM_TAG,
 };
 pub use realtime::{RealtimeClient, RtEvent};

@@ -31,6 +31,12 @@
 #
 # Needs: python3, shasum; for the full run also cargo, cargo-deny
 # (cargo install --locked cargo-deny) and npm.
+# Build 52: never with STATIC_ONLY in the environment. A partial dependency check (no cargo deny,
+# no npm audit) must not be able to stand in for the release gate, whatever exported it.
+if [ -n "${STATIC_ONLY:-}" ] && [ "${STATIC_ONLY}" != "0" ]; then
+  echo "✗ STATIC_ONLY=${STATIC_ONLY} is set: the release gate does not run partially. Unset it and run again. (The labelled partial run is ./check-deps.sh --static-only.)" >&2
+  exit 2
+fi
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 STATIC_ONLY=0

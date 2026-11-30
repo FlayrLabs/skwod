@@ -84,7 +84,7 @@ final class ContactBook: ObservableObject {
         return out
     }
 
-    func reset() { saving = nil; entries = [:]; loadedFor = nil; unsaved = false; roster = [:]; rosterByServer = [:]; lookups = [:]; lookingUp = []; askedAt = [:] }
+    func reset() { saving = nil; entries = [:]; loadedFor = nil; unsaved = false; roster = [:]; rosterByServer = [:]; lookups = [:]; lookingUp = []; askedAt = [:]; unansweredSince = [:] }
 
     /// Replace one server's accepted members.
     func setRoster(serverId: String, members: [String: String]) {
@@ -103,14 +103,36 @@ final class ContactBook: ObservableObject {
               again || askedAt[key].map({ Date().timeIntervalSince($0) >= 55 }) ?? true, lookingUp.insert(key).inserted else { return }
         defer { lookingUp.remove(key) }
         askedAt[key] = Date()
+        // Build 52: the clock for "unanswered too long" runs from the FIRST ask, and the names on
+        // screen are drawn again when it runs out (a late answer still wins).
+        if unansweredSince[key] == nil {
+            unansweredSince[key] = Date()
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(ContactTrust.lookupPatience + 0.5))
+                guard let self, self.lookups[key] == nil, self.unansweredSince[key] != nil else { return }
+                self.objectWillChange.send()
+            }
+        }
         // The answer is the directory of the workspace that was ASKED: if the user is in
         // another one when it comes (a server can hold it), it says nothing about this book.
         var answer: Bool?
         do { answer = try await bound.client.findUser(username: name).userId == userId }
         catch CoreError.Engine(let detail) where detail.contains("404") || detail.contains("user not found") { answer = false }
-        catch {}   // no answer: stays unconfirmed, asked again next time
+        catch {
+            // No answer: stays unconfirmed, asked again next time. Offline, nobody could have
+            // answered: the clock for "unanswered too long" starts again (build 52).
+            if app?.connection.isUsable != true { unansweredSince[key] = nil }
+        }
         guard app?.bound?.workspaceId == bound.workspaceId, app?.bound?.turn == bound.turn else { return }
-        if let answer { lookups[key] = answer }
+        if let answer { lookups[key] = answer; unansweredSince[key] = nil }
+    }
+
+    /// When each still unanswered lookup was first asked (build 52).
+    private var unansweredSince: [String: Date] = [:]
+
+    private func overdue(_ key: String) -> Bool {
+        lookups[key] == nil && ContactTrust.lookupOverdue(askedSince: unansweredSince[key], now: Date(),
+                                                          connected: app?.connection.isUsable ?? false)
     }
 
     /// `check` for the people now on screen, without making anyone wait for it.
@@ -221,13 +243,13 @@ final class ContactBook: ObservableObject {
         guard let userId, !userId.isEmpty else { return ContactTrust.authorLabel(userId: nil, claimedName: nil, book: [:]) }
         let name = (claimedName?.isEmpty == false ? claimedName : entries[userId]?.name) ?? ""
         return ContactTrust.authorLabel(userId: userId, claimedName: claimedName, book: entries, roster: roster,
-                                        lookup: lookups["\(userId)|\(name)"])
+                                        lookup: lookups["\(userId)|\(name)"], overdue: overdue("\(userId)|\(name)"))
     }
 
     func display(_ userId: String, claimedName: String?) -> ContactTrust.Display {
         let name = (claimedName?.isEmpty == false ? claimedName : entries[userId]?.name) ?? ""
         return ContactTrust.display(userId: userId, claimedName: claimedName, book: entries, roster: roster,
-                                    lookup: lookups["\(userId)|\(name)"])
+                                    lookup: lookups["\(userId)|\(name)"], overdue: overdue("\(userId)|\(name)"))
     }
 }
 

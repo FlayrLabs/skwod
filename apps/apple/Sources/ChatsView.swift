@@ -376,6 +376,7 @@ struct SpaceChannelView: View {
             conversationId: space.channelId,
             onlineCount: onlineCount,
             syncStatus: FetchRetryRule.status(failures: fetchFailures, stripShowing: ConnectionBanner.shows(app)),
+            stripReserved: ConnectionBanner.reserved(app),
             onRetrySync: { fetchFailures = 0; Task { await refresh() } },
             onPullToRefresh: { await refresh(force: true) },
             headerActions: {

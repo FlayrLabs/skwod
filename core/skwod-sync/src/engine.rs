@@ -722,6 +722,15 @@ pub struct RoleMeta {
     pub is_default: bool,
 }
 
+/// Build 52: may this device's user read the channel in this listing entry? Only an explicit
+/// `can_read: false` says no; hosts before build 52 send nothing, and everything stays listed.
+pub(crate) fn listed_readable(entry: &serde_json::Value) -> bool {
+    entry["can_read"].as_bool() != Some(false)
+}
+
+/// Build 52: the header a rotation key travels in (the host's `auth::ROTATION_KEY_HEADER`).
+pub const ROTATION_KEY_HEADER: &str = "x-skwod-rotation-key";
+
 /// A channel as seen after discovery: its id, decrypted name (None until we hold the space key), type.
 pub struct ChannelMeta {
     pub channel_id: String,
@@ -790,6 +799,11 @@ pub struct Engine {
     /// QR pairing without a session (build 48): (poll secret b64, account user id, the nonce
     /// commitment the QR carried). Memory only.
     pending_pair: Option<(String, String, [u8; 16])>,
+    /// Build 52: the key of a session rotation whose answer is still outstanding (the app keeps
+    /// it with the record until the fresh token is stored). Sent as `x-skwod-rotation-key` with
+    /// a password change and a reset register: the host keeps the unused successor only with
+    /// it. Memory only.
+    rotation_key: Option<String>,
     store: SignalStore,
     user_id: Option<String>,
     device_id: Option<String>,
@@ -960,12 +974,22 @@ pub struct Engine {
 
 impl Engine {
     /// Create an engine for a fresh device identity (call [`Engine::register`] next).
+    /// Build 52: the key of a rotation whose answer is outstanding (None: none). See the field.
+    pub fn set_rotation_key(&mut self, key: Option<String>) {
+        self.rotation_key = key.filter(|k| (32..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
+
+    pub(crate) fn rotation_header(&self) -> Option<String> {
+        self.rotation_key.clone()
+    }
+
     pub fn new(api: ApiClient) -> Self {
         let sealed_api = api.anonymous();
         Self {
             api,
             sealed_api,
             pending_pair: None,
+            rotation_key: None,
             store: SignalStore::generate(),
             user_id: None,
             device_id: None,
@@ -1666,7 +1690,13 @@ impl Engine {
         // A first (or reset) device makes the account key; a linked one got it with the approval
         // (a restored one, from the backup).
         body["device_name_ciphertext"] = serde_json::json!(self.name_for_registration(link.is_none() && !recovered));
-        let resp = match self.api.post("/api/e2ee/devices/register", body).await {
+        // A reset ends the account's other sessions; the unused successor of an outstanding
+        // rotation stays only with its key (build 52).
+        let resp = match self.rotation_header().filter(|_| reset.is_some()) {
+            Some(key) => self.api.post_with_header("/api/e2ee/devices/register", body, ROTATION_KEY_HEADER, &key).await,
+            None => self.api.post("/api/e2ee/devices/register", body).await,
+        };
+        let resp = match resp {
             Ok(resp) => resp,
             Err(e) => {
                 if let Ok(store) = SignalStore::from_bytes(&snapshot) {
@@ -4497,6 +4527,11 @@ impl Engine {
             .into_iter()
             .take(MAX_SERVER_ARRAY)
             .filter_map(|c| {
+                // Build 52: a channel the host says we may not read is left out (it would only
+                // open to an error). Absent (an older host): listed, as before.
+                if !listed_readable(&c) {
+                    return None;
+                }
                 let channel_id = c["channel_id"].as_str().filter(|id| !foreign.contains(*id))?.to_string();
                 let name = c["name_ciphertext"].as_str().and_then(|ct| self.decrypt_name(server_id, ct));
                 let kind = c["type"].as_str().unwrap_or("text").to_string();

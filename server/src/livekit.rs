@@ -361,7 +361,7 @@ fn exited(child: &mut tokio::process::Child) -> bool {
 /// The caller additionally requires the port to be silent BEFORE the spawn, and withdraws the
 /// advertisement the moment the child exits.
 async fn child_serves(child: &mut tokio::process::Child, addr: std::net::SocketAddr, timeout: std::time::Duration) -> Result<(), Reason> {
-    let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(2)).build().map_err(|_| Reason::NoAnswer)?;
+    let http = crate::outbound::client().no_proxy().timeout(std::time::Duration::from_secs(2)).build().map_err(|_| Reason::NoAnswer)?;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if exited(child) {
@@ -568,7 +568,7 @@ async fn launch(state: &AppState, data: &Path, bin: &Path, health_timeout: std::
         ("livekit_udp_port", udp_port.to_string()),
     ];
     let stored = async {
-        let mut tx = state.db.begin().await?;
+        let mut tx = crate::state::begin_write(&state.db).await?;
         for (name, value) in &rows {
             put(&mut *tx, name, value).await?;
         }

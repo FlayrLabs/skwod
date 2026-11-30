@@ -61,6 +61,8 @@ struct ChatSurface: View {
     /// Build 51: how the last catch-up of this conversation went ("Reconnecting…", or
     /// "Couldn't load new messages · Retry" once the retries ran out) — never a silent stale list.
     var syncStatus: FetchRetryRule.Status = .ok
+    /// Build 52: room the connection strip takes at the top (`ConnectionBanner.reserved`).
+    var stripReserved: CGFloat = 0
     var onRetrySync: (() -> Void)? = nil
     /// Build 51: pull-to-refresh on iPhone (nil: none).
     var onPullToRefresh: (() async -> Void)? = nil
@@ -314,7 +316,7 @@ struct ChatSurface: View {
             }
             // While the bar is up, the list's content starts below it: the "NEW" divider (and
             // the first unread row) are never under the bar.
-            .contentMargins(.top, barState == nil ? 0 : 56, for: .scrollContent)
+            .contentMargins(.top, (barState == nil ? 0 : 56) + stripReserved, for: .scrollContent)
             // The bar above the list ("N new messages since …") and the jump pill below it.
             .overlay(alignment: .top) {
                 VStack(spacing: 6) {
@@ -331,7 +333,8 @@ struct ChatSurface: View {
                             .transition(.opacity)
                     }
                 }
-                .padding(.horizontal, 12).padding(.top, 8)
+                // Under the connection strip while it is up (build 52).
+                .padding(.horizontal, 12).padding(.top, ConnectionStripLayout.barTop(reserved: stripReserved))
             }
             .overlay(alignment: .bottomTrailing) {
                 if newBelow > 0 {

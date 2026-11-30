@@ -239,7 +239,7 @@ fn is_audio(content_type: &str) -> bool {
 /// One request to one validated URL, connected only to addresses that passed [`screen`].
 async fn fetch_once(previews: &Previews, url: &reqwest::Url) -> Result<reqwest::Response, ApiError> {
     let host = url.host_str().ok_or(ApiError::BadRequest(UNAVAILABLE))?;
-    let builder = reqwest::Client::builder()
+    let builder = crate::outbound::client()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(FETCH_TIMEOUT)
         .connect_timeout(Duration::from_secs(8))

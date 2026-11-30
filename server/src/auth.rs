@@ -127,7 +127,10 @@ async fn delete_user(
     }
     let ban = q.ban.unwrap_or(0) != 0 && !is_self;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if !lock_account(&mut tx, &user_id).await? {
+        return Err(ApiError::NotFound);
+    }
     let mut invite_revoked = false;
     if ban {
         let username: Option<String> = sqlx::query_scalar("SELECT username FROM profiles WHERE id = $1").bind(&user_id).fetch_optional(&mut *tx).await?;
@@ -433,6 +436,13 @@ pub(crate) fn verify_secret(password: &str, phc: &str) -> bool {
 }
 
 pub(crate) async fn create_session(state: &AppState, user_id: &str) -> Result<SessionResponse, ApiError> {
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    let session = insert_session(&mut tx, state, user_id).await?;
+    tx.commit().await?;
+    Ok(session)
+}
+
+async fn insert_session(tx: &mut sqlx::Transaction<'_, sqlx::Any>, state: &AppState, user_id: &str) -> Result<SessionResponse, ApiError> {
     let mut raw = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut raw);
     let token = hex::encode(raw);
@@ -449,7 +459,7 @@ pub(crate) async fn create_session(state: &AppState, user_id: &str) -> Result<Se
     .bind(expires_at)
     .bind(now)
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut **tx)
     .await?;
     Ok(SessionResponse { user_id: user_id.to_string(), token, expires_at })
 }
@@ -462,9 +472,13 @@ pub(crate) async fn create_session(state: &AppState, user_id: &str) -> Result<Se
 /// The answer can be lost. A client that sent a **rotation key** ([`ROTATION_KEY_HEADER`]: random,
 /// its own, stored before it asked) may therefore ask again with the old token — within the old
 /// token's grace, which is never extended, and only while the token issued in its place has not
-/// been used: that one was never held by anybody, and is deleted. Whoever holds only the old token
-/// (and not the key) gets nothing from this: it cannot rotate, exactly as before. Without a key
-/// (an older app) a rotated token cannot rotate again, as before.
+/// been used. It is then answered **the same token again**: the token issued for a key is derived
+/// from the old token and the key with a secret only this host has ([`successor_token`]). So a
+/// request that is repeated — the client asking again, or a duplicate of the first request that
+/// arrives late, after the client stored the answer — changes nothing and costs nobody their
+/// session. Whoever holds only the old token (and not the key) gets nothing from this: it cannot
+/// rotate, exactly as before. Without a key (an older app) a rotated token cannot rotate again, as
+/// before.
 async fn rotate(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Result<Json<SessionResponse>, ApiError> {
     let old = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -472,79 +486,90 @@ async fn rotate(State(state): State<AppState>, headers: axum::http::HeaderMap) -
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(ApiError::Unauthorized)?;
     let old_hash = token_hash(old);
+    let key: Option<&str> = headers.get(ROTATION_KEY_HEADER).and_then(|v| v.to_str().ok()).filter(|k| (32..=128).contains(&k.len()));
+    let key_hash = key.map(token_hash);
+    let user_id: String = sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash = $1 AND expires_at > $2")
+        .bind(&old_hash)
+        .bind(now_ms())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    let token = match key {
+        Some(key) => successor_token(&rotation_secret(&state).await?, &old_hash, key),
+        None => {
+            let mut raw = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut raw);
+            hex::encode(raw)
+        }
+    };
+    let new_hash = token_hash(&token);
+    // One lock order for everything that changes an account's sessions: the account's row first
+    // (`lock_account`), then its sessions, then what hangs on them. Under it, what is read below
+    // is what is written: a password change, a device removal or reset, a sign-out or another
+    // rotation of the same account is wholly before or wholly after this one.
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if !lock_account(&mut tx, &user_id).await? {
+        return Err(ApiError::Unauthorized);
+    }
+    // (The time is taken once the lock is held: a grace that ran out while this waited is over.)
     let now = now_ms();
-    let key_hash: Option<Vec<u8>> = headers.get(ROTATION_KEY_HEADER).and_then(|v| v.to_str().ok()).filter(|k| (32..=128).contains(&k.len())).map(token_hash);
-    type RotationRow = (String, i64, i64, Option<Vec<u8>>, Option<Vec<u8>>);
-    let row: Option<RotationRow> = sqlx::query_as("SELECT user_id, origin_at, superseded, rotation_key, successor_hash FROM sessions WHERE token_hash = $1 AND expires_at > $2")
+    type RotationRow = (i64, i64, Option<Vec<u8>>, Option<Vec<u8>>);
+    let row: Option<RotationRow> = sqlx::query_as("SELECT origin_at, superseded, rotation_key, successor_hash FROM sessions WHERE token_hash = $1 AND expires_at > $2")
         .bind(&old_hash)
         .bind(now)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *tx)
         .await?;
-    let (user_id, origin_at, superseded, rotation_key, successor) = row.ok_or(ApiError::Unauthorized)?;
-    // Only a live, not-yet-rotated session can be rotated (a stolen old token cannot mint new ones
-    // once its owner has rotated) — or one whose rotation's answer was lost, by whoever holds the
-    // key it was asked with, while what it issued is unused.
-    let unheld = if superseded == 0 { None } else {
-        let (Some(presented), Some(stored), Some(successor)) = (&key_hash, &rotation_key, successor) else { return Err(ApiError::Unauthorized) };
-        if !bool::from(subtle::ConstantTimeEq::ct_eq(presented.as_slice(), stored.as_slice())) { return Err(ApiError::Unauthorized) }
-        let unused: Option<i64> = sqlx::query_scalar("SELECT 1 FROM sessions WHERE token_hash = $1 AND used = 0 AND superseded = 0").bind(&successor).fetch_optional(&state.db).await?;
-        if unused.is_none() { return Err(ApiError::Unauthorized) }
-        Some(successor)
-    };
+    let (origin_at, superseded, rotation_key, successor) = row.ok_or(ApiError::Unauthorized)?;
+    if superseded != 0 {
+        // Asked again. Only a live, not-yet-rotated session can be rotated (a stolen old token
+        // cannot mint new ones once its owner has rotated) — or one whose answer was lost, by
+        // whoever holds the key it was asked with, while what it issued is unused: then that
+        // same token is the answer.
+        let (Some(presented), Some(stored), Some(successor)) = (&key_hash, &rotation_key, &successor) else { return Err(ApiError::Unauthorized) };
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(presented.as_slice(), stored.as_slice())) {
+            return Err(ApiError::Unauthorized);
+        }
+        // (A successor recorded by a build before 52 was random: it cannot be answered again.)
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(new_hash.as_slice(), successor.as_slice())) {
+            return Err(ApiError::Unauthorized);
+        }
+        // Counted only now: whoever holds just the old token (no key) must not be able to spend
+        // the account's rotations and have the real device's repeat refused.
+        state.limiter.check(&format!("rotate:{user_id}"), 30, crate::limiter::HOUR)?;
+        let expires_at: Option<i64> = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token_hash = $1 AND used = 0 AND superseded = 0 AND expires_at > $2")
+            .bind(successor)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(expires_at) = expires_at else { return Err(ApiError::Unauthorized) };
+        // A registration made under the old token during its grace moves too.
+        move_push(&mut tx, &old_hash, successor, now).await?;
+        tx.commit().await?;
+        return Ok(Json(SessionResponse { user_id, token, expires_at }));
+    }
     state.limiter.check(&format!("rotate:{user_id}"), 30, crate::limiter::HOUR)?;
-    let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
-    let token = hex::encode(raw);
-    let new_hash = token_hash(&token);
     let expires_at = (now + state.session_ttl_ms).min(origin_at + state.session_max_ms);
     if expires_at <= now {
         return Err(ApiError::Unauthorized);
     }
-    let mut tx = state.db.begin().await?;
-    // The row is CLAIMED first, as what was read above: of any number of rotations at the same
-    // moment one goes on and the others change nothing — the key and the successor recorded are
-    // both the winner's. (A write first, too: nothing in here rests on an earlier read.)
-    #[allow(clippy::type_complexity)]
-    let claimed: Option<(Option<String>, Option<i64>, i64)> = match &unheld {
-        // A session issued for "Add a device" belongs to its pairing request until it registered
-        // the device: what revokes the request must find it, so it is not rotated before.
-        None => sqlx::query_as(
-            "UPDATE sessions SET superseded = 1, expires_at = CASE WHEN expires_at < $1 THEN expires_at ELSE $1 END, rotation_key = $3, successor_hash = $4
-              WHERE token_hash = $2 AND superseded = 0 AND expires_at > $5
-                AND (device_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM device_pair_requests WHERE session_hash = $2 AND registered = 0))
-              RETURNING device_id, device_generation, pre_migration",
-        )
-        .bind(now + ROTATE_GRACE_MS)
-        .bind(&old_hash)
-        .bind(&key_hash)
-        .bind(&new_hash)
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await?,
-        // (A grace that is running is never extended.)
-        Some(unheld) => sqlx::query_as("UPDATE sessions SET successor_hash = $1 WHERE token_hash = $2 AND superseded = 1 AND successor_hash = $3 AND expires_at > $4 RETURNING device_id, device_generation, pre_migration")
-            .bind(&new_hash)
-            .bind(&old_hash)
-            .bind(unheld)
-            .bind(now)
-            .fetch_optional(&mut *tx)
-            .await?,
-    };
+    // A session issued for "Add a device" belongs to its pairing request until it registered the
+    // device: what revokes the request must find it, so it is not rotated before.
+    let claimed: Option<(Option<String>, Option<i64>, i64)> = sqlx::query_as(
+        "UPDATE sessions SET superseded = 1, expires_at = CASE WHEN expires_at < $1 THEN expires_at ELSE $1 END, rotation_key = $3, successor_hash = $4
+          WHERE token_hash = $2 AND superseded = 0 AND expires_at > $5
+            AND (device_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM device_pair_requests WHERE session_hash = $2 AND registered = 0))
+          RETURNING device_id, device_generation, pre_migration",
+    )
+    .bind(now + ROTATE_GRACE_MS)
+    .bind(&old_hash)
+    .bind(&key_hash)
+    .bind(&new_hash)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some((device_id, device_generation, pre_migration)) = claimed else {
-        tx.rollback().await?;
-        let still: Option<i64> = sqlx::query_scalar("SELECT 1 FROM sessions WHERE token_hash = $1 AND superseded = 0 AND expires_at > $2").bind(&old_hash).bind(now).fetch_optional(&state.db).await?;
-        return Err(if still.is_some() { ApiError::Conflict("this device is still being added") } else { ApiError::Unauthorized });
+        return Err(ApiError::Conflict("this device is still being added"));
     };
-    // The one nobody ever held is taken out of use here, as it is NOW: neither used nor rotated
-    // itself meanwhile (which marks it superseded, not used). Its row stays until what hangs on it
-    // has moved.
-    if let Some(unheld) = &unheld {
-        let taken = sqlx::query("UPDATE sessions SET superseded = 1 WHERE token_hash = $1 AND used = 0 AND superseded = 0").bind(unheld).execute(&mut *tx).await?.rows_affected();
-        if taken != 1 {
-            tx.rollback().await?;
-            return Err(ApiError::Unauthorized);
-        }
-    }
     // The new token speaks for the same device as the one it replaces.
     sqlx::query(
         "INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, last_used_at, origin_at, device_id, device_generation, pre_migration)
@@ -563,20 +588,68 @@ async fn rotate(State(state): State<AppState>, headers: axum::http::HeaderMap) -
     .bind(pre_migration)
     .execute(&mut *tx)
     .await?;
-    for from in std::iter::once(&old_hash).chain(&unheld) {
-        sqlx::query("UPDATE push_registrations SET session_hash = $1, updated_at = $2 WHERE session_hash = $3")
-            .bind(&new_hash)
-            .bind(now)
-            .bind(from)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE push_tokens SET session_hash = $1 WHERE session_hash = $2").bind(&new_hash).bind(from).execute(&mut *tx).await?;
-    }
-    if let Some(unheld) = &unheld {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = $1").bind(unheld).execute(&mut *tx).await?;
-    }
+    move_push(&mut tx, &old_hash, &new_hash, now).await?;
     tx.commit().await?;
     Ok(Json(SessionResponse { user_id, token, expires_at }))
+}
+
+/// The token a rotation with `key` issues in place of the token hashed `old_hash`: the same for
+/// the same request, so a repeated one is answered the same (see [`rotate`]). Nobody without
+/// this host's [`rotation_secret`] can derive it — not from the old token and the key either.
+fn successor_token(secret: &[u8], old_hash: &[u8], key: &str) -> String {
+    use hmac::Mac;
+    let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes any key length");
+    mac.update(b"skwod rotation successor v1\0");
+    mac.update(old_hash);
+    mac.update(key.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// This host's secret for [`successor_token`]: 32 random bytes, made on first use.
+async fn rotation_secret(state: &AppState) -> Result<Vec<u8>, ApiError> {
+    const READ: &str = "SELECT value FROM instance_secrets WHERE name = 'rotation_secret'";
+    if let Some(secret) = sqlx::query_scalar::<_, Vec<u8>>(READ).fetch_optional(&state.db).await? {
+        return Ok(secret);
+    }
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    sqlx::query("INSERT INTO instance_secrets (name, value, created_at) VALUES ('rotation_secret', $1, $2) ON CONFLICT (name) DO NOTHING")
+        .bind(raw.to_vec())
+        .bind(now_ms())
+        .execute(&state.db)
+        .await?;
+    Ok(sqlx::query_scalar(READ).fetch_one(&state.db).await?)
+}
+
+/// Move what hangs on the session `from` (its push registration, direct push tokens) to `to`.
+/// A session has at most one registration: when both have one (the app registered again under
+/// the old token during its grace), the one updated last stays.
+async fn move_push(tx: &mut sqlx::Transaction<'_, sqlx::Any>, from: &[u8], to: &[u8], now: i64) -> Result<(), ApiError> {
+    let older: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT CASE WHEN f.updated_at > t.updated_at THEN t.session_hash ELSE f.session_hash END
+           FROM push_registrations f, push_registrations t WHERE f.session_hash = $1 AND t.session_hash = $2",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(older) = older {
+        sqlx::query("DELETE FROM push_registrations WHERE session_hash = $1").bind(older).execute(&mut **tx).await?;
+    }
+    sqlx::query("UPDATE push_registrations SET session_hash = $1, updated_at = $2 WHERE session_hash = $3").bind(to).bind(now).bind(from).execute(&mut **tx).await?;
+    sqlx::query("UPDATE push_tokens SET session_hash = $1 WHERE session_hash = $2").bind(to).bind(from).execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// Take the account's row lock inside `tx` (a write to its `users` row): every change to an
+/// account's sessions — rotation, sign-out, password change, device removal and reset, account
+/// deletion — takes it FIRST, so on Postgres they run one after the other per account, always
+/// in the same order (account, then sessions, then what hangs on them), and a revocation can
+/// never miss a session another transaction is about to commit. (On SQLite every write
+/// transaction holds the database's one write lock anyway: `state::begin_write`.) False when the
+/// account is gone.
+pub(crate) async fn lock_account(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str) -> Result<bool, ApiError> {
+    Ok(sqlx::query("UPDATE users SET updated_at = updated_at WHERE id = $1").bind(user_id).execute(&mut **tx).await?.rows_affected() == 1)
 }
 
 async fn signup(
@@ -622,7 +695,7 @@ async fn signup(
     let phc = hash_secret(&req.password)?;
     let now = now_ms();
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query("INSERT INTO users (id, password_hash, created_at, updated_at) VALUES ($1, $2, $3, $4)")
         .bind(&user_id)
         .bind(&phc)
@@ -716,7 +789,20 @@ async fn login(
     let verified = verify_secret(&req.password, phc);
     let Some(user_id) = user_id.filter(|_| verified) else { return Err(ApiError::Unauthorized) };
     state.limiter.refund(&failures);
-    Ok(Json(create_session(&state, user_id).await?))
+    // The session is made under the account lock, and only while the password is still the one
+    // just verified: a password change that committed meanwhile ended every other session, and
+    // one made with the old password must not be issued after it.
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if !lock_account(&mut tx, user_id).await? {
+        return Err(ApiError::Unauthorized);
+    }
+    let current: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1").bind(user_id).fetch_optional(&mut *tx).await?;
+    if current.as_deref() != Some(phc) {
+        return Err(ApiError::Unauthorized);
+    }
+    let session = insert_session(&mut tx, &state, user_id).await?;
+    tx.commit().await?;
+    Ok(Json(session))
 }
 
 async fn logout(State(state): State<AppState>, parts: axum::http::HeaderMap) -> Result<(), ApiError> {
@@ -725,11 +811,60 @@ async fn logout(State(state): State<AppState>, parts: axum::http::HeaderMap) -> 
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(ApiError::Unauthorized)?;
-    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
-        .bind(token_hash(token))
-        .execute(&state.db)
-        .await?;
+    let hash = token_hash(token);
+    let key_hash = presented_rotation_key(&parts);
+    let Some(user_id) = sqlx::query_scalar::<_, String>("SELECT user_id FROM sessions WHERE token_hash = $1").bind(&hash).fetch_optional(&state.db).await? else {
+        return Ok(());
+    };
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    lock_account(&mut tx, &user_id).await?;
+    for gone in sign_in_line(&mut tx, &hash, key_hash.as_deref(), now_ms()).await? {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = $1").bind(gone).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
+}
+
+/// What a sign-out with the session `hash` ends. Always the session itself. Beyond it only while
+/// it is still valid (an expired or leaked old token ends nothing but itself):
+///
+/// - the tokens it replaced that are still in their grace (the holder of the new token signs
+///   out the whole sign-in);
+/// - when it was rotated and is in its grace: the token issued in its place while nobody has
+///   used it (the answer may still be outstanding) — and only for a request that presents the
+///   rotation key it was rotated with, as a repeated rotation would. Holding the old token alone
+///   is not enough to end the session somebody else is about to use; a used successor is
+///   somebody's session and is never ended from here.
+async fn sign_in_line(tx: &mut sqlx::Transaction<'_, sqlx::Any>, hash: &[u8], key_hash: Option<&[u8]>, now: i64) -> Result<Vec<Vec<u8>>, ApiError> {
+    let mut line = vec![hash.to_vec()];
+    let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as("SELECT superseded, rotation_key FROM sessions WHERE token_hash = $1 AND expires_at > $2")
+        .bind(hash)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some((superseded, rotation_key)) = row else { return Ok(line) };
+    let key_matches = matches!((key_hash, &rotation_key), (Some(p), Some(k)) if bool::from(subtle::ConstantTimeEq::ct_eq(p, k.as_slice())));
+    if superseded != 0 && key_matches {
+        let successor: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT s.token_hash FROM sessions o JOIN sessions s ON s.token_hash = o.successor_hash
+              WHERE o.token_hash = $1 AND o.superseded = 1 AND o.expires_at > $2 AND s.used = 0 AND s.superseded = 0 AND s.expires_at > $2",
+        )
+        .bind(hash)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+        line.extend(successor);
+    }
+    // Predecessors: a grace is minutes long, so the chain is short; bounded all the same.
+    let mut current = hash.to_vec();
+    for _ in 0..8 {
+        let before: Option<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM sessions WHERE successor_hash = $1 AND superseded = 1").bind(&current).fetch_optional(&mut **tx).await?;
+        let Some(before) = before else { break };
+        if line.contains(&before) { break }
+        line.push(before.clone());
+        current = before;
+    }
+    Ok(line)
 }
 
 #[derive(Deserialize)]
@@ -742,7 +877,7 @@ pub struct ChangePassword {
 /// a proof signed by one of its devices over the new password: a stolen session token alone
 /// cannot lock the owner out, and neither can someone who only knows the old password.
 /// Every OTHER session of the account ends (and its push registration with it); the calling
-/// session carries on.
+/// session carries on ([`end_other_sessions`]).
 async fn change_password(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -766,28 +901,73 @@ async fn change_password(
         crate::keydir::device_authority(&state, &auth, &headers, "password", "", req.new_password.as_bytes()).await?;
     }
     let new_phc = hash_secret(&req.new_password)?;
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if !lock_account(&mut tx, &auth.user_id).await? {
+        return Err(ApiError::Unauthorized);
+    }
     sqlx::query("UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3")
         .bind(&new_phc)
         .bind(now_ms())
         .bind(&auth.user_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM push_registrations WHERE user_id = $1 AND session_hash <> $2")
-        .bind(&auth.user_id)
-        .bind(&auth.session_hash)
-        .execute(&mut *tx)
-        .await?;
-    let revoked = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2")
-        .bind(&auth.user_id)
-        .bind(&auth.session_hash)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let revoked = end_other_sessions(&mut tx, &auth.user_id, &auth.session_hash, presented_rotation_key(&headers).as_deref()).await?;
     tx.commit().await?;
     // Open sockets of the ended sessions notice at their next session re-check (ws.rs).
     state.rt.publish(&crate::rt::user_topic(&auth.user_id), "sessions_revoked", serde_json::json!({}));
     Ok(Json(serde_json::json!({ "success": true, "revoked_sessions": revoked })))
+}
+
+/// End every session of `user_id` but the caller's own, with their push registrations; returns
+/// how many ended. Inside the caller's transaction, after [`lock_account`].
+///
+/// One more is kept: when the caller's token was rotated away and is in its grace, the token
+/// issued in its place — only if the request presents the rotation key it was rotated with
+/// (`key_hash`, compared in constant time, as a repeated rotation does), and only while that
+/// token is unused, not rotated itself and not expired. That is an app whose rotation answer was
+/// lost: it still uses the old token and gets the new one by asking again (`rotate`); ending it as
+/// "another session" signed the app out when the grace ran out. Without the key nothing beyond
+/// the caller is kept: a thief who rotated a stolen token holds exactly such a successor, and the
+/// owner's "sign out everywhere else" must end it. One hop, never a chain.
+pub(crate) async fn end_other_sessions(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, caller: &[u8], key_hash: Option<&[u8]>) -> Result<u64, ApiError> {
+    let now = now_ms();
+    let mut keep = vec![caller.to_vec()];
+    if let Some(presented) = key_hash {
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT o.rotation_key, s.token_hash FROM sessions o JOIN sessions s ON s.token_hash = o.successor_hash
+              WHERE o.token_hash = $1 AND o.user_id = $2 AND o.superseded = 1 AND o.expires_at > $3 AND o.rotation_key IS NOT NULL
+                AND s.used = 0 AND s.superseded = 0 AND s.expires_at > $3",
+        )
+        .bind(caller)
+        .bind(user_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some((stored, successor)) = row {
+            if bool::from(subtle::ConstantTimeEq::ct_eq(presented, stored.as_slice())) {
+                keep.push(successor);
+            }
+        }
+    }
+    let placeholders: Vec<String> = (0..keep.len()).map(|i| format!("${}", i + 2)).collect();
+    let not_kept = placeholders.join(", ");
+    let regs = format!("DELETE FROM push_registrations WHERE user_id = $1 AND session_hash NOT IN ({not_kept})");
+    let mut q = sqlx::query(&regs).bind(user_id);
+    for k in &keep {
+        q = q.bind(k.clone());
+    }
+    q.execute(&mut **tx).await?;
+    let sessions = format!("DELETE FROM sessions WHERE user_id = $1 AND token_hash NOT IN ({not_kept})");
+    let mut q = sqlx::query(&sessions).bind(user_id);
+    for k in &keep {
+        q = q.bind(k.clone());
+    }
+    Ok(q.execute(&mut **tx).await?.rows_affected())
+}
+
+/// The hash of the rotation key a request presents ([`ROTATION_KEY_HEADER`]), if it has one.
+pub(crate) fn presented_rotation_key(headers: &axum::http::HeaderMap) -> Option<Vec<u8>> {
+    headers.get(ROTATION_KEY_HEADER).and_then(|v| v.to_str().ok()).filter(|k| (32..=128).contains(&k.len())).map(token_hash)
 }
 
 #[derive(Serialize)]

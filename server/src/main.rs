@@ -45,6 +45,7 @@ mod voice;
 mod voice_state;
 mod ws;
 
+mod outbound;
 mod problems;
 #[cfg(test)]
 mod tests;
@@ -68,6 +69,8 @@ mod build46_tests;
 mod pairing_tests;
 #[cfg(test)]
 mod build47_tests;
+#[cfg(test)]
+mod build52_tests;
 
 use clap::{Parser, Subcommand};
 use sqlx::any::AnyPoolOptions;
@@ -194,6 +197,16 @@ enum Command {
         #[arg(long)]
         to: PathBuf,
     },
+    /// The after-restore steps on their own, for a database that was put back without
+    /// `skwod restore` (a Postgres dump, a SQLite file copied back): every session and push
+    /// registration ends, one-time prekeys are dropped. Stop the server first.
+    AfterRestore {
+        #[arg(long, env = "SKWOD_DATA", default_value = DEFAULT_DATA)]
+        data: PathBuf,
+        /// The Postgres database the dump was put back into (as `run --database-url`).
+        #[arg(long)]
+        database_url: Option<String>,
+    },
     /// Apply database migrations on the data volume.
     Migrate {
         #[arg(long, default_value = DEFAULT_DATA)]
@@ -286,6 +299,18 @@ pub(crate) fn ensure_data_dir(data: &PathBuf) -> std::io::Result<()> {
 /// Default (no `--database-url`) is SQLite on the data volume — the single-binary self-host path.
 /// A `postgres://…` url uses Postgres instead (for operators who want a shared DB). Migrations run
 /// on a native typed pool (the sqlx migrator is driver-specific), then the app is served over `Any`.
+/// `skwod after-restore` (see [`hostbackup::after_restore_in_place`]): opens the database as the
+/// server would (migrations included) and runs the after-restore steps on it.
+pub(crate) async fn after_restore_command(data: &Path, database_url: Option<&str>) -> Result<hostbackup::AfterRestore, hostbackup::BackupError> {
+    if database_url.is_none() && !data.join("skwod.db").is_file() {
+        return Err(hostbackup::BackupError::Refused(format!("{} holds no skwod database", data.display())));
+    }
+    let db = open_db(data, database_url).await?;
+    let ended = hostbackup::after_restore_in_place(&db, crate::state::now_ms()).await;
+    db.close().await;
+    ended
+}
+
 pub(crate) async fn open_db(data: &Path, database_url: Option<&str>) -> Result<Db, sqlx::Error> {
     sqlx::any::install_default_drivers();
     match database_url {
@@ -672,6 +697,13 @@ async fn dispatch(command: Command) {
             Ok(()) => println!("[skwod] moved to {}", to.display()),
             Err(e) => backup_failed("move", &e),
         },
+        Command::AfterRestore { data, database_url } => match after_restore_command(&data, database_url.as_deref()).await {
+            Ok(ended) => {
+                println!("[skwod] after-restore: {} sessions ended (everyone signs in again), {} one-time prekeys dropped (devices upload fresh ones).", ended.sessions, ended.one_time_prekeys);
+                println!("[skwod] Anything removed, banned or revoked after the dump was taken is back: remove those devices and members again, ban again, and ask people to check their Devices list.");
+            }
+            Err(e) => backup_failed("after-restore", &e),
+        },
         Command::Migrate { data, database_url } => {
             ensure_data_dir(&data).expect("create data dir");
             let _pool = open_db(&data, database_url.as_deref()).await.expect("open database and apply migrations");
@@ -691,6 +723,14 @@ mod cli_tests {
         let env = [("SKWOD_NO_P2P", ""), ("SKWOD_P2P_PORT", ""), ("SKWOD_PUBLIC_FALLBACK", "false"), ("PUID", ""), ("HOME", ""), ("PATH", "/bin")];
         let empty = empty_env_vars(env.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
         assert_eq!(empty, ["SKWOD_NO_P2P", "SKWOD_P2P_PORT", "PUID"].map(OsString::from));
+    }
+
+    /// Build 52: `skwod after-restore` parses, with or without a Postgres URL.
+    #[test]
+    fn the_after_restore_command_parses() {
+        let Command::AfterRestore { data, database_url } = Cli::try_parse_from(["skwod", "after-restore", "--data", "/srv/skwod", "--database-url", "postgres://u@h/db"]).unwrap().command else { panic!() };
+        assert_eq!((data, database_url.as_deref()), (PathBuf::from("/srv/skwod"), Some("postgres://u@h/db")));
+        assert!(matches!(Cli::try_parse_from(["skwod", "after-restore"]).unwrap().command, Command::AfterRestore { database_url: None, .. }));
     }
 
     /// Audit M-7: the data directory and the database are private however they were made.

@@ -622,3 +622,59 @@ async fn the_owner_names_the_skwod_and_members_read_it() {
     assert_eq!(p.phone.set_instance_name(String::new()).await.expect("owner clears"), None);
     assert_eq!(p.bobs.instance_name().await.unwrap(), None);
 }
+
+/// Is `token` a live session on the server?
+async fn alive(base: &str, token: &str) -> bool {
+    ApiClient::new(base).with_token(token.to_string()).get("/api/auth/me").await.is_ok()
+}
+
+/// Build 52: a sign-out made while a rotation's answer is outstanding ends the unused successor
+/// only when it carries the rotation key (what `P2pSession::logout` / `end_session` and the
+/// apps' https sign-out send); without the key the successor is left alone. And a repeated
+/// rotation with the same key is answered the same token.
+#[tokio::test]
+async fn a_sign_out_during_an_outstanding_rotation_ends_the_successor_with_the_key() {
+    let Some(server) = start().await else { return };
+    ApiClient::new(&server.base).signup("carol", PASSWORD).await.expect("signup");
+    let header = skwod_sync::ROTATION_KEY_HEADER;
+
+    // With the key: the old session and its unused successor both end.
+    let old = fresh_token(&server.base, "carol", PASSWORD).await;
+    let k = skwod_core::new_rotation_key();
+    let next = skwod_core::rotate_session(server.base.clone(), old.clone(), k.clone()).await.expect("rotate");
+    let again = skwod_core::rotate_session(server.base.clone(), old.clone(), k.clone()).await.expect("repeat");
+    assert_eq!(again.token, next.token, "a repeated rotation is answered the same token");
+    ApiClient::new(&server.base).with_token(old.clone()).post_with_header("/api/auth/logout", serde_json::json!({}), header, &k).await.expect("logout");
+    assert!(!alive(&server.base, &old).await);
+    assert!(!alive(&server.base, &next.token).await, "the unused successor ended with it");
+
+    // Without the key: only the presented session ends.
+    let old = fresh_token(&server.base, "carol", PASSWORD).await;
+    let next = skwod_core::rotate_session(server.base.clone(), old.clone(), skwod_core::new_rotation_key()).await.expect("rotate");
+    ApiClient::new(&server.base).with_token(old.clone()).post("/api/auth/logout", serde_json::json!({})).await.expect("logout");
+    assert!(!alive(&server.base, &old).await);
+    assert!(alive(&server.base, &next.token).await, "without the key the successor is not touched");
+}
+
+/// Build 52: a password change made with the old token during an outstanding rotation keeps
+/// the unused successor only when the client presents the rotation key (`set_rotation_key`).
+#[tokio::test]
+async fn a_password_change_keeps_the_unused_successor_only_with_the_key() {
+    let Some(server) = start().await else { return };
+    let caches = tempfile::tempdir().unwrap();
+    for (i, with_key) in [true, false].into_iter().enumerate() {
+        let user = format!("dave{i}");
+        ApiClient::new(&server.base).signup(&user, PASSWORD).await.expect("signup");
+        let old = fresh_token(&server.base, &user, PASSWORD).await;
+        let phone = SkwodClient::new(server.base.clone(), old.clone());
+        phone.attach_cache(caches.path().join(format!("{user}.sqlite3")).to_string_lossy().to_string(), key('e')).await.expect("attach");
+        phone.register_device().await.expect("register");
+        let k = skwod_core::new_rotation_key();
+        let next = skwod_core::rotate_session(server.base.clone(), old, k.clone()).await.expect("rotate");
+        if with_key {
+            phone.set_rotation_key(Some(k));
+        }
+        phone.change_password(PASSWORD.into(), "a much better one".into()).await.expect("change");
+        assert_eq!(alive(&server.base, &next.token).await, with_key, "with_key = {with_key}");
+    }
+}

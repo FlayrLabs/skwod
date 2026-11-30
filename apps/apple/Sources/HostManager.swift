@@ -196,6 +196,7 @@ final class HostManager: ObservableObject {
     /// The child is gone (or about to be): its secret dies with it, and the owner's session
     /// stops talking to the port — whatever listens there next is not our server.
     private func dropChild() {
+        setHostedHere(baseUrl: nil)
         serverProcess = nil
         proofSecret = nil
         cutLocalSession()
@@ -430,7 +431,11 @@ final class HostManager: ObservableObject {
     func verifiedLocalURL() async -> String? {
         guard phase == .running, let sp = serverProcess, port == HostPort.current,
               await proves(sp, port: port) else { return nil }
-        return HostReliability.localURL(port: port)
+        let url = HostReliability.localURL(port: port)
+        // Build 52: the core accepts a call server on loopback only for the skwod this Mac runs,
+        // proven just now (`set_hosted_here`); cleared with the child.
+        setHostedHere(baseUrl: url)
+        return url
     }
 
     /// The base URL to use for a plain (non-p2p) stored address. An address that can only be

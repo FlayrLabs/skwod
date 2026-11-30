@@ -147,8 +147,8 @@ log then shows a new one.
 ## 6. Open the admin page safely
 
 **Why it isn't just a web address on your network.** The admin page uses plain, unencrypted
-HTTP. Until someone owns the server, the page shows the *owner invite*, and whoever uses that
-invite first becomes the owner. If the page were open to your whole network, any device on your
+HTTP. Until someone owns the server, the page shows the *owner setup link*, and whoever uses
+that link first becomes the owner. If the page were open to your whole network, any device on your
 Wi-Fi could grab it. So the page only answers on the Unraid box itself, and you reach it from
 your computer through an **SSH tunnel**.
 
@@ -190,7 +190,7 @@ ssh -L 3477:127.0.0.1:3477 root@TAILSCALE-NAME-OF-YOUR-UNRAID-BOX
 ```
 
 Then open **http://127.0.0.1:3477** as above. Don't change the template to publish the admin page
-on your Tailscale or network address instead. The tunnel is what keeps the owner invite private.
+on your Tailscale or network address instead. The tunnel is what keeps the owner setup link private.
 
 ## 7. Start the server and become its owner
 
@@ -198,17 +198,26 @@ on your Tailscale or network address instead. The tunnel is what keeps the owner
 
 1. Under **Admin token**, paste the token from step 5 and click **Continue**.
 2. The page says *"Your server is off."* Click **Start server**.
-3. After a few seconds the status shows **Running**. You'll see **Your invite**: a QR code, a
-   link that starts with `https://skwod.io/join#`, and the buttons **Copy invite** and **New
-   invite**.
+3. After a few seconds the status shows **Running**. You'll see **Your owner setup link (not an
+   invite)**: a QR code, a link that starts with `https://skwod.io/join#`, and the buttons
+   **Copy invite** and **New invite**.
 
-> The owner invite is shown **only once**. If you reload the page or restart before using it,
-> the page says *"Nobody has claimed this server yet, and the first invite is only shown once.
-> Press New invite to make another."* Press **New invite**. Until someone claims the server,
-> that button makes a new owner invite.
+> **The owner setup link is not an invite for friends.** It works exactly once: the first
+> person to sign up with it becomes the owner, and then it is spent. You can tell it apart by
+> its code, the part after the last dot, which starts with `SKWD-` (for example
+> `https://skwod.io/join#<host>.SKWD-A7X2-M9K3`). Invites for friends have an 8-character code
+> with no `SKWD-`, and you make them in the app after you're the owner (step 8). If a friend
+> opens the owner link, their app says *"This is the owner's one-time setup link, not an
+> invite. Ask the host for an invite link."*, or that it *"has already been claimed"* once you
+> have used it.
 
-**Open that invite on your own phone or computer first.** The first person to sign up with it
-becomes the **owner**.
+> The owner setup link is shown **only once**. If you reload the page or restart before using
+> it, the page says *"Nobody has claimed this server yet, and the owner setup link is only shown
+> once. Press New invite to make another."* Press **New invite**. Until someone claims the
+> server, that button makes a new owner setup link.
+
+**Open that link on your own phone or computer first, and don't send it to anyone.** The first
+person to sign up with it becomes the **owner**.
 
 ### iPhone or iPad
 
@@ -216,7 +225,8 @@ becomes the **owner**.
 2. In **Invite link from your host**, tap **Scan QR** and point the camera at the QR code on the
    admin page. Or copy the link (**Copy invite**), send it to yourself, and tap **Paste**.
    Tapping the link itself also opens the app with the link filled in.
-3. The app shows **Host key …** and *"Invite is valid."*
+3. The app shows **Host key …** and *"This is the owner's one-time setup link, not an invite:
+   whoever signs up with it first becomes the owner of this Skwod. Don't send it to friends."*
 4. Choose a **Username** (3–32 characters: a–z, 0–9 and `_`) and a **Password** (at least 8
    characters).
 5. Tap **Create account**. It shows *"Finding your host…"* for a moment, then you're in. You are
@@ -236,13 +246,10 @@ on Unraid.
 
 1. Install Skwod and open it. Leave it on **Sign up**.
 2. Under **Invite link from your host**, tap **Scan QR** and point the camera at the admin page,
-   or tap **Paste**. It says *"Invite ready. Pick a username and password to join."*
+   or tap **Paste**. It says *"This is the owner's one-time setup link, not an invite: whoever
+   signs up with it first becomes the owner of this Skwod. Don't send it to friends."*
 3. Enter a **Username** and **Password**, then tap **Create account**.
 4. Save your recovery key when asked, as above.
-
-> On Android, right after you create the owner account, a banner may say *"Couldn't join with
-> that invite — it may have expired or been used."* If you're signed in, you are the owner. The
-> invite was used, by you, so you can ignore the banner.
 
 ### Already using Skwod with someone else's server?
 
@@ -386,7 +393,10 @@ folder. It stops the container briefly while it copies, which is the safe way to
 It's a plain copy, though, for when the folder is lost. If the copy is older than an update, a
 removed device or member, or a password change, putting it back undoes those, and it doesn't end
 old sessions or drop used one-time keys. When you have an encrypted backup (below), restore that
-one instead.
+one instead. If you do put a plain copy back, then before starting the container run, from the
+Unraid Terminal, `docker run --rm --user 0:0 --network none -v /mnt/user/appdata:/appdata
+<the image you run> skwod after-restore --data /appdata/skwod`: it signs everyone out and drops the
+used one-time keys, as a restore does.
 
 **An encrypted single-file backup (recommended as well).** Skwod can write its whole data folder
 into one file locked with a passphrase, which you can safely keep off-site:
@@ -579,9 +589,13 @@ the log. Each token works once. Restart the container for a new one.
   and open http://127.0.0.1:13477.
 - Did `ssh` say *"Connection refused"*? Turn on **Use SSH** in **Settings → Management Access**.
 
-**The admin page says *"The owner invite is only shown on the computer that runs the server"*.**
+**The admin page says *"The owner setup link is only shown on the computer that runs the server"*.**
 You opened the page some way other than the tunnel. Use the `ssh -L` command from step 6 and
 **http://127.0.0.1:3477**.
+
+**A friend's app says *"This is the owner's one-time setup link, not an invite"*.**
+You sent them the owner setup link from the admin page (its code starts with `SKWD-`). It only
+ever makes the owner, once. Make them an invite in the app instead (step 8) and send that.
 
 **Friends can't connect ("Finding your host…" never ends).**
 - On the admin page, **Reachable by invite** should say **Yes**. If it says **No**, check the

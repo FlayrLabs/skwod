@@ -82,3 +82,41 @@ enum JoinCode {
         return s
     }
 }
+
+/// Build 52: the owner's one-time setup link. `skwod init` (and the host's admin page) makes ONE
+/// code of the shape `SKWD-XXXX-XXXX`; whoever signs up with it first becomes the owner, and then
+/// it is spent. Invites for friends are made in the app and never have that shape (eight
+/// characters, no prefix). A friend who is sent the owner link by mistake is told what it is,
+/// not "that invite isn't recognised". Same rule and words as Android's `OwnerSetupLink`.
+enum OwnerSetupLink {
+    static let notAnInvite = "This is the owner's one-time setup link, not an invite. Ask the host for an invite link."
+    static let alreadyClaimed = "This is the owner's one-time setup link, not an invite, and it has already been claimed. Ask the host for an invite link."
+    static let ownerNote = "This is the owner's one-time setup link, not an invite: whoever signs up with it first becomes the owner of this Skwod. Don't send it to friends."
+
+    /// Is `code` (as typed or carried by a link) the owner's setup code?
+    static func isSetupCode(_ code: String?) -> Bool {
+        guard let code else { return false }
+        return JoinCode.normalize(code).hasPrefix("SKWD-")
+    }
+
+    /// What the host's "not valid" means for `code`. nil: not the owner link (the usual
+    /// invite wording applies). `"claimed"` is the host's word for a spent setup code.
+    static func problem(reason: String?, code: String?) -> String? {
+        if reason == "claimed" { return alreadyClaimed }
+        return isSetupCode(code) ? notAnInvite : nil
+    }
+
+    /// What to say under a VALID code: the owner link is labelled, never refused (the owner
+    /// joins with it). nil: a friend invite.
+    static func validNote(code: String?) -> String? {
+        isSetupCode(code) ? ownerNote : nil
+    }
+
+    /// A sign-up the host refused (403) with a setup code: it was spent meanwhile, or never
+    /// checked. nil: anything else keeps its usual sentence.
+    static func signupRefused(code: String?, errorText: String) -> String? {
+        let d = errorText.lowercased()
+        guard isSetupCode(code), d.contains("403") || d.contains("forbidden") else { return nil }
+        return notAnInvite
+    }
+}

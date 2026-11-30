@@ -95,9 +95,63 @@ pub struct ApiClient {
 /// `.local` (mDNS) names are NOT exempt: they resolve over a real LAN a passive attacker can watch,
 /// so they must use TLS like any other remote address.
 fn is_insecure_remote(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else { return false };
-    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("");
-    !(host == "localhost" || host == "127.0.0.1" || host == "::1")
+    plaintext_to_remote(url, "http")
+}
+
+/// Build 52: is `url` a `plain`-scheme (`http`, `ws`) URL to anything but a loopback literal?
+/// Decided on the URL as the HTTP stack will parse it — not on a prefix of the string — so the
+/// unusual spellings are judged by where they actually go: `HTTP://`, leading blanks,
+/// `http:host` / `http:/host` (taken as `http://host`), `http://localhost:pw@evil.example`
+/// (userinfo: the host is evil.example), `http://[::1]:8080` (allowed), trailing dots, and IPv4
+/// in decimal or hex (normalised by the parser). Userinfo is refused outright, and a URL that
+/// does not parse counts as insecure (nothing would be sent to it anyway).
+pub(crate) fn plaintext_to_remote(url: &str, plain: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else { return true };
+    if parsed.scheme() != plain {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return true;
+    }
+    // (The parser has lower-cased the name and normalised address literals.)
+    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    !loopback
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    /// Build 52: the remote-address check on unusual hosts.
+    #[test]
+    fn plaintext_is_judged_by_where_the_url_really_goes() {
+        for ok in ["http://localhost:8080", "http://127.0.0.1:8080/x", "http://[::1]:8080", "http://[::1]", "http://LOCALHOST:1", "https://skwod.example", "https://user@skwod.example"] {
+            assert!(!is_insecure_remote(ok), "{ok} is allowed");
+        }
+        for bad in [
+            "http://skwod.example",
+            "HTTP://skwod.example",                // the scheme in capitals
+            " http://skwod.example",               // leading blank
+            "http:skwod.example",                  // no slashes: still http://skwod.example
+            "http:/skwod.example",
+            "http://localhost:pw@skwod.example",   // userinfo: the host is skwod.example
+            "http://localhost@skwod.example",
+            "http://127.0.0.1@skwod.example",
+            "http://user:pw@localhost:8080",       // userinfo, even to loopback
+            "http://127.0.0.1.skwod.example",
+            "http://localhost.skwod.example",
+            "http://192.168.1.10:8080",
+            "http://[::ffff:8.8.8.8]",
+            "http://0x08080808",                   // 8.8.8.8 in hex
+            "http://not a url",
+        ] {
+            assert!(is_insecure_remote(bad), "{bad:?} must be refused");
+        }
+        assert!(plaintext_to_remote("WS://skwod.example/api/ws", "ws"));
+        assert!(plaintext_to_remote("ws://localhost:pw@skwod.example/api/ws", "ws"));
+        assert!(!plaintext_to_remote("ws://[::1]:9/api/ws", "ws"));
+        assert!(!plaintext_to_remote("wss://skwod.example/api/ws", "ws"));
+    }
 }
 
 /// Base URLs of loopback proxies that were closed (`retire_base`). Once a session's proxy lets go
@@ -481,6 +535,11 @@ impl ApiClient {
     /// A request carrying a device proof header (account-security operations; see the engine).
     pub async fn signed(&self, method: reqwest::Method, path: &str, body: Option<Value>, proof: &str) -> Result<Value, ClientError> {
         self.request_with(method, path, body, Some(proof)).await
+    }
+
+    /// [`ApiClient::signed`] with one more header (the rotation key of a password change).
+    pub async fn signed_with_header(&self, method: reqwest::Method, path: &str, body: Option<Value>, proof: &str, name: &'static str, value: &str) -> Result<Value, ClientError> {
+        self.request_headers(method, path, body, &[("x-skwod-device-proof", proof), (name, value)]).await
     }
 
     async fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, ClientError> {

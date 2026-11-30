@@ -185,7 +185,7 @@ final class AppState: ObservableObject {
         CallCoordinator.shared.app = self
         store.takeDown = { [weak self] in
             self?.reconnectTask?.cancel()
-            self?.inboxTask?.cancel()
+            self?.stopInboxSync()
             self?.dropClient()
         }
         #if os(iOS)
@@ -207,7 +207,7 @@ final class AppState: ObservableObject {
         switch UIApplication.shared.applicationState {
         case .active: store.becameActive()
         // (Started by a push: not in use. `becameActive` says otherwise.)
-        case .background: appActive = false; realtime.appActive = false
+        case .background: appActive = false; realtime.appActive = false; setInFront(false)
         default: break
         }
         #endif
@@ -419,7 +419,8 @@ final class AppState: ObservableObject {
         // explicit goodbye makes this install push-wakeable immediately. (A call keeps the
         // process running in the background, and with it the socket.)
         if activeCall == nil { realtime.suspend() }
-        inboxTask?.cancel()
+        // (A call carries on in the background: its connection is still watched.)
+        stopInboxSync(keepWatch: activeCall != nil)
         if let w = current { NotificationState.setHighWater(Int64(Date().timeIntervalSince1970 * 1000), workspaceId: w.id) }
         NotificationState.publicFallback = P2PManager.publicFallback
         seenStoreGeneration = NotificationState.storeGeneration
@@ -502,6 +503,8 @@ final class AppState: ObservableObject {
         let turn = binding.begin()
         if base == Self.offlineBase { offlineTurn = turn }
         let c = SkwodClient(baseUrl: base, token: token)
+        // Build 52: a rotation whose answer is outstanding: a password change or reset sends its key.
+        c.setRotationKey(key: w.rotationKey)
         // A nil key means the Keychain read failed transiently (NOT "no key exists") — attaching
         // would register a fresh device and orphan the real cache. Retry briefly (launch-time
         // keychain hiccups clear fast), then come back cache-less; the next activate retries.
@@ -678,7 +681,7 @@ final class AppState: ObservableObject {
         case .removed, .superseded:
             deviceId = nil
             stopped = state == .removed ? .removed : .superseded
-            inboxTask?.cancel()
+            stopInboxSync()
         case .recoveryPending:
             deviceId = nil
             stopped = nil
@@ -992,14 +995,14 @@ final class AppState: ObservableObject {
             // socket (its events must never be handled as the new workspace's).
             liveBinding = nil
             liveCredential = nil
-            inboxTask?.cancel()
+            stopInboxSync()
             realtime.disconnect()
         }
         current = w
         WorkspaceStore.currentId = w.id
         if w.isSignedOut {
             // The server ended this session earlier: nothing to bind. The root shows log-in.
-            inboxTask?.cancel()
+            stopInboxSync()
             realtime.disconnect()
             dropClient()
             deviceId = nil
@@ -1090,7 +1093,7 @@ final class AppState: ObservableObject {
     private func staysUnverified() {
         liveBinding = nil
         liveCredential = nil
-        inboxTask?.cancel()
+        stopInboxSync()
         realtime.disconnect()
         Task { await chatModel?.loadIfNeeded() }
     }
@@ -1149,12 +1152,13 @@ final class AppState: ObservableObject {
         return P2PManager.shared.liveBase(for: key, nodeId: nodeId)
     }
 
-    /// Keep dialing an unreachable p2p host (5 s → 60 s backoff) until it answers or the user
-    /// switches away; then re-activate so the client, realtime and push all bind to the live URL.
+    /// Keep dialing an unreachable p2p host (5 s → 10 s in front, → 60 s in the background:
+    /// `ReconnectWait`) until it answers or the user switches away; then re-activate so the
+    /// client, realtime and push all bind to the live URL.
     private func scheduleReconnect(_ w: Workspace) {
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
-            var delay = 5.0
+            var delay = ReconnectWait.first
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled, let self, self.current?.id == w.id, self.liveBase.isEmpty else { return }
@@ -1164,9 +1168,22 @@ final class AppState: ObservableObject {
                     Task { await self.activate(w) }
                     return
                 }
-                delay = min(delay * 2, 60)
+                delay = ReconnectWait.next(after: delay, inFront: self.inFront)
             }
         }
+    }
+
+    /// Build 52: the app is in front AND active (macOS: its window has focus). Drives the
+    /// reconnect waits here, in the socket and in the core (`ReconnectWait`), and how often the
+    /// connection is probed (`SessionHealthRule.probeDue`).
+    private(set) var inFront = true
+    /// Build 52: the connection strip's measured height (`ConnectionStripLayout`).
+    @Published var connectionStripHeight: CGFloat = 0
+    func setInFront(_ active: Bool) {
+        guard active != inFront else { return }
+        inFront = active
+        realtime.inFront = active
+        p2pSetInFront(inFront: active)
     }
 
     /// The app came to the foreground or the network changed: nudge the transport, and if the
@@ -1324,6 +1341,13 @@ final class AppState: ObservableObject {
     /// Also heartbeats presence (~once a minute) so members lists can show who's online.
     private var rebindPacer = RebindPacer()
     private let connectionWatch = ConnectionWatch()
+
+    /// Build 52: the sync stops, and the connection watch with it (it probed and re-dialed a
+    /// workspace that was signed out, removed or taken down). `keepWatch`: a call goes on.
+    func stopInboxSync(keepWatch: Bool = false) {
+        inboxTask?.cancel()
+        if !keepWatch { connectionWatch.stop() }
+    }
     private func startInboxSync() {
         inboxTask?.cancel()
         // The indicator and the health probe run on their own: a sync pass can wait half a minute
@@ -1337,7 +1361,10 @@ final class AppState: ObservableObject {
             #endif
             await P2PManager.shared.refresh(key: w.id)
             self.noteReachability()
-            if tick % Int(SessionHealthRule.foregroundInterval / 5) == 2 { await self.checkConnection(urgent: false) }
+            if SessionHealthRule.probeDue(tick: tick, reconnecting: P2PManager.shared.quality[w.id] == .reconnecting,
+                                          inFront: self.inFront || self.activeCall != nil) {
+                await self.checkConnection(urgent: false)
+            }
         }
         inboxTask = Task { [weak self] in
             var tick = 0
@@ -1661,6 +1688,7 @@ final class AppState: ObservableObject {
                     self.patch(w.id) { $0.rotationKey = nil }
                     return nil
                 }
+                if self.bound?.workspaceId == w.id { self.bound?.client.setRotationKey(key: key) }
                 return key
             },
             ask: { key in
@@ -1672,6 +1700,7 @@ final class AppState: ObservableObject {
             persist: { fresh in
                 let before = self.workspaces.first { $0.id == w.id }
                 guard let (record, saved) = self.patch(w.id, { $0.token = fresh.token; $0.expiresAt = fresh.expiresAt; $0.tokenIssuedAt = now; $0.rotationKey = nil }) else { return nil }
+                if saved, self.bound?.workspaceId == w.id { self.bound?.client.setRotationKey(key: nil) }
                 if saved { return record }
                 // Not written: nothing uses it. The old token goes on (its grace), the key asks again.
                 if let before { self.patch(w.id) { $0 = before } }
@@ -1778,7 +1807,7 @@ final class AppState: ObservableObject {
                             privacy: .personal, thread: "session", id: "signed-out-\(updated.id)")
         }
         guard current?.id == updated.id else { return }
-        inboxTask?.cancel()
+        stopInboxSync()
         reconnectTask?.cancel()
         realtime.disconnect()
         // The cache stays on this device: what its lists still have to write is written first.
@@ -1809,8 +1838,18 @@ final class AppState: ObservableObject {
         var out: [(workspace: Workspace, ring: RingInfo)] = []
         for w in workspaces where !w.isSignedOut {
             let asker: SkwodClient
+            // Build 52: the token the asking client was bound (armed) with, and whether it is
+            // still the bound one when the answer comes.
+            let boundToken: String
+            var stillBound: () -> Bool = { true }
             if w.id == current?.id, let client, clientIsOnline, !liveBase.isEmpty {
                 asker = client
+                boundToken = w.token
+                let mine = bound
+                stillBound = { [weak self] in
+                    guard let mine, mine.workspaceId == w.id, mine.client === client else { return false }
+                    return self?.bound?.client === mine.client && self?.bound?.turn == mine.turn
+                }
             } else {
                 // Another skwod: a throwaway client holding only that session — no cache, no keys.
                 var base: String? = w.nodeId == nil ? w.server : nil
@@ -1824,10 +1863,13 @@ final class AppState: ObservableObject {
                       let armed = await arm(w.id, base: base, rotate: false),
                       let presenting = WireRule.of(baseIsFront: isFront(base), credential: armed.credential, token: armed.workspace.token) else { continue }
                 asker = SkwodClient(baseUrl: base, token: presenting)
+                boundToken = armed.workspace.token
             }
             if let rings = try? await asker.pendingRings() {
                 out += rings.map { (workspace: w, ring: $0) }
-            } else if SignOutRule.mayEnd(confirmed: await asker.sessionState() == .signedOut, sameBind: true, sameRecord: liveRecord(w) != nil) {
+            } else if SignOutRule.mayEnd(confirmed: await asker.sessionState() == .signedOut, sameBind: stillBound(),
+                                         sameRecord: SignOutRule.sameSession(liveToken: workspaces.first { $0.id == w.id && !$0.isSignedOut }?.token,
+                                                                             boundToken: boundToken)) {
                 await handleSignedOut(w)
             }
         }
@@ -2076,7 +2118,7 @@ final class AppState: ObservableObject {
         AttachmentCache.wipe()   // decrypted copies never outlive the session that made them
         Log.app.info("signed out; this device's keys and messages stay")
         guard let liveId, targets.contains(where: { $0.id == liveId }) else { return }
-        inboxTask?.cancel()
+        stopInboxSync()
         reconnectTask?.cancel()
         realtime.disconnect()
         noticeQueue.removeAll()
@@ -2123,6 +2165,9 @@ final class AppState: ObservableObject {
         var req = URLRequest(url: url, timeoutInterval: 4)
         req.httpMethod = "POST"
         req.setValue("Bearer \(w.token)", forHTTPHeaderField: "Authorization")
+        // Build 52: a rotation's answer still outstanding — with its key the host also ends the
+        // unused successor.
+        if let key = w.rotationKey, !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-skwod-rotation-key") }
         Task.detached { _ = try? await RawSink.data(for: req) }
     }
 
@@ -2149,6 +2194,7 @@ final class AppState: ObservableObject {
         // Out of the map NOW: a sign-in that follows dials its own front.
         let s = P2PManager.shared.detach(key: w.id)
         let token = w.token
+        let rotationKey = w.rotationKey
         Task {
             guard let s else { return }
             #if os(iOS)
@@ -2158,8 +2204,8 @@ final class AppState: ObservableObject {
             #endif
             // The core takes and clears the token, then unregisters and logs out with it. A front
             // that held no token (never signed in here) is signed in once to say so.
-            if !(await s.endSession(unregisterPush: push, timeoutMs: 4000)), !token.isEmpty, await s.signIn(token: token) != nil {
-                _ = await s.endSession(unregisterPush: push, timeoutMs: 4000)
+            if !(await s.endSession(unregisterPush: push, timeoutMs: 4000, rotationKey: rotationKey)), !token.isEmpty, await s.signIn(token: token) != nil {
+                _ = await s.endSession(unregisterPush: push, timeoutMs: 4000, rotationKey: rotationKey)
             }
             await s.disconnect()
         }
@@ -2216,7 +2262,7 @@ final class AppState: ObservableObject {
         workspaces.removeAll { $0.id == w.id }
         WorkspaceStore.save(workspaces)
         guard current?.id == w.id else { return }
-        inboxTask?.cancel()
+        stopInboxSync()
         reconnectTask?.cancel()
         realtime.disconnect()
         // (A signed-in skwod's front is closed by `endSession`, after its logout; one signed out
@@ -2395,6 +2441,7 @@ struct SkwodApp: App {
                     Task { await app.openFromNotification(workspaceId: info["workspace"] ?? "", tag: info["tag"] ?? "", scope: info["scope"] ?? "", token: info["token"] ?? "") }
                 }
                 .onChange(of: scenePhase) { _, phase in
+                    app.setInFront(phase == .active)
                     // Back in front: the network may have changed while we were away and a p2p
                     // session may need to re-dial.
                     #if os(iOS)

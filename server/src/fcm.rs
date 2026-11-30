@@ -72,7 +72,7 @@ impl Fcm {
             project_id: sa.project_id,
             client_email: sa.client_email,
             encoding_key,
-            http: reqwest::Client::new(),
+            http: crate::outbound::client().build().expect("an HTTP client"),
             cached: Mutex::new(None),
         })
     }
@@ -196,7 +196,7 @@ mod jwt_tests {
             project_id: sa.project_id,
             client_email: sa.client_email,
             encoding_key: EncodingKey::from_rsa_pem(sa.private_key.as_bytes()).expect("a PKCS#8 RSA key loads"),
-            http: reqwest::Client::new(),
+            http: crate::outbound::client().build().expect("an HTTP client"),
             cached: Mutex::new(None),
         };
         let now = 1_800_000_000;

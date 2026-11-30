@@ -602,7 +602,11 @@ impl Engine {
         self.ensure_bound().await?;
         let proof = self.device_proof("password", "", new_password.as_bytes())?;
         let body = serde_json::json!({ "old_password": old_password, "new_password": new_password });
-        self.api.signed(reqwest::Method::POST, "/api/auth/password", Some(body), &proof).await?;
+        // The unused successor of an outstanding rotation is kept only with its key (build 52).
+        match self.rotation_header() {
+            Some(key) => self.api.signed_with_header(reqwest::Method::POST, "/api/auth/password", Some(body), &proof, super::ROTATION_KEY_HEADER, &key).await?,
+            None => self.api.signed(reqwest::Method::POST, "/api/auth/password", Some(body), &proof).await?,
+        };
         Ok(())
     }
 

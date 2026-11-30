@@ -287,10 +287,10 @@ final class P2PManager: ObservableObject {
             Log.app.info("p2p connection did not answer; dialing a fresh one behind the same front")
             quality[key] = .reconnecting
             lastProbeOK[key] = nil
-            if (try? await s.reconnect(publicFallback: nil)) != nil {
-                probeFailures[key] = 0
-                await refresh(key: key)
-            }
+            let replaced = (try? await s.reconnect(publicFallback: nil)) != nil
+            probeFailures[key] = SessionHealthRule.failuresAfterReplacement(succeeded: replaced)
+            // Failed: still "Reconnecting…" (build 52), never the old connection's path.
+            await refresh(key: key)
         }
         return .unchanged
     }
@@ -476,7 +476,11 @@ struct DirectOnlyNotice: View {
                 .foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 16) {
                 Button("Turn on") { asking = true }.accessibilityIdentifier("connection.useRelay")
-                Button("Retry") { Task { await app.retryConnection() } }.accessibilityIdentifier("connection.retry")
+                Button { Task { await app.retryConnection() } } label: {
+                    Text("Retry").frame(minWidth: ConnectionStripLayout.retryTarget, minHeight: ConnectionStripLayout.retryTarget)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("connection.retry")
             }
             .buttonStyle(.plain).font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.skAccent)
         }
@@ -511,7 +515,8 @@ struct ConnectionBanner: View {
             DirectOnlyNotice()
                 .padding(.horizontal, 14).padding(.vertical, 9)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
-                .padding(.horizontal, 12).padding(.top, 8)
+                .padding(.horizontal, 12).padding(.top, ConnectionStripLayout.topGap)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { app.connectionStripHeight = $0 }
         } else if app.current != nil, !q.isUsable {
             HStack(spacing: 8) {
                 Image(systemName: q.symbol).foregroundStyle(q.color)
@@ -524,17 +529,27 @@ struct ConnectionBanner: View {
                 }
                 Spacer(minLength: 0)
                 if q == .offline {
-                    Button("Retry") { Task { await app.retryConnection() } }
-                        .font(.system(size: 13, weight: .semibold))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Color.skAccent)
-                        .accessibilityIdentifier("connection.retry")
+                    // Build 52: a full touch target; the strip's padding shrinks so it looks as before.
+                    Button { Task { await app.retryConnection() } } label: {
+                        Text("Retry").frame(minWidth: ConnectionStripLayout.retryTarget, minHeight: ConnectionStripLayout.retryTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.skAccent)
+                    .accessibilityIdentifier("connection.retry")
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 9)
+            .padding(.horizontal, 14).padding(.vertical, q == .offline ? 2 : 9)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.12)))
-            .padding(.horizontal, 12).padding(.top, 8)
+            .padding(.horizontal, 12).padding(.top, ConnectionStripLayout.topGap)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { app.connectionStripHeight = $0 }
         }
+    }
+
+    /// Build 52: the room the strip takes at the top of the channel list and of a conversation.
+    static func reserved(_ app: AppState) -> CGFloat {
+        ConnectionStripLayout.reserved(measured: app.connectionStripHeight, showing: shows(app))
     }
 }

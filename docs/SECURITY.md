@@ -95,6 +95,13 @@ header, and the loopback front injects none); authorization is the recipient's *
 which the server hands out only with that device's directory entry (i.e. to accounts allowed to
 contact it). The mailbox table has no sender column.
 
+**Channels a member may not read (build 52) are hidden, not withheld.** The channel list now
+says per channel whether the asker may read it (`can_read`), and the apps leave those channels
+out so they do not open to an error. That is cosmetic: the host still sends every channel's
+encrypted metadata (id, encrypted name and topic, type, position) to every member of the server,
+as before build 52. Message reads, live events and attachments are what the permission
+actually guards.
+
 **Known gap (tracked for build 52, `docs/ROADMAP.md`):** the deposit is NOT made on a separate
 network connection. Over https it is a separate HTTP request but may reuse the same TLS
 connection; through p2p it travels over the SAME authenticated member connection (one iroh
@@ -463,7 +470,17 @@ not when a skwod moves to another address, its host changes, or relays cannot be
 issues a new one. Its answer can be lost. The client therefore makes a random *rotation key*, stores
 it before asking, and sends it along; within the grace — never extended — the old token may be
 rotated again by whoever presents the same key, as long as the token issued in its place has not been
-used. That one was never held by anybody and is deleted. What somebody holding a copy of the *old
+used — and it is answered **the same token** (build 52): a token issued for a key is derived from the
+old token and the key with a secret only the host has (`instance_secrets.rotation_secret`), so a
+repeated request — the client asking again, or a duplicate of the first request that arrives late,
+after the client stored the answer — changes nothing and costs nobody the session. A sign-out ends the
+whole sign-in: the token itself and the tokens it replaced that are still in their grace; and,
+when the sign-out is made with the old token within its grace AND presents the rotation key, the
+token issued in its place while unused (an answer still outstanding). An expired token, or an old
+one without its key, ends nothing but itself: a leaked old token cannot sign the device out. A password change or an
+account reset made with the old token keeps, besides the caller, only the token issued in its
+place, and only when the request presents that rotation's key and the token is unused: without
+the key — a thief who rotated a stolen token — "sign out everywhere else" ends it too. What somebody holding a copy of the *old
 token* gains: nothing. Before the owner rotates, a stolen token can be rotated by the thief, as it
 always could (the owner then finds the session ended). After, it is refused for rotation, as it always
 was: the key was never on the wire before that request and is not derivable from the token. Somebody
@@ -560,7 +577,9 @@ re-arms a session a sign-out ended.
   again holds nothing (the OS took it) and is not parked. (A front that is shut down — sign-out,
   leaving the skwod — retires its URL first and then lets the port go.) The in-process liveness
   challenge is recognised, once, by its exact (own address, front address) pair, registered before
-  it connects, and never waits in the pre-auth queue: a flood can neither evict nor delay it. A proof
+  it connects, and never waits in the pre-auth queue: a flood can neither evict nor delay it. It is
+  answered by the front itself and never forwarded: nothing naming its path, in any spelling (under
+  `/lk`, percent-encoded, other case, extra slashes), reaches the host over p2p. A proof
   that fails — in any check — makes the front SUSPECT at once. A running call may only DELAY the
   re-key of a front that did not answer (it stays suspect and is asked again); a port that answers
   as not ours, or a listener that is gone, is re-keyed at once, call or no call. Back in front,
@@ -624,6 +643,31 @@ therefore never sent to members who cannot see it. A permission change applies f
 event and the next subscribe: a client that just lost access keeps what it was already shown
 until it reconnects. Media, media keys and who is speaking never pass through the server.
 Identities the SFU lists that are not members of the server are dropped.
+
+**Where a call may connect (build 52).** The call server's address comes from the host, and a
+malicious owner could answer with an address on the member's own device or network (another
+app's service, the router, a printer). The core checks it before either app sees it
+(`skwod-core/src/call_url.rs`), the same way over p2p and https, and never takes anything the
+host says (its voice settings included) as an allowance:
+
+- the address is read by a standard (WHATWG) URL parser; anything ambiguous — non-ASCII,
+  whitespace, backslashes, percent-encoding or a user name in the host part — is refused;
+- the core's own tunnel address (the p2p call path) is accepted as it is;
+- an IP address is accepted only when it is global unicast (the transport's own rule; every
+  IPv6 form with an IPv4 address inside it, other than `::ffff:a.b.c.d`, is refused). The one
+  exception: a Mac signed in to the server it hosts itself, at `127.0.0.1`, reaches that
+  server's call server at the same address — only when the Mac app registered that exact base
+  as the server it runs and proved (`set_hosted_here`); a base that merely looks like loopback
+  (a p2p front, a port-forward to another machine) never qualifies;
+- a name is refused when it is single-label or under a local suffix (`.local`, `.localhost`,
+  `.lan`, `.home`, `.home.arpa`, `.internal`, `.intranet`, `.corp`, `.private`); any other name
+  is looked up, and every answer must be global unicast;
+- the apps are handed the normalized address that was checked.
+
+**Residual:** the media engine looks the name up again when it connects, so a name whose answer
+changes between the check and the dial (DNS rebinding) is not caught. What gets through is one
+WebSocket handshake to that address, carrying a call token the host itself issued. Closing it
+fully needs an address filter at dial time inside the media stack (ROADMAP, after build 52).
 
 ## Key storage
 

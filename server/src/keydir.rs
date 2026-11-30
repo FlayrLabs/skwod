@@ -626,6 +626,10 @@ async fn insert_one_time_keys(
 
 /// Remove one device and everything keyed to it.
 async fn purge_device(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, device_id: &str) -> Result<u64, ApiError> {
+    // The account first (`auth::lock_account`): a rotation of one of this device's sessions
+    // either committed before (its new token is found and ended below) or runs after (and finds
+    // its token gone).
+    crate::auth::lock_account(tx, user_id).await?;
     let deleted = sqlx::query("DELETE FROM user_devices WHERE user_id = $1 AND device_id = $2")
         .bind(user_id)
         .bind(device_id)
@@ -643,6 +647,11 @@ async fn purge_device(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, 
             .await?;
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+pub(crate) async fn purge_device_for_tests(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, device_id: &str) -> Result<u64, ApiError> {
+    purge_device(tx, user_id, device_id).await
 }
 
 // ---- device registration ----
@@ -747,6 +756,7 @@ pub(crate) async fn verify_registration_pin(state: &AppState, user_id: &str, pin
 async fn register_device(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: axum::http::HeaderMap,
     Json(raw): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     // Check the protocol generation on the raw JSON BEFORE shape-checking the body: a protocol-v1
@@ -955,7 +965,12 @@ async fn register_device(
         _ => return Err(ApiError::LinkRequired),
     };
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if matches!(admission, Admission::ResetByPin | Admission::ResetAfterHold(..)) {
+        // A reset ends every other session of the account: the account first, as everything
+        // that changes its sessions (`auth::lock_account`).
+        crate::auth::lock_account(&mut tx, &auth.user_id).await?;
+    }
     if let Admission::ResetAfterHold(requested_at, key) = &admission {
         // Claim the pending request atomically, INSIDE the transaction, before deleting anything:
         // the check above ran outside it, and a device may have cancelled (or another reset may
@@ -980,12 +995,9 @@ async fn register_device(
         for table in ["user_devices", "one_time_prekeys", "sealed_envelopes", "device_link_requests", "device_pair_requests", "device_recoveries", "push_registrations", "push_tokens"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1")).bind(&auth.user_id).execute(&mut *tx).await?;
         }
-        // Every session of the old device set ends with it; only the resetting session stays.
-        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2")
-            .bind(&auth.user_id)
-            .bind(&auth.session_hash)
-            .execute(&mut *tx)
-            .await?;
+        // Every session of the old device set ends with it; only the resetting session's own
+        // sign-in stays (with a rotation of it whose answer is outstanding: `end_other_sessions`).
+        crate::auth::end_other_sessions(&mut tx, &auth.user_id, &auth.session_hash, crate::auth::presented_rotation_key(&headers).as_deref()).await?;
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM user_devices WHERE user_id = $1")
         .bind(&auth.user_id)
@@ -1235,7 +1247,7 @@ async fn rekey_device(
     }
     let device_name = req.device_name_ciphertext.as_deref().map(b64_decode).transpose()?.filter(|n| n.len() <= MAX_DEVICE_NAME);
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     // A re-key means the device moved to another install (a key-backup restore). The generation
     // goes up, so the install it was restored FROM — if it is still around, holding the same
     // identity key — is refused from here on (`require_device_session`) instead of running as a clone.
@@ -1413,7 +1425,7 @@ async fn recovery_key_proven(state: &AppState, auth: &AuthUser, purpose: &str, t
     // key(s) that have not seasoned are cancelled, and whatever backup was put in its place is
     // gone. The key is not brought back into force: the account has no recovery key until the
     // owner saves a new one, which seasons from zero like any other.
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query("UPDATE backup_keys SET retired_at = $1, retire_reason = 'consumed' WHERE id = $2").bind(now).bind(&key_id).execute(&mut *tx).await?;
     sqlx::query(
         "UPDATE backup_keys SET retired_at = $1, retire_reason = 'cancelled', replaced_at = COALESCE(replaced_at, $1)
@@ -1498,7 +1510,7 @@ async fn replace_verifier(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &s
 async fn recovery_key_compromised(State(state): State<AppState>, auth: AuthUser, headers: axum::http::HeaderMap) -> Result<Json<Value>, ApiError> {
     device_authority(&state, &auth, &headers, "backup-compromised", "backup", b"").await?;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     let retired = replace_verifier(&mut tx, &auth.user_id, None, now, Retire::Compromised).await?;
     tx.commit().await?;
     if retired {
@@ -1525,7 +1537,7 @@ async fn remove_tombstoned_device(
     let identity_key = b64_decode(&req.identity_key)?;
     device_authority(&state, &auth, &headers, "tombstone-remove", "tombstone", &identity_key).await?;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     let converted = sqlx::query("UPDATE device_tombstones SET reason = 'removed' WHERE user_id = $1 AND identity_key = $2")
         .bind(&auth.user_id)
         .bind(&identity_key)
@@ -1640,7 +1652,7 @@ async fn authorize_recovery(state: &AppState, auth: &AuthUser, device_id: &str, 
         Err(e)
     };
     // The cap and the exclusivity are decided under the per-device lock, in one transaction.
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     lock_recoveries(&mut tx, &auth.user_id, device_id).await?;
     sqlx::query("DELETE FROM device_recoveries WHERE user_id = $1 AND device_id = $2 AND requested_at + $3 <= $4")
         .bind(&auth.user_id)
@@ -1740,7 +1752,7 @@ async fn approve_recovery(
     let signer = device_authority(&state, &auth, &headers, "approve-recovery", &device_id, req.request_id.as_bytes()).await?;
     // Approving one and ending the others is ONE step, under the per-device lock: no filing
     // lands between them. Conditional on the id: a request gone since the check is untouched.
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     lock_recoveries(&mut tx, &auth.user_id, &device_id).await?;
     let approved = sqlx::query("UPDATE device_recoveries SET approved_by = $1 WHERE user_id = $2 AND device_id = $3 AND nonce = $4")
         .bind(&signer)
@@ -1828,7 +1840,7 @@ async fn bind_session(
         // Not the current install: a superseded copy, or one that never had the secret.
         _ => return Err(ApiError::DeviceSuperseded),
     };
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     if migrating {
         // First come, first recorded — and only while still flagged (two installs racing: one wins).
         let set = sqlx::query("UPDATE user_devices SET install_hash = $1, legacy_unbound = 0 WHERE user_id = $2 AND device_id = $3 AND legacy_unbound <> 0 AND install_hash IS NULL")
@@ -2246,7 +2258,7 @@ async fn delete_device(
     // was lost — may not.
     let removed_by_sibling = signer != device_id || lost;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     if purge_device(&mut tx, &auth.user_id, &device_id).await? == 0 {
         return Err(ApiError::NotFound);
     }
@@ -2456,7 +2468,7 @@ async fn replenish_prekeys(
     ]);
     device_authority(&state, &auth, &headers, "replenish", &req.device_id, &payload).await?;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query("DELETE FROM one_time_prekeys WHERE user_id = $1 AND device_id = $2 AND used = 1")
         .bind(&auth.user_id)
         .bind(&req.device_id)
@@ -2518,7 +2530,7 @@ async fn rotate_spk(
     let payload = skwod_crypto::link::op_payload(&[&signed.public, last_resort.as_ref().map(|k| k.public.as_slice()).unwrap_or_default()]);
     device_authority(&state, &auth, &headers, "spk-rotate", &req.device_id, &payload).await?;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "UPDATE user_devices SET signed_prekey_id = $1, signed_prekey = $2, signed_prekey_sig = $3,
              spk_timestamp = $4, last_active_at = $5 WHERE user_id = $6 AND device_id = $7",
@@ -2930,7 +2942,7 @@ async fn put_backup(
     if held.saturating_add(blob.len() as i64) > MAX_BACKUP_HISTORY_BYTES {
         return Err(ApiError::PayloadTooLarge("this account's backup history is full; it empties as old recovery keys expire (7 days)"));
     }
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "INSERT INTO e2ee_key_backups (user_id, encrypted_blob, salt, version, kdf, kdf_params, created_at, updated_at, device_id)
          VALUES ($1, $2, $3, $4, 'argon2id', $5, $6, $7, $8)
@@ -3126,7 +3138,7 @@ async fn request_backup(State(state): State<AppState>, auth: AuthUser, Json(req)
     if !on_record {
         // Granted by the PIN — outside every filing limit and cap, like the recovery key. It
         // is an approval: every other request for this device is over, in the same step.
-        let mut tx = state.db.begin().await?;
+        let mut tx = crate::state::begin_write(&state.db).await?;
         lock_recoveries(&mut tx, &auth.user_id, &device_id).await?;
         sqlx::query("DELETE FROM device_recoveries WHERE user_id = $1 AND device_id = $2").bind(&auth.user_id).bind(&device_id).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO device_recoveries (user_id, device_id, install_hash, requested_at, approved_by, nonce) VALUES ($1, $2, $3, $4, 'pin', $5)")
@@ -3228,7 +3240,7 @@ async fn get_backup(State(state): State<AppState>, auth: AuthUser, headers: axum
 async fn delete_backup(State(state): State<AppState>, auth: AuthUser, headers: axum::http::HeaderMap) -> Result<Json<Value>, ApiError> {
     device_authority(&state, &auth, &headers, "backup-delete", "backup", b"").await?;
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query("DELETE FROM e2ee_key_backups WHERE user_id = $1").bind(&auth.user_id).execute(&mut *tx).await?;
     let changed = replace_verifier(&mut tx, &auth.user_id, None, now, Retire::Replaced).await?;
     sqlx::query("DELETE FROM backup_auth_nonces WHERE user_id = $1").bind(&auth.user_id).execute(&mut *tx).await?;
@@ -3280,7 +3292,7 @@ async fn set_registration_pin(
     } else {
         None
     };
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "UPDATE profiles SET registration_pin_hash = $1, registration_lock_enabled = $2,
              pin_attempt_count = 0, pin_locked_until = NULL WHERE id = $3",

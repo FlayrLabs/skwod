@@ -311,11 +311,50 @@ object BlobErrors {
 
 /** What `checkInvite` said, as a sentence for the connect screen (null = nothing to report). */
 object InviteProblems {
-    fun message(valid: Boolean, reason: String?): String? = if (valid) null else when (reason) {
+    /** [code]: the code that was checked — the owner's one-time setup link is said as that (build 52). */
+    fun message(valid: Boolean, reason: String?, code: String? = null): String? = if (valid) null
+        else OwnerSetupLink.problem(reason, code) ?: when (reason) {
         "expired" -> "This invite has expired. Ask your host for a fresh one."
         "used" -> "This invite has already been used or was withdrawn. Ask your host for a fresh one."
         else -> "This Skwod doesn't know that invite. Check the link, or ask your host for a fresh one."
     }
+}
+
+/**
+ * Build 52: the owner's one-time setup link. `skwod init` (and the host's admin page) makes ONE
+ * code of the shape `SKWD-XXXX-XXXX`; whoever signs up with it first becomes the owner, and then it
+ * is spent. Invites for friends are made in the app and never have that shape (eight characters,
+ * no prefix). A friend who is sent the owner link by mistake is told what it is. Same rule and
+ * words as the Apple app's `OwnerSetupLink`.
+ */
+object OwnerSetupLink {
+    const val NOT_AN_INVITE = "This is the owner's one-time setup link, not an invite. Ask the host for an invite link."
+    const val ALREADY_CLAIMED = "This is the owner's one-time setup link, not an invite, and it has already been claimed. Ask the host for an invite link."
+    const val OWNER_NOTE = "This is the owner's one-time setup link, not an invite: whoever signs up with it first becomes the owner of this Skwod. Don't send it to friends."
+
+    fun isSetupCode(code: String?): Boolean = code != null && JoinCode.normalise(code).startsWith("SKWD-")
+
+    /** The host's "not valid" for [code]; null: not the owner link (the usual wording). `claimed` is a spent setup code. */
+    fun problem(reason: String?, code: String?): String? = when {
+        reason == "claimed" -> ALREADY_CLAIMED
+        isSetupCode(code) -> NOT_AN_INVITE
+        else -> null
+    }
+
+    /** Under a VALID code: the owner link is labelled, never refused (the owner joins with it). */
+    fun validNote(code: String?): String? = if (isSetupCode(code)) OWNER_NOTE else null
+
+    /** A sign-up the host refused (403) with a setup code. null: the usual sentence. */
+    fun signupRefused(code: String?, errorText: String): String? {
+        val d = errorText.lowercase()
+        return if (isSetupCode(code) && (d.contains("403") || d.contains("forbidden"))) NOT_AN_INVITE else null
+    }
+
+    /**
+     * The join that follows a sign-up, refused for a setup code: that code made the owner and is
+     * not an invite to any server, so there is nothing to join and nothing to report.
+     */
+    fun quietJoinFailure(code: String): Boolean = isSetupCode(code)
 }
 
 /** A conversation window: pages loaded with "load older" in front of the live (newest) window. */

@@ -264,7 +264,9 @@ class AppModel private constructor(private val ctx: Context) {
     val workspaces: List<Workspace> get() = records.list
     /** Change fields of one record as it is now ([current] follows). */
     private fun patch(localId: String, durable: Boolean = false, only: (Workspace) -> Boolean = { true }, change: (Workspace) -> Workspace): Workspace? =
-        records.patch(localId, durable, only, change)?.also { r -> if (current?.localId == localId) current = r }
+        // [current] is set inside the record lock (build 52): a field-only edit racing another
+        // can never leave it on the older record.
+        records.patch(localId, durable, only, then = { r -> if (current?.localId == localId) current = r }, change = change)
 
     /**
      * The URL to talk to the active skwod on RIGHT NOW: the https address of a classic server, or
@@ -599,6 +601,8 @@ class AppModel private constructor(private val ctx: Context) {
         }
         if (!binding.isCurrent(turn)) return false
         val c = SkwodClient(base ?: OFFLINE_BASE, wire)
+        // Build 52: a rotation whose answer is outstanding: a password change or reset sends its key.
+        c.setRotationKey(w.rotationKey)
         // A cache that will not open under its key is moved aside by the core (returns false).
         // One that could not be opened AT ALL (I/O, a lock) throws: then nothing may be
         // registered — a device made now would be forgotten at the next launch.
@@ -1135,13 +1139,17 @@ class AppModel private constructor(private val ctx: Context) {
             storeKey = {
                 val key = liveRecord(w)?.rotationKey ?: uniffi.skwod_core.newRotationKey()
                 patch(w.localId, durable = true, only = same) { it.copy(rotationKey = key) }?.rotationKey
+                    ?.also { k -> binding.bound?.takeIf { it.workspaceId == w.id }?.client?.setRotationKey(k) }
             },
             ask = { key ->
                 try { uniffi.skwod_core.rotateSession(base, presenting, key).takeIf { it.userId == w.userId && it.token.isNotEmpty() } }
                 catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
             },
             // Signed out (or another token stored) meanwhile: never overwritten with this one.
-            persist = { fresh -> patch(w.localId, durable = true, only = same) { it.copy(token = fresh.token, expiresAt = fresh.expiresAt, tokenIssuedAt = now, rotationKey = null) } },
+            persist = { fresh ->
+                patch(w.localId, durable = true, only = same) { it.copy(token = fresh.token, expiresAt = fresh.expiresAt, tokenIssuedAt = now, rotationKey = null) }
+                    ?.also { binding.bound?.takeIf { b -> b.workspaceId == w.id }?.client?.setRotationKey(null) }
+            },
             // Told with it: a cancelled bind must not leave the front on the old token.
             then = { r -> if (credential != null) try { P2PManager.session(w.id, w.nodeId)?.rotateToken(credential, r.token) } catch (_: Exception) {} },
         )
@@ -1325,7 +1333,8 @@ class AppModel private constructor(private val ctx: Context) {
             val now = System.currentTimeMillis()
             val proxyDead = try { P2PManager.session(w.id)?.proxyClosed() == true } catch (_: Exception) { true }
             val suspect = endpoint() == null
-            if (!proxyDead && !suspect && !SessionHealthRule.due(lastHealthProbeAt, now, appForeground, urgent)) { P2PManager.refresh(w.id); return Check.HEALTHY }
+            val reconnecting = P2PManager.quality.value[w.id] == ConnectionQuality.Reconnecting
+            if (!proxyDead && !suspect && !SessionHealthRule.due(lastHealthProbeAt, now, appForeground, urgent, reconnecting)) { P2PManager.refresh(w.id); return Check.HEALTHY }
             lastHealthProbeAt = now
             when (val outcome = P2PManager.checkHealth(w.id, urgent, callActive = CallState.active.value)) {
                 is P2PManager.HealthOutcome.Moved -> {
@@ -1509,6 +1518,8 @@ class AppModel private constructor(private val ctx: Context) {
         val exempt = ForegroundRule.exempt(CallState.workspace, CallState.active.value, audioLive)
         P2PManager.suspendAll(except = exempt)
         appForeground = true; realtime.appActive = true
+        // Build 52: replacements behind a front wait at most ~10 s while in front ([ReconnectWait]).
+        try { uniffi.skwod_core.p2pSetInFront(true) } catch (_: Throwable) {}
         connectionWatch.wake()
         launchIO {
             // The exempt front first: challenged before anything is sent through it.
@@ -1529,6 +1540,7 @@ class AppModel private constructor(private val ctx: Context) {
         // Build 51: the fronts are SUSPECT until proved ours on the way back.
         if (!CallState.active.value) P2PManager.suspendAll()
         appForeground = false; realtime.appActive = false
+        try { uniffi.skwod_core.p2pSetInFront(false) } catch (_: Throwable) {}
         notifier.markSeen()            // everything up to now was on screen or already announced
         realtime.away()
     }
@@ -2769,12 +2781,16 @@ class AppModel private constructor(private val ctx: Context) {
         // Never the token to a front (or anything shaped like one): that is endSession's.
         if (try { uniffi.skwod_core.isFrontBase(url) || uniffi.skwod_core.isFrontSuspect(url) } catch (_: Throwable) { true }) return
         val token = w.token
+        val rotationKey = w.rotationKey
         Thread {
             try {
                 val c = java.net.URL("${url.trimEnd('/')}/api/auth/logout").openConnection() as java.net.HttpURLConnection
                 c.requestMethod = "POST"
                 c.connectTimeout = 4000; c.readTimeout = 4000
                 c.setRequestProperty("Authorization", "Bearer $token")
+                // Build 52: a rotation's answer still outstanding — with its key the host also ends
+                // the unused successor.
+                if (!rotationKey.isNullOrEmpty()) c.setRequestProperty("x-skwod-rotation-key", rotationKey)
                 c.doOutput = true
                 c.outputStream.use { it.write(ByteArray(0)) }
                 c.responseCode
@@ -2804,12 +2820,13 @@ class AppModel private constructor(private val ctx: Context) {
         // Out of the map NOW: a sign-in that follows dials its own front.
         val s = P2PManager.detach(w.id) ?: return null
         val token = w.token
+        val rotationKey = w.rotationKey
         return ioScope.launch {
             // The core takes and clears the token, then logs out with it; a front that held no
             // token (never signed in here) is signed in once to say so.
-            val told = try { s.endSession(false, 4000u) } catch (_: Exception) { false }
+            val told = try { s.endSession(false, 4000u, rotationKey) } catch (_: Exception) { false }
             if (!told && token.isNotEmpty() && (try { s.signIn(token) } catch (_: Exception) { null }) != null) {
-                try { s.endSession(false, 4000u) } catch (_: Exception) {}
+                try { s.endSession(false, 4000u, rotationKey) } catch (_: Exception) {}
             }
             try { s.disconnect() } catch (_: Exception) {}
             try { s.close() } catch (_: Exception) {}

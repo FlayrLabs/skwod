@@ -133,6 +133,8 @@ fun AuthScreen(onDone: () -> Unit) {
             inviteLink = raw.trim(); adopted = inviteLink
             info = when {
                 parsed.joinCode == null -> "Address ready. Type the invite code your host gave you, then pick a username and password."
+                // Build 52: the owner's one-time setup link is said as that, not as an invite.
+                OwnerSetupLink.isSetupCode(parsed.joinCode) -> OwnerSetupLink.OWNER_NOTE
                 parsed.address is SkwodAddress.P2p -> "Invite ready. Pick a username and password to join."
                 else -> "Invite ready for ${Workspace.defaultName(parsed.address.stored)}. Pick a username and password to join."
             }
@@ -198,7 +200,7 @@ fun AuthScreen(onDone: () -> Unit) {
         checkingInvite = true
         try {
             val check = withContext(Dispatchers.IO) { model.checkInvite(parsed.address, code) }
-            inviteProblem = InviteProblems.message(check.valid, check.reason)
+            inviteProblem = InviteProblems.message(check.valid, check.reason, code)
             if (check.valid && check.requiresApproval) inviteNote = "After you sign up, the host has to let you in. You'll get in as soon as they do."
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (_: Exception) {
@@ -247,7 +249,10 @@ fun AuthScreen(onDone: () -> Unit) {
                     try {
                         if (signup) model.signUp(address, name, password, joinCode ?: "", beacon?.second, beacon?.third)
                         else model.logIn(address, name, password)
-                    } catch (e: Exception) { error = authError(e, signup); false }
+                    } catch (e: Exception) {
+                        val detail = (e as? uniffi.skwod_core.CoreException.Engine)?.detail ?: e.message ?: ""
+                        error = (if (signup) OwnerSetupLink.signupRefused(joinCode, detail) else null) ?: authError(e, signup); false
+                    }
                 }
                 if (ok) { password = ""; onDone() }
             } finally { busy = false }

@@ -222,11 +222,13 @@ struct AuthView: View {
             inviteState = .valid(requiresApproval: check.requiresApproval)
             return true
         }
-        inviteState = .invalid(Self.inviteProblem(check.reason))
+        inviteState = .invalid(Self.inviteProblem(check.reason, code: code))
         return false
     }
 
-    static func inviteProblem(_ reason: String?) -> String {
+    static func inviteProblem(_ reason: String?, code: String?) -> String {
+        // Build 52: the owner's one-time setup link is not an invite — said as that.
+        if let owner = OwnerSetupLink.problem(reason: reason, code: code) { return owner }
         switch reason {
         case "expired": return "This invite has expired. Ask your host to send a new one."
         case "used": return "This invite has already been used or was cancelled. Ask your host to send a new one."
@@ -582,10 +584,12 @@ struct AuthView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
         case .valid(let requiresApproval):
-            Label(requiresApproval ? "Invite is valid. The host will need to let you in after you sign up."
-                                   : "Invite is valid.", systemImage: "checkmark.circle.fill")
+            Label(OwnerSetupLink.validNote(code: parsedEntry?.joinCode)
+                  ?? (requiresApproval ? "Invite is valid. The host will need to let you in after you sign up."
+                                       : "Invite is valid."), systemImage: "checkmark.circle.fill")
                 .font(.caption2).foregroundStyle(.green.opacity(0.9))
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
+                .fixedSize(horizontal: false, vertical: true)
         case .invalid(let why):
             Label(why, systemImage: "xmark.octagon.fill")
                 .font(.caption).foregroundStyle(.red.opacity(0.95))
@@ -716,7 +720,7 @@ struct AuthView: View {
             E2E.noteInviteCheck(valid: check.valid, reason: check.reason, requiresApproval: check.requiresApproval)
             #endif
             if !check.valid {
-                inviteState = .invalid(Self.inviteProblem(check.reason))
+                inviteState = .invalid(Self.inviteProblem(check.reason, code: code))
                 return
             }
             inviteState = .valid(requiresApproval: check.requiresApproval)
@@ -750,7 +754,8 @@ struct AuthView: View {
             if isSignup { app.pendingJoinTick += 1 }
             onConnected?()
         } catch {
-            errorText = AuthView.message(for: error, signup: isSignup)
+            errorText = (isSignup ? OwnerSetupLink.signupRefused(code: joinCode, errorText: String(describing: error)) : nil)
+                ?? AuthView.message(for: error, signup: isSignup)
         }
     }
 

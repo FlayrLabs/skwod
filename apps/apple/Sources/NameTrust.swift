@@ -87,7 +87,7 @@ enum ContactTrust {
         case .verified: return "You compared safety numbers with this person."
         case .unverified: return "This name comes from the host of this Skwod. To be sure who it is, compare safety numbers."
         case .unconfirmed: return "This name comes from the host of this Skwod, which has not answered yet whose it is. To be sure who it is, compare safety numbers."
-        case .mismatch: return "Looking this person's name up leads to another account, or to nobody. Don't rely on it."
+        case .mismatch: return "Looking this person's name up leads to another account, to nobody, or gets no answer from the host. Don't rely on it."
         case .impersonation: return "This account's name looks like someone's you know, or has characters no Skwod name has. Don't rely on it."
         }
     }
@@ -127,8 +127,10 @@ enum ContactTrust {
     ///   it leads to exactly this account, `false` = to another account or nobody, `nil` = the
     ///   lookup failed or has not been made. Only `true` gets the quiet "unverified" marker;
     ///   anything else is flagged. A lookup never raises a name above UNVERIFIED.
+    /// - `overdue`: the lookup has gone unanswered too long (`lookupOverdue`): the name keeps
+    ///   its place but gets the loud flag, not the quiet "not answered yet" one (build 52).
     static func display(userId: String, claimedName: String?, book: [String: Contact],
-                        roster: [String: String] = [:], lookup: Bool? = nil) -> Display {
+                        roster: [String: String] = [:], lookup: Bool? = nil, overdue: Bool = false) -> Display {
         if let mine = book[userId], mine.level >= .known, !mine.name.isEmpty {
             return Display(text: mine.name, badge: mine.level == .verified ? .verified : .none)
         }
@@ -140,7 +142,18 @@ enum ContactTrust {
         // So does a name no Skwod server issues (other scripts, invisible characters): on its own.
         if WaitingTrust.hasUnusualCharacters(name) { return Display(text: unknownName(userId), badge: .impersonation) }
         if lookup == false { return Display(text: unknownName(userId), badge: .mismatch) }
+        if lookup == nil, overdue { return Display(text: name, badge: .mismatch) }
         return Display(text: name, badge: lookup == true ? .unverified : .unconfirmed)
+    }
+
+    /// Build 52: how long a directory lookup may stay unanswered before the name is flagged loud.
+    static let lookupPatience: TimeInterval = 20
+
+    /// Has the lookup first asked at `askedSince` gone unanswered too long? Only while this
+    /// device is `connected`: offline, nobody could have answered, and every name would turn loud.
+    static func lookupOverdue(askedSince: Date?, now: Date, connected: Bool) -> Bool {
+        guard let askedSince, connected else { return false }
+        return now.timeIntervalSince(askedSince) >= lookupPatience
     }
 
     /// The name to put beside something a member wrote or did where the only name on offer is
@@ -152,9 +165,9 @@ enum ContactTrust {
     /// a name at all. So a server that swaps two members' names in its list changes nothing
     /// for people the user knows, and cannot pass anyone off as them.
     static func authorLabel(userId: String?, claimedName: String?, book: [String: Contact],
-                            roster: [String: String] = [:], lookup: Bool? = nil) -> String {
+                            roster: [String: String] = [:], lookup: Bool? = nil, overdue: Bool = false) -> String {
         guard let userId, !userId.isEmpty else { return "Unknown member" }
-        return display(userId: userId, claimedName: claimedName, book: book, roster: roster, lookup: lookup).spoken
+        return display(userId: userId, claimedName: claimedName, book: book, roster: roster, lookup: lookup, overdue: overdue).spoken
     }
 
     /// Record a name at a level. Server-claimed data (`.unverified`) never renames, re-levels or

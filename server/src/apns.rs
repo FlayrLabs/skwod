@@ -56,7 +56,7 @@ impl Apns {
                 return None;
             }
         };
-        let http = reqwest::Client::builder()
+        let http = crate::outbound::client()
             .http2_prior_knowledge()
             .build()
             .ok()?;
@@ -181,7 +181,7 @@ mod jwt_tests {
             team_id: "TEAM123456".into(),
             topic: "io.skwod.app".into(),
             encoding_key: EncodingKey::from_ec_pem(pem.as_bytes()).expect("a PKCS#8 EC key loads"),
-            http: reqwest::Client::new(),
+            http: crate::outbound::client().build().expect("an HTTP client"),
             cached: Mutex::new(None),
         }
     }

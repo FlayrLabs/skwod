@@ -15,12 +15,14 @@ name = "skwod_core"
 workspace = true
 
 [dependencies]
-skwod-crypto = { path = "../skwod-crypto", version = "0.51.0" }
-skwod-sync = { path = "../skwod-sync", version = "0.51.0" }
-skwod-net = { path = "../skwod-net", version = "0.51.0" }   # p2p transport (iroh): host addressed by its key
+skwod-crypto = { path = "../skwod-crypto", version = "0.52.0" }
+skwod-sync = { path = "../skwod-sync", version = "0.52.0" }
+skwod-net = { path = "../skwod-net", version = "0.52.0" }   # p2p transport (iroh): host addressed by its key
 uniffi = { version = "0.28", features = ["tokio", "cli"] }
-tokio = { version = "1", features = ["sync", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "time", "net"] }   # net: call_url resolves a call server's name
 thiserror = "1"
+# WHATWG URL parsing for the call-server check (call_url.rs); already in the tree through iroh.
+url = "2.5"
 hex = "0.4"
 base64 = "0.22"
 serde_json = "1"

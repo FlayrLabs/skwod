@@ -193,7 +193,7 @@ async fn send_message(
         require_channel_permission(&state, &channel_id, &auth.user_id, perms::ATTACH_FILES).await?;
     }
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     let inserted = sqlx::query(
         "INSERT INTO messages (id, channel_id, author_id, author_device_id, ciphertext, reply_to_id, mention_user_ids, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -492,7 +492,7 @@ async fn delete_message(
     // SQLite-only `x''` literal which Postgres reads as a bit-string). The attachment links and
     // the deleter's own no-longer-referenced blobs go in the same transaction (`blobs.rs`).
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query("UPDATE messages SET ciphertext = $1, deleted_at = $2, updated_at = $3 WHERE id = $4")
         .bind(Vec::<u8>::new())
         .bind(now)
@@ -773,7 +773,7 @@ async fn create_dm(
 
     let id = new_id();
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "INSERT INTO dm_conversations (id, is_group, name_ciphertext, owner_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)",
     )
@@ -856,7 +856,7 @@ async fn send_dm(
     let mentions = req.mention_user_ids.map(|m| serde_json::to_string(&m).expect("string vec"));
     let id = new_id();
     let now = now_ms();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "INSERT INTO dm_messages (id, conversation_id, author_id, author_device_id, ciphertext, reply_to_id, mention_user_ids, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",

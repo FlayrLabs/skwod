@@ -4041,8 +4041,9 @@ mod tests {
 
     #[test]
     fn cache_object_roundtrips_through_ffi_types() {
-        let dir = std::env::temp_dir().join(format!("skwod-core-test-{}", std::process::id()));
-        let _ = std::fs::remove_file(&dir);
+        // (A directory of its own, removed when the test ends or panics: build 53.)
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache.sqlite3");
         let key = "aa".repeat(32);
         let cache = SkwodCache::open(dir.to_string_lossy().to_string(), key).unwrap();
         cache.set_kv("k".into(), "v".into()).unwrap();

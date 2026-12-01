@@ -102,13 +102,72 @@ encrypted metadata (id, encrypted name and topic, type, position) to every membe
 as before build 52. Message reads, live events and attachments are what the permission
 actually guards.
 
-**Known gap (tracked for build 52, `docs/ROADMAP.md`):** the deposit is NOT made on a separate
-network connection. Over https it is a separate HTTP request but may reuse the same TLS
-connection; through p2p it travels over the SAME authenticated member connection (one iroh
-connection per device and host) as this device's signed-in requests. A host that wants to can
-therefore link a deposit to the depositing device by connection, and from there to its account —
-what sealed sender hides from the *message store* is visible in the host's transport layer. The
-recipient-side guarantees (no sender column, no sender in the stored ciphertext) are unaffected.
+**The deposit travels on a connection of its own (build 53).** Before build 53 a deposit went
+over the same connection as the device's signed-in requests (through p2p: the one member
+connection per device and host; over https: possibly the same TLS connection), so a host could
+link a deposit to the device by connection, and from there to its account. Now every anonymous
+request — sealed-sender deposits, the trust root, the session-less pair request and its claims —
+goes another way (`ApiClient::anonymous`, `skwod-core` `p2p.rs` → `SealedPool`):
+
+- **p2p:** over a *throwaway member*: a new iroh endpoint with a new random key and its own
+  OS-assigned UDP port, dialed under the session's relay setting (relays off stays off: the
+  dial is refused by the relay gate, and nothing is sent another way; with relays allowed the
+  throwaway holds a gate lease and closes with everything else when they are turned off). It is
+  never used for a signed-in request: only the content type crosses this path, never an
+  Authorization, build, device-proof or rotation-key header. Its handshake carries its own key,
+  the protocol's fixed ALPN, and a proof of work bound to that key. Requests close together share
+  one throwaway (it takes requests for 2 s after the last one began, 8 s after its dial at most;
+  a burst is one dial), and each is closed after its window. The session-less pair request and
+  its claims (they carry a username, an identity key and a device signature) have throwaways of
+  their own and never share one with deposits or the trust root; the throwaway a claim's
+  approval came back on takes nothing more. Throwaways are capped per session (3 per kind, one
+  dial at a time), so a host that hangs holds only its own session's (6 at most); a loose
+  process-wide cap of 16 (dials in flight plus live throwaways) bounds the endpoints, sockets and
+  relay connections they cost in all. Everything
+  before a request is sent (waiting for a dial, a slot, the dial) is bounded by 15 s, a request
+  that was waiting on a dial that failed fails with it instead of dialing again, and an anonymous
+  request gets 10 s end to end — one with no answer closes its throwaway at once.
+  If no throwaway can be dialed, the request fails — it never falls back to the member connection.
+  Where it goes is decided before its random pause: a front that goes away during the pause
+  leaves the request with no way, never a plain HTTP request to the front's URL.
+- **A signed-in request between two anonymous ones of one flow ends the window.** In a send, a
+  device lookup, prekey bundle or certificate fetched before the deposit makes the deposit dial a
+  new throwaway. A deposit answered "gone" (stale delivery key) is re-sent only after the
+  recipient's devices are looked up: on a new throwaway, after a random pause of 250–1250 ms.
+- **https:** every anonymous request is made by an HTTP client of its own: a new connection
+  (nothing pooled with signed-in requests or with earlier anonymous ones), no TLS session to
+  resume, no cookies, no user agent.
+- A random pause of up to 200 ms before each anonymous request, so it does not follow the
+  signed-in request before it (typically the recipient's device list) at a fixed interval.
+
+What the host can still learn — the throwaway removes linkage by **connection and key only**:
+
+- **The source address.** Unless the path is relayed, the host sees the IP address (and NAT
+  mapping) a deposit came from, which is usually the same as the depositor's member connection.
+  iroh may also offer the host the device's local address candidates for hole punching, the same
+  ones the member offers. A host that correlates by address can still link a deposit to the
+  device behind it, especially when few members share that address.
+- **Timing.** A deposit usually follows the depositor's own signed-in requests (fetching the
+  recipient's devices) within a second or two; the pause narrows that, not removes it. The
+  "gone" sequence is the clearest case: the host answers "gone" for a device of user U, the
+  member then looks up U's devices, and a deposit to U follows 250–1250 ms later. The new node
+  id removes the shared endpoint, not this sequence. The re-deposit also carries the same
+  envelope bytes as the first one (only the delivery key changes), so the host can tie the two
+  deposits together whatever connection they use.
+- **Across flows.** The window is ended only when a signed-in request sat between two anonymous
+  ones *of one flow* (a send, a pairing). Two sends within 2 s of each other with no lookup in
+  the second still share one node id, even if some other signed-in request (a sync, say) went out
+  between them. The host learns that the same device sent both, not which one. The rule is
+  enforced by a count of the engine's own signed-in requests (`ApiClient::requests_sent`): only
+  those end a window. The app's own requests through the loopback front, and the core's other
+  clients, are not counted, so they never end one.
+- **The batch.** One deposit request carries an envelope for each recipient device, so the host
+  sees the recipient set of a send; requests within one window share one node id.
+- **Per-source limits.** Over p2p the deposit limit is per node id, and every batch has a new one;
+  what bounds a flood there is the host's admission (new connections per source address, proof of
+  work beyond that) and the per-recipient limits.
+
+The recipient-side guarantees (no sender column, no sender in the stored ciphertext) are as before.
 
 Sender certificates are libsignal `SenderCertificate`s (6 h — `CERTIFICATE_TTL_MS` in `server/src/keydir.rs`; a removed device can deposit "as" its account for at most that long) issued by the host server. Their
 trust root is signed by the server's Ed25519 instance key — the key the invite pins — so the
@@ -667,7 +726,13 @@ host says (its voice settings included) as an allowance:
 **Residual:** the media engine looks the name up again when it connects, so a name whose answer
 changes between the check and the dial (DNS rebinding) is not caught. What gets through is one
 WebSocket handshake to that address, carrying a call token the host itself issued. Closing it
-fully needs an address filter at dial time inside the media stack (ROADMAP, after build 52).
+fully needs an address filter at dial time inside the media stack. Build 53 looked at the options
+(`docs/CALL-DIAL-FILTER.md`): neither SDK can take one on Apple without a large patch, so the
+recommended fix is for the core to dial the checked address itself and hand the apps a loopback
+tunnel, as it already does for p2p calls. It is not implemented yet. The same note records a
+separate, wider residual. The ICE candidates and TURN servers that the call server sends go
+straight to WebRTC, unchecked, so a malicious owner can make a member's device send STUN/TURN
+requests to addresses it chooses.
 
 ## Key storage
 

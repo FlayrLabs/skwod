@@ -55,9 +55,8 @@ pub async fn test_state_concurrent() -> AppState {
         return finish_state(postgres_pool(&admin).await);
     }
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-    let dir = std::env::temp_dir().join(format!("skwod-test-db-{}", crate::state::new_id()));
-    std::fs::create_dir_all(&dir).expect("create test db dir");
-    let path = dir.join("skwod.db");
+    let dir = test_dir();
+    let path = dir.path().join("skwod.db");
     let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true).journal_mode(SqliteJournalMode::Wal).foreign_keys(true);
     let sqlite = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.expect("open db file");
     sqlx::migrate!("./migrations").run(&sqlite).await.expect("migrate");
@@ -73,7 +72,26 @@ pub async fn test_state_concurrent() -> AppState {
         .connect(&format!("sqlite://{}", path.display()))
         .await
         .expect("open db file");
-    finish_state(pool)
+    finish_state_in(pool, dir)
+}
+
+/// A temporary directory for one test's state (`skwod-test-*`): removed when the last clone of
+/// the state that holds it is dropped, a panicking test's too (build 53: these used to be left
+/// behind, thousands of them).
+pub fn test_dir() -> std::sync::Arc<tempfile::TempDir> {
+    std::sync::Arc::new(tempfile::Builder::new().prefix("skwod-test-").tempdir().expect("create test dir"))
+}
+
+/// A state with `pool` whose blobs (and releases) live in `dir`, which it keeps alive.
+pub fn finish_state_in(pool: Db, dir: std::sync::Arc<tempfile::TempDir>) -> AppState {
+    let blob_dir = dir.path().join("blobs");
+    std::fs::create_dir_all(&blob_dir).expect("create test blob dir");
+    let mut state = AppState::new(pool, blob_dir);
+    state.test_dir = Some(dir);
+    // Tests must not depend on how full the build machine's disk is: no free-space floor unless
+    // a test sets one (the floor's own tests do).
+    state.blob_free_floor_bytes = 0;
+    state
 }
 
 /// A fresh PostgreSQL database for one test, created through the `admin` URL.
@@ -108,13 +126,7 @@ pub fn pg(sql: &str) -> String {
 }
 
 fn finish_state(pool: Db) -> AppState {
-    let blob_dir = std::env::temp_dir().join(format!("skwod-test-blobs-{}", crate::state::new_id()));
-    std::fs::create_dir_all(&blob_dir).expect("create test blob dir");
-    let mut state = AppState::new(pool, blob_dir);
-    // Tests must not depend on how full the build machine's disk is: no free-space floor unless
-    // a test sets one (the floor's own tests do).
-    state.blob_free_floor_bytes = 0;
-    state
+    finish_state_in(pool, test_dir())
 }
 
 pub async fn send(app: &Router, method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {

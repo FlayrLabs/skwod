@@ -63,8 +63,8 @@ const DENY_PER_HOUR: u32 = 30;
 /// Revoke the session of every request that was claimed but never registered a device, once it
 /// expired (its offer lapsed, or the request outlived the link TTL); then drop expired rows.
 async fn sweep(state: &AppState, now: i64) -> Result<(), ApiError> {
-    let stale: Vec<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, session_hash FROM device_pair_requests
+    let stale: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, user_id, session_hash FROM device_pair_requests
          WHERE claimed = 1 AND registered = 0 AND session_hash IS NOT NULL
            AND (created_at < $1 OR offer_id NOT IN (SELECT offer_id FROM device_pair_offers WHERE expires_at >= $2))",
     )
@@ -72,8 +72,8 @@ async fn sweep(state: &AppState, now: i64) -> Result<(), ApiError> {
     .bind(now)
     .fetch_all(&state.db)
     .await?;
-    for (id, hash) in stale {
-        revoke(state, &id, &hash).await?;
+    for (id, user_id, hash) in stale {
+        revoke(state, &id, &user_id, &hash).await?;
     }
     sqlx::query("DELETE FROM device_pair_requests WHERE created_at < $1 AND (session_hash IS NULL OR registered = 1)").bind(now - LINK_REQUEST_TTL_MS).execute(&state.db).await?;
     sqlx::query("DELETE FROM device_pair_offers WHERE expires_at < $1").bind(now).execute(&state.db).await?;
@@ -81,10 +81,23 @@ async fn sweep(state: &AppState, now: i64) -> Result<(), ApiError> {
 }
 
 /// Revoke request `id`'s claimed session, unless it already bound a device (registered).
-async fn revoke(state: &AppState, id: &str, session_hash: &[u8]) -> Result<(), ApiError> {
-    sqlx::query("DELETE FROM sessions WHERE token_hash = $1 AND device_id IS NULL").bind(session_hash).execute(&state.db).await?;
-    sqlx::query("UPDATE device_pair_requests SET session_hash = NULL WHERE id = $1").bind(id).execute(&state.db).await?;
+/// Build 53: one transaction under the account's lock (`auth::lock_account`), as everything
+/// that changes an account's sessions — one account at a time, never two locks held.
+async fn revoke(state: &AppState, id: &str, user_id: &str, session_hash: &[u8]) -> Result<(), ApiError> {
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    // The account is gone (and its sessions and requests with it): refused, as everywhere else.
+    if !crate::auth::lock_account(&mut tx, user_id).await? {
+        return Err(ApiError::NotFound);
+    }
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1 AND device_id IS NULL").bind(session_hash).execute(&mut *tx).await?;
+    sqlx::query("UPDATE device_pair_requests SET session_hash = NULL WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn revoke_for_tests(state: &AppState, id: &str, user_id: &str, session_hash: &[u8]) -> Result<(), ApiError> {
+    revoke(state, id, user_id, session_hash).await
 }
 
 async fn consume_offer(state: &AppState, offer_id: &str) -> Result<(), ApiError> {
@@ -241,13 +254,13 @@ pub async fn create(
 async fn contest(state: &AppState, offer_id: &str) -> Result<(), ApiError> {
     sqlx::query("UPDATE device_pair_requests SET contested = 1 WHERE offer_id = $1 AND registered = 0").bind(offer_id).execute(&state.db).await?;
     consume_offer(state, offer_id).await?;
-    let claimed: Option<(String, Vec<u8>)> =
-        sqlx::query_as("SELECT id, session_hash FROM device_pair_requests WHERE offer_id = $1 AND registered = 0 AND session_hash IS NOT NULL")
+    let claimed: Option<(String, String, Vec<u8>)> =
+        sqlx::query_as("SELECT id, user_id, session_hash FROM device_pair_requests WHERE offer_id = $1 AND registered = 0 AND session_hash IS NOT NULL")
             .bind(offer_id)
             .fetch_optional(&state.db)
             .await?;
-    if let Some((id, hash)) = claimed {
-        revoke(state, &id, &hash).await?;
+    if let Some((id, user_id, hash)) = claimed {
+        revoke(state, &id, &user_id, &hash).await?;
     }
     Ok(())
 }
@@ -500,18 +513,40 @@ pub async fn claim(
     // The session exists before the row says it was claimed, and the row names it in the same
     // statement that claims it: a session is never handed out untracked, and a session whose
     // claim lost (a contest or a second claim in between) is deleted at once.
-    let session = crate::auth::create_session(&state, &user_id).await?;
+    //
+    // Build 53: both in ONE transaction, under the account's lock (`auth::lock_account`) like
+    // every change to the account's sessions — a lost claim leaves nothing behind (it used to
+    // be deleted afterwards, outside any lock). What was checked above is checked again in the
+    // claiming statement, under the lock: the request's age, the offer's expiry, and that the
+    // approving device is still the account's with the identity that signed. A password change
+    // or reset that committed first ended the request's chances (a reset deletes the account's
+    // requests); a device removal that committed first revoked what that device approved
+    // (`keydir::purge_device`) and the approver check refuses the rest. One that commits after
+    // finds the claimed session and ends it like any other.
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if !crate::auth::lock_account(&mut tx, &user_id).await? {
+        return Err(ApiError::NotFound);
+    }
+    let session = crate::auth::insert_session(&mut tx, &state, &user_id).await?;
     let session_hash = crate::auth::token_hash(&session.token);
-    let won = sqlx::query("UPDATE device_pair_requests SET claimed = 1, session_hash = $1 WHERE id = $2 AND claimed = 0 AND contested = 0 AND denied = 0 AND registered = 0")
+    let won = sqlx::query(
+        "UPDATE device_pair_requests SET claimed = 1, session_hash = $1
+         WHERE id = $2 AND claimed = 0 AND contested = 0 AND denied = 0 AND registered = 0 AND created_at >= $3
+           AND EXISTS (SELECT 1 FROM device_pair_offers o WHERE o.offer_id = device_pair_requests.offer_id AND o.user_id = device_pair_requests.user_id AND o.expires_at >= $4)
+           AND EXISTS (SELECT 1 FROM user_devices d WHERE d.user_id = device_pair_requests.user_id AND d.device_id = device_pair_requests.approver_device_id
+                         AND d.identity_key = device_pair_requests.approver_identity_key)",
+    )
         .bind(&session_hash)
         .bind(&request_id)
-        .execute(&state.db)
+        .bind(now - LINK_REQUEST_TTL_MS)
+        .bind(now)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     if won != 1 {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = $1").bind(&session_hash).execute(&state.db).await?;
         return Err(ApiError::NotFound);
     }
+    tx.commit().await?;
     Ok(Json(json!({
         "approved": true,
         "bundle": bundle.map(|b| B64.encode(b)),

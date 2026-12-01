@@ -240,3 +240,347 @@ async fn postgres_details(admin: &str) -> Details {
     }
     out
 }
+
+/// Build 53: the two folders also end in the same CHECK constraints — per table, the same
+/// conditions, compared after [`check_expr`] spells them one way. The PostgreSQL half needs
+/// `SKWOD_TEST_POSTGRES`; the CI runs it.
+#[tokio::test]
+async fn both_migration_folders_end_in_the_same_check_constraints() {
+    sqlx::any::install_default_drivers();
+    let sqlite = sqlite_checks().await;
+    assert!(sqlite.len() >= 18, "the checks were read: {sqlite:#?}");
+    assert!(sqlite.contains("check channel_permission_overrides: role_id is not null or user_id is not null"), "{sqlite:#?}");
+    let Ok(admin) = std::env::var("SKWOD_TEST_POSTGRES") else {
+        eprintln!("SKIPPED on SQLite alone: the PostgreSQL schema needs SKWOD_TEST_POSTGRES");
+        return;
+    };
+    let postgres = postgres_checks(&admin).await;
+    assert_eq!(sqlite.len(), postgres.len(), "SQLite {sqlite:#?}\nPostgreSQL {postgres:#?}");
+    let only_sqlite: Vec<_> = sqlite.difference(&postgres).collect();
+    let only_postgres: Vec<_> = postgres.difference(&sqlite).collect();
+    assert!(only_sqlite.is_empty() && only_postgres.is_empty(), "SQLite has {only_sqlite:#?}\nPostgreSQL has {only_postgres:#?}");
+}
+
+/// The normalizer makes the two dialects' spellings of one condition equal, and nothing more:
+/// another value, another column or another operator stays different.
+#[test]
+fn check_expressions_compare_by_meaning_not_spelling() {
+    let pg = "CHECK ((status = ANY (ARRAY['open'::text, 'resolved'::text])))";
+    assert_eq!(check_expr("status IN ('open', 'resolved')"), check_expr(pg));
+    assert_ne!(check_expr("status IN ('open', 'closed')"), check_expr(pg));
+    assert_ne!(check_expr("status IN ('open')"), check_expr(pg));
+    assert_eq!(check_expr("kdf IN ('argon2id')"), check_expr("CHECK ((kdf = 'argon2id'::text))"));
+    assert_ne!(check_expr("kdf IN ('argon2id')"), check_expr("CHECK ((kdf = 'scrypt'::text))"));
+    assert_ne!(check_expr("state IN ('open', 'resolved')"), check_expr(pg));
+    assert_ne!(check_expr("status IN ('Open', 'resolved')"), check_expr(pg), "literals keep their case");
+    assert_eq!(check_expr("role_id IS NOT NULL OR user_id IS NOT NULL"), check_expr("CHECK (((role_id IS NOT NULL) OR (user_id IS NOT NULL)))"));
+    assert_eq!(
+        check_expr("color IS NULL OR (length(color) = 7 AND substr(color, 1, 1) = '#')"),
+        check_expr("CHECK (((color IS NULL) OR ((length(color) = 7) AND (substr(color, 1, 1) = '#'::text))))")
+    );
+    assert_ne!(check_expr("total_size > 0"), check_expr("CHECK ((total_size >= 0))"));
+    // Grouping is meaning (review L5): AND binds tighter than OR, and parentheses can change that.
+    assert_ne!(check_expr("a OR (b AND c)"), check_expr("(a OR b) AND c"));
+    assert_eq!(check_expr("a OR (b AND c)"), check_expr("CHECK ((a OR (b AND c)))"));
+    assert_eq!(check_expr("a OR b AND c"), check_expr("a OR (b AND c)"));
+    assert_eq!(check_expr("(a OR b) AND c"), check_expr("CHECK (((a OR b) AND c))"));
+    assert_ne!(check_expr("NOT (a AND b)"), check_expr("NOT a AND b"));
+    assert_ne!(check_expr("x = (1 + 2) * 3"), check_expr("x = 1 + (2 * 3)"));
+    assert_eq!(check_expr("requires_approval IN (0, 1)"), check_expr("CHECK ((requires_approval = ANY (ARRAY[0, 1])))"));
+    assert_eq!(check_expr("requires_approval IN (0, 1)"), check_expr("CHECK ((requires_approval = ANY (ARRAY[(0)::bigint, (1)::bigint])))"));
+    // CHECK clauses out of a CREATE TABLE, comments and strings included.
+    let sql = "CREATE TABLE t (\n  a TEXT CHECK (a IN ('x', 'CHECK (no)')), -- CHECK (a comment)\n  b INTEGER,\n  CHECK (b > 0)\n)";
+    assert_eq!(check_clauses(sql), vec!["a IN ('x', 'CHECK (no)')".to_string(), "b > 0".to_string()]);
+}
+
+/// The CHECK conditions in a `CREATE TABLE` statement (column and table constraints), in order.
+fn check_clauses(sql: &str) -> Vec<String> {
+    // Comments out first (outside strings).
+    let mut text = String::new();
+    let (mut in_str, mut chars) = (false, sql.chars().peekable());
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            in_str = !in_str;
+        } else if !in_str && c == '-' && chars.peek() == Some(&'-') {
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            text.push('\n');
+            continue;
+        }
+        text.push(c);
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut in_str) = (0, false);
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\'' {
+            in_str = !in_str;
+        } else if !in_str
+            && text[i..].len() >= 5
+            && text[i..i + 5].eq_ignore_ascii_case("check")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes.get(i + 5).is_some_and(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        {
+            let open = i + 5 + text[i + 5..].find('(').expect("CHECK (…)");
+            let (mut depth, mut j, mut s) = (0, open, false);
+            loop {
+                match bytes[j] {
+                    b'\'' => s = !s,
+                    b'(' if !s => depth += 1,
+                    b')' if !s => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push(text[open + 1..j].trim().to_string());
+            i = j;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One spelling of a condition: PostgreSQL's `x = ANY (ARRAY[…])` as `x IN (…)`, casts gone,
+/// keywords and names lower case (string literals as they are), then parsed and printed with
+/// only the parentheses its grouping needs (AND before OR; a call's and an IN list's kept).
+fn check_expr(raw: &str) -> String {
+    let raw = raw.trim();
+    let raw = if raw.len() > 5 && raw[..5].eq_ignore_ascii_case("check") { &raw[5..] } else { raw };
+    // Lower case outside strings; casts out.
+    let mut lowered = String::new();
+    let mut in_str = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            in_str = !in_str;
+            lowered.push(c);
+        } else if in_str {
+            lowered.push(c);
+        } else if c == ':' && chars.peek() == Some(&':') {
+            chars.next();
+            let mut ty = String::new();
+            while let Some(&n) = chars.peek() {
+                if n.is_ascii_alphanumeric() || n == '_' || ((n == ' ') && matches!(ty.as_str(), "character" | "double")) {
+                    ty.push(n);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            lowered.push(c.to_ascii_lowercase());
+        }
+    }
+    let mut s = lowered;
+    while let Some(at) = s.find("= any (array[") {
+        let end = at + s[at..].find("])").expect("= ANY (ARRAY[…])");
+        let list = s[at + "= any (array[".len()..end].to_string();
+        s.replace_range(at..end + 2, &format!(" in ({list})"));
+    }
+    // A one-value list is an equality (PostgreSQL stores `x IN ('a')` as `x = 'a'`).
+    let mut from = 0;
+    while let Some(found) = s[from..].find(" in (") {
+        let at = from + found;
+        let open = at + " in (".len();
+        // The list's own closing parenthesis (values may carry their own, as `(0)`).
+        let (mut depth, mut quoted, mut close, mut single) = (1, false, open, true);
+        for (i, c) in s[open..].char_indices() {
+            match c {
+                '\'' => quoted = !quoted,
+                '(' if !quoted => depth += 1,
+                ')' if !quoted => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = open + i;
+                        break;
+                    }
+                }
+                ',' if !quoted && depth == 1 => single = false,
+                _ => {}
+            }
+        }
+        let list = s[open..close].to_string();
+        if single {
+            s.replace_range(at..=close, &format!(" = {list}"));
+        }
+        from = at + 1;
+    }
+    // Parsed, and printed back with the parentheses the meaning needs and no others (build 53,
+    // review L5: dropping every parenthesis made `a OR (b AND c)` equal `(a OR b) AND c`).
+    let tokens = check_tokens(&s);
+    let mut at = 0;
+    let e = parse_or(&tokens, &mut at);
+    assert_eq!(at, tokens.len(), "a CHECK expression parsed to its end: {raw}");
+    print_expr(&e)
+}
+
+/// A boolean expression: the operators that decide grouping, and everything else as text.
+#[derive(Debug)]
+enum Expr {
+    Or(Vec<Expr>),
+    And(Vec<Expr>),
+    Not(Box<Expr>),
+    Atom(String),
+}
+
+fn check_tokens(s: &str) -> Vec<String> {
+    let (mut out, mut chars) = (Vec::new(), s.chars().peekable());
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '\'' {
+            let mut t = String::from(chars.next().unwrap());
+            for n in chars.by_ref() {
+                t.push(n);
+                if n == '\'' {
+                    break;
+                }
+            }
+            out.push(t);
+        } else if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+            let mut t = String::new();
+            while let Some(&n) = chars.peek().filter(|n| n.is_ascii_alphanumeric() || **n == '_' || **n == '.') {
+                t.push(n);
+                chars.next();
+            }
+            out.push(t);
+        } else if matches!(c, '(' | ')' | ',') {
+            out.push(chars.next().unwrap().to_string());
+        } else {
+            let mut t = String::new();
+            while let Some(&n) = chars.peek().filter(|n| !(n.is_whitespace() || n.is_ascii_alphanumeric() || matches!(n, '_' | '.' | '\'' | '(' | ')' | ','))) {
+                t.push(n);
+                chars.next();
+            }
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn parse_or(t: &[String], at: &mut usize) -> Expr {
+    let mut items = vec![parse_and(t, at)];
+    while t.get(*at).is_some_and(|w| w == "or") {
+        *at += 1;
+        items.push(parse_and(t, at));
+    }
+    // `a OR (b OR c)` is `(a OR b) OR c`: one level.
+    let flat: Vec<Expr> = items.into_iter().flat_map(|e| if let Expr::Or(xs) = e { xs } else { vec![e] }).collect();
+    if flat.len() == 1 { flat.into_iter().next().unwrap() } else { Expr::Or(flat) }
+}
+
+fn parse_and(t: &[String], at: &mut usize) -> Expr {
+    let mut items = vec![parse_not(t, at)];
+    while t.get(*at).is_some_and(|w| w == "and") {
+        *at += 1;
+        items.push(parse_not(t, at));
+    }
+    let flat: Vec<Expr> = items.into_iter().flat_map(|e| if let Expr::And(xs) = e { xs } else { vec![e] }).collect();
+    if flat.len() == 1 { flat.into_iter().next().unwrap() } else { Expr::And(flat) }
+}
+
+fn parse_not(t: &[String], at: &mut usize) -> Expr {
+    if t.get(*at).is_some_and(|w| w == "not") {
+        *at += 1;
+        return Expr::Not(Box::new(parse_not(t, at)));
+    }
+    // A comparison, a function call, a value: up to the next AND/OR or the enclosing `)`/`,`.
+    let mut parts: Vec<Result<String, Expr>> = Vec::new();
+    while let Some(w) = t.get(*at).filter(|w| !matches!(w.as_str(), "and" | "or" | ")" | ",")) {
+        *at += 1;
+        if w != "(" {
+            parts.push(Ok(w.clone()));
+            continue;
+        }
+        let call = matches!(parts.last(), Some(Ok(p)) if p.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+        if call {
+            // A function's arguments or an IN list: kept as they are, each one normalised.
+            let mut args = Vec::new();
+            loop {
+                if t.get(*at).is_some_and(|w| w == ")") {
+                    break;
+                }
+                args.push(print_expr(&parse_or(t, at)));
+                if t.get(*at).is_some_and(|w| w == ",") {
+                    *at += 1;
+                }
+            }
+            *at += 1;
+            parts.push(Ok(format!("({})", args.join(", "))));
+        } else {
+            let inner = parse_or(t, at);
+            assert_eq!(t.get(*at).map(String::as_str), Some(")"), "balanced parentheses");
+            *at += 1;
+            parts.push(Err(inner));
+        }
+    }
+    // A parenthesised whole is only grouping.
+    if parts.len() == 1 && parts[0].is_err() {
+        return parts.pop().unwrap().unwrap_err();
+    }
+    let text: Vec<String> = parts
+        .into_iter()
+        .map(|p| match p {
+            Ok(w) => w,
+            // `(0)` is `0`; anything larger keeps its parentheses inside a comparison.
+            Err(Expr::Atom(a)) if !a.contains(' ') => a,
+            Err(e) => format!("({})", print_expr(&e)),
+        })
+        .collect();
+    Expr::Atom(text.join(" "))
+}
+
+fn print_expr(e: &Expr) -> String {
+    let child = |x: &Expr, parent_is_and: bool| match x {
+        Expr::Or(_) if parent_is_and => format!("({})", print_expr(x)),
+        _ => print_expr(x),
+    };
+    match e {
+        Expr::Or(xs) => xs.iter().map(|x| child(x, false)).collect::<Vec<_>>().join(" or "),
+        Expr::And(xs) => xs.iter().map(|x| child(x, true)).collect::<Vec<_>>().join(" and "),
+        Expr::Not(x) => match **x {
+            Expr::Atom(ref a) => format!("not {a}"),
+            _ => format!("not ({})", print_expr(x)),
+        },
+        Expr::Atom(a) => a.clone(),
+    }
+}
+
+async fn sqlite_checks() -> Details {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let tables: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_sqlx_migrations'").fetch_all(&pool).await.unwrap();
+    let mut out = Details::new();
+    for (t, sql) in tables {
+        for c in check_clauses(&sql) {
+            assert!(out.insert(format!("check {t}: {}", check_expr(&c))), "the same check twice on {t}: {c}");
+        }
+    }
+    out
+}
+
+async fn postgres_checks(admin: &str) -> Details {
+    let pool = crate::tests::postgres_pool(admin).await;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.conrelid::regclass::text, pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN pg_namespace ns ON ns.oid = c.connamespace
+          WHERE c.contype = 'c' AND ns.nspname = 'public'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut out = Details::new();
+    for (t, def) in rows {
+        assert!(out.insert(format!("check {t}: {}", check_expr(&def))), "the same check twice on {t}: {def}");
+    }
+    out
+}

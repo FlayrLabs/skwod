@@ -177,6 +177,12 @@ pub struct P2pSession {
     pacer: Mutex<Pacer>,
     /// The host's node id (the slot may be empty).
     host_id: String,
+    /// Build 53: the throwaway members the anonymous requests go over (`SealedPool`): deposits
+    /// and the trust root here, …
+    sealed: Arc<SealedPool>,
+    /// … and the session-less pair request and its claims, which name an account, in a pool of
+    /// their own (review L2).
+    pairing: Arc<SealedPool>,
 }
 
 /// Build 51: the member connection behind a stable front. Every stream the front opens is opened
@@ -310,7 +316,271 @@ fn install_transport() {
             })
         });
         skwod_sync::client::set_front_transport(t);
+        // Build 53: the anonymous requests (sealed-sender deposits, the trust root, the
+        // session-less pair request and its claims) go over a THROWAWAY member — never `slot`.
+        let sealed: skwod_sync::client::SealedTransport = Arc::new(|secret, method, path, headers, body| {
+            Box::pin(async move {
+                let session = session_by_secret(&secret)?;
+                session.sealed_request(&method, &path, headers, body).await
+            })
+        });
+        skwod_sync::client::set_sealed_transport(sealed);
+        // Review M2: a flow ends the window when a signed-in request sat between two of its
+        // anonymous ones — the next one goes over a new throwaway.
+        skwod_sync::client::set_sealed_end(Arc::new(|secret| {
+            if let Some(session) = session_by_secret(&secret) { session.end_sealed_window(); }
+        }));
     });
+}
+
+// ---- Build 53: anonymous requests over throwaway members ------------------------------------
+//
+// Over the session's member connection the host could tie a sealed-sender deposit to the
+// depositor: the connection is the device's, and its signed-in requests come over it too. So an
+// anonymous request goes over a THROWAWAY member instead: an endpoint of its own with a new random
+// key (and a fresh UDP socket), dialed under the session's relay setting, never used for a
+// signed-in request, and closed after its batch. What the host still sees is in SECURITY.md
+// (Metadata): the source address unless relayed, the timing, and the size of the batch.
+
+/// A throwaway takes another request while it was last asked less than this long ago…
+pub(crate) const SEALED_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// …and while it is younger than this (a QR pairing polls every 2 s: one dial per ~8 s, not per
+/// poll). Both well under the host's 10 s idle close of a connection nobody signed in on.
+pub(crate) const SEALED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(8);
+/// Throwaway members alive at once in ONE pool (the current one, and ones still finishing a
+/// request); another dial of that pool waits for one to go. Per pool, so per session and host
+/// (review M1): a host that hangs holds only its own session's throwaways, never another's.
+pub(crate) const MAX_THROWAWAYS: usize = 3;
+/// A loose process-wide bound on throwaways (review N3): dials in flight plus live throwaways,
+/// each an endpoint with its own UDP socket (and relay connection). Well above one session's
+/// worst case (2 kinds × `MAX_THROWAWAYS` = 6), so one hung host never fills it alone.
+pub(crate) const MAX_THROWAWAYS_PROCESS: usize = 16;
+
+fn throwaways_process() -> Arc<tokio::sync::Semaphore> {
+    static ALL: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    ALL.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_THROWAWAYS_PROCESS))).clone()
+}
+
+/// Everything before a request is sent — waiting for the pool's dial, for a slot, and the dial
+/// itself (bind, lookup, hole punching, the connection's proof of work) — within this.
+pub(crate) const SEALED_GET_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The batch window of one throwaway (pure, tested): requests close together share it; it ends
+/// `SEALED_IDLE` after the last one started, and at the latest `SEALED_MAX_AGE` after the dial.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SealedWindow {
+    born: std::time::Instant,
+    last: std::time::Instant,
+}
+
+impl SealedWindow {
+    pub(crate) fn new(now: std::time::Instant) -> Self { Self { born: now, last: now } }
+
+    /// May a request that starts at `now` use it?
+    pub(crate) fn takes(&self, now: std::time::Instant) -> bool {
+        now < self.ends()
+    }
+
+    /// A request started at `now` on it.
+    pub(crate) fn took(&mut self, now: std::time::Instant) { self.last = self.last.max(now); }
+
+    /// When it stops taking requests.
+    pub(crate) fn ends(&self) -> std::time::Instant {
+        (self.last + SEALED_IDLE).min(self.born + SEALED_MAX_AGE)
+    }
+}
+
+/// One throwaway member. Closed when the last request on it lets go (`Member`'s drop) after its
+/// window ended, or at once by the session's `disconnect` (or when a request on it got no
+/// answer); its slot of its pool's cap goes with it.
+pub(crate) struct Throwaway {
+    pub(crate) id: u64,
+    pub(crate) member: Arc<Member>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _global: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct PoolState {
+    current: Option<(Arc<Throwaway>, SealedWindow)>,
+    closed: bool,
+    /// When the pool's last dial failed: a request that was already waiting then fails too,
+    /// instead of dialing again (review M1: no queue of dials, one after another).
+    failed: Option<std::time::Instant>,
+}
+
+/// Which anonymous requests a pool carries (review L2): the session-less pair request and its
+/// claims name an account (username, identity key, a device signature) — they never share a
+/// throwaway with deposits or trust-root fetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealedKind {
+    Pairing,
+    General,
+}
+
+impl SealedKind {
+    pub(crate) fn of(path: &str) -> Self {
+        if path.starts_with("/api/e2ee/pair-requests") { Self::Pairing } else { Self::General }
+    }
+}
+
+/// The throwaway members of one session for one kind of anonymous request (one current one).
+pub(crate) struct SealedPool {
+    state: Mutex<PoolState>,
+    /// One dial at a time: a burst waits for that dial and shares it (no dial storm).
+    dialing: tokio::sync::Mutex<()>,
+    /// This pool's cap (`MAX_THROWAWAYS`).
+    slots: Arc<tokio::sync::Semaphore>,
+    /// The process-wide one (`MAX_THROWAWAYS_PROCESS`), taken after this pool's own slot.
+    global: Arc<tokio::sync::Semaphore>,
+    /// Node ids of the throwaways dialed (the latest few), for tests.
+    dialed: Mutex<std::collections::VecDeque<String>>,
+}
+
+impl Default for SealedPool {
+    fn default() -> Self { Self::with_global(throwaways_process()) }
+}
+
+impl SealedPool {
+    fn with_global(global: Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            state: Mutex::default(),
+            dialing: tokio::sync::Mutex::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_THROWAWAYS)),
+            global,
+            dialed: Mutex::default(),
+        }
+    }
+}
+
+fn sealed_closed() -> skwod_net::NetError {
+    skwod_net::NetError::Unreachable("the session was closed".into())
+}
+
+fn sealed_busy() -> skwod_net::NetError {
+    skwod_net::NetError::Unreachable("busy; try again".into())
+}
+
+impl SealedPool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current throwaway, if a request starting now may use it. One whose window is over (or
+    /// that is closing — relays turned off) is let go here.
+    fn reuse(&self, now: std::time::Instant) -> Result<Option<Arc<Throwaway>>, skwod_net::NetError> {
+        let mut st = self.lock();
+        if st.closed { return Err(sealed_closed()) }
+        if let Some((t, w)) = st.current.as_mut() {
+            if w.takes(now) && !t.member.is_closing() {
+                w.took(now);
+                return Ok(Some(t.clone()));
+            }
+        }
+        st.current = None;
+        Ok(None)
+    }
+
+    /// A throwaway for a request starting now: the current one, or a new one dialed under
+    /// `dial` — the session's relay setting and host address, with a new random key, an
+    /// OS-assigned port and no port mapping. All of it within `SEALED_GET_DEADLINE`.
+    async fn get(self: &Arc<Self>, dial: (NetConfig, EndpointAddr)) -> Result<Arc<Throwaway>, skwod_net::NetError> {
+        self.get_within(dial, SEALED_GET_DEADLINE).await
+    }
+
+    async fn get_within(self: &Arc<Self>, dial: (NetConfig, EndpointAddr), within: std::time::Duration) -> Result<Arc<Throwaway>, skwod_net::NetError> {
+        let started = std::time::Instant::now();
+        if let Some(t) = self.reuse(started)? { return Ok(t) }
+        let deadline = tokio::time::Instant::from_std(started + within);
+        let _one = tokio::time::timeout_at(deadline, self.dialing.lock()).await.map_err(|_| sealed_busy())?;
+        if let Some(t) = self.reuse(std::time::Instant::now())? { return Ok(t) }
+        // The dial this request waited for failed: so does this request (the next one dials).
+        if self.lock().failed.is_some_and(|at| at >= started) { return Err(sealed_busy()) }
+        let out = self.dial(dial, deadline).await;
+        if out.is_err() { self.lock().failed = Some(std::time::Instant::now()); }
+        out
+    }
+
+    async fn dial(self: &Arc<Self>, dial: (NetConfig, EndpointAddr), deadline: tokio::time::Instant) -> Result<Arc<Throwaway>, skwod_net::NetError> {
+        let slot = tokio::time::timeout_at(deadline, self.slots.clone().acquire_owned()).await
+            .map_err(|_| sealed_busy())?
+            .map_err(|_| sealed_busy())?;
+        // Held from the dial on, for the throwaway's life (review N3).
+        let global = tokio::time::timeout_at(deadline, self.global.clone().acquire_owned()).await
+            .map_err(|_| sealed_busy())?
+            .map_err(|_| sealed_busy())?;
+        let (mut cfg, host) = dial;
+        cfg.secret_key = None;
+        cfg.bind_port = None;
+        cfg.portmapper = false;
+        cfg.external_addrs.clear();
+        // The relay setting is the session's, and the gate has the last word: relays off stays off.
+        let permit = skwod_net::RelayPermit::new(&cfg)?;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() { return Err(sealed_busy()) }
+        let member = permit.run(Member::connect_within(&cfg, host, left)).await??;
+        let mut st = self.lock();
+        if st.closed || !permit.is_current() {
+            member.start_close();
+            return Err(sealed_closed());
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut dialed = self.dialed.lock().unwrap_or_else(|e| e.into_inner());
+            if dialed.len() >= 16 { dialed.pop_front(); }
+            dialed.push_back(member.id().to_z32());
+        }
+        let t = Arc::new(Throwaway { id, member, _slot: slot, _global: global });
+        st.current = Some((t.clone(), SealedWindow::new(std::time::Instant::now())));
+        drop(st);
+        // Let go of it when its window ends (requests still on it finish there; then it closes).
+        let pool = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let ends = {
+                    let Some(pool) = pool.upgrade() else { return };
+                    let st = pool.lock();
+                    match &st.current { Some((t, w)) if t.id == id => w.ends(), _ => return }
+                };
+                tokio::time::sleep_until(tokio::time::Instant::from_std(ends)).await;
+                let Some(pool) = pool.upgrade() else { return };
+                let mut st = pool.lock();
+                let over = match &st.current {
+                    Some((t, w)) if t.id == id => !w.takes(std::time::Instant::now()),
+                    _ => return,
+                };
+                if over { st.current = None; return }
+            }
+        });
+        Ok(t)
+    }
+
+    /// End the current window (review M2): the next request dials a new throwaway; requests
+    /// still on the old one finish there, then it closes.
+    pub(crate) fn end_window(&self) {
+        self.lock().current = None;
+    }
+
+    /// A request on throwaway `id` got no answer (a host that hangs, a connection gone): it takes
+    /// no more requests, and it closes now — it holds its slot no longer.
+    fn discard(&self, t: &Throwaway) {
+        {
+            let mut st = self.lock();
+            if st.current.as_ref().is_some_and(|(c, _)| c.id == t.id) { st.current = None; }
+        }
+        t.member.start_close();
+    }
+
+    /// The session is closing: the current throwaway closes now, and none is dialed any more.
+    fn close(&self) {
+        let current = {
+            let mut st = self.lock();
+            st.closed = true;
+            st.current.take()
+        };
+        if let Some((t, _)) = current { t.member.start_close(); }
+    }
 }
 
 /// Build 52: is the app in front and active? Told by the app (`p2p_set_in_front`); until it says
@@ -474,6 +744,8 @@ async fn connect_permitted(cfg: &NetConfig, host: EndpointAddr, permit: &skwod_n
         pacer: Mutex::new(Pacer::default()),
         suspicion,
         auth: tokio::sync::Mutex::new(()),
+        sealed: Arc::default(),
+        pairing: Arc::default(),
     });
     if !permit.is_current() { return Err(relays_changed()); }
     let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
@@ -489,6 +761,50 @@ async fn logout_upstream(slot: Arc<dyn skwod_net::proxy::Upstream>, token: &str,
     let key = rotation_key.filter(|k| (32..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric()));
     let extra: Vec<(&str, &str)> = key.map(|k| ("x-skwod-rotation-key", k)).into_iter().collect();
     skwod_net::proxy::upstream_request_with(slot, "POST", "/api/auth/logout", token, None, timeout, &extra).await
+}
+
+/// Build 53: the anonymous side of a session (not part of the FFI).
+impl P2pSession {
+    /// One anonymous request over a throwaway member (`SealedPool`) — never over `slot`. Only the
+    /// content type is passed on: nothing that could name the device crosses this path, whatever a
+    /// caller hands in. None when no throwaway could be had (nothing is sent another way).
+    pub(crate) async fn sealed_request(&self, method: &str, path: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Option<(u16, Vec<u8>)> {
+        if self.slot.is_closed() { return None }
+        headers.retain(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        let pool = match SealedKind::of(path) { SealedKind::Pairing => &self.pairing, SealedKind::General => &self.sealed };
+        let dial = self.dial.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let throwaway = pool.get(dial).await.ok()?;
+        let upstream: Arc<dyn skwod_net::proxy::Upstream> = throwaway.member.clone();
+        let out = skwod_net::proxy::direct_request(upstream, method, path, headers, body, 8 * 1024 * 1024,
+                                                   skwod_sync::client::SEALED_REQUEST_TIMEOUT).await;
+        // No answer (a host that accepted and then hung, a connection gone): that throwaway takes
+        // nothing more and closes now (review M1).
+        if out.is_none() { pool.discard(&throwaway); }
+        drop(throwaway);
+        out
+    }
+
+    /// Review M2: end the current anonymous windows — the next anonymous request goes over a new
+    /// throwaway, whatever went before it.
+    pub(crate) fn end_sealed_window(&self) {
+        self.sealed.end_window();
+        self.pairing.end_window();
+    }
+
+    /// Tests: the node id of this session's member connection (what its signed-in requests come from).
+    #[doc(hidden)]
+    pub fn member_id_for_test(&self) -> Option<String> {
+        self.slot.member().map(|m| m.id().to_z32())
+    }
+
+    /// Tests: the node ids of the throwaway members this session dialed (the latest 16 of each
+    /// pool: deposits and the trust root first, then pairing).
+    #[doc(hidden)]
+    pub fn sealed_ids_for_test(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.sealed.dialed.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        ids.extend(self.pairing.dialed.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+        ids
+    }
 }
 
 fn relays_changed() -> CoreError {
@@ -612,6 +928,8 @@ impl P2pSession {
         };
         *self.slot.voice_bearer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.cancel.send_replace(true);
+        self.sealed.close();
+        self.pairing.close();
         let deadline = tokio::time::Instant::now() + CLOSE_WAIT;
         for m in all { let _ = tokio::time::timeout_at(deadline, m.closed()).await; }
     }
@@ -2014,6 +2332,326 @@ mod release_tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("the watcher is woken").unwrap();
         drop(session);
         assert!(weak.upgrade().is_none(), "nothing keeps a released session alive");
+        host.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod sealed_tests {
+    use super::*;
+    use skwod_net::{BiStream, Discovery, EndpointId, Host, HostBackend, LiveKitTarget, SecretKey};
+    use tokio::io::AsyncWriteExt;
+
+    type Fut<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A host that records, for every HTTP request it serves, the node id the QUIC handshake
+    /// authenticated (what a host learns about who is asking) and the request head.
+    struct Peers(Seen);
+    impl HostBackend for Peers {
+        fn serve_http(&self, peer: EndpointId, _relayed: bool, mut io: BiStream) -> Fut<()> {
+            let seen = self.0.clone();
+            Box::pin(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = tokio::io::AsyncReadExt::read(&mut io, &mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push((peer.to_z32(), String::from_utf8_lossy(&buf[..n]).to_lowercase()));
+                let _ = io.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+                let _ = io.shutdown().await;
+            })
+        }
+        fn authorize_voice(&self, _b: String) -> Fut<bool> { Box::pin(async { false }) }
+        fn authorize_room(&self, _b: String, _r: String, _i: String) -> Fut<bool> { Box::pin(async { false }) }
+        fn livekit(&self) -> Fut<Option<LiveKitTarget>> { Box::pin(async { None }) }
+    }
+
+    fn local(mut cfg: NetConfig) -> NetConfig {
+        cfg.public_fallback = false;
+        cfg.discovery = Discovery::None;
+        cfg.portmapper = false;
+        cfg
+    }
+
+    fn peers_of(seen: &Seen, path: &str) -> Vec<String> {
+        seen.lock().unwrap().iter().filter(|(_, h)| h.split_whitespace().nth(1) == Some(path)).map(|(p, _)| p.clone()).collect()
+    }
+
+    async fn signed_in_host() -> (Host, Arc<P2pSession>, skwod_sync::ApiClient, Seen) {
+        let seen: Seen = Arc::default();
+        let host = Host::start(&local(NetConfig::host(SecretKey::generate())), Arc::new(Peers(seen.clone()))).await.unwrap();
+        let session = connect_with(&local(NetConfig::member()), host.loopback_addr()).await.unwrap();
+        let credential = session.sign_in("s3ss10n".into()).await.unwrap();
+        let api = skwod_sync::ApiClient::new(session.base_url()).with_token(credential);
+        (host, session, api, seen)
+    }
+
+    const DEPOSIT: &str = "/api/e2ee/sealed/send";
+
+    /// Build 53 (a): the host sees a sealed deposit come from ANOTHER node id than the
+    /// depositor's signed-in requests — before and after them — and that node id never makes a
+    /// signed-in request. (Before build 53 the deposit rode the session's member connection: one
+    /// node id for both, so the host could tie the deposit to the account.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_host_sees_a_deposit_come_from_another_endpoint_than_the_depositor() {
+        let (host, session, api, seen) = signed_in_host().await;
+        let sealed = api.anonymous();
+        api.get("/api/auth/me").await.unwrap();
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        api.get("/api/auth/me").await.unwrap();
+        let member = session.slot.member().unwrap().id().to_z32();
+        let authed = peers_of(&seen, "/api/auth/me");
+        assert_eq!(authed, vec![member.clone(), member.clone()], "the control: signed-in requests come from the session's member");
+        let deposits = peers_of(&seen, DEPOSIT);
+        assert_eq!(deposits.len(), 1);
+        assert_ne!(deposits[0], member, "the deposit came from the depositor's own endpoint");
+        let all = seen.lock().unwrap().clone();
+        assert!(all.iter().filter(|(p, _)| *p == deposits[0]).all(|(_, h)| !h.contains("authorization")), "the throwaway never carries a session");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Build 53 (b): two deposit batches (further apart than a batch) come from two different
+    /// node ids, neither of them the member's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_deposit_batches_come_from_two_endpoints() {
+        let (host, session, api, seen) = signed_in_host().await;
+        let sealed = api.anonymous();
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        tokio::time::sleep(SEALED_IDLE + std::time::Duration::from_millis(1_500)).await;
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        let member = session.slot.member().unwrap().id().to_z32();
+        let deposits = peers_of(&seen, DEPOSIT);
+        assert_eq!(deposits.len(), 2);
+        assert_ne!(deposits[0], deposits[1], "two batches, one endpoint");
+        assert!(!deposits.contains(&member), "a batch came from the member");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Build 53: requests close together share one throwaway; it stops taking them `SEALED_IDLE`
+    /// after the last one started, and `SEALED_MAX_AGE` after its dial at the latest.
+    #[test]
+    fn a_throwaway_takes_a_batch_then_goes() {
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut w = SealedWindow::new(t0);
+        assert!(w.takes(t0 + ms(1_900)));
+        assert!(!w.takes(t0 + SEALED_IDLE), "idle: gone");
+        // Kept busy, it still goes at its maximum age.
+        let mut at = t0;
+        while at < t0 + SEALED_MAX_AGE { assert!(w.takes(at)); w.took(at); at += ms(1_500); }
+        assert!(!w.takes(t0 + SEALED_MAX_AGE), "never older than the maximum age");
+        assert_eq!(w.ends(), t0 + SEALED_MAX_AGE);
+        assert!(SEALED_MAX_AGE < std::time::Duration::from_secs(10), "inside the host's idle close of a stranger");
+    }
+
+    /// Build 53: a burst of deposits is one dial, not a dial storm — they share one throwaway;
+    /// after its window it is let go and closes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_burst_of_deposits_is_one_dial_and_it_closes_after() {
+        let (host, session, api, seen) = signed_in_host().await;
+        let sealed = api.anonymous();
+        let burst: Vec<_> = (0..12).map(|_| { let s = sealed.clone(); tokio::spawn(async move { s.post(DEPOSIT, serde_json::json!({ "messages": [] })).await }) }).collect();
+        for d in burst { d.await.unwrap().unwrap(); }
+        let deposits = peers_of(&seen, DEPOSIT);
+        assert_eq!(deposits.len(), 12);
+        let distinct: std::collections::BTreeSet<_> = deposits.iter().collect();
+        assert_eq!(distinct.len(), 1, "one dial for the burst: {distinct:?}");
+        assert_eq!(session.sealed_ids_for_test().len(), 1);
+        let throwaway = session.sealed.lock().current.as_ref().map(|(t, _)| Arc::downgrade(&t.member)).expect("the current throwaway");
+        tokio::time::sleep(SEALED_IDLE + std::time::Duration::from_millis(500)).await;
+        assert!(session.sealed.lock().current.is_none(), "let go after its window");
+        assert!(throwaway.upgrade().is_none(), "nothing holds it: dropped, which closes it");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Build 53 (d): the throwaway follows the relay setting. Relays allowed: it may use them
+    /// (it holds a lease of the gate like any relay-allowed endpoint) and turning relays off
+    /// closes it with the rest — the opt-out is confirmed. Relays off at the gate: no throwaway
+    /// is dialed (no relay-allowed endpoint at all) and the deposit is NOT sent another way.
+    /// Relays off for the session: the throwaway is dialed without them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_throwaway_keeps_to_the_relay_setting() {
+        let seen: Seen = Arc::default();
+        let host = Host::start(&local(NetConfig::host(SecretKey::generate())), Arc::new(Peers(seen.clone()))).await.unwrap();
+        let gate = skwod_net::RelayGate::new(true);
+        gate.record_for_test();
+        let mut cfg = local(NetConfig::member());
+        cfg.public_fallback = true;
+        cfg.relay_gate = gate.clone();
+        let session = connect_with(&cfg, host.loopback_addr()).await.unwrap();
+        let credential = session.sign_in("s3ss10n".into()).await.unwrap();
+        let api = skwod_sync::ApiClient::new(session.base_url()).with_token(credential);
+        let sealed = api.anonymous();
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        assert_eq!(gate.open_for_test(), (2, 2), "the member and the throwaway, both under the gate");
+        assert!(gate.off(RELAYS_OFF_BOUND).await, "relays off is confirmed with a throwaway alive");
+        assert_eq!(gate.open_for_test().0, 0, "the throwaway closed with the rest");
+        let before = peers_of(&seen, DEPOSIT).len();
+        assert!(sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.is_err(), "relays are off: no throwaway that may use them");
+        assert_eq!(gate.open_for_test().1, 2, "nothing relay-allowed was bound");
+        assert_eq!(peers_of(&seen, DEPOSIT).len(), before, "and the deposit did not go another way");
+        session.disconnect().await;
+        // A session dialed without relays (the user's setting is off): its throwaway is too.
+        let mut off = local(NetConfig::member());
+        off.relay_gate = gate.clone();
+        let session = connect_with(&off, host.loopback_addr()).await.unwrap();
+        let credential = session.sign_in("s3ss10n".into()).await.unwrap();
+        let api = skwod_sync::ApiClient::new(session.base_url()).with_token(credential);
+        api.anonymous().post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        assert_eq!(gate.open_for_test().1, 2, "a throwaway without relays takes no lease");
+        assert_eq!(gate.live(), 0);
+        let member = session.member_id_for_test().unwrap();
+        let last = peers_of(&seen, DEPOSIT).pop().unwrap();
+        assert_ne!(last, member);
+        assert_eq!(session.sealed_ids_for_test(), vec![last], "it was this session's throwaway");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Review M2: a signed-in request between two anonymous ones, and the flow ends the window
+    /// (`ApiClient::end_anonymous_window`): the second comes from a NEW node id, as the host sees
+    /// it — not the one the first used. (The control: without it, one node id for both.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_signed_in_request_between_two_anonymous_ones_ends_the_window() {
+        let (host, session, api, seen) = signed_in_host().await;
+        let sealed = api.anonymous();
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        let control = peers_of(&seen, DEPOSIT);
+        assert_eq!(control[0], control[1], "the control: one window, one node id");
+        api.get("/api/e2ee/users/u/devices").await.unwrap();
+        sealed.end_anonymous_window();
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        let deposits = peers_of(&seen, DEPOSIT);
+        let member = session.member_id_for_test().unwrap();
+        assert_eq!(peers_of(&seen, "/api/e2ee/users/u/devices"), vec![member.clone()]);
+        assert_ne!(deposits[2], deposits[0], "the re-deposit rode the first deposit's endpoint");
+        assert_ne!(deposits[2], member);
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Review L2: the pair request and its claims (they name an account) never share a node id
+    /// with deposits or the trust root — before or after them, within one window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_request_has_throwaways_of_its_own() {
+        let (host, session, api, seen) = signed_in_host().await;
+        let sealed = api.anonymous();
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        sealed.post("/api/e2ee/pair-requests", serde_json::json!({ "username": "alice" })).await.unwrap();
+        sealed.post("/api/e2ee/pair-requests/r1/claim", serde_json::json!({})).await.unwrap();
+        sealed.get("/api/e2ee/trust-root").await.unwrap();
+        sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        let deposits = peers_of(&seen, DEPOSIT);
+        let pairing: Vec<String> = [peers_of(&seen, "/api/e2ee/pair-requests"), peers_of(&seen, "/api/e2ee/pair-requests/r1/claim")].concat();
+        let root = peers_of(&seen, "/api/e2ee/trust-root");
+        assert_eq!(pairing[0], pairing[1], "the polls of one pairing may share theirs");
+        for p in &pairing {
+            assert!(!deposits.contains(p) && !root.contains(p), "a pairing request shared a node id with a deposit: {p}");
+        }
+        assert_eq!(deposits[0], deposits[1], "deposits keep their batch window");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// A host that accepts every request and never answers.
+    struct Hangs;
+    impl HostBackend for Hangs {
+        fn serve_http(&self, _peer: EndpointId, _relayed: bool, io: BiStream) -> Fut<()> {
+            Box::pin(async move { std::future::pending::<()>().await; drop(io) })
+        }
+        fn authorize_voice(&self, _b: String) -> Fut<bool> { Box::pin(async { false }) }
+        fn authorize_room(&self, _b: String, _r: String, _i: String) -> Fut<bool> { Box::pin(async { false }) }
+        fn livekit(&self) -> Fut<Option<LiveKitTarget>> { Box::pin(async { None }) }
+    }
+
+    /// Review M1: hosts that hang hold only their own sessions' throwaways. With two of them
+    /// stuck mid-request, a deposit to another host goes at once (before: the process-wide cap
+    /// of 2 was theirs, and it waited 10 s and failed); the hung requests end within the
+    /// anonymous request timeout, and their throwaways close.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hung_host_does_not_delay_a_deposit_to_another() {
+        let mut hung = Vec::new();
+        for _ in 0..2 {
+            let host = Host::start(&local(NetConfig::host(SecretKey::generate())), Arc::new(Hangs)).await.unwrap();
+            let session = connect_with(&local(NetConfig::member()), host.loopback_addr()).await.unwrap();
+            let sealed = skwod_sync::ApiClient::new(session.base_url()).anonymous();
+            let started = std::time::Instant::now();
+            let stuck = tokio::spawn(async move { (sealed.post(DEPOSIT, serde_json::json!({ "messages": [] })).await, started.elapsed()) });
+            hung.push((host, session, stuck));
+        }
+        // Both hung deposits are on their throwaways now.
+        let t0 = std::time::Instant::now();
+        while hung.iter().any(|(_, s, _)| s.sealed.lock().current.is_none()) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the hung hosts' throwaways were not dialed");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (host, session, api, seen) = signed_in_host().await;
+        let started = std::time::Instant::now();
+        api.anonymous().post(DEPOSIT, serde_json::json!({ "messages": [] })).await.expect("the deposit to the good host");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "it waited for the hung hosts: {:?}", started.elapsed());
+        assert_eq!(peers_of(&seen, DEPOSIT).len(), 1);
+        for (h, s, stuck) in hung {
+            let throwaway = s.sealed.lock().current.as_ref().map(|(t, _)| Arc::downgrade(&t.member));
+            let (out, took) = stuck.await.unwrap();
+            assert!(out.is_err(), "no answer is an error");
+            assert!(took < skwod_sync::client::SEALED_REQUEST_TIMEOUT + std::time::Duration::from_secs(3), "it ended within the timeout: {took:?}");
+            assert!(s.sealed.lock().current.is_none(), "the hung throwaway takes nothing more");
+            if let Some(m) = throwaway.and_then(|w| w.upgrade()) { assert!(m.is_closing(), "and it closes"); }
+            s.disconnect().await;
+            h.shutdown().await;
+        }
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Review N3: the process-wide cap counts dials and live throwaways and holds; a host whose
+    /// pool is full (its own cap) does not starve another host's. (A cap of 4 here, so the test
+    /// does not take the real one from the tests running beside it.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_process_cap_holds_and_one_host_does_not_starve_another() {
+        let global = Arc::new(tokio::sync::Semaphore::new(4));
+        let (host_a, session_a, _api_a, _) = signed_in_host().await;
+        let (host_b, session_b, _api_b, _) = signed_in_host().await;
+        let dial = |s: &Arc<P2pSession>| s.dial.lock().unwrap().clone();
+        let (a, b, c) = (Arc::new(SealedPool::with_global(global.clone())), Arc::new(SealedPool::with_global(global.clone())), Arc::new(SealedPool::with_global(global.clone())));
+        let short = std::time::Duration::from_millis(1_500);
+        // Host A's pool fills its own cap with throwaways still in use (a host that hangs).
+        let mut held = Vec::new();
+        for _ in 0..MAX_THROWAWAYS {
+            held.push(a.get_within(dial(&session_a), short).await.expect("A's own throwaways"));
+            a.end_window();
+        }
+        assert!(a.get_within(dial(&session_a), short).await.is_err(), "A is at its own cap");
+        // B is not starved by it.
+        let b1 = b.get_within(dial(&session_b), short).await.expect("B gets one beside A's");
+        assert_eq!(global.available_permits(), 0, "dials and live throwaways count against the cap");
+        // The process cap holds: nothing more anywhere…
+        c.end_window();
+        assert!(c.get_within(dial(&session_b), short).await.is_err(), "the process cap held");
+        // …until one goes.
+        drop(held.pop());
+        let c1 = c.get_within(dial(&session_b), short).await.expect("a slot came back");
+        assert_ne!(c1.member.id(), b1.member.id());
+        drop((held, b1, c1));
+        for p in [&a, &b, &c] { p.close(); }
+        session_a.disconnect().await;
+        session_b.disconnect().await;
+        host_a.shutdown().await;
+        host_b.shutdown().await;
+    }
+
+    /// Build 53: a session that disconnects closes its throwaway at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disconnect_closes_the_throwaway() {
+        let (host, session, api, _seen) = signed_in_host().await;
+        api.anonymous().post(DEPOSIT, serde_json::json!({ "messages": [] })).await.unwrap();
+        let throwaway = session.sealed.lock().current.as_ref().map(|(t, _)| t.member.clone()).expect("the current throwaway");
+        session.disconnect().await;
+        assert!(throwaway.is_closing(), "closing at once");
+        tokio::time::timeout(std::time::Duration::from_secs(5), throwaway.closed()).await.expect("closed");
+        assert!(api.anonymous().post(DEPOSIT, serde_json::json!({ "messages": [] })).await.is_err());
         host.shutdown().await;
     }
 }

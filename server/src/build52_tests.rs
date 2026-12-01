@@ -317,7 +317,7 @@ async fn a_reset_during_the_grace_keeps_the_callers_own_sign_in() {
 }
 
 /// Waits until `n` backends of this test's PostgreSQL database wait for a lock.
-async fn lock_waiters(db: &crate::state::Db, n: i64) {
+pub(crate) async fn lock_waiters(db: &crate::state::Db, n: i64) {
     for _ in 0..300 {
         let w: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").fetch_one(db).await.unwrap();
         if w >= n {

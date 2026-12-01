@@ -442,7 +442,7 @@ pub(crate) async fn create_session(state: &AppState, user_id: &str) -> Result<Se
     Ok(session)
 }
 
-async fn insert_session(tx: &mut sqlx::Transaction<'_, sqlx::Any>, state: &AppState, user_id: &str) -> Result<SessionResponse, ApiError> {
+pub(crate) async fn insert_session(tx: &mut sqlx::Transaction<'_, sqlx::Any>, state: &AppState, user_id: &str) -> Result<SessionResponse, ApiError> {
     let mut raw = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut raw);
     let token = hex::encode(raw);

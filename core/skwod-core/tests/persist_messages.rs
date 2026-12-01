@@ -23,8 +23,9 @@ async fn own_messages_persist_across_restart() {
     let a = signup(base.clone(), a_user.clone(), "e2e-strong-pw-123".into(), String::new()).await.unwrap();
     let b = signup(base.clone(), b_user.clone(), "e2e-strong-pw-123".into(), String::new()).await.unwrap();
 
-    let dir = std::env::temp_dir().join(format!("skwod-persist-{stamp}"));
-    std::fs::create_dir_all(&dir).unwrap();
+    // Removed when the test ends or panics (build 53).
+    let tmp = tempfile::Builder::new().prefix("skwod-persist-").tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let cache_a = dir.join("a.sqlite3").to_string_lossy().to_string();
     let key = "ab".repeat(32);
 
@@ -63,6 +64,5 @@ async fn own_messages_persist_across_restart() {
         "own message lost across restart: {after:?}"
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
     println!("MSG_PERSIST_OK history_len={}", after.len());
 }

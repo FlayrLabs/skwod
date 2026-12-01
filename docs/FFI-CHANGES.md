@@ -868,3 +868,13 @@ second process and no such lock).
 | `P2pSession.logout(timeout_ms, rotation_key: String?)` / `P2pSession.end_session(unregister_push, timeout_ms, rotation_key: String?)` | New last argument: the outstanding rotation's key, sent with the sign-out over the member connection (the host then also ends the unused successor). `None` as before. |
 | `rotate_session` | A build 52 host answers a repeat with the same key with the SAME token. |
 | `set_hosted_here(base_url: String?)` *new free function* | The base URL of the skwod this device runs itself (a loopback address with no path), or `None` to clear. The Mac host manager calls it with its own server's proven address and clears it when the child goes. Only for that base does `voice_token` accept a call server on this device's loopback; a base that merely looks like loopback (a p2p front whose session lookup missed, a port-forward) does not count. |
+
+## Build 53
+
+No change to the UniFFI surface. Behaviour behind it: through a p2p session, the core's anonymous
+requests (sealed-sender deposits, the trust root, the session-less pair request and its claims —
+made by `send_dm`, the sender-key / space-key hand-offs, `pair_begin` / `pair_poll`) go over a
+throwaway member of their own instead of the session's member connection (`SECURITY.md` →
+Metadata); over https each is made on a new connection. They may take a dial longer the first time
+in a batch, and fail (as unreachable) rather than use the member connection when no throwaway can
+be dialed. The apps need no change: they make no anonymous request themselves.

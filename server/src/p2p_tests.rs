@@ -35,10 +35,8 @@ fn local_only(mut cfg: NetConfig) -> NetConfig {
 
 async fn world() -> World {
     let (_, db) = crate::tests::test_app().await;
-    let blob_dir = std::env::temp_dir().join(format!("skwod-p2p-test-{}", crate::state::new_id()));
-    std::fs::create_dir_all(&blob_dir).unwrap();
-    let mut state = AppState::new(db, blob_dir);
-    state.blob_free_floor_bytes = 0; // not a test of how full the build machine is
+    // (A directory of its own, removed with the state: build 53.)
+    let state = crate::tests::finish_state_in(db, crate::tests::test_dir());
     let app = crate::api::router(state.clone());
     let host = crate::p2p::start_with(state.clone(), app.clone(), &local_only(NetConfig::host(SecretKey::generate()))).await.unwrap();
     let member = Member::connect(&local_only(NetConfig::member()), host.loopback_addr()).await.unwrap();

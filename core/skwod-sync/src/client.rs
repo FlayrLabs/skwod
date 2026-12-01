@@ -87,6 +87,16 @@ pub struct ApiClient {
     http: reqwest::Client,
     base: String,
     token: Option<String>,
+    /// Build 53: the credential-less client of the ANONYMOUS requests (sealed-sender deposits,
+    /// the trust root, the session-less pair request and its claims). Each request goes out on a
+    /// connection of its own — never the signed-in client's ([`ApiClient::anonymous`]).
+    sealed: bool,
+    /// Build 53 (review M2): how many requests the signed-in side of this client has made — so a
+    /// flow can tell whether one sat between two of its anonymous requests (it then ends the
+    /// anonymous window first: [`ApiClient::end_anonymous_window`]). Shared by its clones.
+    sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Anonymous windows this client ended (tests).
+    windows: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Reject plaintext `http://` to a NON-loopback host — the bearer token + E2EE routing metadata
@@ -185,7 +195,8 @@ pub fn is_retired_base(base_url: &str) -> bool {
 // ([`front_sign_in`], [`front_rotate`]) — never as a side effect of building a client. A sign-in
 // hands out an opaque random credential `front-<hex>`; clients of that front hold and send ONLY
 // that (`Authorization: Bearer front-<hex>`), and the front swaps it for the token on its way to
-// the host. A request with no Authorization gets none (sealed-sender deposits stay anonymous);
+// the host. A request with no Authorization gets none; the anonymous requests (sealed-sender
+// deposits) do not come this way at all since build 53 (`SealedTransport`);
 // an unknown or signed-out credential is refused, not sent; the real token never exists in a client of a
 // front and never crosses loopback.
 
@@ -354,6 +365,83 @@ pub fn set_front_transport(t: FrontTransport) {
     if slot.is_none() { *slot = Some(t); }
 }
 
+/// Build 53: how the ANONYMOUS requests of a front's clients ([`ApiClient::anonymous`]) reach its
+/// host: over a throwaway connection of their own — a fresh endpoint with a new random key —
+/// never the member connection the signed-in requests use. Same shape as [`FrontTransport`];
+/// set by `skwod-core`. Without it nothing anonymous is sent to a front (fail closed).
+pub type SealedTransport = FrontTransport;
+
+fn sealed_transport() -> &'static std::sync::Mutex<Option<SealedTransport>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<Option<SealedTransport>>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Install the in-process transport for anonymous requests to fronts (once).
+pub fn set_sealed_transport(t: SealedTransport) {
+    let mut slot = sealed_transport().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() { *slot = Some(t); }
+}
+
+/// Build 53 (review M2): end the current anonymous window of a front's host — the next anonymous
+/// request goes over a NEW throwaway (requests still on the old one finish there). Set by
+/// `skwod-core`; keyed by the front's secret.
+pub type SealedEnd = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
+fn sealed_end() -> &'static std::sync::Mutex<Option<SealedEnd>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<Option<SealedEnd>>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Install the hook that ends an anonymous window (once).
+pub fn set_sealed_end(t: SealedEnd) {
+    let mut slot = sealed_end().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() { *slot = Some(t); }
+}
+
+/// The longest an anonymous request may take, end to end (build 53, review M1): a host that
+/// accepts and then never answers holds nothing for longer.
+pub const SEALED_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Where an anonymous request goes, decided ONCE before its pause (review L1): a front that goes
+/// away during the pause must not turn it into a plain HTTP request to the front's URL.
+enum SealedRoute {
+    Front(String, SealedTransport),
+    Direct,
+}
+
+/// The longest random pause before an anonymous request, in milliseconds (build 53): a deposit
+/// does not leave at a fixed interval after the signed-in request that preceded it.
+pub const SEALED_JITTER_MS: u64 = 200;
+
+/// An answer from a front's host: `(status, body)` into the client's result.
+fn front_answer(status: u16, out: Vec<u8>) -> Result<Value, ClientError> {
+    let text = String::from_utf8(out).map_err(|_| ClientError::Shape)?;
+    if !(200..300).contains(&status) {
+        return Err(ClientError::Status { status, body: text });
+    }
+    if text.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&text).map_err(|_| ClientError::Shape)
+}
+
+/// An HTTP answer into the client's result (body capped at [`MAX_RESPONSE`]).
+async fn answer(res: reqwest::Response) -> Result<Value, ClientError> {
+    let status = res.status();
+    // Fast reject: if the server advertises a Content-Length over the cap, don't even buffer it.
+    if res.content_length().is_some_and(|len| len > MAX_RESPONSE as u64) {
+        return Err(ClientError::Transport("response body exceeds maximum size".into()));
+    }
+    let text = read_body_capped(res, MAX_RESPONSE).await?;
+    if !status.is_success() {
+        return Err(ClientError::Status { status: status.as_u16(), body: text });
+    }
+    if text.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&text).map_err(|_| ClientError::Shape)
+}
+
 /// Does `base_url` have the shape of a front URL (`http://127.0.0.1:<port>/<32 hex>`)? Then it
 /// is either a live front or a dead one — and nothing is sent to a dead one.
 pub fn looks_like_front(base_url: &str) -> bool {
@@ -494,7 +582,7 @@ impl ApiClient {
             .read_timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, base: base_url.into().trim_end_matches('/').to_string(), token: None }
+        Self { http, base: base_url.into().trim_end_matches('/').to_string(), token: None, sealed: false, sent: Default::default(), windows: Default::default() }
     }
 
     /// The credential this client presents. Empty: none. Decided here, once: a client of a front
@@ -513,15 +601,57 @@ impl ApiClient {
         } else {
             Some(token)
         };
+        // A client that presents a session is never the anonymous one.
+        if self.token.is_some() { self.sealed = false; }
         self
     }
 
-    /// A credential-less sibling of this client for **sealed-sender deposits**: no bearer token.
-    /// Over https it has its own connection pool; through a p2p front it shares the device's
-    /// member connection, so the host can link a deposit by connection (a known gap, tracked for
-    /// build 52: SECURITY.md, Metadata).
+    /// A credential-less sibling of this client for the **anonymous requests** (sealed-sender
+    /// deposits, the trust root, the session-less pair request and its claims). Build 53: it
+    /// never shares a connection with a signed-in request, nor with an earlier anonymous one
+    /// outside its batch — over https every request is made by an HTTP client of its own (no
+    /// pooled keep-alive, no TLS session to resume, no cookies); through a p2p front it goes over
+    /// a THROWAWAY member (a fresh endpoint with a new random key, `skwod-core`'s
+    /// [`SealedTransport`]) and never over the device's member connection. It carries no
+    /// Authorization, no build header and no extra header at all (SECURITY.md, Metadata).
     pub fn anonymous(&self) -> Self {
+        Self { sealed: true, ..Self::new(self.base.clone()) }
+    }
+
+    /// A credential-less client of the same base for a session that is about to be signed in
+    /// (pairing): an ordinary client, not the anonymous one.
+    pub fn unsigned(&self) -> Self {
         Self::new(self.base.clone())
+    }
+
+    /// Build 53 (review M2): end the anonymous window — this client's next anonymous request goes
+    /// over a new throwaway endpoint, not the one an earlier request of the window used. A flow
+    /// calls it when a signed-in request sat between two of its anonymous ones (otherwise one
+    /// node id would join them). Over https each anonymous request has a connection of its own
+    /// already: nothing to end there.
+    pub fn end_anonymous_window(&self) {
+        if !self.sealed { return }
+        self.windows.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(secret) = front_secret_of(&self.base) {
+            let hook = sealed_end().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(end) = hook { end(secret); }
+        }
+    }
+
+    /// Requests made so far by the signed-in side of this client (and its clones).
+    pub fn requests_sent(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Tests: anonymous windows this client (and its clones) ended.
+    #[doc(hidden)]
+    pub fn windows_ended_for_test(&self) -> u64 {
+        self.windows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Is this the anonymous client ([`ApiClient::anonymous`])?
+    pub fn is_anonymous(&self) -> bool {
+        self.sealed
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -577,6 +707,10 @@ impl ApiClient {
         if is_front_suspect(&self.base) {
             return Err(ClientError::Transport("the connection to the host is being checked; try again".into()));
         }
+        if self.sealed {
+            return self.sealed_request(method, path, body, headers).await;
+        }
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(secret) = front_secret_of(&self.base) {
             return self.via_front(secret, method, path, body, headers).await;
         }
@@ -591,20 +725,66 @@ impl ApiClient {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let res = req.send().await.map_err(|e| ClientError::Transport(e.to_string()))?;
-        let status = res.status();
-        // Fast reject: if the server advertises a Content-Length over the cap, don't even buffer it.
-        if res.content_length().is_some_and(|len| len > MAX_RESPONSE as u64) {
-            return Err(ClientError::Transport("response body exceeds maximum size".into()));
+        answer(req.send().await.map_err(|e| ClientError::Transport(e.to_string()))?).await
+    }
+
+    /// Build 53: an anonymous request. Nothing of the session goes with it — no token (there is
+    /// none), no build header, and no extra header (a device proof, a rotation key or an install
+    /// secret on this path would name the device: refused here, not sent). After a short random
+    /// pause (so it does not follow a signed-in request at a fixed interval), through a p2p front
+    /// it goes over the [`SealedTransport`] — a throwaway member, never the session's — and
+    /// anywhere else over a connection of its own.
+    async fn sealed_request(&self, method: reqwest::Method, path: &str, body: Option<Value>, headers: &[(&'static str, &str)]) -> Result<Value, ClientError> {
+        if self.token.is_some() || !headers.is_empty() {
+            return Err(ClientError::Transport("an anonymous request carries nothing of the session".into()));
         }
-        let text = read_body_capped(res, MAX_RESPONSE).await?;
-        if !status.is_success() {
-            return Err(ClientError::Status { status: status.as_u16(), body: text });
+        let route = self.sealed_route()?;
+        let pause = rand::random::<u64>() % (SEALED_JITTER_MS + 1);
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        self.sealed_send(route, method, path, body).await
+    }
+
+    /// The way an anonymous request takes, decided before its pause. Fail closed: a base with a
+    /// front's shape goes only over that front's [`SealedTransport`]; without one (a front that
+    /// is gone, no transport installed) it is an error and never a plain HTTP request.
+    fn sealed_route(&self) -> Result<SealedRoute, ClientError> {
+        if let Some(secret) = front_secret_of(&self.base) {
+            // Never over the member connection the signed-in requests use.
+            return match sealed_transport().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                Some(t) => Ok(SealedRoute::Front(secret, t)),
+                None => Err(ClientError::Transport("no anonymous connection to the host".into())),
+            };
         }
-        if text.is_empty() {
-            return Ok(Value::Null);
+        if looks_like_front(&self.base) {
+            return Err(ClientError::Transport("this connection to the host was closed; reconnecting".into()));
         }
-        serde_json::from_str(&text).map_err(|_| ClientError::Shape)
+        Ok(SealedRoute::Direct)
+    }
+
+    async fn sealed_send(&self, route: SealedRoute, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, ClientError> {
+        if let SealedRoute::Front(secret, t) = route {
+            let mut hs = Vec::new();
+            let bytes = match body {
+                Some(b) => { hs.push(("content-type".to_string(), "application/json".to_string())); Some(serde_json::to_vec(&b).map_err(|_| ClientError::Shape)?) }
+                None => None,
+            };
+            let (status, out) = t(secret, method.as_str().to_string(), path.to_string(), hs, bytes).await
+                .ok_or_else(|| ClientError::Transport("the host could not be reached anonymously".into()))?;
+            return front_answer(status, out);
+        }
+        // An HTTP client for this one request: its connection is not pooled (it closes after the
+        // answer), it has no TLS session cache shared with anything, and it keeps no cookies.
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(SEALED_REQUEST_TIMEOUT)
+            .pool_max_idle_per_host(0)
+            .build()
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let mut req = http.request(method, format!("{}{path}", self.base));
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        answer(req.send().await.map_err(|e| ClientError::Transport(e.to_string()))?).await
     }
 
     /// A JSON request to a front's host, in process over the member connection (never the
@@ -629,17 +809,15 @@ impl ApiClient {
         };
         let (status, out) = t(secret, method.as_str().to_string(), path.to_string(), hs, bytes).await
             .ok_or_else(|| ClientError::Transport("the host did not answer".into()))?;
-        let text = String::from_utf8(out).map_err(|_| ClientError::Shape)?;
-        if !(200..300).contains(&status) {
-            return Err(ClientError::Status { status, body: text });
-        }
-        if text.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).map_err(|_| ClientError::Shape)
+        front_answer(status, out)
     }
 
     fn guarded(&self, method: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder, ClientError> {
+        if self.sealed {
+            // Blob transfers are a session's: never on the anonymous client.
+            return Err(ClientError::Transport("an anonymous request carries nothing of the session".into()));
+        }
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if is_front_suspect(&self.base) {
             return Err(ClientError::Transport("the connection to the host is being checked; try again".into()));
         }
@@ -867,6 +1045,19 @@ mod front_tests {
         log
     }
 
+    /// The anonymous requests' test transport (build 53): records (secret, headers); a path
+    /// ending in `/unreachable` gets no answer (a throwaway that could not be dialed).
+    fn sealed_recorded() -> Recorded {
+        static LOG: std::sync::OnceLock<Recorded> = std::sync::OnceLock::new();
+        let log = LOG.get_or_init(Default::default).clone();
+        let sink = log.clone();
+        set_sealed_transport(std::sync::Arc::new(move |secret, _m, path, headers, _b| {
+            sink.lock().unwrap().push((secret, headers));
+            Box::pin(async move { (!path.ends_with("/unreachable")).then(|| (200u16, b"{}".to_vec())) })
+        }));
+        log
+    }
+
     fn auth_of(log: &[(String, Vec<(String, String)>)], secret: &str) -> Vec<Option<String>> {
         log.iter().filter(|(s, _)| s == secret)
             .map(|(_, h)| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.clone())).collect()
@@ -874,10 +1065,12 @@ mod front_tests {
 
     /// Build 51 (B + review H2): the core's requests to a front go IN PROCESS (never to the
     /// loopback port — the recorder listening there gets nothing); a credential becomes the token
-    /// there; a sealed-sender deposit carries no Authorization at all.
+    /// there; a sealed-sender deposit carries no Authorization at all — and (build 53) does not
+    /// take the session's way to the host either, but the anonymous one.
     #[tokio::test]
     async fn the_token_never_crosses_loopback_and_sealed_sender_stays_anonymous() {
         let log = recorded();
+        let sealed_log = sealed_recorded();
         let (port, heads) = recorder().await;
         let (secret, base) = front(port);
         let credential = front_sign_in(&secret, "real-session-token").unwrap();
@@ -886,10 +1079,65 @@ mod front_tests {
         client.request(reqwest::Method::GET, "/api/auth/me", None).await.unwrap();
         client.anonymous().request(reqwest::Method::POST, "/api/sealed/deposit", Some(serde_json::json!({}))).await.unwrap();
         let auths = auth_of(&log.lock().unwrap(), &secret);
-        assert_eq!(auths, vec![Some("Bearer real-session-token".to_string()), None], "the deposit carries nothing");
+        assert_eq!(auths, vec![Some("Bearer real-session-token".to_string())], "the deposit did not take the session's way");
+        let sealed: Vec<Vec<(String, String)>> = sealed_log.lock().unwrap().iter().filter(|(s, _)| *s == secret).map(|(_, h)| h.clone()).collect();
+        assert_eq!(sealed, vec![vec![("content-type".to_string(), "application/json".to_string())]], "the deposit carries nothing but its content type");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(heads.lock().unwrap().is_empty(), "nothing went to the loopback port");
         unregister_front(&secret);
+    }
+
+    /// Build 53: an anonymous request whose own way to the host failed is NOT sent the session's
+    /// way instead; one that would carry anything of the session (a device proof, a rotation key)
+    /// is refused before it is sent; blob transfers are never anonymous; and a client that is
+    /// given a session is not the anonymous one any more.
+    #[tokio::test]
+    async fn an_anonymous_request_fails_closed() {
+        let log = recorded();
+        let sealed_log = sealed_recorded();
+        let (secret, base) = front(4996);
+        let credential = front_sign_in(&secret, "the-token").unwrap();
+        let client = ApiClient::new(base.clone()).with_token(credential.clone());
+        let anon = client.anonymous();
+        assert!(anon.is_anonymous() && anon.token().is_none());
+        assert!(anon.post("/api/e2ee/unreachable", serde_json::json!({})).await.is_err(), "no throwaway: no deposit");
+        assert!(auth_of(&log.lock().unwrap(), &secret).is_empty(), "nothing went over the session's way");
+        let before = sealed_log.lock().unwrap().len();
+        assert!(anon.signed(reqwest::Method::POST, "/api/x", None, "proof").await.is_err());
+        assert!(anon.post_with_header("/api/x", serde_json::json!({}), "x-skwod-rotation-key", "k").await.is_err());
+        assert!(anon.get_with_header("/api/x", "x-skwod-install", "s").await.is_err());
+        assert!(anon.guarded(reqwest::Method::GET, "/api/blobs/x").is_err());
+        assert_eq!(sealed_log.lock().unwrap().len(), before, "refused before anything was sent");
+        assert!(auth_of(&log.lock().unwrap(), &secret).is_empty());
+        let signed = anon.clone().with_token(credential);
+        assert!(!signed.is_anonymous(), "a client with a session is an ordinary one");
+        assert!(!client.unsigned().is_anonymous() && client.unsigned().token().is_none());
+        unregister_front(&secret);
+    }
+
+    /// Build 53, review L1: an anonymous request's way is decided BEFORE its random pause. A
+    /// front that goes away during the pause does not turn it into a plain HTTP request to the
+    /// front's URL (the loopback recorder gets nothing); a base of a front's shape that is not a
+    /// live front has no way at all — an error, never HTTP.
+    #[tokio::test]
+    async fn an_anonymous_request_keeps_its_way_through_the_pause() {
+        let sealed_log = sealed_recorded();
+        let (port, heads) = recorder().await;
+        let (secret, base) = front(port);
+        let anon = ApiClient::new(base.clone()).anonymous();
+        let route = anon.sealed_route().unwrap();
+        assert!(matches!(route, SealedRoute::Front(ref s, _) if *s == secret));
+        unregister_front(&secret); // the front goes away during the pause
+        assert!(front_secret_of(&base).is_none() && looks_like_front(&base));
+        anon.sealed_send(route, reqwest::Method::POST, "/api/e2ee/sealed/send", Some(serde_json::json!({}))).await.unwrap();
+        assert_eq!(sealed_log.lock().unwrap().iter().filter(|(s, _)| *s == secret).count(), 1, "it went the anonymous way it was given");
+        // A front-shaped base with no live front: no route, and nothing sent anywhere.
+        assert!(anon.sealed_route().is_err());
+        assert!(anon.post("/api/e2ee/sealed/send", serde_json::json!({})).await.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(heads.lock().unwrap().is_empty(), "nothing went to the loopback port");
+        // Elsewhere (https, a LAN host) it is a connection of its own.
+        assert!(matches!(ApiClient::new("https://example.invalid").anonymous().sealed_route(), Ok(SealedRoute::Direct)));
     }
 
     /// Review: an empty token means no token — no Authorization, no credential.
@@ -1059,5 +1307,81 @@ mod ct_tests {
         assert!(!super::ct_eq(b"front-abc", b"front-abd"));
         assert!(!super::ct_eq(b"front-abc", b"front-ab"));
         assert!(!super::ct_eq(b"", b"x"));
+    }
+}
+
+#[cfg(test)]
+mod sealed_https_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A keep-alive HTTP/1.1 server: every connection it accepts gets an index; it records the
+    /// head of each request under the index of the connection it came on, answers 200 `{}` with a
+    /// cookie, and keeps the connection open for the next request.
+    async fn keep_alive_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>> = Default::default();
+        let all = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let index = { let mut c = all.lock().unwrap(); c.push(Vec::new()); c.len() - 1 };
+                let all = all.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        // One request: the head, then a body of content-length bytes.
+                        let head_end = loop {
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4 }
+                            match tcp.read(&mut chunk).await { Ok(0) | Err(_) => return, Ok(n) => buf.extend_from_slice(&chunk[..n]) }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                        let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        while buf.len() < head_end + len {
+                            match tcp.read(&mut chunk).await { Ok(0) | Err(_) => return, Ok(n) => buf.extend_from_slice(&chunk[..n]) }
+                        }
+                        buf.drain(..head_end + len);
+                        all.lock().unwrap()[index].push(head);
+                        if tcp.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nset-cookie: tracker=1\r\n\r\n{}").await.is_err() { return }
+                    }
+                });
+            }
+        });
+        (port, conns)
+    }
+
+    /// Build 53 (e) + (c): over https (here: plain http to loopback, the same client code), every
+    /// sealed request opens a connection of its own — never one of the signed-in client's pool,
+    /// never one an earlier sealed request used — and carries nothing of the session: no
+    /// Authorization, no build, no device proof, no rotation key, no cookie, no user agent.
+    /// The control: the signed-in client keeps ONE connection for all its requests.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_sealed_request_opens_its_own_connection_and_says_nothing_of_the_session() {
+        let (port, conns) = keep_alive_server().await;
+        let signed_in = ApiClient::new(format!("http://127.0.0.1:{port}")).with_token("the-session-token");
+        let sealed = signed_in.anonymous();
+        signed_in.get("/api/auth/me").await.unwrap();
+        sealed.post("/api/e2ee/sealed/send", json!({ "messages": [] })).await.unwrap();
+        signed_in.get("/api/auth/me").await.unwrap();
+        sealed.post("/api/e2ee/sealed/send", json!({ "messages": [] })).await.unwrap();
+        sealed.get("/api/e2ee/trust-root").await.unwrap();
+        signed_in.get("/api/auth/me").await.unwrap();
+        // (Each answer is read before the next request goes out; a connection is counted when
+        // accepted.)
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let conns = conns.lock().unwrap().clone();
+        let authed: Vec<&Vec<String>> = conns.iter().filter(|c| c.iter().any(|h| h.contains("authorization"))).collect();
+        assert_eq!(authed.len(), 1, "the control: the signed-in client reuses its connection: {conns:?}");
+        assert_eq!(authed[0].len(), 3);
+        assert!(authed[0].iter().all(|h| h.contains("authorization: bearer the-session-token")), "no sealed request on the signed-in connection: {conns:?}");
+        let sealed_conns: Vec<&Vec<String>> = conns.iter().filter(|c| !c.iter().any(|h| h.contains("authorization"))).collect();
+        assert_eq!(sealed_conns.len(), 3, "one connection per sealed request: {conns:?}");
+        for c in sealed_conns {
+            assert_eq!(c.len(), 1, "a sealed connection carries one request: {c:?}");
+            for bad in ["authorization", "x-skwod-build", "x-skwod-device-proof", "x-skwod-rotation-key", "cookie", "user-agent", "the-session-token", "front-"] {
+                assert!(!c[0].contains(bad), "{bad} on a sealed request: {}", c[0]);
+            }
+        }
     }
 }

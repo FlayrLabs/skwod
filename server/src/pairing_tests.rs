@@ -597,3 +597,174 @@ async fn deny_needs_a_bound_device_session_and_is_rate_limited() {
     }
     assert_eq!(send(&app, "DELETE", "/api/e2ee/pair-requests/nothing", Some(&token), None).await.0, StatusCode::TOO_MANY_REQUESTS);
 }
+
+/// Build 53: the claim makes its session under the account's lock (`auth::lock_account`), in one
+/// transaction with the claim itself, like every change to the account's sessions (Postgres:
+/// held, the claim waits; it used to go ahead). Released, it gets its one session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_queues_behind_the_account_lock() {
+    if std::env::var_os("SKWOD_TEST_POSTGRES").is_none() {
+        eprintln!("SKIPPED on SQLite: every write transaction holds the one write lock there");
+        return;
+    }
+    let mut state = crate::tests::test_state_concurrent().await;
+    state.qr_pairing = true;
+    let app = crate::api::router(state.clone());
+    let (user_id, token) = signup(&app, "alice").await;
+    let (linker, linker_dev) = first_device(&app, &token).await;
+    let o = offer();
+    register_offer(&app, &token, &linker, &user_id, "alice", &o).await;
+    let (store, secret, body) = request("alice", &o);
+    let id = create(&app, &body).await.1["request_id"].as_str().unwrap().to_string();
+    reveal(&app, &token, &id, &store.identity_key(), &[5u8; 32]).await;
+    approve(&app, &token, &linker, &linker_dev, &user_id, &id, &store.identity_key()).await;
+    let before = sessions_of(&state, &user_id).await;
+    let mut lock = state.db.begin().await.unwrap();
+    sqlx::query("UPDATE users SET updated_at = updated_at WHERE id = $1").bind(&user_id).execute(&mut *lock).await.unwrap();
+    let claiming = {
+        let (app, id, user_id, o) = (app.clone(), id.clone(), user_id.clone(), o.clone());
+        tokio::spawn(async move { claim(&app, &id, &user_id, &o, &secret, &store).await })
+    };
+    crate::build52_tests::lock_waiters(&state.db, 1).await;
+    lock.rollback().await.unwrap();
+    let (_, got) = claiming.await.unwrap();
+    assert_eq!(got["approved"], true, "{got}");
+    assert_eq!(sessions_of(&state, &user_id).await, before + 1);
+}
+
+/// An approved, unclaimed request on `state` (pairing on): (app, user, approver device, request
+/// id, offer, poll secret, the new device's store).
+async fn approved_request(mut state: AppState) -> (Router, String, String, String, String, [u8; 32], SignalStore) {
+    state.qr_pairing = true;
+    let app = crate::api::router(state);
+    let (user_id, token) = signup(&app, "alice").await;
+    let (linker, linker_dev) = first_device(&app, &token).await;
+    let o = offer();
+    assert_eq!(register_offer(&app, &token, &linker, &user_id, "alice", &o).await, StatusCode::OK);
+    let (store, secret, body) = request("alice", &o);
+    let id = create(&app, &body).await.1["request_id"].as_str().unwrap().to_string();
+    reveal(&app, &token, &id, &store.identity_key(), &[5u8; 32]).await;
+    assert_eq!(approve(&app, &token, &linker, &linker_dev, &user_id, &id, &store.identity_key()).await.0, StatusCode::OK);
+    (app, user_id, linker_dev, id, o, secret, store)
+}
+
+async fn remove_device(state: &AppState, user_id: &str, device: &str) {
+    let mut tx = crate::state::begin_write(&state.db).await.unwrap();
+    assert_eq!(crate::keydir::purge_device_for_tests(&mut tx, user_id, device).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+}
+
+/// Build 53 (review L3): the device that approved a request is removed before the new device
+/// claims. The claim used to mint a session anyway; now the removal revokes what that device
+/// approved, and the claim is refused with nothing made.
+#[tokio::test]
+async fn an_approval_by_a_device_removed_before_the_claim_gives_no_session() {
+    let state = test_state().await;
+    let (app, user_id, linker_dev, id, o, secret, store) = approved_request(state.clone()).await;
+    remove_device(&state, &user_id, &linker_dev).await;
+    let before = sessions_of(&state, &user_id).await;
+    let (status, got) = claim(&app, &id, &user_id, &o, &secret, &store).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{got}");
+    assert_eq!(sessions_of(&state, &user_id).await, before, "no session made");
+}
+
+/// Build 53 (review L3): claimed, not yet registered, and then the approving device is removed:
+/// the claim's session ends with it.
+#[tokio::test]
+async fn a_claimed_session_ends_when_its_approver_is_removed() {
+    let state = test_state().await;
+    let (app, user_id, linker_dev, id, o, secret, store) = approved_request(state.clone()).await;
+    let (status, got) = claim(&app, &id, &user_id, &o, &secret, &store).await;
+    assert_eq!((status, got["approved"].as_bool()), (StatusCode::OK, Some(true)), "{got}");
+    let session = got["session"]["token"].as_str().unwrap().to_string();
+    assert_eq!(send(&app, "GET", "/api/auth/me", Some(&session), None).await.0, StatusCode::OK);
+    remove_device(&state, &user_id, &linker_dev).await;
+    assert_eq!(send(&app, "GET", "/api/auth/me", Some(&session), None).await.0, StatusCode::UNAUTHORIZED, "the claimed session is over");
+}
+
+/// Build 53 (review L3): the claiming statement itself checks that the approver is still a
+/// device of the account with the identity that signed (whatever removed it).
+#[tokio::test]
+async fn the_claim_rechecks_the_approver_device() {
+    let state = test_state().await;
+    let (app, user_id, linker_dev, id, o, secret, store) = approved_request(state.clone()).await;
+    sqlx::query("DELETE FROM user_devices WHERE user_id = $1 AND device_id = $2").bind(&user_id).bind(&linker_dev).execute(&state.db).await.unwrap();
+    let before = sessions_of(&state, &user_id).await;
+    assert_eq!(claim(&app, &id, &user_id, &o, &secret, &store).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(sessions_of(&state, &user_id).await, before);
+}
+
+/// Build 53 (review L3), Postgres: the claim passed its checks and waits for the account lock;
+/// meanwhile (a) the offer expires, or (b) the approving device is removed. Released, the claim
+/// used to mint its session regardless; the claiming statement now checks both again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_waiting_on_the_lock_sees_an_expiry_or_a_removal_made_meanwhile() {
+    if std::env::var_os("SKWOD_TEST_POSTGRES").is_none() {
+        eprintln!("SKIPPED on SQLite: the order is forced with Postgres row locks");
+        return;
+    }
+    for removal in [false, true] {
+        let state = crate::tests::test_state_concurrent().await;
+        let (app, user_id, linker_dev, id, o, secret, store) = approved_request(state.clone()).await;
+        let unbound = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE user_id = $1 AND device_id IS NULL").bind(&user_id).fetch_one(&state.db).await.unwrap() };
+        let before = unbound().await;
+        let mut held = state.db.begin().await.unwrap();
+        sqlx::query("UPDATE users SET updated_at = updated_at WHERE id = $1").bind(&user_id).execute(&mut *held).await.unwrap();
+        let claiming = {
+            let (app, id, user_id, o) = (app.clone(), id.clone(), user_id.clone(), o.clone());
+            tokio::spawn(async move { claim(&app, &id, &user_id, &o, &secret, &store).await })
+        };
+        crate::build52_tests::lock_waiters(&state.db, 1).await;
+        if removal {
+            // Not through `purge_device` (that also marks the request): only the device goes.
+            sqlx::query("DELETE FROM user_devices WHERE user_id = $1 AND device_id = $2").bind(&user_id).bind(&linker_dev).execute(&mut *held).await.unwrap();
+        } else {
+            sqlx::query("UPDATE device_pair_offers SET expires_at = $1 WHERE offer_id = $2").bind(now_ms() - 60_000).bind(&o).execute(&mut *held).await.unwrap();
+        }
+        held.commit().await.unwrap();
+        let (status, got) = claiming.await.unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND, "removal={removal}: {got}");
+        assert_eq!(unbound().await, before, "removal={removal}: no session made");
+    }
+}
+
+/// Build 53 (review L4): revoking a request's session for an account that is gone is refused,
+/// not reported as done.
+#[tokio::test]
+async fn a_revoke_for_an_account_that_is_gone_is_refused() {
+    let state = test_state().await;
+    assert!(crate::pairing::revoke_for_tests(&state, "no-request", "no-such-user", &[0u8; 32]).await.is_err());
+}
+
+/// Build 53 (re-review N1), Postgres: a claim's transaction has made its session and claimed the
+/// request (uncommitted, holding the account lock, as `claim` does) when the approving device is
+/// removed. The removal takes the account lock first, so it waits for the claim and then sees
+/// its session: ended, not left behind untracked with no device. (Were the removal not to take
+/// the lock first, its read would miss the uncommitted session and its update, waiting on the
+/// request row, would then forget it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_racing_a_claim_in_progress_ends_the_claims_session() {
+    if std::env::var_os("SKWOD_TEST_POSTGRES").is_none() {
+        eprintln!("SKIPPED on SQLite: the order is forced with Postgres row locks");
+        return;
+    }
+    let state = crate::tests::test_state_concurrent().await;
+    let (_app, user_id, linker_dev, id, _o, _secret, _store) = approved_request(state.clone()).await;
+    // The claim, as `pairing::claim` does it, held open.
+    let mut claim_tx = crate::state::begin_write(&state.db).await.unwrap();
+    assert!(crate::auth::lock_account(&mut claim_tx, &user_id).await.unwrap());
+    let session = crate::auth::insert_session(&mut claim_tx, &state, &user_id).await.unwrap();
+    let hash = crate::auth::token_hash(&session.token);
+    sqlx::query("UPDATE device_pair_requests SET claimed = 1, session_hash = $1 WHERE id = $2").bind(&hash).bind(&id).execute(&mut *claim_tx).await.unwrap();
+    let removing = {
+        let (state, user_id, linker_dev) = (state.clone(), user_id.clone(), linker_dev.clone());
+        tokio::spawn(async move { remove_device(&state, &user_id, &linker_dev).await })
+    };
+    crate::build52_tests::lock_waiters(&state.db, 1).await;
+    claim_tx.commit().await.unwrap();
+    removing.await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE token_hash = $1").bind(&hash).fetch_one(&state.db).await.unwrap();
+    assert_eq!(left, 0, "the claim's session ended with its approver");
+    let (denied, tracked): (i64, Option<Vec<u8>>) = sqlx::query_as("SELECT denied, session_hash FROM device_pair_requests WHERE id = $1").bind(&id).fetch_one(&state.db).await.unwrap();
+    assert_eq!((denied, tracked), (1, None));
+}

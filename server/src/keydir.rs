@@ -626,10 +626,14 @@ async fn insert_one_time_keys(
 
 /// Remove one device and everything keyed to it.
 async fn purge_device(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, device_id: &str) -> Result<u64, ApiError> {
-    // The account first (`auth::lock_account`): a rotation of one of this device's sessions
-    // either committed before (its new token is found and ended below) or runs after (and finds
-    // its token gone).
-    crate::auth::lock_account(tx, user_id).await?;
+    // The account first (`auth::lock_account`), as the first statement of the caller's
+    // transaction: a rotation of one of this device's sessions, or a pairing claim of a request
+    // it approved, either committed before (its new token is found and ended below) or runs
+    // after (and finds its token gone, or the request denied). Build 53: every caller
+    // (`delete_device`, the tests) starts its transaction here. The account gone: nothing removed.
+    if !crate::auth::lock_account(tx, user_id).await? {
+        return Ok(0);
+    }
     let deleted = sqlx::query("DELETE FROM user_devices WHERE user_id = $1 AND device_id = $2")
         .bind(user_id)
         .bind(device_id)
@@ -639,6 +643,23 @@ async fn purge_device(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, 
     crate::push::forget_device(tx, user_id, device_id).await?;
     // The sessions that spoke for this device are over: a removed device is signed out.
     sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND device_id = $2").bind(user_id).bind(device_id).execute(&mut **tx).await?;
+    // So is what it approved and that has not become a device yet (QR pairing): an approved
+    // request is refused at its claim, and a claimed one loses the session the claim made.
+    // One statement, before the requests forget their sessions (under the lock above, which a
+    // claim also takes, a claim that committed first is seen here).
+    sqlx::query(
+        "DELETE FROM sessions WHERE user_id = $1 AND device_id IS NULL AND token_hash IN
+             (SELECT session_hash FROM device_pair_requests WHERE user_id = $1 AND approver_device_id = $2 AND registered = 0 AND session_hash IS NOT NULL)",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE device_pair_requests SET denied = 1, session_hash = NULL WHERE user_id = $1 AND approver_device_id = $2 AND registered = 0")
+        .bind(user_id)
+        .bind(device_id)
+        .execute(&mut **tx)
+        .await?;
     for table in ["one_time_prekeys", "sealed_envelopes", "device_recoveries"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1 AND device_id = $2"))
             .bind(user_id)
@@ -966,10 +987,11 @@ async fn register_device(
     };
 
     let mut tx = crate::state::begin_write(&state.db).await?;
-    if matches!(admission, Admission::ResetByPin | Admission::ResetAfterHold(..)) {
-        // A reset ends every other session of the account: the account first, as everything
-        // that changes its sessions (`auth::lock_account`).
-        crate::auth::lock_account(&mut tx, &auth.user_id).await?;
+    // The account first, as everything that changes its sessions (`auth::lock_account`): a
+    // reset ends every other session, and every registration binds the calling one (build 53:
+    // not only a reset). The account gone meanwhile: refused.
+    if !crate::auth::lock_account(&mut tx, &auth.user_id).await? {
+        return Err(ApiError::Unauthorized);
     }
     if let Admission::ResetAfterHold(requested_at, key) = &admission {
         // Claim the pending request atomically, INSIDE the transaction, before deleting anything:
@@ -1248,6 +1270,11 @@ async fn rekey_device(
     let device_name = req.device_name_ciphertext.as_deref().map(b64_decode).transpose()?.filter(|n| n.len() <= MAX_DEVICE_NAME);
     let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
+    // Build 53: the account first, as everything that changes its sessions (`auth::lock_account`;
+    // this binds the calling session at the new generation). The account gone meanwhile: refused.
+    if !crate::auth::lock_account(&mut tx, &auth.user_id).await? {
+        return Err(ApiError::Unauthorized);
+    }
     // A re-key means the device moved to another install (a key-backup restore). The generation
     // goes up, so the install it was restored FROM — if it is still around, holding the same
     // identity key — is refused from here on (`require_device_session`) instead of running as a clone.
@@ -1840,7 +1867,25 @@ async fn bind_session(
         // Not the current install: a superseded copy, or one that never had the secret.
         _ => return Err(ApiError::DeviceSuperseded),
     };
+    // Build 53: the account first, as everything that changes its sessions
+    // (`auth::lock_account`), and what was checked above is read again under it. A device
+    // removal (or a re-key) that committed after the first read would otherwise leave this
+    // session bound to a device that is gone, or to an install that is not current.
     let mut tx = crate::state::begin_write(&state.db).await?;
+    if !crate::auth::lock_account(&mut tx, &auth.user_id).await? {
+        return Err(ApiError::Unauthorized);
+    }
+    let now_row: Option<(i64, Option<Vec<u8>>, i64)> =
+        sqlx::query_as("SELECT generation, install_hash, legacy_unbound FROM user_devices WHERE user_id = $1 AND device_id = $2")
+            .bind(&auth.user_id)
+            .bind(&device_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match now_row {
+        None => return Err(ApiError::DeviceRemoved),
+        Some(r) if r != (generation, install_hash.clone(), legacy_unbound) => return Err(ApiError::DeviceSuperseded),
+        Some(_) => {}
+    }
     if migrating {
         // First come, first recorded — and only while still flagged (two installs racing: one wins).
         let set = sqlx::query("UPDATE user_devices SET install_hash = $1, legacy_unbound = 0 WHERE user_id = $2 AND device_id = $3 AND legacy_unbound <> 0 AND install_hash IS NULL")

@@ -3602,3 +3602,49 @@ fn unreadable_channels_are_left_out_of_the_listing() {
     assert!(listed_readable(&serde_json::json!({ "channel_id": "c1", "can_read": true })));
     assert!(listed_readable(&serde_json::json!({ "channel_id": "c1" })), "older host: listed");
 }
+
+/// Build 53, review M2: a deposit answered "gone" is re-sent only after the device lookup it
+/// needs, and NOT in the anonymous window of the first deposit: the window is ended between them
+/// (over a p2p front that is a new throwaway, a new node id — `p2p.rs`,
+/// `a_signed_in_request_between_two_anonymous_ones_ends_the_window`), and the re-deposit
+/// waits a random pause after the lookup.
+#[tokio::test]
+async fn a_re_deposit_after_gone_is_a_new_anonymous_window_after_a_pause() {
+    let ca = CertAuthority::generate().unwrap();
+    let mut bob_store = SignalStore::generate();
+    let row = dir_row("bob", "b1", &bob_store.identity_key(), None);
+    let deposits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = deposits.clone();
+    let mock = Mock::start(move |_, path| match path {
+        "/api/e2ee/sealed/send" => {
+            let first = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            (200, serde_json::json!({ "results": [{ "status": if first { "gone" } else { "ok" } }] }))
+        }
+        "/api/e2ee/users/bob/devices" => (200, serde_json::json!({ "user_id": "bob", "devices": [row.clone()] })),
+        _ => (200, serde_json::json!({})),
+    });
+    let mut alice = mock.engine("alice", "a1");
+    alice.trust_root = Some(ca.trust_root_public.clone());
+    let cert = ca.issue(&alice.local().unwrap(), &alice.store.identity_key(), now_ms() + DAY_MS).unwrap();
+    alice.cert = Some((cert, now_ms() + DAY_MS));
+    let bob = addr("bob", "b1");
+    pin(&mut alice, &bob, &bob_store.identity_key());
+    let local = alice.local().unwrap();
+    alice.store.process_bundle(&local, &bob, &bundle_of(&mut bob_store)).unwrap();
+    alice.peer_delivery.insert(bob.name().unwrap(), vec![1u8; 32]);
+    mock.take();
+
+    let chat = Content::Chat { conversation_id: "c".into(), message_id: "m".into(), text: "hi".into(), sent_at: 1, sync_peer: None };
+    let started = std::time::Instant::now();
+    let reached = alice.send_content(std::slice::from_ref(&bob), &chat).await.unwrap();
+    assert_eq!(reached, vec![bob.clone()], "delivered on the re-deposit");
+    let paths: Vec<String> = mock.take().into_iter().map(|(_, p)| p).collect();
+    assert_eq!(paths, vec!["/api/e2ee/sealed/send", "/api/e2ee/users/bob/devices", "/api/e2ee/sealed/send"]);
+    assert_eq!(alice.sealed_api.windows_ended_for_test(), 1, "the window was ended for the re-deposit, and only then");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(GONE_RETRY_PAUSE_MS.0), "after a pause");
+
+    // The control: a send that made no signed-in request keeps its window (a burst stays a batch).
+    let again = alice.send_content(std::slice::from_ref(&bob), &chat).await.unwrap();
+    assert_eq!(again, vec![bob]);
+    assert_eq!(alice.sealed_api.windows_ended_for_test(), 1);
+}

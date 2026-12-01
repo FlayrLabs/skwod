@@ -71,6 +71,8 @@ mod pairing_tests;
 mod build47_tests;
 #[cfg(test)]
 mod build52_tests;
+#[cfg(test)]
+mod build53_tests;
 
 use clap::{Parser, Subcommand};
 use sqlx::any::AnyPoolOptions;

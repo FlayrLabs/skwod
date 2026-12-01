@@ -139,6 +139,10 @@ pub struct AppState {
     pub p2p_authenticated: crate::p2p::AuthenticatedNodes,
     /// Devices seen behaving like a build that can no longer take part (`oldbuilds.rs`).
     pub old_devices: crate::oldbuilds::OldDevices,
+    /// Tests only (build 53): the temporary directory behind `blob_dir` (and a test's database
+    /// file), removed when the last clone of this state is dropped — a panicking test too.
+    #[cfg(test)]
+    pub test_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 fn env_num<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -197,6 +201,8 @@ impl AppState {
             session_ttl_ms: env_num::<i64>("SKWOD_SESSION_TTL_SECS").unwrap_or(30 * 24 * 60 * 60).max(60) * 1000,
             session_max_ms: env_num::<i64>("SKWOD_SESSION_MAX_SECS").unwrap_or(365 * 24 * 60 * 60).max(60) * 1000,
             p2p_authenticated: Default::default(),
+            #[cfg(test)]
+            test_dir: None,
             old_devices: Default::default(),
             ws_ping: std::time::Duration::from_secs(env_num::<u64>("SKWOD_WS_PING_SECS").unwrap_or(20).clamp(1, 120)),
             ws_ack: std::time::Duration::from_millis(env_num::<u64>("SKWOD_WS_ACK_MS").unwrap_or(3000).clamp(1000, 30_000)),

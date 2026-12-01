@@ -607,7 +607,7 @@ pub async fn effective_permissions(
                  JOIN roles r ON r.id = o.role_id
                  WHERE o.channel_id = $1 AND (r.is_default = 1
                     OR o.role_id IN (SELECT role_id FROM member_roles WHERE server_member_id = $2))
-                 ORDER BY r.is_default DESC, r.position",
+                 ORDER BY r.is_default DESC, r.position, o.id",
             )
             .bind(ch)
             .bind(&member_id)
@@ -615,7 +615,7 @@ pub async fn effective_permissions(
             .await?;
             let mut v: Vec<Override> = rows.into_iter().map(|(allow, deny)| Override { allow, deny }).collect();
             let user_override: Option<(i64, i64)> = sqlx::query_as(
-                "SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND user_id = $2",
+                "SELECT allow, deny FROM channel_permission_overrides WHERE channel_id = $1 AND user_id = $2 ORDER BY id LIMIT 1",
             )
             .bind(ch)
             .bind(user_id)
@@ -629,6 +629,88 @@ pub async fn effective_permissions(
     };
 
     Ok(perms::compute_permissions(false, &role_perms, &overrides))
+}
+
+/// The asker's permissions in EVERY channel of `server_id` at once — what
+/// [`effective_permissions`] gives for each channel, from five queries however many channels
+/// there are (build 53: `list_channels` used to ask once per channel). Same rules, same order:
+/// role overrides (the default role first, then by role position, then by override id), then
+/// the user's own override (the first by id). Channels with no override get the server-level
+/// mask. Errors as [`effective_permissions`] does.
+pub async fn channel_permissions(state: &AppState, server_id: &str, user_id: &str) -> Result<ChannelPermissions, ApiError> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id = $1")
+        .bind(server_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let owner = owner.ok_or(ApiError::NotFound)?;
+    if owner == user_id {
+        return Ok(ChannelPermissions { role_perms: vec![perms::ALL_PERMISSIONS], overrides: Default::default(), all: true });
+    }
+    let member_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
+            .bind(server_id)
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let member_id = member_id.ok_or(ApiError::Forbidden)?;
+    let role_perms: Vec<i64> = sqlx::query_scalar(
+        "SELECT permissions FROM roles
+         WHERE server_id = $1 AND (is_default = 1
+            OR id IN (SELECT role_id FROM member_roles WHERE server_member_id = $2))",
+    )
+    .bind(server_id)
+    .bind(&member_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut overrides: std::collections::HashMap<String, Vec<Override>> = Default::default();
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT o.channel_id, o.allow, o.deny FROM channel_permission_overrides o
+         JOIN roles r ON r.id = o.role_id
+         WHERE o.channel_id IN (SELECT id FROM channels WHERE server_id = $1) AND (r.is_default = 1
+            OR o.role_id IN (SELECT role_id FROM member_roles WHERE server_member_id = $2))
+         ORDER BY o.channel_id, r.is_default DESC, r.position, o.id",
+    )
+    .bind(server_id)
+    .bind(&member_id)
+    .fetch_all(&state.db)
+    .await?;
+    for (ch, allow, deny) in rows {
+        overrides.entry(ch).or_default().push(Override { allow, deny });
+    }
+    let users: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT channel_id, allow, deny FROM channel_permission_overrides
+         WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1) AND user_id = $2
+         ORDER BY channel_id, id",
+    )
+    .bind(server_id)
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut seen = std::collections::HashSet::new();
+    for (ch, allow, deny) in users {
+        if seen.insert(ch.clone()) {
+            overrides.entry(ch).or_default().push(Override { allow, deny });
+        }
+    }
+    Ok(ChannelPermissions { role_perms, overrides, all: false })
+}
+
+/// What [`channel_permissions`] loaded: the asker's mask in any channel of the server.
+pub struct ChannelPermissions {
+    role_perms: Vec<i64>,
+    overrides: std::collections::HashMap<String, Vec<Override>>,
+    /// The owner: everything everywhere.
+    all: bool,
+}
+
+impl ChannelPermissions {
+    /// The mask in `channel_id` (a channel of the server; any other id gets the server-level mask).
+    pub fn in_channel(&self, channel_id: &str) -> i64 {
+        if self.all {
+            return perms::ALL_PERMISSIONS;
+        }
+        perms::compute_permissions(false, &self.role_perms, self.overrides.get(channel_id).map_or(&[][..], Vec::as_slice))
+    }
 }
 
 /// Require a permission in a server context, resolving the channel's server automatically.
@@ -1231,7 +1313,8 @@ async fn list_channels(
     // Any member may list; per-channel READ enforcement happens on message fetch. Build 52: each
     // entry says whether the asker may read it (`can_read`), so the apps leave out a channel that
     // would only open to an error. (Only about the asker: nothing about anyone else's access.)
-    effective_permissions(&state, &server_id, &auth.user_id, None).await?;
+    // Build 53: every channel's permissions from one load (it was a lookup per channel).
+    let permissions = channel_permissions(&state, &server_id, &auth.user_id).await?;
     let rows: Vec<(String, Option<String>, Vec<u8>, Option<Vec<u8>>, String, i64, i64, Option<String>)> = sqlx::query_as(
         "SELECT id, category_id, name_ciphertext, topic_ciphertext, type, position, is_private, purpose
          FROM channels WHERE server_id = $1 ORDER BY position, created_at, id",
@@ -1239,15 +1322,10 @@ async fn list_channels(
     .bind(&server_id)
     .fetch_all(&state.db)
     .await?;
-    let mut readable = Vec::with_capacity(rows.len());
-    for (id, ..) in &rows {
-        let p = effective_permissions(&state, &server_id, &auth.user_id, Some(id)).await?;
-        readable.push(perms::has_permission(p, perms::READ_MESSAGES));
-    }
     let channels: Vec<Value> = rows
         .into_iter()
-        .zip(readable)
-        .map(|((id, category_id, name, topic, kind, position, is_private, purpose), can_read)| {
+        .map(|(id, category_id, name, topic, kind, position, is_private, purpose)| {
+            let can_read = perms::has_permission(permissions.in_channel(&id), perms::READ_MESSAGES);
             json!({
                 "can_read": can_read,
                 "channel_id": id,

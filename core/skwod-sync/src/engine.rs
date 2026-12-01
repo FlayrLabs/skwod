@@ -134,6 +134,9 @@ const CHANNEL_WIRE_V3: u8 = 3;
 const V2_AFTER_V3: &str = "a build-42 channel message sealed after its sender moved to v3";
 /// A pairwise send had no device to go to, or none took it.
 const NO_RECIPIENT: &str = "the message reached no device of the recipient";
+/// Build 53 (review M2): the random pause before a re-deposit after "gone", in ms (min, max) —
+/// it does not follow the device lookup at a fixed interval.
+pub(crate) const GONE_RETRY_PAUSE_MS: (u64, u64) = (250, 1_250);
 /// Engine-state section holding [`Build45Ext`].
 const SECTION_BUILD45: u8 = 0xB5;
 /// Engine-state section holding the siblings a restore brought back that no live sibling (or
@@ -794,7 +797,9 @@ pub struct SavedApi {
 
 pub struct Engine {
     api: ApiClient,
-    /// Credential-less client used ONLY for sealed-sender deposits.
+    /// Credential-less client used ONLY for the anonymous requests (sealed-sender deposits, the
+    /// trust root, the session-less pair request and its claims): build 53, a connection of its
+    /// own for each (`ApiClient::anonymous`).
     sealed_api: ApiClient,
     /// QR pairing without a session (build 48): (poll secret b64, account user id, the nonce
     /// commitment the QR carried). Memory only.
@@ -1977,8 +1982,11 @@ impl Engine {
         if session_user != user_id {
             return Err(EngineError::Protocol("pair approval is for another account"));
         }
+        // The throwaway that carried this claim was just handed the account's session: nothing
+        // anonymous rides it any more (review L2).
+        self.sealed_api.end_anonymous_window();
         // An explicit sign-in: on a front the token is kept by the core, the client gets a credential.
-        self.api = self.api.anonymous().signed_in(token);
+        self.api = self.api.unsigned().signed_in(token);
         self.pending_pair = None;
         let device_id = self.finish_link(&code, &user_id, &v).await?;
         Ok(PairPoll::Paired(session, device_id))
@@ -2897,6 +2905,15 @@ impl Engine {
         Ok((envelope, delivery))
     }
 
+    /// Review M2: end the anonymous window when a signed-in request went out since `seen`.
+    fn fresh_window_if_signed(&self, seen: &mut u64) {
+        let now = self.api.requests_sent();
+        if now != *seen {
+            self.sealed_api.end_anonymous_window();
+            *seen = now;
+        }
+    }
+
     /// Seal `content` for each target device and deposit the envelopes in ONE credential-less
     /// request. Per-device failures don't fail the batch; returns the devices actually reached.
     /// Errors only when nothing could be delivered and a hard error (e.g. a blocked identity
@@ -2925,6 +2942,10 @@ impl Engine {
             Some(wrapped) => wrapped.encode()?,
             None => content.encode()?,
         };
+        // Review M2: the signed-in requests this send makes (a device lookup, a prekey bundle, a
+        // certificate) must not sit between two anonymous requests on ONE throwaway — that node
+        // id would join the deposits to the lookups, and so to this account.
+        let mut seen = self.api.requests_sent();
         let mut todo: Vec<(DeviceAddress, serde_json::Value)> = Vec::new();
         let mut first_err = None;
         for peer in targets {
@@ -2980,6 +3001,7 @@ impl Engine {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             }
             let batch: Vec<&serde_json::Value> = todo.iter().map(|(_, m)| m).collect();
+            self.fresh_window_if_signed(&mut seen);
             let resp = match self.sealed_api.post("/api/e2ee/sealed/send", serde_json::json!({ "messages": batch })).await {
                 Ok(resp) => resp,
                 Err(e) if wait.is_none() => return Err(e.into()),
@@ -3017,6 +3039,12 @@ impl Engine {
                     }
                 }
                 if !retry.is_empty() {
+                    // Review M2: the lookup just made names the account that was told "gone":
+                    // the re-deposit goes over a NEW throwaway, after a random pause — never the
+                    // endpoint the first deposit used.
+                    self.sealed_api.end_anonymous_window();
+                    seen = self.api.requests_sent();
+                    tokio::time::sleep(Duration::from_millis(GONE_RETRY_PAUSE_MS.0 + rand::random::<u64>() % (GONE_RETRY_PAUSE_MS.1 - GONE_RETRY_PAUSE_MS.0 + 1))).await;
                     let batch: Vec<&serde_json::Value> = retry.iter().map(|(_, m)| m).collect();
                     if let Ok(resp) = self.sealed_api.post("/api/e2ee/sealed/send", serde_json::json!({ "messages": batch })).await {
                         for ((peer, sent), r) in retry.into_iter().zip(resp["results"].as_array().into_iter().flatten()) {

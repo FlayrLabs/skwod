@@ -3,6 +3,7 @@ package io.skwod.app
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.SoundPool
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -21,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -208,30 +211,58 @@ fun SoundboardSpeaker(sb: SoundboardState, nameOf: (String) -> String, modifier:
     }
 }
 
-/** The pads, above the message box, and who is listening. */
+/** One line of the conversation, as the soundboard's incoming strip shows it. */
+data class SoundboardChatLine(val id: String, val who: String, val text: String, val mine: Boolean)
+
+/**
+ * The soundboard, opened from the games menu at the top of a conversation: it covers the messages
+ * with big pads, but the newest messages still come in at the top, so nothing is missed while
+ * pressing. Who is listening is shown above the pads. The message box below stays usable.
+ */
 @Composable
-fun SoundboardPanel(sb: SoundboardState, nameOf: (String) -> String, modifier: Modifier = Modifier) {
+fun SoundboardOverlay(sb: SoundboardState, recent: List<SoundboardChatLine>, nameOf: (String) -> String, onClose: () -> Unit, modifier: Modifier = Modifier) {
     LaunchedEffect(Unit) { while (true) { sb.tick(); delay(5_000) } }
-    Column(modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 4.dp)) {
-            Text("SOUNDBOARD", color = SkAccent, fontFamily = PixelFont, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.width(10.dp))
-            val listeners = sb.book.listeners(sb.now).map(nameOf)
-            Icon(Icons.Filled.Headphones, null, tint = if (listeners.isEmpty()) Color.White.copy(alpha = 0.35f) else SkAccent, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(SpeakerRule.listenersLine(listeners) ?: "Nobody's listening yet — they see a muted speaker",
-                color = Color.White.copy(alpha = if (listeners.isEmpty()) 0.45f else 0.9f), fontSize = 11.sp, maxLines = 1)
+    // Messages that arrive while it's open are marked for a few seconds.
+    val openedWith = remember { recent.map { it.id }.toSet() }
+    Column(modifier.background(Color(0xFF0B0820).copy(alpha = 0.97f)).padding(horizontal = 10.dp, vertical = 8.dp)) {
+        Text("INCOMING", color = Color.White.copy(alpha = 0.4f), fontFamily = PixelFont, fontSize = 10.sp)
+        Column(Modifier.fillMaxWidth().animateContentSize().padding(top = 2.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            for (line in recent.takeLast(3)) {
+                val fresh = line.id !in openedWith && !line.mine
+                Row(Modifier.fillMaxWidth().background(if (fresh) SkAccent.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.04f))
+                    .padding(horizontal = 8.dp, vertical = 5.dp)) {
+                    Text(if (line.mine) "You" else line.who, color = if (line.mine) SkAccent else Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(line.text, color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, maxLines = 2)
+                }
+            }
         }
-        for (rowSounds in Soundboard.pack.chunked(4)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
-                for (s in rowSounds) {
-                    Column(
-                        Modifier.weight(1f).bevel().background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(2.dp))
-                            .clickable { sb.press(s) }.padding(vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(s.emoji, fontSize = 22.sp)
-                        Text(s.label, color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp)
+        AccentHairline(Modifier.padding(vertical = 4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 6.dp)) {
+            Text("SOUNDBOARD", color = SkAccent, fontFamily = PixelFont, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.weight(1f))
+            Icon(Icons.Filled.Close, "Close the soundboard", tint = Color.White.copy(alpha = 0.6f),
+                modifier = Modifier.size(22.dp).clickable { onClose() })
+        }
+        val listeners = sb.book.listeners(sb.now).map(nameOf)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
+            Icon(Icons.Filled.Headphones, null, tint = if (listeners.isEmpty()) Color.White.copy(alpha = 0.35f) else SkAccent, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(SpeakerRule.listenersLine(listeners) ?: "Nobody's listening yet. They see a muted speaker.",
+                color = if (listeners.isEmpty()) Color.White.copy(alpha = 0.45f) else SkAccent, fontSize = 12.sp, maxLines = 1)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (rowSounds in Soundboard.pack.chunked(2)) {
+                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (s in rowSounds) {
+                        Column(
+                            Modifier.weight(1f).fillMaxHeight().bevel().background(Color.White.copy(alpha = 0.07f), RoundedCornerShape(2.dp))
+                                .clickable { sb.press(s) },
+                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(s.emoji, fontSize = 30.sp)
+                            Text(s.label, color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                        }
                     }
                 }
             }

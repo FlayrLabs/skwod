@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        EmojiStyle.init(this)               // blob or system emoji, before anything is drawn
         ScreenPrivacy.apply(this)          // recents privacy / FLAG_SECURE before anything is drawn
         // This activity shows chats: it must NEVER appear over the lock screen. (Only
         // IncomingCallActivity may, and it shows nothing but the caller and two buttons.)

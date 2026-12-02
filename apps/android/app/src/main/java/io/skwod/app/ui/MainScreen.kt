@@ -817,6 +817,7 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     var showProfile by remember { mutableStateOf(false) }
+    var showPreferences by remember { mutableStateOf(false) }
     var mutingSkwod by remember { mutableStateOf(false) }
     if (mutingSkwod) MuteDialog(model, MuteList.SKWOD) { mutingSkwod = false }
     var status by remember { mutableStateOf(model.myStatus) }
@@ -864,9 +865,12 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
             MuteMenuItem(model, MuteList.SKWOD, onPick = { mutingSkwod = true }, onDone = { menu = false })
             DropdownMenuItem(text = { Text("Profile & Skwods") }, onClick = { menu = false; showProfile = true },
                 leadingIcon = { Icon(Icons.Filled.AccountCircle, null) })
+            DropdownMenuItem(text = { Text("Preferences") }, onClick = { menu = false; showPreferences = true },
+                leadingIcon = { Icon(Icons.Filled.Tune, null) })
         }
     }
 
+    if (showPreferences) PreferencesDialog(onClose = { showPreferences = false })
     if (showProfile) {
         Dialog(onDismissRequest = { showProfile = false }) {
             Surface(color = GlassDialogTone, shape = RoundedCornerShape(20.dp)) {

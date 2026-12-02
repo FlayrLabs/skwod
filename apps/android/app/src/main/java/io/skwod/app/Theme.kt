@@ -110,6 +110,7 @@ fun SkwodTheme(content: @Composable () -> Unit) {
  */
 @Composable
 fun SkwodBackground(modifier: Modifier = Modifier) {
+    val crt = AppSettings.get(androidx.compose.ui.platform.LocalContext.current).crtLook
     Box(
         modifier.fillMaxSize().background(Bg)
             .background(
@@ -130,9 +131,10 @@ fun SkwodBackground(modifier: Modifier = Modifier) {
                 )
             )
             // Fine film grain / dither, tiled from one small generated tile (drawn once, cheap).
-            .background(GrainBrush)
+            .then(if (crt) Modifier.background(GrainBrush) else Modifier)
             // Faint CRT scanlines: texture you feel more than see.
             .drawBehind {
+                if (!crt) return@drawBehind
                 val step = 3.dp.toPx()
                 var y = 0f
                 while (y < size.height) {
@@ -319,6 +321,8 @@ object CrtLook {
  */
 @androidx.compose.runtime.Composable
 fun Modifier.analogScreen(): Modifier {
+    // Preferences → "CRT screen effect" off: nothing drawn.
+    if (!AppSettings.get(androidx.compose.ui.platform.LocalContext.current).crtLook) return this
     val d = androidx.compose.ui.platform.LocalDensity.current
     val brush = androidx.compose.runtime.remember(d.density) {
         val h = (CrtLook.SCANLINE_DP * d.density).toInt().coerceAtLeast(2)

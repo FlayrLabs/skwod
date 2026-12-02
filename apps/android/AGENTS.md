@@ -62,6 +62,16 @@ Unless the Android maintainer asks for it in the task you were given:
   - Screenshot blocking and the hidden recent-apps preview are OFF by default (`ScreenSecurityDefault`,
     `recentsPrivacy`); the user can turn them on in Privacy.
 
+  - Blob emoji: the bundled Blobmoji font through EmojiCompat, on by default (`EmojiStyle`,
+    `assets/BlobmojiCompat.ttf`, license in `assets/licenses/`). Don't remove the font or the
+    manifest entry that turns off the library's automatic emoji initializer.
+  - The Preferences menu (you-bar menu → Preferences, `ui/Preferences.kt`): Blob emoji, CRT screen
+    effect, and the shortcut to hide the connection notification.
+  - Notification icons from the logo: plain squid = connection, squid + speech bubble = messages,
+    squid + asterisk = app updates (`drawable-*/ic_stat_*.png`).
+  - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the
+    old `skwod.connection` channel is deleted on start).
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

@@ -19,6 +19,18 @@ class AppSettings(ctx: Context) {
     }
 
     private val hideContentFlag = flag("hideMessageContent", false)
+    private val blobEmojiFlag = flag("blobEmoji", true)
+    private val crtLookFlag = flag("crtLook", true)
+
+    /** Preferences: draw emoji as Google's old "blob" emoji (Blobmoji). Applies after a restart. */
+    var blobEmoji: Boolean
+        get() = blobEmojiFlag.value
+        set(v) { blobEmojiFlag.value = v }
+
+    /** Preferences: the analogue-display look (scanlines, phosphor grille, vignette, grain). Live. */
+    var crtLook: Boolean
+        get() = crtLookFlag.value
+        set(v) { crtLookFlag.value = v }
     private val screenSecurityFlag = flag("screenSecurity", false)
     private val recentsPrivacyFlag = flag("recentsPrivacy", false)   // off: a normal preview and swipe-away in recent apps
     private val publicFallbackFlag = flag("p2pPublicFallback", true)

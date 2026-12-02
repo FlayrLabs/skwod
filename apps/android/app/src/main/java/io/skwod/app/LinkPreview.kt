@@ -178,6 +178,12 @@ object LinkPreviewFetcher {
     private val images = ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private const val CACHE_MAX = 200
 
+    /** A preview already loaded for [url], without waiting (so a card that's ready shows at once). */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun cached(url: String): LinkPreview? = pages[url]?.takeIf { it.isCompleted }?.let { d ->
+        try { d.getCompleted() } catch (_: Exception) { null }
+    }
+
     suspend fun preview(url: String): LinkPreview? {
         if (pages.size > CACHE_MAX) pages.clear()
         return pages.getOrPut(url) { scope.async { try { load(url) } catch (_: Throwable) { null } } }.await()

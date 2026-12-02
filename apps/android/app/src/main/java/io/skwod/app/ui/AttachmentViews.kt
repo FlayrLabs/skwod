@@ -41,11 +41,17 @@ fun MessageBody(body: String) {
     Column {
         parsed.attachment?.let { AttachmentContent(it); if (parsed.text.isNotBlank()) Spacer(Modifier.height(6.dp)) }
         parsed.music?.let { MusicContent(it); if (parsed.text.isNotBlank()) Spacer(Modifier.height(6.dp)) }
-        if (parsed.text.isNotBlank() || (parsed.attachment == null && parsed.music == null)) {
+        // A card for the first web link, made on this phone (Settings → Appearance → Link previews).
+        // While it shows, the address itself isn't repeated as text (Android maintainer's choice).
+        val preview = if (parsed.attachment == null && parsed.music == null) rememberLinkPreview(parsed.text) else null
+        val text = if (preview != null) remember(parsed.text, preview.url) { LinkPolicy.withoutPreviewedLink(parsed.text, preview.url) } else parsed.text
+        if (text.isNotBlank()) {
+            MarkdownOrEmoji(text, parsed.mentions.mentions)
+            if (preview != null) Spacer(Modifier.height(6.dp))
+        } else if (preview == null && parsed.attachment == null && parsed.music == null) {
             MarkdownOrEmoji(parsed.text, parsed.mentions.mentions)
         }
-        // A card for the first web link, made on this phone (Preferences → Link previews).
-        if (parsed.attachment == null && parsed.music == null) LinkPreviewFor(parsed.text)
+        preview?.let { LinkPreviewFor(it) }
     }
 }
 

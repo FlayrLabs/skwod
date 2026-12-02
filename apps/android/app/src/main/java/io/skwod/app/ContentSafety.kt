@@ -71,6 +71,31 @@ object LinkPolicy {
     }
 
     /**
+     * [s] without the bare address [url] once its preview card is showing: the card stands for
+     * the link, so the address isn't shown twice. `[label](target)` links and other addresses
+     * stay. Blank when the message was only the link.
+     */
+    fun withoutPreviewedLink(s: String, url: String): String {
+        val lines = s.lines()
+        for ((n, line) in lines.withIndex()) {
+            val m = BARE_URL.findAll(line).firstOrNull { m ->
+                openable(trimUrlTail(m.value)) == url && !insideMarkdownTarget(line, m.range.first)
+            } ?: continue
+            val owned = trimUrlTail(m.value).length
+            val rest = (line.substring(0, m.range.first) + line.substring(m.range.first + owned))
+                .replace(Regex("[ \t]{2,}"), " ")
+                .replace(Regex(" ([,.!?;:])"), "$1")
+                .trim()
+            val kept = lines.toMutableList()
+            if (rest.isEmpty() || rest.all { it in ",.!?;:" }) kept.removeAt(n) else kept[n] = rest
+            return kept.joinToString("\n").trim().trimStart { it in ",.!?;:" || it.isWhitespace() }
+        }
+        return s
+    }
+
+    private fun insideMarkdownTarget(s: String, at: Int): Boolean = at >= 2 && s[at - 1] == '(' && s[at - 2] == ']'
+
+    /**
      * The first web address in a message that a preview may be made for (https only), or null:
      * a `[label](target)` link, or a bare address in the text. Bare addresses stay plain text in
      * the message itself (ContentSafetyTest); the preview card is what opens them, through the

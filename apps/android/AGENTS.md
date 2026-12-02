@@ -84,7 +84,8 @@ Unless the Android maintainer asks for it in the task you were given:
 
   - Link previews, made on this phone (`LinkPreview.kt`, `ui/LinkPreviewCard.kt`, Settings →
     Link previews): https only, never local/private addresses, every redirect re-checked, size and
-    time limits, YouTube/Reddit through their oEmbed endpoints. The server never fetches links.
+    time limits, YouTube/Reddit through their oEmbed endpoints. The server never fetches links. While a card shows,
+    the address itself is not repeated as text (`LinkPolicy.withoutPreviewedLink`).
 
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.

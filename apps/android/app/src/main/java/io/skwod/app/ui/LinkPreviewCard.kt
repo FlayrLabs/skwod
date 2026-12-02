@@ -36,16 +36,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** The preview card for the first https link in [text], when Link previews is on. */
+/** The preview card for the first https link in [text] (when Link previews is on), or null while there is none. */
 @Composable
-fun LinkPreviewFor(text: String) {
+fun rememberLinkPreview(text: String): LinkPreview? {
     val ctx = LocalContext.current
-    if (!AppSettings.get(ctx).linkPreviews) return
-    val url = remember(text) { LinkPolicy.firstPreviewable(text) } ?: return
-    val preview by produceState<LinkPreview?>(null, url) { value = LinkPreviewFetcher.preview(url) }
-    val p = preview ?: return
-    LinkPreviewCard(p)
+    if (!AppSettings.get(ctx).linkPreviews) return null
+    val url = remember(text) { LinkPolicy.firstPreviewable(text) } ?: return null
+    val preview by produceState(LinkPreviewFetcher.cached(url), url) { value = LinkPreviewFetcher.preview(url) }
+    return preview
 }
+
+/** The card itself (see [rememberLinkPreview]). */
+@Composable
+fun LinkPreviewFor(p: LinkPreview) = LinkPreviewCard(p)
 
 @Composable
 private fun LinkPreviewCard(p: LinkPreview) {

@@ -135,6 +135,11 @@ class AppSettings(ctx: Context) {
         get() = prefs.getInt("updateNotifiedBuild", 0)
         set(v) { prefs.edit().putInt("updateNotifiedBuild", v).apply() }
 
+    /** Conversation text size from the pinch, relative to the system size (1 = unchanged). */
+    var chatTextScale: Float
+        get() = ChatComfort.sanitize(prefs.getFloat("chatTextScale", 1f))
+        set(v) { prefs.edit().putFloat("chatTextScale", ChatComfort.sanitize(v)).apply() }
+
     companion object {
         @Volatile private var instance: AppSettings? = null
         fun get(ctx: Context): AppSettings =

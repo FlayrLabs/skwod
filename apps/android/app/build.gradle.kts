@@ -35,6 +35,10 @@ android {
         // Apple build's SKWOD_PAYWALL flag). `./gradlew assembleRelease -Pskwod.paywall=true` turns
         // the Play-subscription gate on. The pricing model is not settled; leave it off.
         buildConfigField("boolean", "SKWOD_PAYWALL", paywall.toString())
+        // The built-in updater installs the official releases. A build signed with someone else's
+        // key can't take those (Android refuses an update with a different signature), so such a
+        // build turns it off with `selfUpdate=false` in keystore.properties. Default: on.
+        buildConfigField("boolean", "SKWOD_SELF_UPDATE", (keystoreProps.getProperty("selfUpdate") ?: "true").toBoolean().toString())
     }
 
     // The paywall code is its own source set, so the app compiles with that directory absent:

@@ -380,7 +380,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     var atBottom by remember(space.channelId) { mutableStateOf(true) }
     var followingDown by remember { mutableStateOf(false) }
     LaunchedEffect(listState) {
-        snapshotFlow { !listState.canScrollForward to listState.isScrollInProgress }.collect { (atEnd, scrolling) ->
+        // "At the end" = the newest message is still (mostly) in view ([ChatComfort.showsNewest]).
+        snapshotFlow { listState.showsNewest() to listState.isScrollInProgress }.collect { (atEnd, scrolling) ->
             if (atEnd) followingDown = false
             atBottom = if (followingDown) true else ChatScrollRule.stillAtBottom(atBottom, scrolling, atEnd)
         }
@@ -441,8 +442,12 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     }
 
 
-    // imePadding lifts the composer above the on-screen keyboard so the input stays visible.
-    Column(Modifier.fillMaxSize().imePadding().padding(16.dp)) {
+    // imePadding lifts the composer above the on-screen keyboard so the input stays visible, and
+    // KeepBottomInView lifts the newest messages with it. Narrow side margins: the conversation
+    // gets the width.
+    val textScale = rememberChatTextScale()
+    KeepBottomInView(listState)
+    Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 4.dp, vertical = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
             Text("#${space.channelName}", color = Color.White, style = MaterialTheme.typography.titleMedium)
@@ -483,7 +488,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             onRefresh = { scope.launch { refreshingByPull = true; try { refreshOrRetry() } finally { refreshingByPull = false } } },
             modifier = Modifier.fillMaxSize(),
         ) {
-        LazyColumn(Modifier.fillMaxSize().dismissKeyboardOnTapOrDrag(listState), state = listState) {
+        ScaledChatText(textScale) {
+        LazyColumn(Modifier.fillMaxSize().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
+            contentPadding = PaddingValues(bottom = ChatComfort.BOTTOM_GAP)) {
             item {
                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
                     when {
@@ -563,6 +570,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     reactions = reactionsByMsg[m.messageId] ?: emptyList(), actions = actions, nameTrust = shownAuthor,
                     sendState = if (mine) sendStates[m.messageId] else null, mentionsMe = mentionsMe, mentionName = mentionName)
             }
+        }
         }
         }
         // Build 51: "Reconnecting…" / "Couldn't load new messages · Retry" — never a silent stale list.
@@ -651,9 +659,10 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
                     DropdownMenuItem(text = { Text("Take Photo") }, onClick = { attachMenu = false; cameraPicker.launch(null) },
                         leadingIcon = { Icon(Icons.Filled.PhotoCamera, null) })
-                    DropdownMenuItem(text = { Text("Photo Library") }, onClick = {
+                    // Photos AND videos in one gallery, like the phone's own messaging app.
+                    DropdownMenuItem(text = { Text("Photos & videos") }, onClick = {
                         attachMenu = false
-                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     }, leadingIcon = { Icon(Icons.Filled.Image, null) })
                     DropdownMenuItem(text = { Text("Upload a file") }, onClick = { attachMenu = false; picker.launch("*/*") },
                         leadingIcon = { Icon(Icons.Filled.AttachFile, null) })
@@ -842,14 +851,17 @@ private fun JumpToNewPill(count: Int, modifier: Modifier, onTap: () -> Unit) {
  * Build 49: the keyboard goes away the usual ways — a tap on the conversation, or dragging it.
  * The tap is watched on the Initial pass and never consumed, so links, pictures, reactions and
  * the long press still get theirs.
+ *
+ * Only the reader's own drag closes it: the app's scroll to a new or just-sent message (and the
+ * list following the keyboard up) leaves the keyboard open, so a reply can be typed straight away.
  */
 @Composable
 internal fun Modifier.dismissKeyboardOnTapOrDrag(listState: androidx.compose.foundation.lazy.LazyListState): Modifier {
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     LaunchedEffect(listState) {
-        androidx.compose.runtime.snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (scrolling) { keyboard?.hide(); focus.clearFocus() }
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is androidx.compose.foundation.interaction.DragInteraction.Start) { keyboard?.hide(); focus.clearFocus() }
         }
     }
     return this.pointerInput(Unit) {

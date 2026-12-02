@@ -153,6 +153,8 @@ object Updater {
      * Silent on failure — a version check must never disrupt the app. Returns the newer build, if any.
      */
     suspend fun check(manual: Boolean = false): Available? {
+        // A self-signed build can't install the official releases: never offer them.
+        if (!BuildConfig.SKWOD_SELF_UPDATE) return null
         lastCheckManual = manual
         if (manual) phase = Phase.Checking
         val body = withContext(Dispatchers.IO) {

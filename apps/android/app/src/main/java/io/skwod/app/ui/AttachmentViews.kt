@@ -141,18 +141,24 @@ private fun VideoAttachment(a: ChatAttachment) {
             decodeThumb(b64)
         }
     }
+    // Play/pause, seek, mute and full screen ([VideoWithControls]); position and mute carry over
+    // between the chat and full screen.
+    val session = remember(a.blobId) { VideoSession() }
+    var fullscreen by remember { mutableStateOf(false) }
+    val file = loader.localFile
+    if (fullscreen && file != null) FullscreenVideo(file, session) { fullscreen = false }
     Box(Modifier.size(300.dp, 200.dp).clip(RoundedCornerShape(12.dp)).background(Color.White.copy(alpha = 0.06f)),
         contentAlignment = Alignment.Center) {
-        val file = loader.localFile
-        if (playing && file != null) {
-            AndroidView(factory = { c ->
-                VideoView(c).apply {
-                    setVideoURI(Uri.fromFile(file)); setOnPreparedListener { it.start() }
-                }
-            }, modifier = Modifier.fillMaxSize())
+        if (playing && file != null && !fullscreen) {
+            VideoWithControls(file, session, fullscreen = false, onToggleFullscreen = { fullscreen = true },
+                modifier = Modifier.fillMaxSize())
+        } else if (playing && file != null) {
+            if (poster != null) Image(poster.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Text("Playing full screen", color = Color.White, style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
         } else {
             if (poster != null) Image(poster.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            IconButton(onClick = { scope.launch { fetch(ctx, a, loader); if (loader.localFile != null) playing = true } }) {
+            IconButton(onClick = { scope.launch { fetch(ctx, a, loader); if (loader.localFile != null) { session.playing = true; playing = true } } }) {
                 if (loader.busy) CircularProgressIndicator(color = Color.White)
                 else Icon(Icons.Filled.PlayCircle, "Play", tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(48.dp))
             }

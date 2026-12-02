@@ -178,7 +178,7 @@ fun MessageRow(
             .then(if (mentionsMe) Modifier.background(Color(0xFFFFA726).copy(alpha = 0.08f)) else Modifier)
             .messageLongPress(enabled = !isDeleted && actions != null) { menu = true }
             .semantics { if (!isDeleted && actions != null) onLongClick("Message actions") { menu = true; true } }
-            .padding(horizontal = 16.dp).padding(top = if (grouped) 1.dp else 10.dp, bottom = 1.dp)
+            .padding(horizontal = 8.dp).padding(top = if (grouped) 1.dp else 10.dp, bottom = 1.dp)
     ) {
         replyPreview?.let {
             Text("↩ $it", color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp,
@@ -186,7 +186,8 @@ fun MessageRow(
         }
         if (!grouped) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                AvatarImage(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = 34)
+                // A tap opens the picture large (the long press still opens the message menu).
+                TappableAvatar(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = 34)
                 Spacer(Modifier.width(10.dp))
                 Text(if (mine) "You" else author, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 if (!mine && nameTrust != null) NameTrustMark(nameTrust)

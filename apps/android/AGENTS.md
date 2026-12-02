@@ -59,6 +59,8 @@ Unless the Android maintainer asks for it in the task you were given:
     and times.
   - Slim, inset message box (`SlimMessageField`) and full-width message text (`ChatComfort.BODY_INDENT`).
   - Large, sharp photo previews that load in full, and sharper video covers (`MediaPreview`, `ThumbRule`).
+  - Video previews take the video's own shape and fill it edge to edge, never black bars
+    (`MediaPreview.videoAspect`, ContentScale.Crop, upright frames via `VideoShape`).
 
   - The log-in screen moves up above the keyboard (`imePadding` in `ui/AuthScreen.kt`).
 

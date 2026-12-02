@@ -171,7 +171,8 @@ private fun VideoAttachment(a: ChatAttachment) {
         value = if (file == null) null else withContext(Dispatchers.IO) { MediaPreview.videoFrame(file) }
     }
     val cover = frame ?: poster
-    val aspect = cover?.let { MediaPreview.aspect(it.width, it.height) } ?: (16f / 9f)
+    // The box takes the video's own shape and the cover fills it edge to edge: no black bars.
+    val aspect = cover?.let { MediaPreview.videoAspect(it.width, it.height) } ?: (16f / 9f)
     LaunchedEffect(a.blobId) { if (MediaPreview.videoAutoLoads(a.size)) fetch(ctx, a, loader) }
     Box(Modifier.widthIn(max = MediaPreview.VIDEO_MAX_WIDTH).heightIn(max = MediaPreview.VIDEO_MAX_HEIGHT).aspectRatio(aspect)
         .clip(RoundedCornerShape(2.dp)).background(Color.Black),
@@ -180,11 +181,11 @@ private fun VideoAttachment(a: ChatAttachment) {
             VideoWithControls(file, session, fullscreen = false, onToggleFullscreen = { fullscreen = true },
                 modifier = Modifier.fillMaxSize())
         } else if (playing && file != null) {
-            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
+            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
             Text("Playing full screen", color = Color.White, style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
         } else {
-            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
+            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
             IconButton(onClick = { scope.launch { fetch(ctx, a, loader); if (loader.localFile != null) { session.playing = true; playing = true } } }) {
                 if (loader.busy) CircularProgressIndicator(color = Color.White)
                 else Icon(Icons.Filled.PlayCircle, "Play", tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(48.dp))
@@ -393,11 +394,16 @@ object MediaPreview {
     fun aspect(width: Int, height: Int): Float =
         if (width <= 0 || height <= 0) 1f else (width.toFloat() / height).coerceIn(0.56f, 2.4f)
 
+    /** Width ÷ height for a video cover: its real shape, only extreme shapes trimmed (then cropped, never barred). */
+    fun videoAspect(width: Int, height: Int): Float =
+        if (width <= 0 || height <= 0) 16f / 9f else (width.toFloat() / height).coerceIn(0.45f, 2.4f)
+
+    /** A sharp frame of the video, upright (as it plays), for its cover. */
     fun videoFrame(file: java.io.File): android.graphics.Bitmap? = try {
         val r = android.media.MediaMetadataRetriever()
         try {
             r.setDataSource(file.absolutePath)
-            r.getScaledFrameAtTime(500_000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, INLINE_EDGE, INLINE_EDGE)
+            VideoShape.upright(r, r.getScaledFrameAtTime(500_000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, INLINE_EDGE, INLINE_EDGE))
         } finally { r.release() }
     } catch (_: Throwable) { null }
 }

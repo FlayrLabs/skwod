@@ -61,6 +61,13 @@ fun MainScreen(onSignOut: () -> Unit) {
     LaunchedEffect(pager.settledPage) {
         chat.chatPageVisible = pager.settledPage == 1
     }
+    // Leaving a chat (the back arrow, the back gesture or a swipe) closes the keyboard with it:
+    // it must not stay up over the main screen.
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    LaunchedEffect(pager.targetPage) {
+        if (pager.targetPage == 0) { keyboard?.hide(); focusManager.clearFocus(force = true) }
+    }
     // Back in a chat returns to the main screen; on the main screen it leaves the app ([BackRule]).
     androidx.activity.compose.BackHandler(enabled = BackRule.next(onChatPage = pager.currentPage == 1, gameOpen = false) == BackRule.Step.TO_MAIN) {
         scope.launch { pager.animateScrollToPage(0) }
@@ -176,7 +183,7 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
             Icon(Icons.Filled.SystemUpdateAlt, null, tint = SkAccent)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text("Update available — ${info.version} (${info.build})",
+                Text("App update available — Android ${info.version}",
                     color = Color.White, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                 val sub = when (val p = Updater.phase) {
                     is Updater.Phase.Downloading -> "Downloading… ${p.pct}%"

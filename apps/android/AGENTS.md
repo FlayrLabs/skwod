@@ -14,6 +14,9 @@ choices are deliberate and will look different from the Apple and web apps on pu
   sign and install the Android app themselves.
 - **Server updates** (`server/`, and the shared `core/` the server speaks through): made by the
   server maintainer.
+- Android app releases go out through the Android maintainer's own update channel
+  (`RELEASING.md`, `release-ota.sh`; `Updater.MANIFEST_URL` and the pinned update key). Don't point
+  the Android updater at another feed or key.
 
 **If you are working on a server update, leave the Android app alone**, except when the server
 change makes it *necessary* for the app to keep working. "Necessary" means without it the app

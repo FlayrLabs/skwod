@@ -218,8 +218,10 @@ object Notifications {
         ensureChannels(ctx)
         val n = NotificationCompat.Builder(ctx, CHANNEL_UPDATES)
             .setSmallIcon(R.drawable.ic_stat_skwod_other)
-            .setContentTitle("Update available")
-            .setContentText("Skwod $version ($build) is ready. Tap to open Skwod and update.")
+            .setContentTitle("Skwod app update available")
+            // An APP update for this phone, never a server update (those are the host's, and separate).
+            .setContentText("Android app $version is ready to install. This updates the Skwod app on this phone (not the server). Tap to update.")
+            .setStyle(NotificationCompat.BigTextStyle().bigText("Android app $version is ready to install. This updates the Skwod app on this phone (not the server). Tap to update."))
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)

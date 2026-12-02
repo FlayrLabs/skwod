@@ -73,9 +73,12 @@ import java.security.spec.X509EncodedKeySpec
  */
 object Updater {
     /** The one manifest every install reads: the newest release's `manifest.json`. */
-    const val MANIFEST_URL = "https://github.com/FlayrLabs/skwod-releases/releases/latest/download/manifest.json"
+    // The ANDROID app's own release channel, run by its maintainer (apps/android/AGENTS.md,
+    // apps/android/RELEASING.md): Android app updates only. Server updates are separate and never
+    // come through here.
+    const val MANIFEST_URL = "https://github.com/meandherin/skwod-android-releases/releases/latest/download/manifest.json"
     /** Everything we ask GitHub for lives under this path of `github.com` (the release repo). */
-    private const val RELEASE_PATH = "/FlayrLabs/skwod-releases/releases/"
+    private const val RELEASE_PATH = "/meandherin/skwod-android-releases/releases/"
 
     /**
      * The only hosts a request may START at or be REDIRECTED to. `github.com` serves
@@ -98,7 +101,9 @@ object Updater {
      * machine). package-release.sh signs the manifest statement ([verifiedStatement]) and
      * [signedMessage] (build number + `SHA256(apk)`) with it.
      */
-    private const val UPDATE_PUBLIC_KEY_B64 = "4Sh3oT9eIwxDNLwUYUnZbaGm2lt0jEnBT2EYzGx5pY8="
+    // The Android maintainer's update key (private half: ~/skwod-signing/android-update-ed25519.pem
+    // on their release machine, backed up offline; never on GitHub).
+    private const val UPDATE_PUBLIC_KEY_B64 = "SPkj3kwUE6lI3Y8DKII5bor3z+UVtFiWQB5A1Cc0U+A="
 
     /** SPKI (X.509) DER header for an Ed25519 public key — prepended to a bare 32-byte key. */
     private val ED25519_SPKI_PREFIX = byteArrayOf(

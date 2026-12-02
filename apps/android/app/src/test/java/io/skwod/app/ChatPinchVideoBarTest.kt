@@ -22,3 +22,12 @@ class ChatPinchVideoBarTest {
         assertFalse(ChatPinch.inside(null, 500f, 1000f)) // no chat on screen
     }
 }
+
+class AvatarScaleTest {
+    @org.junit.Test fun thePictureFollowsTheTextSize() {
+        org.junit.Assert.assertEquals(34, io.skwod.app.ChatComfort.avatarSize(1f))
+        org.junit.Assert.assertEquals(68, io.skwod.app.ChatComfort.avatarSize(2f))
+        org.junit.Assert.assertEquals(23, io.skwod.app.ChatComfort.avatarSize(0.7f))
+        org.junit.Assert.assertEquals(96, io.skwod.app.ChatComfort.avatarSize(3f))   // capped
+    }
+}

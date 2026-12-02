@@ -30,8 +30,8 @@ android {
         // Android app releases (apps/android/RELEASING.md): versionCode = server build × 100 +
         // Android release number, so 5301 = the first Android release on top of build 53. Always
         // bump it for a release; Android refuses an update whose versionCode isn't higher.
-        versionCode = 5305
-        versionName = "0.53.5"
+        versionCode = 5306
+        versionName = "0.53.6"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Paywall: OFF by default — nothing checks billing and nothing gates the app (same as the

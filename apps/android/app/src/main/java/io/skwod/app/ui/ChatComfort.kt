@@ -96,7 +96,9 @@ object ChatComfort {
      * Message rows: the picture and name sit on a header line and the text runs the full width
      * BELOW them, flush with the picture's left edge (no column kept free under the picture).
      */
-    const val AVATAR = 26
+    const val AVATAR = 34
+    /** The picture grows and shrinks with the pinched text size, within these bounds (dp). */
+    fun avatarSize(textScale: Float): Int = (AVATAR * textScale).toInt().coerceIn(22, 96)
     val AVATAR_GAP = 8.dp
     /** The text starts a little in from the picture's left edge: well left of the old column, not flush. */
     val BODY_INDENT = 12.dp
@@ -193,6 +195,9 @@ fun Modifier.pinchToScaleText(scale: ChatTextScale): Modifier = composed {
     }
 }
 
+/** The pinched text size of the conversation on screen (1 = normal): profile pictures follow it. */
+val LocalChatTextScale = androidx.compose.runtime.compositionLocalOf { 1f }
+
 /** Draws [content] with its text (sp) scaled by the pinch; sizes in dp — pictures, spacing — stay. */
 @Composable
 fun ScaledChatText(scale: ChatTextScale, content: @Composable () -> Unit) {
@@ -201,7 +206,7 @@ fun ScaledChatText(scale: ChatTextScale, content: @Composable () -> Unit) {
     // 15sp only ~1.5x bigger), which made the pinch feel like it did almost nothing.
     val f = d.fontScale * scale.live
     val linear = remember(d.density, f) { LinearTextDensity(d.density, f) }
-    CompositionLocalProvider(LocalDensity provides linear) { content() }
+    CompositionLocalProvider(LocalDensity provides linear, LocalChatTextScale provides scale.live) { content() }
 }
 
 /** A density whose sp → dp is exactly fontScale × sp, with no non-linear curve. */

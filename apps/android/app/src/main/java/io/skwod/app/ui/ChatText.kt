@@ -187,7 +187,7 @@ fun MessageRow(
         if (!grouped) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // A tap opens the picture large (the long press still opens the message menu).
-                TappableAvatar(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = ChatComfort.AVATAR)
+                TappableAvatar(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = ChatComfort.avatarSize(LocalChatTextScale.current))
                 Spacer(Modifier.width(ChatComfort.AVATAR_GAP))
                 Text(if (mine) "You" else author, color = if (mine) SkAccent else Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 if (!mine && nameTrust != null) NameTrustMark(nameTrust)

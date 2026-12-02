@@ -44,6 +44,8 @@ Unless the Android maintainer asks for it in the task you were given:
     in `ui/ChatComfort.kt`). The pinch is caught at the window (`ChatPinch`,
     `MainActivity.dispatchTouchEvent`) so the list's scrolling can't swallow it; keep it there.
   - Tap a profile picture to see it large (`TappableAvatar` in `ui/ChatComfort.kt`).
+  - Message profile pictures are 34dp and grow/shrink with the pinched text size
+    (`ChatComfort.avatarSize`, `LocalChatTextScale`).
   - The conversation follows the keyboard up (`KeepBottomInView`). Scrolling never closes the
     keyboard; only a tap on the conversation or the back button does (`dismissKeyboardOnTapOrDrag`).
   - Back button order: keyboard closes → chat goes to the sidebar/main screen → app exits (`BackRule`).

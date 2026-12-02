@@ -39,14 +39,28 @@ Unless the Android maintainer asks for it in the task you were given:
   platform has them. Examples so far:
   - Pinch to zoom the conversation text (`ChatTextScale`, `pinchToScaleText` in `ui/ChatComfort.kt`).
   - Tap a profile picture to see it large (`TappableAvatar` in `ui/ChatComfort.kt`).
-  - The conversation follows the keyboard up (`KeepBottomInView`), and only the reader's own drag
-    closes the keyboard (`dismissKeyboardOnTapOrDrag`).
+  - The conversation follows the keyboard up (`KeepBottomInView`). Scrolling never closes the
+    keyboard; only a tap on the conversation or the back button does (`dismissKeyboardOnTapOrDrag`).
+  - Back button order: keyboard closes → chat goes to the sidebar/main screen → app exits (`BackRule`).
+  - Full-resolution camera photos (`CameraCapture`), and a zoomable full-screen photo viewer (`ZoomableImage`).
   - Narrow side margins in conversations, with a gap above the message box (`ChatComfort.BOTTOM_GAP`).
   - Photos and videos together in the attach picker (channels and DMs).
   - New messages are followed (auto-jump to the newest) unless the reader has scrolled up so the
     newest message is mostly out of view (`ChatComfort.showsNewest`, `ChatScrollRule`).
   - The in-chat video player with controls: tap to show/hide, play/pause, seek bar, mute and
     full screen (`VideoWithControls`, `FullscreenVideo` in `ui/VideoPlayer.kt`).
+
+  - The '90s look (`Theme.kt`): near-black indigo background with faint scanlines, the logo's
+    cyan/blue as accents (`SkAccent`, `SkAccentBlue`, `AccentHairline`), near-square corners,
+    bevelled edges (`bevel`), title-bar chat headers (`titleBar`), square avatars, monospace titles
+    and times.
+  - Slim, inset message box (`SlimMessageField`) and full-width message text (`ChatComfort.BODY_INDENT`).
+  - Large, sharp photo previews that load in full, and sharper video covers (`MediaPreview`, `ThumbRule`).
+
+  - The log-in screen moves up above the keyboard (`imePadding` in `ui/AuthScreen.kt`).
+
+  - Screenshot blocking and the hidden recent-apps preview are OFF by default (`ScreenSecurityDefault`,
+    `recentsPrivacy`); the user can turn them on in Privacy.
 
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.

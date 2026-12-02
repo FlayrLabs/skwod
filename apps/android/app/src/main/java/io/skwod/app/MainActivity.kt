@@ -52,7 +52,8 @@ class MainActivity : ComponentActivity() {
                 // indicator (enableEdgeToEdge draws edge-to-edge; we consume the insets here).
                 GlassScreen {
                 Surface(
-                    Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars),
+                    // analogScreen: the CRT layer (scanlines, phosphor grille, vignette) over everything.
+                    Modifier.fillMaxSize().analogScreen().windowInsetsPadding(WindowInsets.systemBars),
                     color = androidx.compose.ui.graphics.Color.Transparent
                 ) {
                     var phase by remember { mutableStateOf(Phase.Loading) }

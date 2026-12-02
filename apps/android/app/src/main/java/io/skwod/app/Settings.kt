@@ -20,7 +20,7 @@ class AppSettings(ctx: Context) {
 
     private val hideContentFlag = flag("hideMessageContent", false)
     private val screenSecurityFlag = flag("screenSecurity", false)
-    private val recentsPrivacyFlag = flag("recentsPrivacy", true)
+    private val recentsPrivacyFlag = flag("recentsPrivacy", false)   // off: a normal preview and swipe-away in recent apps
     private val publicFallbackFlag = flag("p2pPublicFallback", true)
     private val keepConnectedFlag = flag("keepConnected", true)
     private val batteryAskedFlag = flag("batteryAsked", false)

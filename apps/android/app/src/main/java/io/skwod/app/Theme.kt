@@ -1,6 +1,7 @@
 package io.skwod.app
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -10,6 +11,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -21,16 +24,21 @@ import kotlin.math.abs
 // Brand palette — deep-space background, MONOCHROME white accent (matches the iOS "Liquid Glass"
 // look: the frosted material carries the depth, not a brand color). `SkAccent` is the app-wide
 // accent; `SkAccentWash` a softer neutral for secondary accents.
-private val Bg = Color(0xFF0E0F16)
-private val SurfaceGlass = Color(0xFF161927)
-val SkAccent = Color.White
+// Android maintainer: darker and crisper, with a quiet '90s-tech palette taken from the app logo —
+// the logo's indigo-black for the base, its cyan as a soft phosphor accent, its blue for depth.
+private val Bg = Color(0xFF08070F)
+private val SurfaceGlass = Color(0xFF100E1C)
+/** Logo cyan, softened (CRT phosphor rather than neon): buttons, links, the send button. */
+val SkAccent = Color(0xFF52D6E8)
+/** Logo blue: the far end of the accent hairline, and quiet depth in the backdrop. */
+val SkAccentBlue = Color(0xFF2F62E8)
 val SkAccentWash = Color(0.72f, 0.72f, 0.72f)
 
 // Frosted-glass surface tones (translucent — the backdrop's glow shows through, like iOS material).
 /** Cards / rows floating on the backdrop. */
-val GlassCardTone = Color(0xB31A1E2E)
+val GlassCardTone = Color(0xD9120F22)
 /** Dialogs / popups — denser so text stays crisp, still lets the glow bleed through. */
-val GlassDialogTone = Color(0xF0141726)
+val GlassDialogTone = Color(0xF70D0B19)
 
 private val SkwodColors = darkColorScheme(
     primary = SkAccent,
@@ -48,9 +56,50 @@ private val SkwodColors = darkColorScheme(
     surfaceContainerLow = GlassCardTone,
 )
 
+/** Square corners everywhere Material draws a shape (dialogs, menus, cards, fields): '90s windows. */
+private val SkwodShapes = Shapes(
+    extraSmall = RoundedCornerShape(1.dp),
+    small = RoundedCornerShape(2.dp),
+    medium = RoundedCornerShape(3.dp),
+    large = RoundedCornerShape(4.dp),
+    extraLarge = RoundedCornerShape(5.dp),
+)
+
+/**
+ * The "terminal" face: the system monospace — crisp at every size, so it sits next to the clean
+ * message text without the mismatch a pixel font had. Titles and times only.
+ */
+val PixelFont = androidx.compose.ui.text.font.FontFamily.Monospace
+
+/** Message text, labels and buttons stay in the system font; screen and chat titles are monospace. */
+private val SkwodType = Typography().let { t ->
+    fun mono(s: androidx.compose.ui.text.TextStyle) = s.copy(fontFamily = PixelFont, letterSpacing = 0.sp)
+    t.copy(
+        headlineSmall = mono(t.headlineSmall),
+        titleLarge = mono(t.titleLarge),
+        titleMedium = mono(t.titleMedium),
+    )
+}
+
+/** A Windows-95-style bevel: light top/left and dark bottom/right edges (raised), or the reverse (pressed in). */
+fun Modifier.bevel(raised: Boolean = true, width: androidx.compose.ui.unit.Dp = 1.dp): Modifier = this.drawBehind {
+    val w = width.toPx()
+    val light = Color.White.copy(alpha = 0.18f); val dark = Color.Black.copy(alpha = 0.6f)
+    val tl = if (raised) light else dark; val br = if (raised) dark else light
+    drawRect(tl, size = androidx.compose.ui.geometry.Size(size.width, w))
+    drawRect(tl, size = androidx.compose.ui.geometry.Size(w, size.height))
+    drawRect(br, topLeft = androidx.compose.ui.geometry.Offset(0f, size.height - w), size = androidx.compose.ui.geometry.Size(size.width, w))
+    drawRect(br, topLeft = androidx.compose.ui.geometry.Offset(size.width - w, 0f), size = androidx.compose.ui.geometry.Size(w, size.height))
+}
+
+/** An old-OS window title bar in the logo's blue, fading out, with a raised bevel. */
+fun Modifier.titleBar(): Modifier = this
+    .background(Brush.horizontalGradient(listOf(SkAccentBlue.copy(alpha = 0.38f), SkAccentBlue.copy(alpha = 0.12f), Color.Transparent)))
+    .bevel(raised = true)
+
 @Composable
 fun SkwodTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = SkwodColors, typography = Typography(), content = content)
+    MaterialTheme(colorScheme = SkwodColors, typography = SkwodType, shapes = SkwodShapes, content = content)
 }
 
 /**
@@ -62,25 +111,44 @@ fun SkwodTheme(content: @Composable () -> Unit) {
 @Composable
 fun SkwodBackground(modifier: Modifier = Modifier) {
     Box(
-        modifier.fillMaxSize().background(Color(0xFF0E0F16))
+        modifier.fillMaxSize().background(Bg)
             .background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x574D529E), Color.Transparent),
+                    colors = listOf(Color(0x262060F0), Color.Transparent),
                     center = androidx.compose.ui.geometry.Offset(0f, 0f), radius = 1500f
                 )
             )
             .background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x386B4294), Color.Transparent),
+                    colors = listOf(Color(0x1200C8F0), Color.Transparent),
                     center = androidx.compose.ui.geometry.Offset(1100f, 2200f), radius = 1600f
                 )
             )
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color(0x0DFFFFFF), Color.Transparent, Color(0x47000000))
+                    colors = listOf(Color(0x08FFFFFF), Color.Transparent, Color(0x66000000))
                 )
             )
+            // Fine film grain / dither, tiled from one small generated tile (drawn once, cheap).
+            .background(GrainBrush)
+            // Faint CRT scanlines: texture you feel more than see.
+            .drawBehind {
+                val step = 3.dp.toPx()
+                var y = 0f
+                while (y < size.height) {
+                    drawLine(Color(0x11000000), androidx.compose.ui.geometry.Offset(0f, y),
+                        androidx.compose.ui.geometry.Offset(size.width, y), strokeWidth = 1f)
+                    y += step
+                }
+            }
     )
+}
+
+/** A 1 px hairline in the logo's cyan → blue, under a screen's header. */
+@Composable
+fun AccentHairline(modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxWidth().height(1.dp).background(
+        Brush.horizontalGradient(listOf(SkAccent.copy(alpha = 0.55f), SkAccentBlue.copy(alpha = 0.35f), Color.Transparent))))
 }
 
 /** Wraps screen content over the frosted backdrop — the standard screen container. */
@@ -109,7 +177,7 @@ fun seededColor(seed: String): Color {
 fun GlassCard(content: @Composable ColumnScope.() -> Unit) {
     Surface(
         color = GlassCardTone,
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(8.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(16.dp), content = content)
@@ -120,7 +188,7 @@ fun GlassCard(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 fun ScreenTitle(text: String, subtitle: String? = null) {
     Column {
-        Text(text, color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Text(text, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = PixelFont)
         if (subtitle != null) Text(subtitle, color = Color.White.copy(alpha = 0.55f), fontSize = 14.sp)
     }
 }
@@ -187,7 +255,7 @@ fun AvatarImage(key: String?, name: String, size: Int = 46) {
 
 /** A rounded-square avatar for server/skwod rail tiles. */
 @Composable
-fun AvatarTile(key: String?, name: String, size: Int = 48, corner: Int = 16) {
+fun AvatarTile(key: String?, name: String, size: Int = 48, corner: Int = 3) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val model = remember { AppModel.get(ctx) }
     val map by model.avatars.images
@@ -203,5 +271,75 @@ fun AvatarTile(key: String?, name: String, size: Int = 48, corner: Int = 16) {
                 Text(name.firstOrNull()?.uppercaseChar()?.toString() ?: "?", color = Color.White, fontWeight = FontWeight.Bold)
             }
         }
+    }
+}
+
+/** Grain strength knobs (unit-tested in ChatComfortTest via [GrainTile.pixels]). */
+object GrainTile {
+    const val SIZE = 96
+    /** Per-pixel alpha range, out of 255: light specks and dark specks, both barely there. */
+    const val LIGHT_MAX = 26
+    const val DARK_MAX = 40
+    /** Deterministic (same grain every launch), so it never "crawls" between screens. */
+    fun pixels(seed: Long = 0x5C0DL): IntArray {
+        val r = java.util.Random(seed)
+        return IntArray(SIZE * SIZE) {
+            val v = r.nextInt(100)
+            when {
+                v < 24 -> (r.nextInt(LIGHT_MAX + 1) shl 24) or 0xC8F0FF   // faint cyan-white speck
+                v < 58 -> (r.nextInt(DARK_MAX + 1) shl 24)                // faint dark speck
+                else -> 0
+            }
+        }
+    }
+}
+
+/** The grain as a repeating brush. */
+private val GrainBrush: Brush by lazy {
+    val bmp = android.graphics.Bitmap.createBitmap(GrainTile.pixels(), GrainTile.SIZE, GrainTile.SIZE, android.graphics.Bitmap.Config.ARGB_8888)
+    androidx.compose.ui.graphics.ShaderBrush(androidx.compose.ui.graphics.ImageShader(bmp.asImageBitmap(),
+        androidx.compose.ui.graphics.TileMode.Repeated, androidx.compose.ui.graphics.TileMode.Repeated))
+}
+
+/** How strong the CRT layer over the whole app is (unit-tested in ChatComfortTest). */
+object CrtLook {
+    /** Scanline darkness over everything, text included: visible, never in the way of reading. */
+    const val SCANLINE_ALPHA = 0.10f
+    /** Lines repeat every this many dp. */
+    const val SCANLINE_DP = 3
+    /** The red / green / blue phosphor stripes. */
+    const val GRILLE_ALPHA = 0.035f
+    /** How dark the very corners get. */
+    const val VIGNETTE_ALPHA = 0.42f
+}
+
+/**
+ * The analogue-display layer, drawn ON TOP of every screen: scanlines, an RGB phosphor grille and
+ * a vignette. Draw-only (touches pass straight through) and built from one small repeating tile.
+ */
+@androidx.compose.runtime.Composable
+fun Modifier.analogScreen(): Modifier {
+    val d = androidx.compose.ui.platform.LocalDensity.current
+    val brush = androidx.compose.runtime.remember(d.density) {
+        val h = (CrtLook.SCANLINE_DP * d.density).toInt().coerceAtLeast(2)
+        val w = 3
+        val px = IntArray(w * h) { i ->
+            val x = i % w; val y = i / w
+            if (y == 0 || (h >= 6 && y == 1)) (((CrtLook.SCANLINE_ALPHA * 255).toInt()) shl 24)          // the dark line
+            else {
+                val a = (CrtLook.GRILLE_ALPHA * 255).toInt() shl 24
+                a or when (x) { 0 -> 0xFF2020; 1 -> 0x20FF20; else -> 0x2040FF }                         // R G B stripes
+            }
+        }
+        val bmp = android.graphics.Bitmap.createBitmap(px, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        androidx.compose.ui.graphics.ShaderBrush(androidx.compose.ui.graphics.ImageShader(bmp.asImageBitmap(),
+            androidx.compose.ui.graphics.TileMode.Repeated, androidx.compose.ui.graphics.TileMode.Repeated))
+    }
+    return this.drawWithContent {
+        drawContent()
+        drawRect(brush)
+        drawRect(Brush.radialGradient(
+            0.55f to Color.Transparent, 1f to Color.Black.copy(alpha = CrtLook.VIGNETTE_ALPHA),
+            center = center, radius = size.maxDimension * 0.72f))
     }
 }

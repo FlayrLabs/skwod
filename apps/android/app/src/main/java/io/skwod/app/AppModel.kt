@@ -916,6 +916,8 @@ class AppModel private constructor(private val ctx: Context) {
         }
     }
 
+    private val RECOVERY_CHANGE_SEEN = "security.recoveryKeyChangeShownAt"
+
     suspend fun surfaceSecurityNotices() {
         val c = client ?: return
         val notices = try { c.takeSecurityNotices() } catch (_: Exception) { emptyList() }
@@ -937,6 +939,14 @@ class AppModel private constructor(private val ctx: Context) {
             // Build 49: one of our own devices asks for what it is missing; or one was just linked.
             if (n.kind == "sibling_state_requested") { launchIO { shareWithSiblings() }; continue }
             if (n.kind == "device_linked") launchIO { shareWithSiblings(); avatars.resendMine() }
+            // The core says "once per change" but only remembers that for as long as the app is
+            // running, so every restart (each app update, or Android closing the app) announced the
+            // same recovery-key change again. The change's time is kept here, across restarts.
+            if (n.kind == "recovery_key_changed") {
+                val seen = try { c.kvGet(RECOVERY_CHANGE_SEEN) } catch (_: Exception) { null }
+                if (!RecoveryNoticeRule.isNew(seen, n.atMs.toLong())) continue
+                try { c.kvSet(RECOVERY_CHANGE_SEEN, n.atMs.toString()) } catch (_: Exception) {}
+            }
             var alert = SecurityNotices.alert(n.kind, n.userId, n.deviceId, n.wasVerified, n.serverId, ::nameOf,
                 n.fingerprint, account::deviceLabel) ?: continue
             // "Accept" on this notice accepts the device set as it is NOW, when the notice is

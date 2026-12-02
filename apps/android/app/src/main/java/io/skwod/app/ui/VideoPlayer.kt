@@ -13,9 +13,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -197,8 +194,29 @@ private fun BoxScope.ControlBar(positionMs: Int, durationMs: Int, muted: Boolean
 /** The same video over the whole screen, on black; back, the close button or the exit icon return to the chat. */
 @Composable
 fun FullscreenVideo(file: File, session: VideoSession, onExit: () -> Unit) {
+    // True full screen: the dialog's window covers the whole display (cutout included) and the
+    // status and navigation bars are hidden; a swipe from an edge shows them briefly over the video.
     Dialog(onDismissRequest = onExit, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Box(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.systemBars)) {
+        val view = androidx.compose.ui.platform.LocalView.current
+        DisposableEffect(view) {
+            val window = (view.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+            if (window != null) {
+                window.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+                window.attributes = window.attributes.apply {
+                    if (android.os.Build.VERSION.SDK_INT >= 28)
+                        layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+                androidx.core.view.WindowInsetsControllerCompat(window, window.decorView).apply {
+                    systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                }
+            }
+            onDispose {}
+        }
+        // The controls stay clear of the edge-swipe zones (back gesture, home bar).
+        Box(Modifier.fillMaxSize().background(Color.Black).padding(horizontal = 12.dp, vertical = 20.dp)) {
             VideoWithControls(file, session, fullscreen = true, onToggleFullscreen = onExit, onClose = onExit,
                 modifier = Modifier.fillMaxSize())
         }

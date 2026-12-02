@@ -61,6 +61,10 @@ fun MainScreen(onSignOut: () -> Unit) {
     LaunchedEffect(pager.settledPage) {
         chat.chatPageVisible = pager.settledPage == 1
     }
+    // Back in a chat returns to the main screen; on the main screen it leaves the app ([BackRule]).
+    androidx.activity.compose.BackHandler(enabled = BackRule.next(onChatPage = pager.currentPage == 1, gameOpen = false) == BackRule.Step.TO_MAIN) {
+        scope.launch { pager.animateScrollToPage(0) }
+    }
 
     // Updates come from the public release feed, not from the connected skwod: the daily check
     // (Updater.autoCheck, started with the process and on every foreground) fills the banner below.
@@ -819,8 +823,10 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
     // My real username on this skwod: stored at login, else resolved from a member list, else the
     // userId prefix as a last resort (never leaves the raw UUID showing when a name is available).
     var myName by remember(model.current?.id) { mutableStateOf(model.current?.username ?: "You") }
-    LaunchedEffect(model.current?.id) {
-        if (model.current?.username == null) model.resolveMyUsername()?.let { myName = it }
+    // Asked again every time (not only when nothing was stored): a username can be changed on the
+    // server, and the one saved at login would otherwise be shown forever.
+    LaunchedEffect(model.current?.id, model.chat.spaces.size) {
+        model.resolveMyUsername()?.let { myName = it }
     }
     // Presence is heartbeated by the app-level background loop (AppModel.startBackgroundSync), which
     // keeps running no matter which screen is shown — so opening a chat no longer flips us offline.

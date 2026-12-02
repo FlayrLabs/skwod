@@ -1,7 +1,29 @@
 package io.skwod.app
 
+import androidx.compose.material.icons.Icons
+import kotlinx.coroutines.launch
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -42,18 +64,50 @@ import androidx.compose.ui.window.DialogProperties
  * or smaller, and a profile picture can be tapped to see it large. Shared by channels and DMs.
  */
 
+/**
+ * Android's back button / back gesture, the standard way: a game or whiteboard closes first, then
+ * an open chat goes back to the main screen, and only from the main screen does back leave the app.
+ */
+object BackRule {
+    enum class Step { CLOSE_GAME, TO_MAIN, LEAVE_APP }
+    fun next(onChatPage: Boolean, gameOpen: Boolean): Step = when {
+        gameOpen -> Step.CLOSE_GAME
+        onChatPage -> Step.TO_MAIN
+        else -> Step.LEAVE_APP
+    }
+}
+
 /** Pure rules (unit-tested in ChatComfortTest). */
 object ChatComfort {
     /** Smallest and largest text size the pinch allows, relative to the system text size. */
-    const val MIN_TEXT_SCALE = 0.8f
-    const val MAX_TEXT_SCALE = 2.0f
+    const val MIN_TEXT_SCALE = 0.7f
+    const val MAX_TEXT_SCALE = 3.0f
+
+    /** How strongly the text follows the fingers (1 = one-to-one, which felt like nothing happened). */
+    const val PINCH_GAIN = 2.0f
 
     /** Space kept between the newest message and the message box. */
     val BOTTOM_GAP = 14.dp
 
+    /**
+     * Message rows: the picture and name sit on a header line and the text runs the full width
+     * BELOW them, flush with the picture's left edge (no column kept free under the picture).
+     */
+    const val AVATAR = 26
+    val AVATAR_GAP = 8.dp
+    /** The text starts a little in from the picture's left edge: well left of the old column, not flush. */
+    val BODY_INDENT = 12.dp
+    /** Space between the screen edge and the picture. */
+    val ROW_START = 8.dp
+
+    /** The slim message box and the buttons beside it. */
+    val COMPOSER_MIN_HEIGHT = 40.dp
+    val SEND_BUTTON = 38.dp
+    val COMPOSER_ICON = 40.dp
+
     /** The text scale after one pinch step of [zoom] (1 = no change), kept within the limits. */
     fun scaled(current: Float, zoom: Float): Float =
-        (current * zoom).coerceIn(MIN_TEXT_SCALE, MAX_TEXT_SCALE)
+        (current * Math.pow(zoom.toDouble(), PINCH_GAIN.toDouble()).toFloat()).coerceIn(MIN_TEXT_SCALE, MAX_TEXT_SCALE)
 
     /** A stored value that is missing, broken or out of range reads as the default (1 = system size). */
     fun sanitize(stored: Float): Float =
@@ -144,7 +198,19 @@ fun Modifier.pinchToScaleText(scale: ChatTextScale): Modifier = this.pointerInpu
 @Composable
 fun ScaledChatText(scale: ChatTextScale, content: @Composable () -> Unit) {
     val d = LocalDensity.current
-    CompositionLocalProvider(LocalDensity provides Density(d.density, d.fontScale * scale.live)) { content() }
+    // Linear on purpose: Android 14+ scales big text sizes "non-linearly" (a 2x font scale makes
+    // 15sp only ~1.5x bigger), which made the pinch feel like it did almost nothing.
+    val f = d.fontScale * scale.live
+    val linear = remember(d.density, f) { LinearTextDensity(d.density, f) }
+    CompositionLocalProvider(LocalDensity provides linear) { content() }
+}
+
+/** A density whose sp → dp is exactly fontScale × sp, with no non-linear curve. */
+private class LinearTextDensity(override val density: Float, override val fontScale: Float) : Density {
+    override fun androidx.compose.ui.unit.TextUnit.toDp(): androidx.compose.ui.unit.Dp =
+        androidx.compose.ui.unit.Dp(value * fontScale)
+    override fun androidx.compose.ui.unit.Dp.toSp(): androidx.compose.ui.unit.TextUnit =
+        androidx.compose.ui.unit.TextUnit(value / fontScale, androidx.compose.ui.unit.TextUnitType.Sp)
 }
 
 /** A profile picture that opens large on a tap; a tap anywhere closes it. */
@@ -172,5 +238,97 @@ fun AvatarLarge(key: String?, name: String, onClose: () -> Unit) {
                 Text(name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
             }
         }
+    }
+}
+
+/**
+ * The message box: slim (about 40 dp for one line, growing to [maxLines]), square-ish corners and a
+ * hairline border that brightens while typing. Replaces Material's 56 dp outlined field.
+ */
+@Composable
+fun SlimMessageField(value: String, onValueChange: (String) -> Unit, placeholder: String,
+                     modifier: Modifier = Modifier, maxLines: Int = 5) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(2.dp)
+    BasicTextField(
+        value = value, onValueChange = onValueChange, maxLines = maxLines,
+        interactionSource = interaction,
+        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+        cursorBrush = SolidColor(SkAccent),
+        modifier = modifier.defaultMinSize(minHeight = ChatComfort.COMPOSER_MIN_HEIGHT)
+            .background(Color.Black.copy(alpha = 0.35f), shape)
+            .bevel(raised = false)
+            .border(1.dp, if (focused) SkAccent.copy(alpha = 0.45f) else Color.Transparent, shape),
+        decorationBox = { inner ->
+            Box(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) Text(placeholder, color = Color.White.copy(alpha = 0.4f), fontSize = 15.sp, maxLines = 1)
+                inner()
+            }
+        },
+    )
+}
+
+/** Pure rules for the photo viewer's zoom (unit-tested in ChatComfortTest). */
+object ImageZoom {
+    const val MAX = 6f
+    const val DOUBLE_TAP = 2.5f
+    fun scale(current: Float, zoom: Float): Float = (current * zoom).coerceIn(1f, MAX)
+    /** Keep the zoomed picture covering the screen: no dragging it off into empty black. */
+    fun clampPan(offset: Float, scale: Float, viewport: Int): Float {
+        val max = (scale - 1f) * viewport / 2f
+        return offset.coerceIn(-max, max)
+    }
+}
+
+/** A photo that zooms (pinch, double-tap) and pans; a single tap calls [onTap]. */
+@Composable
+fun ZoomableImage(bitmap: ImageBitmap, description: String, onTap: () -> Unit) {
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var box by remember { mutableStateOf(IntSize.Zero) }
+    fun clamp(o: Offset, s: Float) = Offset(ImageZoom.clampPan(o.x, s, box.width), ImageZoom.clampPan(o.y, s, box.height))
+    Box(Modifier.fillMaxSize().onSizeChanged { box = it }
+        .pointerInput(Unit) {
+            detectTapGestures(
+                onTap = { onTap() },
+                onDoubleTap = { if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = ImageZoom.DOUBLE_TAP },
+            )
+        }
+        .pointerInput(Unit) {
+            detectTransformGestures { _, pan, zoom, _ ->
+                val s = ImageZoom.scale(scale, zoom)
+                scale = s
+                offset = if (s == 1f) Offset.Zero else clamp(offset + pan, s)
+            }
+        }, contentAlignment = Alignment.Center) {
+        Image(bitmap, description, Modifier.fillMaxSize().graphicsLayer(
+            scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y), contentScale = ContentScale.Fit)
+    }
+}
+
+/** A full-resolution camera photo: a private file the camera app writes, deleted once encrypted. */
+object CameraCapture {
+    private fun dir(ctx: android.content.Context) = java.io.File(ctx.cacheDir, "skwod-camera")
+    fun newUri(ctx: android.content.Context): android.net.Uri {
+        val d = dir(ctx).apply { mkdirs(); listFiles()?.forEach { it.delete() } }   // nothing left over
+        val f = java.io.File(d, "photo-${System.currentTimeMillis()}.jpg")
+        return androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
+    }
+    fun discard(ctx: android.content.Context, uri: android.net.Uri) {
+        uri.lastPathSegment?.let { java.io.File(dir(ctx), it).delete() }
+    }
+}
+
+/** A round arrow in the corner while the newest message is out of view; tap to scroll to it. */
+@Composable
+fun BoxScope.JumpToLatestArrow(listState: LazyListState, modifier: Modifier = Modifier) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val away by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { !listState.showsNewest() } }
+    androidx.compose.animation.AnimatedVisibility(away, modifier, enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut()) {
+        androidx.compose.material3.SmallFloatingActionButton(
+            onClick = { scope.launch { val n = listState.layoutInfo.totalItemsCount; if (n > 0) listState.animateScrollToItem(n - 1) } },
+            containerColor = Color(0xFF100E1C), contentColor = SkAccent, shape = androidx.compose.foundation.shape.CircleShape,
+        ) { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.KeyboardArrowDown, "Jump to newest message") }
     }
 }

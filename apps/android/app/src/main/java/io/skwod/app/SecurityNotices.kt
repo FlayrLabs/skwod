@@ -211,3 +211,9 @@ object IdentityHold {
     /** The queued sends to try again once the hold is lifted: every failed send of the conversation. */
     fun toRetry(states: Map<String, SendState>): List<String> = states.values.filterIsInstance<SendState.Failed>().map { it.localId }.distinct()
 }
+
+/** Each recovery-key change is announced once per device, ever — not once per app start. */
+object RecoveryNoticeRule {
+    /** [seen] is the stored time of the change last shown (null = none). */
+    fun isNew(seen: String?, changedAtMs: Long): Boolean = seen?.toLongOrNull() != changedAtMs
+}

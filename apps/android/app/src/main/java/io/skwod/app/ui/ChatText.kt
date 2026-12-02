@@ -143,7 +143,7 @@ fun SystemRow(row: SystemRowInfo, createdAt: Long = 0, onAction: (() -> Unit)? =
  */
 @Composable
 fun UndecryptableRowView(text: String, createdAt: Long = 0) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).padding(start = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp).padding(start = ChatComfort.BODY_INDENT), verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Filled.NoEncryption, null, tint = Color.White.copy(alpha = 0.4f), modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(8.dp))
         Text(text, color = Color.White.copy(alpha = 0.45f), fontStyle = FontStyle.Italic, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
@@ -178,25 +178,25 @@ fun MessageRow(
             .then(if (mentionsMe) Modifier.background(Color(0xFFFFA726).copy(alpha = 0.08f)) else Modifier)
             .messageLongPress(enabled = !isDeleted && actions != null) { menu = true }
             .semantics { if (!isDeleted && actions != null) onLongClick("Message actions") { menu = true; true } }
-            .padding(horizontal = 8.dp).padding(top = if (grouped) 1.dp else 10.dp, bottom = 1.dp)
+            .padding(start = ChatComfort.ROW_START, end = 6.dp).padding(top = if (grouped) 1.dp else 10.dp, bottom = 1.dp)
     ) {
         replyPreview?.let {
             Text("↩ $it", color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp,
-                modifier = Modifier.padding(start = 44.dp))
+                modifier = Modifier.padding(start = ChatComfort.BODY_INDENT))
         }
         if (!grouped) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // A tap opens the picture large (the long press still opens the message menu).
-                TappableAvatar(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = 34)
-                Spacer(Modifier.width(10.dp))
-                Text(if (mine) "You" else author, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                TappableAvatar(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = ChatComfort.AVATAR)
+                Spacer(Modifier.width(ChatComfort.AVATAR_GAP))
+                Text(if (mine) "You" else author, color = if (mine) SkAccent else Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 if (!mine && nameTrust != null) NameTrustMark(nameTrust)
                 Spacer(Modifier.width(8.dp))
-                Text(shortTime(createdAt), color = Color.White.copy(alpha = 0.4f), fontSize = 11.sp)
+                Text(shortTime(createdAt), color = Color.White.copy(alpha = 0.42f), fontSize = 11.sp, fontFamily = PixelFont)
             }
         }
-        // Body indented to line up under the header text (avatar 34 + gap 10).
-        Column(Modifier.padding(start = 44.dp, top = if (grouped) 0.dp else 2.dp)) {
+        // Body runs nearly the full width under the header line, a little in from the picture.
+        Column(Modifier.padding(start = ChatComfort.BODY_INDENT, top = if (grouped) 0.dp else 4.dp)) {
             if (isDeleted) {
                 Text("message deleted", color = Color.White.copy(alpha = 0.35f), fontStyle = FontStyle.Italic, fontSize = 14.sp)
             } else {
@@ -209,8 +209,8 @@ fun MessageRow(
                     for (r in reactions) {
                         val bg = if (r.mine) SkAccent.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f)
                         Row(
-                            Modifier.background(bg, CircleShape)
-                                .border(1.dp, if (r.mine) SkAccent.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.12f), CircleShape)
+                            Modifier.background(bg, RoundedCornerShape(1.dp))
+                                .border(1.dp, if (r.mine) SkAccent.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.12f), RoundedCornerShape(1.dp))
                                 .combinedClickable(onClick = { actions.onReact(r.emoji) }, onLongClick = {})
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically

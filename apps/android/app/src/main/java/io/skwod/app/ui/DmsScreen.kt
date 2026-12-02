@@ -541,8 +541,8 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
     // The newest messages rise with the keyboard; narrow side margins give the conversation the width.
     val textScale = rememberChatTextScale()
     KeepBottomInView(listState)
-    Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 4.dp, vertical = 16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxSize().imePadding().padding(start = 2.dp, end = 2.dp, top = 0.dp, bottom = 4.dp)) {
+        Row(Modifier.fillMaxWidth().titleBar().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
             if (group != null) {
                 Icon(Icons.Filled.Groups, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(28.dp)); Spacer(Modifier.width(8.dp))
@@ -563,7 +563,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
+        AccentHairline(Modifier.padding(top = 2.dp, bottom = 6.dp))
         // An unverified name, or one that imitates someone the user knows: say so, and offer
         // the two ways to settle it (compare safety numbers; or vouch for the contact).
         (if (group == null) shown.warning else null)?.let { (text, strong) ->
@@ -661,6 +661,8 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         }
         }
         }
+        // Scrolled up: an arrow back down to the newest message.
+        JumpToLatestArrow(listState, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp))
         SyncStatusChip(FetchRetryRule.status(fetchFailures, connectionStripShowing(model)), Modifier.align(Alignment.TopCenter).padding(top = 6.dp)) {
             fetchFailures = 0; model.realtime.catchUps.tryEmit(Unit)
         }
@@ -745,7 +747,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
             } }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
-                IconButton(onClick = { attachMenu = true }, enabled = !uploading) {
+                IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
                     if (uploading) CircularProgressIndicator(Modifier.size(22.dp), color = SkAccent)
                     else Icon(Icons.Filled.AddCircle, "Attach", tint = SkAccent)
                 }
@@ -758,24 +760,17 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                         leadingIcon = { Icon(Icons.Filled.AttachFile, null) })
                 }
             }
-            IconButton(onClick = { showMusic = true }) { Icon(Icons.Filled.MusicNote, "Share a song", tint = SkAccent) }
-            OutlinedTextField(draft, { draft = it; announceTyping(it) }, placeholder = { Text("Encrypted message…", color = Color.White.copy(alpha = 0.4f)) },
-                modifier = Modifier.weight(1f), singleLine = false, maxLines = 4,
-                textStyle = LocalTextStyle.current.copy(color = Color.White),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-                    cursorColor = SkAccent,
-                    focusedBorderColor = Color.White.copy(alpha = 0.3f),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.15f)))
-            Spacer(Modifier.width(8.dp))
-            FilledIconButton(onClick = {
+            IconButton(onClick = { showMusic = true }, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) { Icon(Icons.Filled.MusicNote, "Share a song", tint = SkAccent) }
+            SlimMessageField(draft, { draft = it; announceTyping(it) }, "Encrypted message…", Modifier.weight(1f))
+            Spacer(Modifier.width(6.dp))
+            FilledIconButton(modifier = Modifier.size(ChatComfort.SEND_BUTTON), onClick = {
                 // A pasted picture goes exactly like one picked with + (stripped, encrypted, queued).
                 pasted?.takeIf { editing == null }?.let { pic ->
                     pasted = null
                     sendFile { from -> Uploads.prepareImage(ctx, from, pic.bytes, forDm = true) }
                 }
                 sendDraft()
-            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(50)) {
+            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
                 Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
             }
         }

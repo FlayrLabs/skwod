@@ -85,7 +85,7 @@ object Uploads {
                         staged.writeBytes(data)
                         if (clean.mime != mime) { mime = clean.mime; name = name.substringBeforeLast('.', name) + "." + clean.extension }
                     }
-                    thumb = SafeImage.jpeg(data, 480, 40)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+                    thumb = SafeImage.previewJpeg(data)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
                 }
                 "video" -> thumb = AttachmentService.videoThumbBase64(ctx, uri)
                 "audio" -> thumb = AttachmentService.audioArtworkBase64(ctx, uri)
@@ -130,7 +130,7 @@ object Uploads {
         val staged = File(stagingDir(ctx, wid), "photo-${System.nanoTime()}")
         try {
             staged.writeBytes(clean.data)
-            val thumb = SafeImage.jpeg(clean.data, 480, 40)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+            val thumb = SafeImage.previewJpeg(clean.data)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
             seal(ctx, from, staged, "photo-${System.currentTimeMillis()}.${clean.extension}", clean.mime, "image", thumb, forDm)
         } finally { staged.delete() }
     }

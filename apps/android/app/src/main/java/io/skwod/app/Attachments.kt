@@ -493,7 +493,7 @@ object AttachmentService {
 
     /** A ≤480 px JPEG thumbnail (bounded decode, orientation applied, no metadata). */
     private fun downscaledJpegBase64(data: ByteArray): String? =
-        SafeImage.jpeg(data, 480, 40)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+        SafeImage.previewJpeg(data)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
 
     internal fun videoThumbBase64(ctx: Context, uri: Uri): String? = try {
         val retriever = MediaMetadataRetriever()
@@ -501,12 +501,17 @@ object AttachmentService {
         val frame = retriever.getFrameAtTime(500_000)
         retriever.release()
         if (frame == null) null else {
-            val max = 480
-            val scale = minOf(1f, max.toFloat() / maxOf(frame.width, frame.height))
-            val scaled = Bitmap.createScaledBitmap(frame, (frame.width * scale).toInt(), (frame.height * scale).toInt(), true)
-            val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 40, out)
-            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            // Sharpest poster that fits inside one message ([ThumbRule]); was 480 px at quality 40.
+            var bytes: ByteArray? = null
+            for ((max, q) in ThumbRule.STEPS) {
+                val scale = minOf(1f, max.toFloat() / maxOf(frame.width, frame.height))
+                val scaled = Bitmap.createScaledBitmap(frame, (frame.width * scale).toInt(), (frame.height * scale).toInt(), true)
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, q, out)
+                bytes = out.toByteArray()
+                if (ThumbRule.fits(bytes.size)) break
+            }
+            bytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
         }
     } catch (_: Exception) { null }
 

@@ -75,6 +75,11 @@ Unless the Android maintainer asks for it in the task you were given:
   - Blob emoji: the bundled Blobmoji font through EmojiCompat, on by default (`EmojiStyle`,
     `assets/BlobmojiCompat.ttf`, license in `assets/licenses/`). Don't remove the font or the
     manifest entry that turns off the library's automatic emoji initializer.
+  - Squid emoji: the maintainer's own face emoji, the Skwod squid in the Outline style
+    (`SquidEmoji`, `ui/SquidEmojiViews.kt`, `assets/squid/outline/`), drawn in messages, reactions
+    and the emoji picker; every other emoji stays a blob. Settings → Appearance → Emoji is a choice
+    of Squid (outline), Blob or Phone's own (`EmojiChoice`), not an on/off switch. Only this phone
+    is affected: messages still carry the normal emoji characters.
   - App settings live behind the cog at the bottom left of the main sidebar (`AppSettingsScreen`
     in `ui/Preferences.kt`): Notifications, Appearance (blob emoji, CRT effect, link previews),
     Privacy, Connection, App updates, About. Profile is only you and your Skwods (photo, Skwods,

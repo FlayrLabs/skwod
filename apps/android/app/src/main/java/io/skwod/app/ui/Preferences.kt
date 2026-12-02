@@ -1,5 +1,6 @@
 package io.skwod.app
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,6 +14,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,14 +75,12 @@ private fun Section(title: String, content: @Composable () -> Unit) {
     content()
 }
 
-/** Blob emoji, the CRT effect and link previews. */
+/** Emoji style, the CRT effect and link previews. */
 @Composable
 private fun AppearanceSettings() {
     val ctx = LocalContext.current
     val settings = AppSettings.get(ctx)
-    SettingRow("Blob emoji",
-        "Show emoji as Google's classic blobs. Only on this phone — everyone else sees their own emoji. Emoji newer than 2022 stay in the phone's style.",
-        settings.blobEmoji) { settings.blobEmoji = it }
+    EmojiStyleRow(settings)
     if (EmojiRestartRule.needed(EmojiStyle.applied, settings.blobEmoji)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Restart Skwod to switch emoji.", color = Color.White.copy(alpha = 0.6f),
@@ -93,6 +94,35 @@ private fun AppearanceSettings() {
     SettingRow("Link previews",
         "Show a card with the title and picture for web links in chats. Your phone loads the page itself, so that website sees your phone's internet address, as if you'd opened the link. Nothing goes through your Skwod server.",
         settings.linkPreviews) { settings.linkPreviews = it }
+}
+
+/**
+ * Settings → Appearance → Emoji: Squid (outline) faces with blobs for everything else, Blob, or the
+ * phone's own. Only on this phone; everyone else sees their own emoji.
+ */
+@Composable
+private fun EmojiStyleRow(settings: AppSettings) {
+    var open by remember { mutableStateOf(false) }
+    val choice = settings.emojiChoice
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Emoji", color = Color.White)
+            Text(when (choice) {
+                EmojiChoice.SQUID -> "Faces are drawn as the Skwod squid; every other emoji is a classic blob."
+                EmojiChoice.BLOB -> "Google's classic blobs. Emoji newer than 2022 stay in the phone's style."
+                EmojiChoice.PHONE -> "Your phone's own emoji."
+            } + " Only on this phone — everyone else sees their own emoji.",
+                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+        }
+        Box {
+            TextButton(onClick = { open = true }) { Text("${choice.label} ▾", color = SkAccent) }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                for (c in EmojiChoice.entries) DropdownMenuItem(
+                    text = { Text(c.label + if (c == choice) "  ✓" else "") },
+                    onClick = { open = false; settings.emojiChoice = c })
+            }
+        }
+    }
 }
 
 /** Android app updates: the daily check, and checking / installing now. Never server updates. */

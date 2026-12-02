@@ -20,6 +20,7 @@ class AppSettings(ctx: Context) {
 
     private val hideContentFlag = flag("hideMessageContent", false)
     private val blobEmojiFlag = flag("blobEmoji", true)
+    private val squidEmojiFlag = flag("squidEmoji", true)
     private val crtLookFlag = flag("crtLook", true)
     private val linkPreviewsFlag = flag("linkPreviews", true)
 
@@ -32,6 +33,16 @@ class AppSettings(ctx: Context) {
     var blobEmoji: Boolean
         get() = blobEmojiFlag.value
         set(v) { blobEmojiFlag.value = v }
+
+    /** Faces drawn as the Skwod squid (Outline set); every other emoji keeps the blob font. Live. */
+    var squidEmoji: Boolean
+        get() = squidEmojiFlag.value
+        set(v) { squidEmojiFlag.value = v }
+
+    /** Settings → Appearance → Emoji: the phone's own, blobs, or squid faces (with blobs for the rest). */
+    var emojiChoice: EmojiChoice
+        get() = EmojiChoice.of(blob = blobEmoji, squid = squidEmoji)
+        set(v) { blobEmoji = v.blobFont; squidEmoji = v.squidFaces }
 
     /** Preferences: the analogue-display look (scanlines, phosphor grille, vignette, grain). Live. */
     var crtLook: Boolean
@@ -162,5 +173,20 @@ class AppSettings(ctx: Context) {
         @Volatile private var instance: AppSettings? = null
         fun get(ctx: Context): AppSettings =
             instance ?: synchronized(this) { instance ?: AppSettings(ctx.applicationContext).also { instance = it } }
+    }
+}
+
+/** The emoji styles offered in Settings → Appearance. Pure (unit-tested). */
+enum class EmojiChoice(val label: String, val blobFont: Boolean, val squidFaces: Boolean) {
+    SQUID("Squid (outline)", true, true),
+    BLOB("Blob", true, false),
+    PHONE("Phone's own", false, false);
+
+    companion object {
+        fun of(blob: Boolean, squid: Boolean): EmojiChoice = when {
+            !blob -> PHONE
+            squid -> SQUID
+            else -> BLOB
+        }
     }
 }

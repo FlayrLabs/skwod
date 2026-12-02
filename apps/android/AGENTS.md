@@ -40,7 +40,9 @@ Unless the Android maintainer asks for it in the task you were given:
   Apple or web app.
 - **Do not remove, disable, hide or rework Android features they added**, even if no other
   platform has them. Examples so far:
-  - Pinch to zoom the conversation text (`ChatTextScale`, `pinchToScaleText` in `ui/ChatComfort.kt`).
+  - Pinch to zoom the conversation text, like Google Messages (`ChatTextScale`, `pinchToScaleText`
+    in `ui/ChatComfort.kt`). The pinch is caught at the window (`ChatPinch`,
+    `MainActivity.dispatchTouchEvent`) so the list's scrolling can't swallow it; keep it there.
   - Tap a profile picture to see it large (`TappableAvatar` in `ui/ChatComfort.kt`).
   - The conversation follows the keyboard up (`KeepBottomInView`). Scrolling never closes the
     keyboard; only a tap on the conversation or the back button does (`dismissKeyboardOnTapOrDrag`).
@@ -51,7 +53,8 @@ Unless the Android maintainer asks for it in the task you were given:
   - New messages are followed (auto-jump to the newest) unless the reader has scrolled up so the
     newest message is mostly out of view (`ChatComfort.showsNewest`, `ChatScrollRule`).
   - The in-chat video player with controls: tap to show/hide, play/pause, seek bar, mute and
-    full screen (`VideoWithControls`, `FullscreenVideo` in `ui/VideoPlayer.kt`).
+    full screen (`VideoWithControls`, `FullscreenVideo` in `ui/VideoPlayer.kt`). In a narrow
+    (portrait) video the bar shrinks (`VideoRules.barLayout`) so full screen always fits.
 
   - The '90s look (`Theme.kt`): near-black indigo background with faint scanlines, the logo's
     cyan/blue as accents (`SkAccent`, `SkAccentBlue`, `AccentHairline`), near-square corners,

@@ -21,6 +21,15 @@ class MainActivity : ComponentActivity() {
             ConnectionService.sync(this)
         }
 
+    // Pinch-to-resize conversation text is caught here, before the list can scroll ([ChatPinch]).
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        val ours = ChatPinch.onTouch(this, ev) {
+            val cancel = android.view.MotionEvent.obtain(ev).apply { action = android.view.MotionEvent.ACTION_CANCEL }
+            super.dispatchTouchEvent(cancel); cancel.recycle()
+        }
+        return if (ours) true else super.dispatchTouchEvent(ev)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

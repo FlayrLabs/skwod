@@ -15,6 +15,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.composed
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -174,23 +177,19 @@ fun rememberChatTextScale(): ChatTextScale {
 }
 
 /**
- * Two fingers on the conversation make its text bigger or smaller. One finger is left alone
- * (scrolling, taps and the long-press menu work as before); while two are down the list does not
- * scroll, so the pinch doesn't also jump the conversation.
+ * Two fingers on the conversation make its text bigger or smaller ([io.skwod.app.ChatPinch], which
+ * listens at the window so the list's scrolling can't take the touch). This marks where the
+ * conversation is and connects the pinch to [scale] while it's on screen.
  */
-fun Modifier.pinchToScaleText(scale: ChatTextScale): Modifier = this.pointerInput(scale) {
-    awaitEachGesture {
-        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        var pinched = false
-        do {
-            val ev = awaitPointerEvent(PointerEventPass.Initial)
-            if (ev.changes.count { it.pressed } >= 2) {
-                val zoom = ev.calculateZoom()
-                if (zoom != 1f) { scale.pinch(zoom); pinched = true }
-                ev.changes.forEach { it.consume() }
-            }
-        } while (ev.changes.any { it.pressed })
-        if (pinched) scale.commit()
+fun Modifier.pinchToScaleText(scale: ChatTextScale): Modifier = composed {
+    val owner = androidx.compose.runtime.remember { Any() }
+    androidx.compose.runtime.DisposableEffect(scale) {
+        io.skwod.app.ChatPinch.attach(owner, onScale = { scale.pinch(it) }, onEnd = { scale.commit() })
+        onDispose { io.skwod.app.ChatPinch.detach(owner) }
+    }
+    onGloballyPositioned { c ->
+        val r = c.boundsInWindow()
+        io.skwod.app.ChatPinch.place(owner, floatArrayOf(r.left, r.top, r.right, r.bottom))
     }
 }
 

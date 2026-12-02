@@ -9,6 +9,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -50,6 +51,14 @@ import java.io.File
 
 /** Pure rules for the in-chat video player (unit-tested in VideoPlayerTest). */
 object VideoRules {
+    /** What fits in the control bar: everything, or (narrow in-chat video) mute + seek + full screen, or just the two buttons. */
+    enum class Bar { FULL, COMPACT, BUTTONS }
+    fun barLayout(widthDp: Float): Bar = when {
+        widthDp >= 280f -> Bar.FULL
+        widthDp >= 150f -> Bar.COMPACT
+        else -> Bar.BUTTONS
+    }
+
     /** How long the controls stay up after the last touch while the video plays. */
     const val CONTROLS_HIDE_MS = 3_000L
 
@@ -173,20 +182,34 @@ fun VideoWithControls(file: File, session: VideoSession, fullscreen: Boolean, on
 @Composable
 private fun BoxScope.ControlBar(positionMs: Int, durationMs: Int, muted: Boolean, fullscreen: Boolean,
                                 onSeekDrag: (Float) -> Unit, onSeekDone: () -> Unit, onMute: () -> Unit, onFullscreen: () -> Unit) {
-    Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))))
-        .padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(VideoRules.clock(positionMs), color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))
-        Slider(value = VideoRules.fraction(positionMs, durationMs), onValueChange = onSeekDrag, onValueChangeFinished = onSeekDone,
-            enabled = durationMs > 0, modifier = Modifier.weight(1f),
-            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = SkAccent, inactiveTrackColor = Color.White.copy(alpha = 0.3f)))
-        Text(VideoRules.clock(durationMs), color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))
-        IconButton(onClick = onMute) {
-            Icon(if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp, if (muted) "Unmute" else "Mute", tint = Color.White)
-        }
-        IconButton(onClick = onFullscreen) {
-            Icon(if (fullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
-                if (fullscreen) "Exit full screen" else "Full screen", tint = Color.White)
+    // A portrait video in the chat is narrow: the bar drops the times (then the seek bar) so mute
+    // and FULL SCREEN always fit — full screen is never pushed off the edge.
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+        val layout = VideoRules.barLayout(maxWidth.value)
+        val button = if (layout == VideoRules.Bar.FULL) 48.dp else 36.dp
+        Row(Modifier.fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))))
+            .padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (layout == VideoRules.Bar.FULL)
+                Text(VideoRules.clock(positionMs), color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))
+            else IconButton(onClick = onMute, modifier = Modifier.size(button)) {
+                Icon(if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp, if (muted) "Unmute" else "Mute", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+            if (layout != VideoRules.Bar.BUTTONS) {
+                Slider(value = VideoRules.fraction(positionMs, durationMs), onValueChange = onSeekDrag, onValueChangeFinished = onSeekDone,
+                    enabled = durationMs > 0, modifier = Modifier.weight(1f),
+                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = SkAccent, inactiveTrackColor = Color.White.copy(alpha = 0.3f)))
+            } else Spacer(Modifier.weight(1f))
+            if (layout == VideoRules.Bar.FULL) {
+                Text(VideoRules.clock(durationMs), color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))
+                IconButton(onClick = onMute) {
+                    Icon(if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp, if (muted) "Unmute" else "Mute", tint = Color.White)
+                }
+            }
+            IconButton(onClick = onFullscreen, modifier = Modifier.size(button)) {
+                Icon(if (fullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
+                    if (fullscreen) "Exit full screen" else "Full screen", tint = Color.White)
+            }
         }
     }
 }

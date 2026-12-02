@@ -1,6 +1,7 @@
 package io.skwod.app
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,7 +34,7 @@ fun PreferencesDialog(onClose: () -> Unit) {
     val settings = AppSettings.get(ctx)
     Dialog(onDismissRequest = onClose) {
         Surface(color = GlassDialogTone, shape = RoundedCornerShape(6.dp)) {
-            Column(Modifier.padding(20.dp)) {
+            Column(Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()).padding(20.dp)) {
                 Text("Preferences", color = Color.White, style = MaterialTheme.typography.titleLarge)
                 AccentHairline(Modifier.padding(top = 8.dp, bottom = 12.dp))
 
@@ -56,6 +57,13 @@ fun PreferencesDialog(onClose: () -> Unit) {
                     detail = "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
                     checked = settings.crtLook,
                     onChange = { settings.crtLook = it },
+                )
+                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color.White.copy(alpha = 0.08f))
+                PreferenceSwitch(
+                    title = "Link previews",
+                    detail = "Show a card with the title and picture for web links in chats. Your phone loads the page itself, so that website sees your phone's internet address, as if you'd opened the link. Nothing goes through your Skwod server.",
+                    checked = settings.linkPreviews,
+                    onChange = { settings.linkPreviews = it },
                 )
                 HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color.White.copy(alpha = 0.08f))
                 Text("\"Skwod connected\" notification", color = Color.White, style = MaterialTheme.typography.bodyLarge)

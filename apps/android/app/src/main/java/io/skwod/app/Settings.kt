@@ -21,6 +21,12 @@ class AppSettings(ctx: Context) {
     private val hideContentFlag = flag("hideMessageContent", false)
     private val blobEmojiFlag = flag("blobEmoji", true)
     private val crtLookFlag = flag("crtLook", true)
+    private val linkPreviewsFlag = flag("linkPreviews", true)
+
+    /** Preferences: show a card (title, image) under messages with a web link, loaded by this phone. */
+    var linkPreviews: Boolean
+        get() = linkPreviewsFlag.value
+        set(v) { linkPreviewsFlag.value = v }
 
     /** Preferences: draw emoji as Google's old "blob" emoji (Blobmoji). Applies after a restart. */
     var blobEmoji: Boolean

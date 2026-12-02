@@ -55,6 +55,36 @@ object LinkPolicy {
         return -1
     }
 
+    /** A bare web address in running text (no spaces, quotes or angle brackets). */
+    private val BARE_URL = Regex("""https?://[^\s<>"'`]+""", RegexOption.IGNORE_CASE)
+
+    /** Sentence punctuation after an address isn't part of it; a ")" only if it has no "(" partner. */
+    fun trimUrlTail(u: String): String {
+        var e = u.length
+        while (e > 0) {
+            val c = u[e - 1]
+            if (c in ".,;:!?'\"]}*_~") { e--; continue }
+            if (c == ')' && u.substring(0, e).count { it == '(' } < u.substring(0, e).count { it == ')' }) { e--; continue }
+            break
+        }
+        return u.substring(0, e)
+    }
+
+    /**
+     * The first web address in a message that a preview may be made for (https only), or null:
+     * a `[label](target)` link, or a bare address in the text. Bare addresses stay plain text in
+     * the message itself (ContentSafetyTest); the preview card is what opens them, through the
+     * same confirm dialog.
+     */
+    fun firstPreviewable(s: String): String? = pieces(s).asSequence()
+        .flatMap { p ->
+            when (p) {
+                is Piece.Link -> sequenceOf(p.url)
+                is Piece.Text -> BARE_URL.findAll(p.text).mapNotNull { openable(trimUrlTail(it.value)) }
+            }
+        }
+        .firstOrNull { it.startsWith("https://", ignoreCase = true) && LinkPreviewRules.hostAllowed(it) }
+
     /** One piece of a message body: plain/styled text, or a link with its real target. */
     sealed class Piece {
         data class Text(val text: String) : Piece()

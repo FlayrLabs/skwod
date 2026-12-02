@@ -44,6 +44,8 @@ fun MessageBody(body: String) {
         if (parsed.text.isNotBlank() || (parsed.attachment == null && parsed.music == null)) {
             MarkdownOrEmoji(parsed.text, parsed.mentions.mentions)
         }
+        // A card for the first web link, made on this phone (Preferences → Link previews).
+        if (parsed.attachment == null && parsed.music == null) LinkPreviewFor(parsed.text)
     }
 }
 

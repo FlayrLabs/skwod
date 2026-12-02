@@ -72,6 +72,10 @@ Unless the Android maintainer asks for it in the task you were given:
   - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the
     old `skwod.connection` channel is deleted on start).
 
+  - Link previews, made on this phone (`LinkPreview.kt`, `ui/LinkPreviewCard.kt`, Preferences →
+    Link previews): https only, never local/private addresses, every redirect re-checked, size and
+    time limits, YouTube/Reddit through their oEmbed endpoints. The server never fetches links.
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

@@ -68,14 +68,19 @@ Unless the Android maintainer asks for it in the task you were given:
   - Blob emoji: the bundled Blobmoji font through EmojiCompat, on by default (`EmojiStyle`,
     `assets/BlobmojiCompat.ttf`, license in `assets/licenses/`). Don't remove the font or the
     manifest entry that turns off the library's automatic emoji initializer.
-  - The Preferences menu (you-bar menu → Preferences, `ui/Preferences.kt`): Blob emoji, CRT screen
-    effect, and the shortcut to hide the connection notification.
+  - App settings live behind the cog at the bottom left of the main sidebar (`AppSettingsScreen`
+    in `ui/Preferences.kt`): Notifications, Appearance (blob emoji, CRT effect, link previews),
+    Privacy, Connection, App updates, About. Profile is only you and your Skwods (photo, Skwods,
+    encryption/devices, sign out); a Skwod's own settings stay in its menu. Don't move app
+    settings back into Profile or Skwod settings.
+  - App updates are announced only by the banner inside Skwod, never a phone notification
+    (`Updater.autoCheck`), and always worded as an app update, not a server update.
   - Notification icons from the logo: plain squid = connection, squid + speech bubble = messages,
     squid + asterisk = app updates (`drawable-*/ic_stat_*.png`).
   - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the
     old `skwod.connection` channel is deleted on start).
 
-  - Link previews, made on this phone (`LinkPreview.kt`, `ui/LinkPreviewCard.kt`, Preferences →
+  - Link previews, made on this phone (`LinkPreview.kt`, `ui/LinkPreviewCard.kt`, Settings →
     Link previews): https only, never local/private addresses, every redirect re-checked, size and
     time limits, YouTube/Reddit through their oEmbed endpoints. The server never fetches links.
 

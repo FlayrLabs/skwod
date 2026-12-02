@@ -192,18 +192,21 @@ object Updater {
         if (!settings.autoUpdateCheck) return
         val now = System.currentTimeMillis()
         val pending = foreground && available == null && settings.updateKnownBuild > BuildConfig.VERSION_CODE
-        if (!pending && !due(settings.updateLastCheck, now)) return
+        // Opening the app checks again after an hour, so the banner shows up soon after a release.
+        val foregroundDue = foreground && (now - settings.updateLastCheck >= FOREGROUND_MS || now < settings.updateLastCheck)
+        if (!pending && !foregroundDue && !due(settings.updateLastCheck, now)) return
         val found = check()
         // A check that never reached the feed (offline, GitHub down) doesn't use up the day: the
         // hourly ticker tries again.
         if (reachedFeed) settings.updateLastCheck = now
         if (found == null) return
         settings.updateKnownBuild = found.build
-        if (settings.updateNotifiedBuild != found.build) {
-            settings.updateNotifiedBuild = found.build
-            Notifications.updateAvailable(ctx, found.version, found.build)
-        }
+        // Android maintainer's choice: an app update is announced ONLY by the banner inside Skwod,
+        // never by a phone notification. (Clear one an earlier build may have posted.)
+        Notifications.cancelUpdate(ctx)
     }
+
+    private const val FOREGROUND_MS = 60L * 60 * 1000
 
     /** True when a daily check is due (also after the clock was set back). */
     internal fun due(last: Long, now: Long): Boolean = last <= 0L || now - last >= DAY_MS || now < last

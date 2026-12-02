@@ -120,14 +120,15 @@ fun ConnectionBanner(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun SettingRow(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun SettingRow(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, color = Color.White)
             Text(detail, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
         }
         Spacer(Modifier.width(10.dp))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, onCheckedChange = onChange,
+            colors = androidx.compose.material3.SwitchDefaults.colors(checkedTrackColor = SkAccentBlue, checkedThumbColor = SkAccent))
     }
 }
 
@@ -138,23 +139,19 @@ fun UpdateSettingRow() {
     val model = AppModel.get(ctx)
     val settings = model.settings
     SettingRow("Check for updates automatically",
-        "Once a day Skwod asks GitHub, where its releases are published, whether a new version is out. GitHub sees your IP address and nothing else. Installing always takes your tap.",
+        "Skwod asks GitHub, where Android app releases are published, whether a new app version is out (once a day, and when you open the app after an hour). A new one shows as a banner inside Skwod, never as a phone notification. GitHub sees your IP address and nothing else. Installing always takes your tap.",
         settings.autoUpdateCheck) { v ->
         settings.autoUpdateCheck = v
         if (v) model.launchIO { Updater.autoCheck(ctx.applicationContext) }
     }
 }
 
-/**
- * Profile → Privacy & notifications: how we're connected, relays, staying connected in the
- * background (and the battery exemption that needs), notification previews, screen privacy.
- */
+/** Settings (cog) → Notifications: staying connected, battery, the connection notification, previews, sounds. */
 @Composable
-fun PrivacySection() {
+fun NotificationSettings() {
     val ctx = LocalContext.current
     val model = AppModel.get(ctx)
     val settings = model.settings
-    val scope = rememberCoroutineScope()
     var explainBattery by remember { mutableStateOf(false) }
     var exempt by remember { mutableStateOf(ConnectionService.isBatteryExempt(ctx)) }
     val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -167,23 +164,6 @@ fun PrivacySection() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
-    Text("Privacy & notifications", color = Color.White, style = MaterialTheme.typography.titleMedium)
-    Spacer(Modifier.height(8.dp))
-    AppLockSetting()
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Connection", color = Color.White, modifier = Modifier.weight(1f))
-        ConnectionPill()
-    }
-    if (model.current?.isP2P == true) {
-        SettingRow("Allow relays",
-            "When no direct route to your host exists, a relay passes the (still encrypted) traffic along. Off = direct connections only; joining may fail behind some routers.",
-            settings.publicFallback) { v ->
-            settings.publicFallback = v
-            // Sessions were dialed with the old choice: drop them and dial again.
-            // Retire, unbind, dial, bind, release — in that order ([AppModel.redial]).
-            model.launchIO { model.redial() }
-        }
-    }
     SettingRow("Stay connected for notifications",
         "Skwod uses no Google push service. To notify you about new messages and calls it keeps a connection to your Skwod open, shown as a small silent notification.",
         settings.keepConnected) { v ->
@@ -202,7 +182,15 @@ fun PrivacySection() {
                     else "Android pauses Skwod's connection when the phone sleeps, so messages and calls can arrive late.",
                     color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
             }
-            if (!exempt) TextButton(onClick = { explainBattery = true }) { Text("Fix") }
+            if (!exempt) TextButton(onClick = { explainBattery = true }) { Text("Fix", color = SkAccent) }
+        }
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("\"Skwod connected\" notification", color = Color.White)
+                Text("Android makes Skwod show it to stay connected in the background. You can hide it: turn off this one category, and messages and calls still arrive.",
+                    color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+            }
+            TextButton(onClick = { openNotificationSettings(ctx, Notifications.CHANNEL_CONNECTION) }) { Text("Hide it…", color = SkAccent) }
         }
     }
     SettingRow("Hide message content",
@@ -214,18 +202,14 @@ fun PrivacySection() {
     SettingRow("Sound when a message is sent",
         "A soft sound once your message has been delivered to the skwod.",
         settings.soundSent) { settings.soundSent = it }
-    SettingRow("Send typing indicators",
-        "Others in a chat see when you're typing, and you see when they are. The host can see when you're typing in a chat, just as it sees when you send.",
-        settings.typingIndicators) { settings.typingIndicators = it }
-    SettingRow("Hide Skwod in recent apps",
-        "The app switcher shows a blank card instead of your chats.",
-        settings.recentsPrivacy) { v -> settings.recentsPrivacy = v; ScreenPrivacy.apply(ctx) }
-    SettingRow("Block screenshots and screen recording",
-        "Also blocks casting Skwod to another screen.",
-        settings.screenSecurity) { v -> settings.screenSecurity = v; ScreenPrivacy.apply(ctx) }
-    SettingRow("Play story music only when I tap",
-        "A story's song is fetched for you by this Skwod's host, never straight from Apple — Apple doesn't see you, but the host sees which song you played and when. Off: it starts when you open the story. On: nothing is fetched until you tap the song.",
-        settings.storyMusicTapToPlay) { v -> settings.storyMusicTapToPlay = v }
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Android notification settings", color = Color.White)
+            Text("Sounds, vibration, pop-ups and badges for each kind of Skwod notification.",
+                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+        }
+        TextButton(onClick = { openNotificationSettings(ctx, null) }) { Text("Open", color = SkAccent) }
+    }
 
     if (explainBattery) {
         AlertDialog(
@@ -240,6 +224,57 @@ fun PrivacySection() {
             }
         )
     }
+}
+
+/** Settings (cog) → Privacy: app lock, typing indicators, screen privacy, story music. */
+@Composable
+fun PrivacySettings() {
+    val ctx = LocalContext.current
+    val settings = AppModel.get(ctx).settings
+    AppLockSetting()
+    SettingRow("Send typing indicators",
+        "Others in a chat see when you're typing, and you see when they are. The host can see when you're typing in a chat, just as it sees when you send.",
+        settings.typingIndicators) { settings.typingIndicators = it }
+    SettingRow("Hide Skwod in recent apps",
+        "The app switcher shows a blank card instead of your chats.",
+        settings.recentsPrivacy) { v -> settings.recentsPrivacy = v; ScreenPrivacy.apply(ctx) }
+    SettingRow("Block screenshots and screen recording",
+        "Also blocks casting Skwod to another screen.",
+        settings.screenSecurity) { v -> settings.screenSecurity = v; ScreenPrivacy.apply(ctx) }
+    SettingRow("Play story music only when I tap",
+        "A story's song is fetched for you by this Skwod's host, never straight from Apple — Apple doesn't see you, but the host sees which song you played and when. Off: it starts when you open the story. On: nothing is fetched until you tap the song.",
+        settings.storyMusicTapToPlay) { v -> settings.storyMusicTapToPlay = v }
+}
+
+/** Settings (cog) → Connection: how we're connected, and relays for p2p skwods. */
+@Composable
+fun ConnectionSettings() {
+    val model = AppModel.get(LocalContext.current)
+    val settings = model.settings
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Connection", color = Color.White, modifier = Modifier.weight(1f))
+        ConnectionPill()
+    }
+    SettingRow("Allow relays",
+        "When no direct route to your host exists, a relay passes the (still encrypted) traffic along. Off = direct connections only; joining may fail behind some routers.",
+        settings.publicFallback) { v ->
+        settings.publicFallback = v
+        // Sessions were dialed with the old choice: drop them and dial again.
+        // Retire, unbind, dial, bind, release — in that order ([AppModel.redial]).
+        model.launchIO { model.redial() }
+    }
+}
+
+/** Android's notification settings for Skwod: one category ([channel]), or all of them. */
+fun openNotificationSettings(ctx: android.content.Context, channel: String?) {
+    val app = android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    val i = if (channel == null) app else android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+        .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, channel)
+        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    try { ctx.startActivity(i) } catch (_: Exception) { try { ctx.startActivity(app) } catch (_: Exception) {} }
 }
 
 /** One-time, polite prompt after sign-in: explain the background connection before asking. */
@@ -257,7 +292,7 @@ fun BatteryPromptOnce() {
         dismissButton = { TextButton(onClick = { show = false; settings.batteryAsked = true }) { Text("Not now") } },
         title = { Text("Notifications without Google") },
         text = {
-            Text("Skwod never uses Google's push service. Instead it keeps a quiet connection to your Skwod open (you'll see a small “Skwod” notification) and notifies you itself.\n\nAndroid pauses that connection when the phone sleeps unless Skwod is exempt from battery optimization. Allow it on the next screen to get messages and calls on time. You can change this later under Profile → Privacy & notifications.")
+            Text("Skwod never uses Google's push service. Instead it keeps a quiet connection to your Skwod open (you'll see a small “Skwod” notification) and notifies you itself.\n\nAndroid pauses that connection when the phone sleeps unless Skwod is exempt from battery optimization. Allow it on the next screen to get messages and calls on time. You can change this later in Settings (the cog at the bottom left) → Notifications.")
         }
     )
 }

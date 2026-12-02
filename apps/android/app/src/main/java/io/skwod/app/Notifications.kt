@@ -214,6 +214,11 @@ object Notifications {
      * Tapping it only opens the app, where the update banner offers the install (Android requires
      * the user's own tap on its installer sheet; nothing installs from here).
      */
+    /** Remove an "update available" notification an earlier build posted. */
+    fun cancelUpdate(ctx: Context) {
+        try { NotificationManagerCompat.from(ctx).cancel(ID_UPDATE) } catch (_: Exception) {}
+    }
+
     fun updateAvailable(ctx: Context, version: String, build: Int) {
         ensureChannels(ctx)
         val n = NotificationCompat.Builder(ctx, CHANNEL_UPDATES)

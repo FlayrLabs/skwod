@@ -67,5 +67,5 @@ gh release create "$TAG" --repo "$REPO" --title "Skwod Android app $VERSION (app
 $NOTES
 
 Build $BUILD · SHA-256 \`$SHA\`" "$OUT/$APK" "$OUT/manifest.json"
-echo "Done: phones running an older Android build will see \"Skwod app update available\" within a day,"
-echo "or right away from Profile → About → Check for updates."
+echo "Done: phones running an older Android build will see the \"App update available\" banner in Skwod within a day,"
+echo "or when the app is opened (after an hour), as a banner inside Skwod — or Settings (cog) → App updates → Check now."

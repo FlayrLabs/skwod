@@ -1,0 +1,79 @@
+# Android app — notes for AI agents and contributors
+
+**Read this before changing anything under `apps/android/`.**
+
+## Who directs this app
+
+The Android app has its own maintainer (GitHub: `meandherin`), who is also its only day-to-day
+Android user. They direct the app's **design** and its **Android-specific features**. Many of those
+choices are deliberate and will look different from the Apple and web apps on purpose.
+
+## Two kinds of updates
+
+- **App updates** (anything under `apps/android/`): made by the Android maintainer. They build,
+  sign and install the Android app themselves.
+- **Server updates** (`server/`, and the shared `core/` the server speaks through): made by the
+  server maintainer.
+
+**If you are working on a server update, leave the Android app alone**, except when the server
+change makes it *necessary* for the app to keep working. "Necessary" means without it the app
+would stop connecting, signing in, sending/receiving messages, joining servers and channels,
+making voice/video calls, or would otherwise lose a core Skwod feature. Only then:
+
+1. Make the **smallest** Android change that restores compatibility. No redesign, no cleanup, no
+   new features, no matching the Apple app.
+2. Keep every design choice and feature listed below working.
+3. Put **"Android compatibility change"** at the top of the pull request and say exactly what in
+   the app changed and why the server update needed it, so the Android maintainer can review it.
+
+A server change the current Android app already copes with needs no Android change at all.
+
+## Do not undo, restyle or "re-sync" their work
+
+Unless the Android maintainer asks for it in the task you were given:
+
+- **Do not change the look or layout** of Android screens: spacing, margins, sizes, colors,
+  fonts, shapes, ordering, navigation or animations. Don't "tidy" it, and don't make it match the
+  Apple or web app.
+- **Do not remove, disable, hide or rework Android features they added**, even if no other
+  platform has them. Examples so far:
+  - Pinch to zoom the conversation text (`ChatTextScale`, `pinchToScaleText` in `ui/ChatComfort.kt`).
+  - Tap a profile picture to see it large (`TappableAvatar` in `ui/ChatComfort.kt`).
+  - The conversation follows the keyboard up (`KeepBottomInView`). Scrolling never closes the
+    keyboard; only a tap on the conversation or the back button does (`dismissKeyboardOnTapOrDrag`).
+  - Back button order: keyboard closes → chat goes to the sidebar/main screen → app exits (`BackRule`).
+  - Full-resolution camera photos (`CameraCapture`), and a zoomable full-screen photo viewer (`ZoomableImage`).
+  - Narrow side margins in conversations, with a gap above the message box (`ChatComfort.BOTTOM_GAP`).
+  - Photos and videos together in the attach picker (channels and DMs).
+  - New messages are followed (auto-jump to the newest) unless the reader has scrolled up so the
+    newest message is mostly out of view (`ChatComfort.showsNewest`, `ChatScrollRule`).
+  - The in-chat video player with controls: tap to show/hide, play/pause, seek bar, mute and
+    full screen (`VideoWithControls`, `FullscreenVideo` in `ui/VideoPlayer.kt`).
+
+  - The '90s look (`Theme.kt`): near-black indigo background with faint scanlines, the logo's
+    cyan/blue as accents (`SkAccent`, `SkAccentBlue`, `AccentHairline`), near-square corners,
+    bevelled edges (`bevel`), title-bar chat headers (`titleBar`), square avatars, monospace titles
+    and times.
+  - Slim, inset message box (`SlimMessageField`) and full-width message text (`ChatComfort.BODY_INDENT`).
+  - Large, sharp photo previews that load in full, and sharper video covers (`MediaPreview`, `ThumbRule`).
+
+  - The log-in screen moves up above the keyboard (`imePadding` in `ui/AuthScreen.kt`).
+
+  - Screenshot blocking and the hidden recent-apps preview are OFF by default (`ScreenSecurityDefault`,
+    `recentsPrivacy`); the user can turn them on in Privacy.
+
+  Add new ones to this list when they land.
+- **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
+  Work around them, or stop and ask.
+
+## What you may still do
+
+- Fix real bugs: crashes, security problems, broken sending/receiving, data loss. Keep the
+  maintainer's design and features intact while you do it.
+- Make protocol, encryption, storage and server-compatibility changes that Skwod needs on every
+  platform. If one would change how an Android screen looks or behaves, say so in the pull request
+  and leave the visual part to the Android maintainer.
+- If a change would touch their design or a feature listed above, **stop and ask**, or call it out
+  plainly at the top of the pull request description so they can review it.
+
+The project-wide rules in `CONTRIBUTING.md` still apply.

@@ -57,6 +57,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     var uploading by remember { mutableStateOf(false) }
     var gameMenu by remember { mutableStateOf(false) }
     var activeGame by remember { mutableStateOf<String?>(null) }
+    // The in-conversation soundboard: hidden, quiet messages on the game lane (Soundboard.kt).
+    val soundboard = rememberSoundboard(remember(space.channelId) { ChannelSoundboardLink(model, space.channelId) }, me, onScreen = inFront)
     // Back closes a game or the whiteboard first ([BackRule]).
     androidx.activity.compose.BackHandler(enabled = activeGame != null) { activeGame = null }
     var showMembers by remember { mutableStateOf(false) }
@@ -608,6 +610,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         if (newBelow > 0) JumpToNewPill(newBelow, Modifier.align(Alignment.BottomEnd).padding(10.dp)) {
             scope.launch { listState.animateScrollToItem(visible.size) }
         }
+        SoundboardSpeaker(soundboard, nameOf = { MemberLabel.of(model.contacts.shown(it, memberNames[it]), it) },
+            Modifier.align(Alignment.TopEnd).padding(10.dp))
         }
         // Reply / edit banner above the composer, with a cancel.
         (editing?.let { "Editing message" } ?: replyingTo?.let { r -> "Replying to ${if (r.authorId == "__me__" || r.authorId == me) "yourself" else MemberLabel.of(model.contacts.shown(r.authorId, memberNames[r.authorId]), r.authorId)}" })?.let { label ->
@@ -662,6 +666,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     result.onSuccess { pasted = it; sendError = null }.onFailure { sendError = it.message }
                 }
             } }
+        if (soundboard.panelOpen) SoundboardPanel(soundboard, nameOf = { MemberLabel.of(model.contacts.shown(it, memberNames[it]), it) })
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
                 IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
@@ -686,6 +691,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     DropdownMenuItem(text = { Text("Share a song") }, onClick = { attachMenu = false; showMusic = true },
                         leadingIcon = { Icon(Icons.Filled.MusicNote, null) })
                 }
+            }
+            IconButton(onClick = { soundboard.panelOpen = !soundboard.panelOpen }, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
+                Icon(Icons.Filled.GraphicEq, "Soundboard", tint = if (soundboard.panelOpen) SkAccent else SkAccent.copy(alpha = 0.6f))
             }
             SlimMessageField(draft, { draft = it; announceTyping(it) }, "Message #${space.channelName}…", Modifier.weight(1f))
             Spacer(Modifier.width(6.dp))

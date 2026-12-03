@@ -1,0 +1,6 @@
+# Copy to own-build.properties (gitignored) for a build you sign and update yourself.
+# Leave it out for the official build.
+updateRepo=owner/your-releases
+updatePublicKey=
+versionCode=
+versionName=

@@ -18,7 +18,7 @@ import java.util.Base64
  * (every redirect hop re-checked), and an apk installs only with the publisher's signature.
  */
 class UpdaterTest {
-    private val repo = "https://github.com/FlayrLabs/skwod-releases/releases"
+    private val repo = "https://github.com/${BuildConfig.OWN_UPDATE_REPO.ifEmpty { "FlayrLabs/skwod-releases" }}/releases"
     private val asset = "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sp=r&sig=x"
 
     // ---- redirect allowlist ----
@@ -226,7 +226,7 @@ class UpdaterTest {
         val a = Updater.parseManifest(body, 45, pub, 1_800_000_060L)!!
         assertEquals(46, a.build)
         assertEquals("Fixes \"things\" & more.", a.notes)
-        assertEquals("$repo/download/v46/skwod-46.apk", a.url)
+        assertEquals("https://github.com/FlayrLabs/skwod-releases/releases/download/v46/skwod-46.apk", a.url)
         assertTrue(Updater.isFresh(body, pub, 1_800_000_060L))
         assertNull(Updater.parseManifest(body, 45, nowSec = 1_800_000_060L))    // not the production key
     }

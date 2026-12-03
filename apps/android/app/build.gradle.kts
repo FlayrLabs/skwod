@@ -43,6 +43,18 @@ val fcmAppId = fcmValue("applicationId")
 val fcmApiKey = fcmValue("apiKey")
 val fcm = listOf(fcmProjectId, fcmSenderId, fcmAppId, fcmApiKey).all { it.isNotEmpty() }
 val pushGateway = ((project.findProperty("skwod.pushGateway") as String?) ?: fcmProps.getProperty("skwod.pushGateway") ?: "").trim()
+// Someone else's own build (signed with their own key): their update feed and version numbers, from
+// apps/android/own-build.properties (gitignored, see own-build.properties.example). Only that file
+// counts, never -P. Without it the build is the official one: every value below stays as written.
+val ownFile = rootProject.file("own-build.properties")
+val ownProps = Properties().apply { if (ownFile.isFile) ownFile.inputStream().use { load(it) } }
+fun own(key: String): String = ownProps.getProperty(key)?.trim() ?: ""
+val ownRepo = own("updateRepo")
+val ownKey = own("updatePublicKey")
+require(ownRepo.isEmpty() == ownKey.isEmpty()) { "own-build.properties: updateRepo and updatePublicKey go together" }
+require(ownRepo.isEmpty() || Regex("[A-Za-z0-9-]+/[A-Za-z0-9._-]+").matches(ownRepo)) { "own-build.properties: updateRepo is owner/name" }
+require(ownKey.isEmpty() || Regex("[A-Za-z0-9+/]{43}=").matches(ownKey)) { "own-build.properties: updatePublicKey is a base64 Ed25519 public key" }
+
 fun quoted(v: String) = "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
@@ -55,6 +67,10 @@ android {
         targetSdk = 35
         versionCode = 56   // bump on every new build; mirrors iOS CURRENT_PROJECT_VERSION
         versionName = "0.54.1"
+        if (own("versionCode").isNotEmpty()) versionCode = own("versionCode").toInt()
+        if (own("versionName").isNotEmpty()) versionName = own("versionName")
+        buildConfigField("String", "OWN_UPDATE_REPO", quoted(ownRepo))
+        buildConfigField("String", "OWN_UPDATE_KEY", quoted(ownKey))
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Paywall: OFF by default — nothing checks billing and nothing gates the app (same as the

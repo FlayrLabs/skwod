@@ -231,7 +231,7 @@ fun AvatarLarge(key: String?, name: String, onClose: () -> Unit) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 AvatarImage(key, name, size = 280)
                 Spacer(Modifier.height(14.dp))
-                Text(name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                Text(name, color = SkInk, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
             }
         }
     }
@@ -250,15 +250,15 @@ fun SlimMessageField(value: String, onValueChange: (String) -> Unit, placeholder
     BasicTextField(
         value = value, onValueChange = onValueChange, maxLines = maxLines,
         interactionSource = interaction,
-        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+        textStyle = TextStyle(color = SkInk, fontSize = 15.sp),
         cursorBrush = SolidColor(SkAccent),
         modifier = modifier.defaultMinSize(minHeight = ChatComfort.COMPOSER_MIN_HEIGHT)
-            .background(Color.Black.copy(alpha = 0.35f), shape)
+            .background(if (Skwod98.on) Color.White else Color.Black.copy(alpha = 0.35f), shape)
             .bevel(raised = false)
             .border(1.dp, if (focused) SkAccent.copy(alpha = 0.45f) else Color.Transparent, shape),
         decorationBox = { inner ->
             Box(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) Text(placeholder, color = Color.White.copy(alpha = 0.4f), fontSize = 15.sp, maxLines = 1)
+                if (value.isEmpty()) Text(placeholder, color = inkA(0.4f), fontSize = 15.sp, maxLines = 1)
                 inner()
             }
         },
@@ -324,7 +324,7 @@ fun BoxScope.JumpToLatestArrow(listState: LazyListState, modifier: Modifier = Mo
     androidx.compose.animation.AnimatedVisibility(away, modifier, enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut()) {
         androidx.compose.material3.SmallFloatingActionButton(
             onClick = { scope.launch { listState.animateScrollToItem(0) } },
-            containerColor = Color(0xFF100E1C), contentColor = SkAccent, shape = androidx.compose.foundation.shape.CircleShape,
+            containerColor = SkPopupOf(Color(0xFF100E1C)), contentColor = SkAccent, shape = androidx.compose.foundation.shape.CircleShape,
         ) { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.KeyboardArrowDown, "Jump to newest message") }
     }
 }

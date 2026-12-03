@@ -133,10 +133,10 @@ object Notifications {
         @Suppress("NAME_SHADOWING") val text = shape.text
         ensureChannels(ctx)
         val public = NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
-            .setSmallIcon(R.drawable.ic_stat_message).setColor(SkAccent.toArgb())
+            .setSmallIcon(R.drawable.ic_stat_message).setColor(SkCyan.toArgb())
             .setContentTitle(NotifyPolicy.GENERIC_TITLE).setContentText(NotifyPolicy.GENERIC_TEXT).build()
         val n = NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
-            .setSmallIcon(R.drawable.ic_stat_message).setColor(SkAccent.toArgb())
+            .setSmallIcon(R.drawable.ic_stat_message).setColor(SkCyan.toArgb())
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))

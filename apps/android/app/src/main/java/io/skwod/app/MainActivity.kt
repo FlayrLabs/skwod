@@ -64,7 +64,7 @@ class MainActivity : ComponentActivity() {
                 Surface(
                     // analogScreen: the CRT layer (scanlines, phosphor grille, vignette) over everything.
                     Modifier.fillMaxSize().analogScreen().windowInsetsPadding(WindowInsets.systemBars),
-                    color = androidx.compose.ui.graphics.Color.Transparent
+                    color = if (Skwod98.on) Skwod98.Face else androidx.compose.ui.graphics.Color.Transparent
                 ) {
                     var phase by remember { mutableStateOf(Phase.Loading) }
                     var entitled by remember { mutableStateOf(false) }

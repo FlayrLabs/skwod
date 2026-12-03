@@ -19,5 +19,9 @@
             android:name="io.skwod.app.CallLabActivity"
             android:exported="true"
             android:theme="@style/Theme.Skwod" />
+        <activity
+            android:name="io.skwod.app.Look98LabActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Skwod" />
     </application>
 </manifest>

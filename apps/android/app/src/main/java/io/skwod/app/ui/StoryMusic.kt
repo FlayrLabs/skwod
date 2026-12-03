@@ -274,7 +274,7 @@ fun StoryMusicBar(track: MusicTrack, clip: MusicClip?, held: Boolean, modifier: 
     LaunchedEffect(held) { player.setHeld(held) }
     Row(modifier.clip(RoundedCornerShape(14.dp)).background(Color.Black.copy(alpha = 0.45f)).padding(10.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Filled.MusicNote, null, tint = if (player.playing && !muted) SkAccent else Color.White.copy(alpha = 0.6f), modifier = Modifier.size(24.dp))
+        Icon(Icons.Filled.MusicNote, null, tint = if (player.playing && !muted) SkCyan else Color.White.copy(alpha = 0.6f), modifier = Modifier.size(24.dp))
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f, fill = false)) {
             Text(track.title, color = Color.White, maxLines = 1, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
@@ -288,7 +288,7 @@ fun StoryMusicBar(track: MusicTrack, clip: MusicClip?, held: Boolean, modifier: 
         }
         if (onOpen == StoryMusicPolicy.OnOpen.WAIT_FOR_TAP) {
             Spacer(Modifier.width(10.dp))
-            Box(Modifier.size(34.dp).clip(CircleShape).background(SkAccent).clickable { tapped = true }.testTag("story-play-music"),
+            Box(Modifier.size(34.dp).clip(CircleShape).background(SkCyan).clickable { tapped = true }.testTag("story-play-music"),
                 contentAlignment = Alignment.Center) {
                 Icon(Icons.Filled.PlayArrow, "Play this story's song", tint = Color.Black, modifier = Modifier.size(20.dp))
             }
@@ -369,7 +369,7 @@ fun MusicClipTrimmer(track: MusicTrack, clip: MusicClip, onClip: (MusicClip) -> 
                     val centerMs = (i + 0.5f) / bars * previewMs
                     val inside = centerMs >= startMs && centerMs <= endMs
                     Box(Modifier.weight(1f).height((6 + 30 * barHeight(i, track.id)).dp).clip(RoundedCornerShape(50))
-                        .background(if (inside) SkAccent else Color.White.copy(alpha = 0.3f)))
+                        .background(if (inside) SkCyan else Color.White.copy(alpha = 0.3f)))
                 }
             }
         }
@@ -410,13 +410,13 @@ fun PostSongButton(track: MusicTrack, clip: MusicClip?) {
     val canPlay = StoryMusicPolicy.hostFetchable(track.previewUrl) != null && !CallState.active.value
     var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val active = player.loading || player.playing
-    Box(Modifier.size(36.dp).clip(CircleShape).background(if (canPlay) SkAccent else Color.White.copy(alpha = 0.15f))
+    Box(Modifier.size(36.dp).clip(CircleShape).background(if (canPlay) SkAccent else SkInk.copy(alpha = 0.15f))
         .clickable(enabled = canPlay) {
             if (active) { job?.cancel(); player.stop() }
             else job = scope.launch { player.start(track, clip, false, AppModel.get(ctx).blobStore(), once = true) }
         }.testTag("post-song-play"), contentAlignment = Alignment.Center) {
-        if (player.loading) CircularProgressIndicator(Modifier.size(18.dp), color = Color.Black, strokeWidth = 2.dp)
+        if (player.loading) CircularProgressIndicator(Modifier.size(18.dp), color = SkOnAccent, strokeWidth = 2.dp)
         else Icon(if (player.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-            if (player.playing) "Pause song" else "Play song", tint = Color.Black, modifier = Modifier.size(20.dp))
+            if (player.playing) "Pause song" else "Play song", tint = SkOnAccent, modifier = Modifier.size(20.dp))
     }
 }

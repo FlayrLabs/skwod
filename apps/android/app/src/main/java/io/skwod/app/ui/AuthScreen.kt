@@ -402,10 +402,10 @@ fun AuthScreen(onDone: () -> Unit) {
         // Header — the logo is the one splash of color, everything else is monochrome.
         Image(logo, "Skwod",
             Modifier.size(96.dp).clip(RoundedCornerShape(22.dp))
-                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp)))
+                .border(1.dp, SkInk.copy(alpha = 0.14f), RoundedCornerShape(22.dp)))
         Spacer(Modifier.height(12.dp))
-        Text("Skwod", color = Color.White, fontSize = 36.sp, fontWeight = FontWeight.Bold)
-        Text("end-to-end encrypted", color = Color.White.copy(alpha = 0.55f), fontSize = 14.sp)
+        Text("Skwod", color = SkInk, fontSize = 36.sp, fontWeight = FontWeight.Bold)
+        Text("end-to-end encrypted", color = inkA(0.55f), fontSize = 14.sp)
         Spacer(Modifier.height(22.dp))
 
         // Build 48: signing in on a new phone is one scan of the QR your other device shows
@@ -419,8 +419,8 @@ fun AuthScreen(onDone: () -> Unit) {
                 val text = clipboardText()
                 if (text == null || !PairingCopy.looksLikePairingCode(text)) { error = PairingCopy.NOT_A_PAIRING_CODE; info = null }
                 else adoptInvite(text)
-            }) { Text(PairingCopy.PASTE_CODE, color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp) }
-            Text("Have a link instead? Paste it below.", color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp)
+            }) { Text(PairingCopy.PASTE_CODE, color = inkA(0.85f), fontSize = 13.sp) }
+            Text("Have a link instead? Paste it below.", color = inkA(0.45f), fontSize = 12.sp)
             Spacer(Modifier.height(12.dp))
         }
 
@@ -441,7 +441,7 @@ fun AuthScreen(onDone: () -> Unit) {
         if (parsed?.address is SkwodAddress.P2p) {
             Spacer(Modifier.height(6.dp))
             Text((entryName?.let { "$it · " } ?: "") + (fingerprint ?: ""),
-                color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                color = inkA(0.5f), fontSize = 12.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                 modifier = Modifier.fillMaxWidth())
         }
         // One-tap "sign back into a skwod you've used" — addresses only, kept across sign-out.
@@ -450,12 +450,12 @@ fun AuthScreen(onDone: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                 known.forEach { (address, name) ->
-                    Surface(color = Color.White.copy(alpha = 0.08f), shape = RoundedCornerShape(50),
+                    Surface(color = SkInk.copy(alpha = 0.08f), shape = RoundedCornerShape(50),
                         modifier = Modifier.padding(end = 8.dp).clickable { link = address }) {
                         Row(Modifier.padding(horizontal = 11.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.History, null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(14.dp))
+                            Icon(Icons.Filled.History, null, tint = inkA(0.7f), modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(name, color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, maxLines = 1)
+                            Text(name, color = inkA(0.85f), fontSize = 13.sp, maxLines = 1)
                         }
                     }
                 }
@@ -464,15 +464,15 @@ fun AuthScreen(onDone: () -> Unit) {
         if (inviteProblem != null) {
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Warning, null, tint = Color(0xFFF87171), modifier = Modifier.size(16.dp))
+                Icon(Icons.Filled.Warning, null, tint = skTone(Color(0xFFF87171)), modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(inviteProblem!!, color = Color(0xFFF87171), fontSize = 13.sp)
+                Text(inviteProblem!!, color = skTone(Color(0xFFF87171)), fontSize = 13.sp)
             }
             if (newSkwodSignUp && AccountFlow.offersSignIn(null, inviteRefused = true)) {
                 // The invite can't make an account: a member who reinstalled signs in instead —
                 // the only way a password is tried as a sign-in on a new skwod's invite.
                 Spacer(Modifier.height(6.dp))
-                Text(AccountFlow.inviteRefusedSignIn(entryName), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp,
+                Text(AccountFlow.inviteRefusedSignIn(entryName), color = inkA(0.7f), fontSize = 12.sp,
                     modifier = Modifier.fillMaxWidth())
                 OutlinedButton(onClick = { chosenSignIn = true; error = null; signIn() },
                     enabled = !busy && formValid, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(50)) {
@@ -482,17 +482,17 @@ fun AuthScreen(onDone: () -> Unit) {
         } else {
             info?.let {
                 Spacer(Modifier.height(8.dp))
-                Text(it, color = Color(0xFF4ADE80), fontSize = 13.sp, modifier = Modifier.fillMaxWidth())
+                Text(it, color = skTone(Color(0xFF4ADE80)), fontSize = 13.sp, modifier = Modifier.fillMaxWidth())
             }
             (if (checkingInvite) "Checking this invite with the host…" else inviteNote)?.let {
                 Spacer(Modifier.height(6.dp))
-                Text(it, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.fillMaxWidth())
+                Text(it, color = inkA(0.6f), fontSize = 12.sp, modifier = Modifier.fillMaxWidth())
             }
         }
         Spacer(Modifier.height(12.dp))
         if (newSkwodSignUp) {
             // A new skwod: the account is made here, so the password must be new too.
-            Text(AccountFlow.newHere(entryName), color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp,
+            Text(AccountFlow.newHere(entryName), color = inkA(0.7f), fontSize = 13.sp,
                 modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
         }
@@ -509,10 +509,10 @@ fun AuthScreen(onDone: () -> Unit) {
         Spacer(Modifier.height(20.dp))
 
         reconnectName?.let { name ->
-            Surface(color = Color.White.copy(alpha = 0.06f), shape = RoundedCornerShape(16.dp),
+            Surface(color = SkInk.copy(alpha = 0.06f), shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
                 Column(Modifier.padding(14.dp)) {
-                    Text("You're already in “$name” — it just moved.", color = Color.White, fontSize = 14.sp)
+                    Text("You're already in “$name” — it just moved.", color = SkInk, fontSize = 14.sp)
                     Spacer(Modifier.height(8.dp))
                     Button(onClick = {
                         if (busy) return@Button
@@ -524,7 +524,7 @@ fun AuthScreen(onDone: () -> Unit) {
                             if (ok) onDone() else error = "Couldn't verify that address is really “$name.”"
                         }
                     }, enabled = !busy, shape = RoundedCornerShape(50),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black),
                         modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Filled.Link, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
                         Text(if (busy) "…" else "Reconnect to $name", fontWeight = FontWeight.SemiBold)
@@ -535,13 +535,13 @@ fun AuthScreen(onDone: () -> Unit) {
 
         error?.let {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Warning, null, tint = Color(0xFFF87171), modifier = Modifier.size(16.dp))
+                Icon(Icons.Filled.Warning, null, tint = skTone(Color(0xFFF87171)), modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(it, color = Color(0xFFF87171), fontSize = 13.sp)
+                Text(it, color = skTone(Color(0xFFF87171)), fontSize = 13.sp)
             }
             Spacer(Modifier.height(8.dp))
             if (takenName && it != AccountFlow.taken(entryName, username.trim().lowercase())) {
-                Text(AccountFlow.inviteRefusedSignIn(entryName), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp,
+                Text(AccountFlow.inviteRefusedSignIn(entryName), color = inkA(0.7f), fontSize = 12.sp,
                     modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
             }
@@ -558,10 +558,10 @@ fun AuthScreen(onDone: () -> Unit) {
         when {
             confirmingHost -> AuthPanel {
                 // A new skwod reached by a link without a code: say where the password is going.
-                Text(AccountFlow.confirmHost(entryName), color = Color.White, fontSize = 14.sp)
+                Text(AccountFlow.confirmHost(entryName), color = SkInk, fontSize = 14.sp)
                 fingerprint?.let {
                     Spacer(Modifier.height(6.dp))
-                    Text(it, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp,
+                    Text(it, color = inkA(0.6f), fontSize = 12.sp,
                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
                 }
                 Spacer(Modifier.height(10.dp))
@@ -571,7 +571,7 @@ fun AuthScreen(onDone: () -> Unit) {
                         confirmingHost = false
                         signIn(hostJustConfirmed = true)
                     }, enabled = !busy, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
+                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black)) {
                         Text(AccountFlow.SIGN_IN, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(onClick = { confirmingHost = false }, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f)) {
@@ -582,12 +582,12 @@ fun AuthScreen(onDone: () -> Unit) {
             offerCreate -> AuthPanel {
                 // The host refused the sign-in and the link is an invite: maybe this person has
                 // no account HERE yet. Nothing is created until they say so.
-                Text(AccountFlow.offerCreate(entryName, username.trim().lowercase()), color = Color.White, fontSize = 14.sp)
+                Text(AccountFlow.offerCreate(entryName, username.trim().lowercase()), color = SkInk, fontSize = 14.sp)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { offerCreate = false; confirmCreate = true; passwordAgain = ""; error = null },
                         shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
+                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black)) {
                         Text(AccountFlow.CREATE, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(onClick = { offerCreate = false; password = "" }, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f)) {
@@ -600,12 +600,12 @@ fun AuthScreen(onDone: () -> Unit) {
                     onClick = { submit() },
                     enabled = !busy && (if (creating) createValid else formValid),
                     shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black,
-                        disabledContainerColor = Color.White.copy(alpha = 0.25f), disabledContentColor = Color.Black.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black,
+                        disabledContainerColor = inkA(0.25f), disabledContentColor = Color.Black.copy(alpha = 0.5f)),
                     modifier = Modifier.fillMaxWidth().height(52.dp)
                 ) { Text(if (busy) "Connecting to your host…" else if (confirmCreate) AccountFlow.CREATE else AccountFlow.CONTINUE, fontWeight = FontWeight.SemiBold) }
                 if (confirmCreate) TextButton(onClick = { backToForm(); error = null }, enabled = !busy) {
-                    Text(AccountFlow.TRY_AGAIN, color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                    Text(AccountFlow.TRY_AGAIN, color = inkA(0.85f), fontSize = 13.sp)
                 }
             }
         }
@@ -614,7 +614,7 @@ fun AuthScreen(onDone: () -> Unit) {
         Text(
             "New here? Open your host's invite. Signing in on another device? Use the Skwod link from one you already use (server menu → Copy Skwod link) — no invite needed." +
                 (if (inviteCode != null) PaywallGate.SIGNUP_NOTE else ""),
-            color = Color.White.copy(alpha = 0.4f), fontSize = 12.sp,
+            color = inkA(0.4f), fontSize = 12.sp,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center
         )
         Spacer(Modifier.height(40.dp))
@@ -624,7 +624,7 @@ fun AuthScreen(onDone: () -> Unit) {
 /** A rounded panel for the offer / confirm steps (the same surface as the Reconnect card). */
 @Composable
 private fun AuthPanel(content: @Composable ColumnScope.() -> Unit) {
-    Surface(color = Color.White.copy(alpha = 0.06f), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+    Surface(color = SkInk.copy(alpha = 0.06f), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), content = content)
     }
 }
@@ -638,8 +638,8 @@ private fun PillField(
 ) {
     OutlinedTextField(
         value, onValueChange,
-        placeholder = { Text(placeholder, color = Color.White.copy(alpha = 0.45f)) },
-        leadingIcon = { Icon(icon, null, tint = Color.White.copy(alpha = 0.8f)) },
+        placeholder = { Text(placeholder, color = inkA(0.45f)) },
+        leadingIcon = { Icon(icon, null, tint = inkA(0.8f)) },
         singleLine = true, isError = isError,
         visualTransformation = if (secure) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
         keyboardOptions = KeyboardOptions(keyboardType = keyboard,
@@ -647,11 +647,11 @@ private fun PillField(
             autoCorrectEnabled = if (characters) false else null),
         shape = RoundedCornerShape(50),
         colors = OutlinedTextFieldDefaults.colors(
-            unfocusedContainerColor = Color.White.copy(alpha = 0.05f),
-            focusedContainerColor = Color.White.copy(alpha = 0.07f),
-            unfocusedBorderColor = Color.White.copy(alpha = 0.12f),
-            focusedBorderColor = Color.White.copy(alpha = 0.30f),
-            focusedTextColor = Color.White, unfocusedTextColor = Color.White,
+            unfocusedContainerColor = SkInk.copy(alpha = 0.05f),
+            focusedContainerColor = SkInk.copy(alpha = 0.07f),
+            unfocusedBorderColor = SkInk.copy(alpha = 0.12f),
+            focusedBorderColor = inkA(0.30f),
+            focusedTextColor = SkInk, unfocusedTextColor = SkInk,
         ),
         modifier = Modifier.fillMaxWidth()
     )
@@ -659,6 +659,6 @@ private fun PillField(
 
 @Composable
 private fun FieldHint(text: String) {
-    Text(text, color = Color(0xFFFACC15).copy(alpha = 0.9f), fontSize = 12.sp,
+    Text(text, color = skTone(Color(0xFFFACC15)).copy(alpha = 0.9f), fontSize = 12.sp,
         modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp))
 }

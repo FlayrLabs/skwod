@@ -62,10 +62,10 @@ fun ServerActionsMenu(
                 leadingIcon = { Icon(Icons.Filled.Image, null) })
             ServerMenu.Item.PERMISSIONS -> DropdownMenuItem(text = { Text("Manage permissions") }, onClick = { onDismiss(); onPermissions() },
                 leadingIcon = { Icon(Icons.Filled.Shield, null) })
-            ServerMenu.Item.LEAVE -> DropdownMenuItem(text = { Text("Leave server", color = Color(0xFFF87171)) },
-                onClick = { onDismiss(); confirm = item }, leadingIcon = { Icon(Icons.Filled.Logout, null, tint = Color(0xFFF87171)) })
-            ServerMenu.Item.DELETE -> DropdownMenuItem(text = { Text("Delete server", color = Color(0xFFF87171)) },
-                onClick = { onDismiss(); confirm = item }, leadingIcon = { Icon(Icons.Filled.DeleteForever, null, tint = Color(0xFFF87171)) })
+            ServerMenu.Item.LEAVE -> DropdownMenuItem(text = { Text("Leave server", color = skTone(Color(0xFFF87171))) },
+                onClick = { onDismiss(); confirm = item }, leadingIcon = { Icon(Icons.Filled.Logout, null, tint = skTone(Color(0xFFF87171))) })
+            ServerMenu.Item.DELETE -> DropdownMenuItem(text = { Text("Delete server", color = skTone(Color(0xFFF87171))) },
+                onClick = { onDismiss(); confirm = item }, leadingIcon = { Icon(Icons.Filled.DeleteForever, null, tint = skTone(Color(0xFFF87171))) })
         }
     }
 
@@ -118,7 +118,7 @@ fun ServerActionsMenu(
                          else "You stop getting its messages, and this device forgets its keys. To come back you need a new invite.")
                     if (ServerMenu.warns(ownership)) Text("Skwod couldn't confirm who owns this server on this device — only the host says so. " +
                         (if (deleting) "If you are not its owner, the host will refuse." else "If you own it, the host will refuse; delete it instead."),
-                        color = Color(0xFFFFA726))
+                        color = skTone(Color(0xFFFFA726)))
                     problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
@@ -130,7 +130,7 @@ fun ServerActionsMenu(
                         busy = false
                         if (err == null) confirm = null else problem = err
                     }
-                }) { Text(if (busy) "…" else if (deleting) "Delete server" else "Leave", color = Color(0xFFF87171)) }
+                }) { Text(if (busy) "…" else if (deleting) "Delete server" else "Leave", color = skTone(Color(0xFFF87171))) }
             },
             dismissButton = { TextButton(enabled = !busy, onClick = { confirm = null; problem = null }) { Text("Cancel") } },
         )
@@ -170,8 +170,8 @@ fun SkwodActionsMenu(
             SkwodMenu.Item.REMOVE_DUPLICATE -> DropdownMenuItem(text = { Text("Remove this duplicate") },
                 onClick = { onDismiss(); model.removeDuplicate(w.localId) },
                 leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
-            SkwodMenu.Item.REMOVE_FROM_DEVICE -> DropdownMenuItem(text = { Text("Remove from this device", color = Color(0xFFF87171)) },
-                onClick = { onDismiss(); erase = true }, leadingIcon = { Icon(Icons.Filled.PhonelinkErase, null, tint = Color(0xFFF87171)) })
+            SkwodMenu.Item.REMOVE_FROM_DEVICE -> DropdownMenuItem(text = { Text("Remove from this device", color = skTone(Color(0xFFF87171))) },
+                onClick = { onDismiss(); erase = true }, leadingIcon = { Icon(Icons.Filled.PhonelinkErase, null, tint = skTone(Color(0xFFF87171))) })
         }
     }
     if (muting) MuteDialog(model, MuteList.SKWOD) { muting = false }

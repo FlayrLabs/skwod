@@ -97,11 +97,13 @@ private fun AppearanceSettings() {
     EmojiStyleRow(settings)
     if (EmojiRestartRule.needed(EmojiStyle.applied, settings.blobEmoji)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Restart Skwod to switch emoji.", color = Color.White.copy(alpha = 0.6f),
+            Text("Restart Skwod to switch emoji.", color = inkA(0.6f),
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
             TextButton(onClick = { EmojiStyle.restartApp(ctx) }) { Text("Restart now", color = SkAccent) }
         }
     }
+    SettingRow(Skwod98.NAME, "Grey windows, navy title bars and a teal desktop. Calls, videos and photo editing keep their dark look.",
+        settings.look98) { settings.look98 = it }
     SettingRow("CRT screen effect",
         "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
         settings.crtLook) { settings.crtLook = it }
@@ -120,13 +122,13 @@ private fun EmojiStyleRow(settings: AppSettings) {
     val choice = settings.emojiChoice
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Emoji", color = Color.White)
+            Text("Emoji", color = SkInk)
             Text(when (choice) {
                 EmojiChoice.SQUID -> "Faces are drawn as the Skwod squid; every other emoji is a classic blob."
                 EmojiChoice.BLOB -> "Google's classic blobs. Emoji newer than 2022 stay in the phone's style."
                 EmojiChoice.PHONE -> "Your phone's own emoji."
             } + " Only on this phone — everyone else sees their own emoji.",
-                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         }
         Box {
             TextButton(onClick = { open = true }) { Text("${choice.label} ▾", color = SkAccent) }
@@ -148,9 +150,9 @@ private fun AppUpdateSettings() {
     val info = Updater.available
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Skwod app ${BuildConfig.VERSION_NAME}", color = Color.White)
+            Text("Skwod app ${BuildConfig.VERSION_NAME}", color = SkInk)
             Text("Android app build ${BuildConfig.VERSION_CODE}. App updates only — your Skwod server updates separately.",
-                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         }
         TextButton(
             onClick = {
@@ -170,7 +172,7 @@ private fun AppUpdateSettings() {
         }
     }
     (Updater.phase as? Updater.Phase.Failed)?.let {
-        Text(it.msg, color = Color(0xFFF87171), style = MaterialTheme.typography.labelSmall)
+        Text(it.msg, color = skTone(Color(0xFFF87171)), style = MaterialTheme.typography.labelSmall)
     }
 }
 
@@ -179,12 +181,12 @@ private fun AboutSettings() {
     var showLicenses by remember { mutableStateOf(false) }
     TextButton(onClick = { showLicenses = true }) { Text("Licenses & acknowledgements", color = SkAccent) }
     if (showLicenses) LicensesDialog { showLicenses = false }
-    Text("Where your data lives", color = Color.White, modifier = Modifier.padding(top = 6.dp))
+    Text("Where your data lives", color = SkInk, modifier = Modifier.padding(top = 6.dp))
     Text("Everything on this device — your keys, messages, and cached files — is stored in Skwod's private " +
         "app storage, encrypted at rest. No other app can read it, and it never leaves the device except as " +
         "end-to-end-encrypted ciphertext to your host.",
-        color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
-    Text("Skwod ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-        color = Color.White.copy(alpha = 0.4f), style = MaterialTheme.typography.labelSmall,
+        color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
+    Text("${if (Skwod98.on) Skwod98.NAME else "Skwod"} ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        color = inkA(0.4f), style = MaterialTheme.typography.labelSmall,
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp), textAlign = TextAlign.Center)
 }

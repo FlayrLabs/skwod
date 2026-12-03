@@ -30,7 +30,7 @@ import java.util.UUID
 // strokes and clears sync over the same Sender-Key path as chat (see GameSync), with points
 // normalized 0…1 so a phone and a Mac line up. Append-only + dedupe-by-id keeps it convergent.
 val WHITEBOARD_PALETTE = listOf(
-    SkAccent, Color.White, Color(0xFFA78BFA), Color(0xFFF472B6),
+    SkCyan, Color.White, Color(0xFFA78BFA), Color(0xFFF472B6),
     Color(0xFF4ADE80), Color(0xFFFB923C), Color(0xFFFACC15)
 )
 

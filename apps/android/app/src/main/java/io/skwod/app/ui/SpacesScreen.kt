@@ -319,8 +319,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         "chess" -> {
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.padding(start = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { activeGame = null }) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
-                    Text("Back to #${space.channelName}", color = Color.White.copy(alpha = 0.6f))
+                    IconButton(onClick = { activeGame = null }) { Icon(Icons.Filled.ArrowBack, "Back", tint = SkInk) }
+                    Text("Back to #${space.channelName}", color = inkA(0.6f))
                 }
                 ChessScreen(channelId = space.channelId)
             }
@@ -329,8 +329,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         "whiteboard" -> {
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.padding(start = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { activeGame = null }) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
-                    Text("Back to #${space.channelName}", color = Color.White.copy(alpha = 0.6f))
+                    IconButton(onClick = { activeGame = null }) { Icon(Icons.Filled.ArrowBack, "Back", tint = SkInk) }
+                    Text("Back to #${space.channelName}", color = inkA(0.6f))
                 }
                 WhiteboardScreen(channelId = space.channelId)
             }
@@ -498,7 +498,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         leadingIcon = { Icon(Icons.Filled.Brush, null) })
                 }
             }
-            IconButton(onClick = { showInvite = true }) { Icon(Icons.Filled.PersonAdd, "Invite", tint = SkAccent) }
+            IconButton(onClick = { showInvite = true }) { Icon(Icons.Filled.PersonAdd, "Invite", tint = SkOnTitle) }
         }
         AccentHairline(Modifier.padding(top = 2.dp, bottom = 6.dp))
         // Index bodies so a reply can show a one-line preview of its parent.
@@ -514,7 +514,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             modifier = Modifier.fillMaxSize(),
         ) {
         ScaledChatText(textScale) {
-        LazyColumn(Modifier.fillMaxSize().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
+        LazyColumn(Modifier.fillMaxSize().page98().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
             // Bottom-up: row 0 is the newest ([showsNewest]). A short conversation still starts at the top.
             reverseLayout = true, verticalArrangement = Arrangement.Top,
             contentPadding = PaddingValues(bottom = ChatComfort.BOTTOM_GAP)) {
@@ -597,7 +597,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
                     when {
                         loadingOlder -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = SkAccent)
-                        reachedStart -> Text("This is the beginning of #${space.channelName}", color = Color.White.copy(alpha = 0.4f), fontSize = 12.sp)
+                        reachedStart -> Text("This is the beginning of #${space.channelName}", color = inkA(0.4f), fontSize = 12.sp)
                         visible.isNotEmpty() -> TextButton(onClick = { loadOlder() }) { Text("Load older messages", color = SkAccent, fontSize = 13.sp) }
                     }
                 }
@@ -634,9 +634,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         // Reply / edit banner above the composer, with a cancel.
         (editing?.let { "Editing message" } ?: replyingTo?.let { r -> "Replying to ${if (r.authorId == "__me__" || r.authorId == me) "yourself" else MemberLabel.of(model.contacts.shown(r.authorId, memberNames[r.authorId]), r.authorId)}" })?.let { label ->
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)) {
-                Text(label, color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Text(label, color = inkA(0.7f), fontSize = 12.sp, modifier = Modifier.weight(1f))
                 IconButton(onClick = { if (editing != null) draft = ""; replyingTo = null; editing = null }) {
-                    Icon(Icons.Filled.Close, "Cancel", tint = Color.White.copy(alpha = 0.5f))
+                    Icon(Icons.Filled.Close, "Cancel", tint = inkA(0.5f))
                 }
             }
         }
@@ -653,7 +653,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             }.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("@everyone", color = SkAccent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.width(8.dp))
-                Text("notify everyone here", color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
+                Text("notify everyone here", color = inkA(0.5f), fontSize = 12.sp)
             }
             if (matches.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
                 matches.forEach { c ->
@@ -665,7 +665,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     }.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         AvatarImage(AvatarStore.userKey(uid), shown.label, size = 24)
                         Spacer(Modifier.width(8.dp))
-                        Text(shown.label, color = Color.White, fontSize = 14.sp)
+                        Text(shown.label, color = SkInk, fontSize = 14.sp)
                         NameTrustMark(shown)
                     }
                 }
@@ -779,9 +779,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                             queue("Couldn't forward that message — try again.") { c -> c.queueChannelMessage(sp.channelId, body, null, emptyList(), emptyList()) }
                             forwarding = null
                         }.padding(vertical = 10.dp)) {
-                            Text("#${sp.channelName}", color = Color.White)
+                            Text("#${sp.channelName}", color = SkInk)
                             Spacer(Modifier.width(8.dp))
-                            Text(sp.name, color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
+                            Text(sp.name, color = inkA(0.5f), fontSize = 12.sp)
                         }
                     }
                 }
@@ -823,7 +823,7 @@ fun CreateServerDialog(onCancel: () -> Unit, onCreate: (RealSpace) -> Unit) {
         text = {
             Column {
                 Text("A server lives in your Skwod and holds its own channels and members.",
-                    color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                    color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(name, { name = it }, label = { Text("Server name") }, singleLine = true)
                 Spacer(Modifier.height(12.dp))
@@ -839,14 +839,14 @@ fun CreateServerDialog(onCancel: () -> Unit, onCreate: (RealSpace) -> Unit) {
 @Composable
 internal fun SyncStatusChip(status: FetchRetryRule.Status, modifier: Modifier, onRetry: () -> Unit) {
     if (status == FetchRetryRule.Status.OK) return
-    Surface(color = Color(0xFF1B1B26), shape = RoundedCornerShape(50), modifier = modifier) {
+    Surface(color = SkPopupOf(Color(0xFF1B1B26)), shape = RoundedCornerShape(50), modifier = modifier) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (status == FetchRetryRule.Status.RETRYING) {
-                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = Color.White)
+                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = SkInk)
                 Spacer(Modifier.width(8.dp))
-                Text("Reconnecting…", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp)
+                Text("Reconnecting…", color = inkA(0.85f), fontSize = 12.sp)
             } else {
-                Text("Couldn't load new messages", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp)
+                Text("Couldn't load new messages", color = inkA(0.85f), fontSize = 12.sp)
                 Spacer(Modifier.width(8.dp))
                 Text("Retry", color = SkAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.clickable { onRetry() })
             }
@@ -859,7 +859,7 @@ private fun NewMessagesDivider() {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).height(1.dp).background(Color(0xFFE5484D)))
         Spacer(Modifier.width(6.dp))
-        Text("NEW", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Black,
+        Text("NEW", color = SkInk, fontSize = 10.sp, fontWeight = FontWeight.Black,
             modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Color(0xFFE5484D)).padding(horizontal = 6.dp, vertical = 2.dp))
     }
 }
@@ -869,16 +869,16 @@ private fun NewMessagesDivider() {
 private fun NewMessagesBar(text: String, modifier: Modifier, onJump: () -> Unit, onMarkRead: () -> Unit) {
     Row(modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(SkAccent).padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Text("↑ $text", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+        Text("↑ $text", color = SkOnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
             modifier = Modifier.weight(1f).clickable(onClick = onJump))
-        Text("Mark as read", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable(onClick = onMarkRead))
+        Text("Mark as read", color = SkOnAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable(onClick = onMarkRead))
     }
 }
 
 /** "↓ 2 new" while scrolled up and messages arrive below. */
 @Composable
 private fun JumpToNewPill(count: Int, modifier: Modifier, onTap: () -> Unit) {
-    Text("↓ $count new", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+    Text("↓ $count new", color = SkOnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
         modifier = modifier.clip(RoundedCornerShape(50)).background(SkAccent).clickable(onClick = onTap).padding(horizontal = 12.dp, vertical = 8.dp))
 }
 

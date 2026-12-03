@@ -83,8 +83,8 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
-            Text("Invite to ${space.name}", color = Color.White, style = MaterialTheme.typography.titleLarge)
+            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = SkInk) }
+            Text("Invite to ${space.name}", color = SkInk, style = MaterialTheme.typography.titleLarge)
         }
         Spacer(Modifier.height(16.dp))
 
@@ -92,12 +92,12 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
         // no separate "space key" to hand out — an invite is a single link.
         if (!mayInvite) Card2 {
             // A member who can't create invites: why, and the Skwod link for their own devices.
-            Text("Invite people", color = Color.White, fontWeight = FontWeight.SemiBold)
+            Text("Invite people", color = SkInk, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
-            Text(InviteRule.NO_PERMISSION, color = Color.White.copy(alpha = 0.65f), style = MaterialTheme.typography.bodySmall)
+            Text(InviteRule.NO_PERMISSION, color = inkA(0.65f), style = MaterialTheme.typography.bodySmall)
             skwodLink?.let { Spacer(Modifier.height(8.dp)); SkwodLinkRow(it) }
         } else Card2 {
-            Text("Create an invite", color = Color.White, fontWeight = FontWeight.SemiBold)
+            Text("Create an invite", color = SkInk, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             Button(onClick = { mint("token") }, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Filled.Link, null); Spacer(Modifier.width(8.dp)); Text("One-time link (auto-join)")
@@ -118,7 +118,7 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
                 Text(when (kind) {
                     "token" -> "One-time invite link"; "username" -> "Reserved for @${reserveName.lowercase()}"
                     else -> "Shareable invite link (approval required)"
-                }, color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall)
+                }, color = inkA(0.5f), style = MaterialTheme.typography.labelSmall)
                 CopyRow(inviteLink(code), ctx)
             }
             status?.let { Text(it, color = SkAccent, style = MaterialTheme.typography.labelSmall) }
@@ -126,7 +126,7 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
             skwodLink?.let {
                 Spacer(Modifier.height(10.dp))
                 Text("Signing in on another device of yours? Use the Skwod link — no invite needed.",
-                    color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall)
+                    color = inkA(0.5f), style = MaterialTheme.typography.labelSmall)
                 SkwodLinkRow(it)
             }
         }
@@ -135,12 +135,12 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
         // Approval queue.
         Card2 {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Pending requests", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text("Pending requests", color = SkInk, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = { tick++ }) { Icon(Icons.Filled.Refresh, "Refresh", tint = Color.White) }
+                IconButton(onClick = { tick++ }) { Icon(Icons.Filled.Refresh, "Refresh", tint = SkInk) }
             }
             if (pending.isEmpty()) {
-                Text("No one waiting to join.", color = Color.White.copy(alpha = 0.45f),
+                Text("No one waiting to join.", color = inkA(0.45f),
                     style = MaterialTheme.typography.labelSmall)
             } else {
                 pending.forEach { req ->
@@ -148,7 +148,7 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
                         // The name is the server's claim: shown through the contact book's rule…
                         val label = model.contacts.shown(req.userId, req.username).label
                         Monogram(req.username, size = 30); Spacer(Modifier.width(10.dp))
-                        Text(label, color = Color.White, modifier = Modifier.weight(1f))
+                        Text(label, color = SkInk, modifier = Modifier.weight(1f))
                         FilledIconButton(onClick = {
                             scope.launch {
                                 // …and approved through the waiting room's "Let in": the name is
@@ -158,7 +158,7 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
                                 model.waiting.problem?.let { status = it }
                                 tick++
                             }
-                        }, colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color(0xFF4ADE80))) {
+                        }, colors = IconButtonDefaults.filledIconButtonColors(containerColor = skTone(Color(0xFF4ADE80)))) {
                             Icon(Icons.Filled.Check, "Approve", tint = Color.Black)
                         }
                         Spacer(Modifier.width(6.dp))
@@ -167,7 +167,7 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
                                 withContext(Dispatchers.IO) { try { model.client!!.denyJoinRequest(space.serverId, req.userId) } catch (_: Exception) {} }
                                 tick++
                             }
-                        }) { Icon(Icons.Filled.Close, "Deny", tint = Color(0xFFF87171)) }
+                        }) { Icon(Icons.Filled.Close, "Deny", tint = skTone(Color(0xFFF87171))) }
                     }
                 }
             }
@@ -185,7 +185,7 @@ private fun Card2(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 private fun CopyRow(value: String, ctx: Context) {
     Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(value, color = Color.White, fontFamily = FontFamily.Monospace,
+        Text(value, color = SkInk, fontFamily = FontFamily.Monospace,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, modifier = Modifier.weight(1f))
         // Native share — send the link straight to Messages/WhatsApp/etc. Also how a host re-shares
         // the CURRENT address after a move (the link always carries the live address).
@@ -194,7 +194,7 @@ private fun CopyRow(value: String, ctx: Context) {
                 type = "text/plain"; putExtra(android.content.Intent.EXTRA_TEXT, value)
             }
             ctx.startActivity(android.content.Intent.createChooser(send, "Share invite link"))
-        }) { Icon(Icons.Filled.Share, "Share", tint = Color.White) }
+        }) { Icon(Icons.Filled.Share, "Share", tint = SkInk) }
         // An invite is a credential: flagged sensitive and cleared from the clipboard after 60 s.
         CopyButton(value, compact = true)
     }
@@ -206,7 +206,7 @@ private fun SkwodLinkRow(value: String) {
     Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Filled.Link, null, tint = SkAccent, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(8.dp))
-        Text(value, color = Color.White, fontFamily = FontFamily.Monospace,
+        Text(value, color = SkInk, fontFamily = FontFamily.Monospace,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, modifier = Modifier.weight(1f))
         Spacer(Modifier.width(8.dp))
         CopyButton(value)

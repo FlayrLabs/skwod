@@ -118,9 +118,9 @@ fun QrScannerDialog(title: String, hint: String, onResult: (String) -> Unit, onC
     }
 
     Dialog(onDismissRequest = onClose) {
-        Surface(color = Color(0xFF14141C), shape = RoundedCornerShape(20.dp)) {
+        Surface(color = SkPopupOf(Color(0xFF14141C)), shape = RoundedCornerShape(20.dp)) {
             Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text(title, color = SkInk, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(10.dp))
                 Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(16.dp)).background(Color.Black),
                     contentAlignment = Alignment.Center) {
@@ -153,7 +153,7 @@ fun QrScannerDialog(title: String, hint: String, onResult: (String) -> Unit, onC
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                Text(hint, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                Text(hint, color = inkA(0.6f), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
                 TextButton(onClick = onClose) { Text("Cancel") }
             }
         }

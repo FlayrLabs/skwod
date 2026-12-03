@@ -110,6 +110,10 @@ Unless the Android maintainer asks for it in the task you were given:
     Authorization there; keep it until the core is fixed and shipped. Updates run outside any screen
     (`Updater.startInstall`).
 
+  - Skwod '98 (`Skwod98.kt`, Settings → Appearance, off by default): grey windows, navy title bars, teal desktop.
+    Ordinary screens use `SkInk` / `inkA` / `skTone` / `SkOnAccent` instead of fixed white, black and status
+    colours; calls, the story viewer and the photo and story editors stay dark (`ClassicTheme`).
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

@@ -78,11 +78,11 @@ fun rememberClipboardHasImage(): Boolean {
 @Composable
 fun PasteImageChip(onClick: () -> Unit) {
     Row(Modifier.padding(horizontal = 4.dp, vertical = 4.dp).clip(RoundedCornerShape(50))
-        .background(Color.White.copy(alpha = 0.08f)).clickable(onClick = onClick)
+        .background(SkInk.copy(alpha = 0.08f)).clickable(onClick = onClick)
         .padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Filled.ContentPaste, null, tint = SkAccent, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
-        Text("Paste image", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+        Text("Paste image", color = inkA(0.85f), fontSize = 13.sp)
     }
 }
 
@@ -93,7 +93,7 @@ fun PastedImagePreview(p: PastedImage, onRemove: () -> Unit) {
         p.thumb?.let { Image(it, "Picture to send", Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop) }
         Spacer(Modifier.width(10.dp))
         Text("Picture · ${AttachmentService.formattedSize(p.bytes.size.toLong())} — sent with your message",
-            color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp, modifier = Modifier.weight(1f))
-        IconButton(onClick = onRemove) { Icon(Icons.Filled.Close, "Remove picture", tint = Color.White.copy(alpha = 0.6f)) }
+            color = inkA(0.7f), fontSize = 12.sp, modifier = Modifier.weight(1f))
+        IconButton(onClick = onRemove) { Icon(Icons.Filled.Close, "Remove picture", tint = inkA(0.6f)) }
     }
 }

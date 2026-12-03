@@ -111,10 +111,10 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
-            Text("Members — $serverName", color = Color.White, style = MaterialTheme.typography.titleMedium)
+            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = SkInk) }
+            Text("Members — $serverName", color = SkInk, style = MaterialTheme.typography.titleMedium)
         }
-        status?.let { Text(it, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 12.dp)) }
+        status?.let { Text(it, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 12.dp)) }
         LazyColumn {
             if (waiting.isNotEmpty()) {
                 item {
@@ -149,7 +149,7 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
             text = {
                 Column {
                     if (roles.any { !it.isDefault }) {
-                        Text("Roles", color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelMedium)
+                        Text("Roles", color = inkA(0.6f), style = MaterialTheme.typography.labelMedium)
                         roles.filter { !it.isDefault }.forEach { r ->
                             val has = m.roleIds.contains(r.roleId)
                             Row(Modifier.fillMaxWidth().clickable {
@@ -162,17 +162,17 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
                                 }
                             }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Icon(if (has) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
-                                    null, tint = if (has) Color(0xFF4ADE80) else Color.White.copy(alpha = 0.4f))
+                                    null, tint = if (has) skTone(Color(0xFF4ADE80)) else inkA(0.4f))
                                 Spacer(Modifier.width(8.dp))
-                                Text(r.name ?: "role", color = Color.White)
+                                Text(r.name ?: "role", color = SkInk)
                             }
                         }
                         Spacer(Modifier.height(8.dp))
                     }
                     if (!isMe) {
                         TextButton(onClick = { verifying = m; sheetFor = null }) {
-                            Icon(Icons.Filled.VerifiedUser, null, tint = Color.White.copy(alpha = 0.8f)); Spacer(Modifier.width(6.dp))
-                            Text("Verify safety number…", color = Color.White)
+                            Icon(Icons.Filled.VerifiedUser, null, tint = inkA(0.8f)); Spacer(Modifier.width(6.dp))
+                            Text("Verify safety number…", color = SkInk)
                         }
                         // For everyone, about anyone: block (or unblock) and report.
                         val blocked = BlockList.contains(m.userId)
@@ -181,28 +181,28 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
                             if (blocked) scope.launch { BlockList.setBlocked(model, m.userId, m.username, false)?.let { status = it } }
                             else blocking = SafetyTarget(m.userId, m.username, serverId = serverId)
                         }) {
-                            Icon(Icons.Filled.Block, null, tint = Color.White.copy(alpha = 0.8f)); Spacer(Modifier.width(6.dp))
-                            Text(if (blocked) "Unblock ${m.username}" else "Block ${m.username}…", color = Color.White)
+                            Icon(Icons.Filled.Block, null, tint = inkA(0.8f)); Spacer(Modifier.width(6.dp))
+                            Text(if (blocked) "Unblock ${m.username}" else "Block ${m.username}…", color = SkInk)
                         }
                         TextButton(onClick = { reporting = SafetyTarget(m.userId, m.username, serverId = serverId); sheetFor = null }) {
-                            Icon(Icons.Filled.Flag, null, tint = Color.White.copy(alpha = 0.8f)); Spacer(Modifier.width(6.dp))
-                            Text("Report ${m.username}…", color = Color.White)
+                            Icon(Icons.Filled.Flag, null, tint = inkA(0.8f)); Spacer(Modifier.width(6.dp))
+                            Text("Report ${m.username}…", color = SkInk)
                         }
                         TextButton(onClick = { confirmKick = m; sheetFor = null }) {
-                            Icon(Icons.Filled.PersonRemove, null, tint = Color(0xFFFACC15)); Spacer(Modifier.width(6.dp))
-                            Text("Kick from server", color = Color.White)
+                            Icon(Icons.Filled.PersonRemove, null, tint = skTone(Color(0xFFFACC15))); Spacer(Modifier.width(6.dp))
+                            Text("Kick from server", color = SkInk)
                         }
                         TextButton(onClick = { confirmBan = m; sheetFor = null }) {
-                            Icon(Icons.Filled.Block, null, tint = Color(0xFFFB923C)); Spacer(Modifier.width(6.dp))
-                            Text("Ban from server…", color = Color.White)
+                            Icon(Icons.Filled.Block, null, tint = skTone(Color(0xFFFB923C))); Spacer(Modifier.width(6.dp))
+                            Text("Ban from server…", color = SkInk)
                         }
                         TextButton(onClick = { confirmDelete = m; sheetFor = null }) {
-                            Icon(Icons.Filled.Delete, null, tint = Color(0xFFF87171)); Spacer(Modifier.width(6.dp))
-                            Text("Delete account…", color = Color(0xFFF87171))
+                            Icon(Icons.Filled.Delete, null, tint = skTone(Color(0xFFF87171))); Spacer(Modifier.width(6.dp))
+                            Text("Delete account…", color = skTone(Color(0xFFF87171)))
                         }
                         TextButton(onClick = { confirmDeleteBan = m; sheetFor = null }) {
-                            Icon(Icons.Filled.Block, null, tint = Color(0xFFF87171)); Spacer(Modifier.width(6.dp))
-                            Text("Delete and ban…", color = Color(0xFFF87171))
+                            Icon(Icons.Filled.Block, null, tint = skTone(Color(0xFFF87171))); Spacer(Modifier.width(6.dp))
+                            Text("Delete and ban…", color = skTone(Color(0xFFF87171)))
                         }
                     }
                 }
@@ -215,7 +215,7 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
             confirmButton = { TextButton(onClick = {
                 val t = m; confirmKick = null
                 scope.launch { if (!model.kickMember(serverId, t.userId)) status = "Couldn't kick — only the owner can."; tick++ }
-            }) { Text("Kick", color = Color(0xFFFACC15)) } },
+            }) { Text("Kick", color = skTone(Color(0xFFFACC15))) } },
             dismissButton = { TextButton(onClick = { confirmKick = null }) { Text("Cancel") } },
             title = { Text("Kick ${model.contacts.shown(m.userId, m.username).label}?") },
             text = { Text("Removes them from this server. Their account survives — they can rejoin with a new invite.") })
@@ -225,7 +225,7 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
             confirmButton = { TextButton(onClick = {
                 val t = m; confirmBan = null
                 scope.launch { if (!model.banMember(serverId, t.userId)) status = "Couldn't ban — you need Ban Members."; tick++ }
-            }) { Text("Ban", color = Color(0xFFFB923C)) } },
+            }) { Text("Ban", color = skTone(Color(0xFFFB923C))) } },
             dismissButton = { TextButton(onClick = { confirmBan = null }) { Text("Cancel") } },
             title = { Text("Ban ${model.contacts.shown(m.userId, m.username).label}?") },
             text = { Text("Removes them AND blocks every invite from readmitting them until you unban. Their account survives.") })
@@ -235,7 +235,7 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
             confirmButton = { TextButton(onClick = {
                 val t = m; confirmDelete = null
                 scope.launch { if (!model.deleteAccount(t.userId)) status = "Couldn't delete — only the owner can."; tick++ }
-            }) { Text("Delete account", color = Color(0xFFF87171)) } },
+            }) { Text("Delete account", color = skTone(Color(0xFFF87171))) } },
             dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } },
             title = { Text("Delete the account of ${model.contacts.shown(m.userId, m.username).label}?") },
             text = { Text("Wipes their account, devices, and memberships — the username is freed for a fresh sign-up.") })
@@ -255,7 +255,7 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
 @Composable
 internal fun DeleteAndBanDialog(name: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     AlertDialog(onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onConfirm) { Text("Delete and ban", color = Color(0xFFF87171)) } },
+        confirmButton = { TextButton(onClick = onConfirm) { Text("Delete and ban", color = skTone(Color(0xFFF87171))) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
         title = { Text("Delete and ban $name?") },
         text = { Text("Wipes their account, devices, and memberships, and bans them from this Skwod: the username and their devices' keys can't sign up or register here again, and the invite they joined with is revoked. This can't be undone.") })
@@ -270,7 +270,7 @@ private fun WaitingToJoinSection(
     people: List<WaitingMember>, problem: String?, isBusy: (String) -> Boolean,
     onLetIn: (WaitingMember) -> Unit, onDecline: (WaitingMember) -> Unit,
 ) {
-    val amber = Color(0xFFFFA726)
+    val amber = skTone(Color(0xFFFFA726))
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)
         .background(amber.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
         .border(1.dp, amber.copy(alpha = 0.3f), RoundedCornerShape(12.dp)).padding(14.dp)) {
@@ -280,7 +280,7 @@ private fun WaitingToJoinSection(
         }
         Spacer(Modifier.height(6.dp))
         Text("Let someone in only if you know them and expected them. Until then they get none of this server's keys from you.",
-            color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+            color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         for (w in people) {
             val busy = isBusy(w.userId)
             // One display for names everywhere: the contact book decides how this one is shown.
@@ -295,19 +295,19 @@ private fun WaitingToJoinSection(
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(if (w.displayName.isEmpty()) "Unnamed account" else if (trusted) shown.name else "“${shown.name}”",
-                            color = if (shown.strong) Color(0xFFF87171) else if (trusted) Color.White else amber, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            color = if (shown.strong) skTone(Color(0xFFF87171)) else if (trusted) SkInk else amber, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         NameTrustMark(shown, words = true)
                         if (w.isNew) {
                             Spacer(Modifier.width(6.dp))
-                            Text("NEW", color = Color.Black, fontSize = 9.sp, fontWeight = FontWeight.Bold,
-                                modifier = Modifier.background(Color.White.copy(alpha = 0.75f), RoundedCornerShape(50)).padding(horizontal = 5.dp, vertical = 1.dp)
+                            Text("NEW", color = SkOnAccent, fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                                modifier = Modifier.background(inkA(0.75f), RoundedCornerShape(50)).padding(horizontal = 5.dp, vertical = 1.dp)
                                     .semantics { contentDescription = "New to you" })
                         }
                     }
                     Text(if (w.source == WaitingMember.Source.REQUEST) "Asked to join" else "Added by the server",
-                        color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        color = inkA(0.5f), style = MaterialTheme.typography.labelSmall, maxLines = 1)
                     Text("ID ${w.userId.take(8)} · key ${w.fingerprintLabel}", fontFamily = FontFamily.Monospace, fontSize = 10.sp,
-                        color = Color.White.copy(alpha = 0.55f), maxLines = 1)
+                        color = inkA(0.55f), maxLines = 1)
                 }
                 if (busy) { CircularProgressIndicator(Modifier.size(18.dp), color = SkAccent); Spacer(Modifier.width(6.dp)) }
             }
@@ -320,7 +320,7 @@ private fun WaitingToJoinSection(
             }
             // The contact book's sentence when it has a flag; else the waiting-room verdict's.
             (shown.warning?.takeIf { shown.flag != ContactTrust.Flag.NONE } ?: io.skwod.app.WaitingTrust.warning(w))?.let { (text, strong) ->
-                Text(text, color = if (strong) Color(0xFFF87171) else amber, style = MaterialTheme.typography.labelSmall,
+                Text(text, color = if (strong) skTone(Color(0xFFF87171)) else amber, style = MaterialTheme.typography.labelSmall,
                     fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.padding(start = 42.dp, top = 4.dp))
             }
         }
@@ -333,7 +333,7 @@ private fun WaitingToJoinSection(
 
 @Composable
 private fun MemberGroupHeader(title: String) {
-    Text(title.uppercase(), color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelMedium,
+    Text(title.uppercase(), color = inkA(0.55f), style = MaterialTheme.typography.labelMedium,
         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
 }
 
@@ -349,7 +349,7 @@ private fun MemberRow(m: PresenceMember, dim: Boolean = false, onVerify: () -> U
         // The member list is the server's word: shown through the contact book.
         val model = AppModel.get(LocalContext.current)
         val shown = model.contacts.shown(m.userId, m.username)
-        Text(shown.name, color = if (shown.strong) Color(0xFFF87171) else Color.White)
+        Text(shown.name, color = if (shown.strong) skTone(Color(0xFFF87171)) else SkInk)
         NameTrustMark(shown, onVerify = if (m.userId == model.session?.userId) null else onVerify)
     }
 }
@@ -377,11 +377,11 @@ fun RolesSheet(serverId: String, serverName: String, onClose: () -> Unit) {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
-            Text("Permissions — $serverName", color = Color.White, style = MaterialTheme.typography.titleLarge)
+            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = SkInk) }
+            Text("Permissions — $serverName", color = SkInk, style = MaterialTheme.typography.titleLarge)
         }
         Text("Roles gate what members can do (create channels, invite, moderate…).",
-            color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+            color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         Spacer(Modifier.height(12.dp))
         status?.let { Text(it, color = SkAccent, style = MaterialTheme.typography.labelSmall); Spacer(Modifier.height(8.dp)) }
 
@@ -393,8 +393,8 @@ fun RolesSheet(serverId: String, serverName: String, onClose: () -> Unit) {
                         null, tint = SkAccent.copy(alpha = 0.8f))
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(r.name ?: "everyone", color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text(permissionSummary(r.permissions), color = Color.White.copy(alpha = 0.5f),
+                        Text(r.name ?: "everyone", color = SkInk, fontWeight = FontWeight.SemiBold)
+                        Text(permissionSummary(r.permissions), color = inkA(0.5f),
                             style = MaterialTheme.typography.labelSmall)
                     }
                     if (!r.isDefault) {
@@ -404,7 +404,7 @@ fun RolesSheet(serverId: String, serverName: String, onClose: () -> Unit) {
                                 try { withContext(Dispatchers.IO) { model.client!!.deleteRole(r.roleId) }; tick++ }
                                 catch (_: Exception) { status = "Couldn't delete — you may lack permission." }
                             }
-                        }) { Icon(Icons.Filled.Delete, "Delete", tint = Color(0xFFF87171)) }
+                        }) { Icon(Icons.Filled.Delete, "Delete", tint = skTone(Color(0xFFF87171))) }
                     }
                 }
             }
@@ -455,7 +455,7 @@ private fun CreateRoleDialog(serverId: String, onClose: () -> Unit, onCreated: (
                         Checkbox(checked = mask and bit != 0L, onCheckedChange = {
                             mask = if (it) mask or bit else mask and bit.inv()
                         })
-                        Text(label, color = Color.White, style = MaterialTheme.typography.bodySmall)
+                        Text(label, color = SkInk, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -474,14 +474,14 @@ private fun AssignRoleDialog(serverId: String, role: RoleInfo, members: List<Mem
         title = { Text("Assign ${role.name ?: "role"}") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                if (members.isEmpty()) Text("No members yet.", color = Color.White.copy(alpha = 0.5f))
+                if (members.isEmpty()) Text("No members yet.", color = inkA(0.5f))
                 members.forEach { m ->
                     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         // Server-supplied names go through the contact book here too.
                         val shown = model.contacts.shown(m.userId, m.username)
                         Monogram(shown.name, size = 28); Spacer(Modifier.width(10.dp))
                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                            Text(shown.name, color = if (shown.strong) Color(0xFFF87171) else Color.White, maxLines = 1)
+                            Text(shown.name, color = if (shown.strong) skTone(Color(0xFFF87171)) else SkInk, maxLines = 1)
                             NameTrustMark(shown)
                         }
                         TextButton(onClick = {
@@ -525,8 +525,8 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
-            Text("Skwod settings", color = Color.White, style = MaterialTheme.typography.titleLarge)
+            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = SkInk) }
+            Text("Skwod settings", color = SkInk, style = MaterialTheme.typography.titleLarge)
         }
         Spacer(Modifier.height(16.dp))
 
@@ -534,8 +534,8 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
         if (ReportRules.entryVisible(model.reports.list.size, model.isInstanceOwner)) {
             Surface(color = GlassCardTone, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().clickable { showReports = true }) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Flag, null, tint = Color.White.copy(alpha = 0.8f)); Spacer(Modifier.width(10.dp))
-                    Text("Reports", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Icon(Icons.Filled.Flag, null, tint = inkA(0.8f)); Spacer(Modifier.width(10.dp))
+                    Text("Reports", color = SkInk, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     ReportsBadge(model.reports.list.size)
                 }
             }
@@ -549,9 +549,9 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
         accounts?.let { list ->
             Surface(color = GlassCardTone, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
-                    Text("Accounts on this Skwod", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("Accounts on this Skwod", color = SkInk, fontWeight = FontWeight.SemiBold)
                     Text("Everyone who signed up here. Toggle who may create servers; delete frees the username.",
-                        color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall)
+                        color = inkA(0.5f), style = MaterialTheme.typography.labelSmall)
                     Spacer(Modifier.height(8.dp))
                     list.forEach { a ->
                         val isMe = a.userId == model.session?.userId
@@ -560,11 +560,11 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
                             Monogram(shown.name, size = 28); Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(shown.name, color = if (shown.strong) Color(0xFFF87171) else Color.White, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                                    Text(shown.name, color = if (shown.strong) skTone(Color(0xFFF87171)) else SkInk, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                                     NameTrustMark(shown)
                                 }
                                 Text(if (isMe) "you · owner" else if (a.isMember) "member" else "never joined a server",
-                                    color = Color.White.copy(alpha = 0.45f), style = MaterialTheme.typography.labelSmall)
+                                    color = inkA(0.45f), style = MaterialTheme.typography.labelSmall)
                             }
                             if (!isMe) {
                                 // Grant/revoke server creation.
@@ -575,10 +575,10 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
                                         tick++
                                     }
                                 }) { Text(if (granted) "Can create ✓" else "Grant create",
-                                    color = if (granted) Color(0xFF4ADE80) else SkAccent,
+                                    color = if (granted) skTone(Color(0xFF4ADE80)) else SkAccent,
                                     style = MaterialTheme.typography.labelSmall) }
                                 IconButton(onClick = { pendingDelete = a }) {
-                                    Icon(Icons.Filled.Delete, "Delete account", tint = Color(0xFFF87171))
+                                    Icon(Icons.Filled.Delete, "Delete account", tint = skTone(Color(0xFFF87171)))
                                 }
                             }
                         }
@@ -592,11 +592,11 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
         if (model.isInstanceOwner) {
             Surface(color = GlassCardTone, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
-                    Text("Clear all messages", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("Clear all messages", color = SkInk, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(6.dp))
                     Text("Permanently deletes every message, story, and post across all of this Skwod's channels, " +
                         "for everyone. Channels, members, and roles stay. This can't be undone.",
-                        color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+                        color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(10.dp))
                     Button(onClick = {
                         val asked = model.bound
@@ -604,7 +604,7 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
                             model.chat.spaces.map { it.serverId }.filter { it.isNotEmpty() && it != "demo" }.distinct(),
                             model.current?.displayName ?: "this Skwod")
                     },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF87171))) {
+                        colors = ButtonDefaults.buttonColors(containerColor = skTone(Color(0xFFF87171)))) {
                         Icon(Icons.Filled.ClearAll, null, tint = Color.Black); Spacer(Modifier.width(6.dp))
                         Text("Clear all messages", color = Color.Black)
                     }
@@ -617,12 +617,12 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
         // account): it is the explicit sheet that first checks the account has a way back.
         Surface(color = GlassCardTone, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
-                Text(EraseCopy.TITLE, color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text(EraseCopy.TITLE, color = SkInk, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
-                Text(EraseCopy.BODY, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+                Text(EraseCopy.BODY, color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(10.dp))
                 Button(onClick = { showErase = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF87171))) {
+                    colors = ButtonDefaults.buttonColors(containerColor = skTone(Color(0xFFF87171)))) {
                     Icon(Icons.Filled.DeleteForever, null, tint = Color.Black); Spacer(Modifier.width(6.dp))
                     Text("Erase this device…", color = Color.Black)
                 }
@@ -649,7 +649,7 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
                             }
                         }
                     }
-                }) { Text("Clear all messages", color = Color(0xFFF87171)) }
+                }) { Text("Clear all messages", color = skTone(Color(0xFFF87171))) }
             },
             dismissButton = { TextButton(onClick = { confirmClearServer = null }) { Text("Cancel") } },
             title = { Text("Clear all messages in ${req.skwodName}?") },
@@ -664,11 +664,11 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
                 TextButton(onClick = {
                     val target = a; pendingDelete = null
                     scope.launch { model.deleteAccount(target.userId); tick++ }
-                }) { Text("Delete account", color = Color(0xFFF87171)) }
+                }) { Text("Delete account", color = skTone(Color(0xFFF87171))) }
             },
             dismissButton = {
                 Row {
-                    TextButton(onClick = { pendingDeleteBan = a; pendingDelete = null }) { Text("Delete and ban…", color = Color(0xFFF87171)) }
+                    TextButton(onClick = { pendingDeleteBan = a; pendingDelete = null }) { Text("Delete and ban…", color = skTone(Color(0xFFF87171))) }
                     TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
                 }
             },

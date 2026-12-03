@@ -309,7 +309,7 @@ fun VoiceServerCard() {
     val cfg = config?.takeIf { it.external }
     if (cfg != null) {
         val host = cfg.url?.let { runCatching { java.net.URI(it).host }.getOrNull() } ?: "another server"
-        Surface(color = GlassCardTone, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+        Surface(color = GlassCardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
                 Text("Voice & video", color = Color.White, fontWeight = FontWeight.SemiBold)
                 Text("Calls use a call server saved here: $host.", color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall)

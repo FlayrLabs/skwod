@@ -104,8 +104,8 @@ data class MessageActions(
  */
 @Composable
 fun SystemRow(row: SystemRowInfo, createdAt: Long = 0, onAction: (() -> Unit)? = null) {
-    val amber = Color(0xFFFFA726)
-    val tint = if (row.warning) amber else Color.White.copy(alpha = 0.55f)
+    val amber = skTone(Color(0xFFFFA726))
+    val tint = if (row.warning) amber else inkA(0.55f)
     val icon = when (row.icon) {
         SystemRowIcon.JOINED -> Icons.Filled.HowToReg
         SystemRowIcon.DEVICE -> Icons.Filled.Devices
@@ -116,18 +116,18 @@ fun SystemRow(row: SystemRowInfo, createdAt: Long = 0, onAction: (() -> Unit)? =
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
         Row(
             Modifier.widthIn(max = 520.dp)
-                .background(if (row.warning) amber.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.04f), RoundedCornerShape(12.dp))
-                .border(1.dp, if (row.warning) amber.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.07f), RoundedCornerShape(12.dp))
+                .background(if (row.warning) amber.copy(alpha = 0.10f) else SkInk.copy(alpha = 0.04f), RoundedCornerShape(12.dp))
+                .border(1.dp, if (row.warning) amber.copy(alpha = 0.35f) else SkInk.copy(alpha = 0.07f), RoundedCornerShape(12.dp))
                 .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
             Icon(icon, null, tint = tint, modifier = Modifier.padding(top = 2.dp).size(15.dp))
             Spacer(Modifier.width(8.dp))
             Column {
-                Text(row.text, color = Color.White.copy(alpha = if (row.warning) 0.9f else 0.6f), fontSize = 12.5.sp)
+                Text(row.text, color = SkInk.copy(alpha = if (row.warning) 0.9f else 0.6f), fontSize = 12.5.sp)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (createdAt > 0) {
                         Text(java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.getDefault()).format(java.util.Date(createdAt)),
-                            color = Color.White.copy(alpha = 0.3f), fontSize = 10.sp)
+                            color = inkA(0.3f), fontSize = 10.sp)
                         Spacer(Modifier.width(10.dp))
                     }
                     if (row.actionLabel != null && onAction != null) {
@@ -148,12 +148,12 @@ fun SystemRow(row: SystemRowInfo, createdAt: Long = 0, onAction: (() -> Unit)? =
 @Composable
 fun UndecryptableRowView(text: String, createdAt: Long = 0) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp).padding(start = ChatComfort.BODY_INDENT), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Filled.NoEncryption, null, tint = Color.White.copy(alpha = 0.4f), modifier = Modifier.size(15.dp))
+        Icon(Icons.Filled.NoEncryption, null, tint = inkA(0.4f), modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(8.dp))
-        Text(text, color = Color.White.copy(alpha = 0.45f), fontStyle = FontStyle.Italic, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
+        Text(text, color = inkA(0.45f), fontStyle = FontStyle.Italic, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
         if (createdAt > 0) {
             Spacer(Modifier.width(8.dp))
-            Text(shortTime(createdAt), color = Color.White.copy(alpha = 0.3f), fontSize = 10.sp)
+            Text(shortTime(createdAt), color = inkA(0.3f), fontSize = 10.sp)
         }
     }
 }
@@ -179,13 +179,13 @@ fun MessageRow(
     var picker by remember { mutableStateOf(false) }
     Column(
         Modifier.fillMaxWidth()
-            .then(if (mentionsMe) Modifier.background(Color(0xFFFFA726).copy(alpha = 0.08f)) else Modifier)
+            .then(if (mentionsMe) Modifier.background(skTone(Color(0xFFFFA726)).copy(alpha = 0.08f)) else Modifier)
             .messageLongPress(enabled = !isDeleted && actions != null) { menu = true }
             .semantics { if (!isDeleted && actions != null) onLongClick("Message actions") { menu = true; true } }
             .padding(start = ChatComfort.ROW_START, end = 6.dp).padding(top = if (grouped) 1.dp else 10.dp, bottom = 1.dp)
     ) {
         replyPreview?.let {
-            Text("↩ $it", color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp,
+            Text("↩ $it", color = inkA(0.45f), fontSize = 12.sp,
                 modifier = Modifier.padding(start = ChatComfort.BODY_INDENT))
         }
         if (!grouped) {
@@ -193,10 +193,10 @@ fun MessageRow(
                 // A tap opens the picture large (the long press still opens the message menu).
                 TappableAvatar(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = ChatComfort.avatarSize(LocalChatTextScale.current))
                 Spacer(Modifier.width(ChatComfort.AVATAR_GAP))
-                Text(if (mine) "You" else author, color = if (mine) SkAccent else Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(if (mine) "You" else author, color = if (mine) SkAccent else SkInk, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 if (!mine && nameTrust != null) NameTrustMark(nameTrust)
                 Spacer(Modifier.width(8.dp))
-                Text(shortTime(createdAt), color = Color.White.copy(alpha = 0.42f), fontSize = 11.sp, fontFamily = PixelFont)
+                Text(shortTime(createdAt), color = inkA(0.42f), fontSize = 11.sp, fontFamily = PixelFont)
             }
             // Build 55: this member's new key is on hold for me.
             if (!mine) actions?.onKeyNote?.let { tap -> KeyHoldNote(author, tap) }
@@ -204,26 +204,26 @@ fun MessageRow(
         // Body runs nearly the full width under the header line, a little in from the picture.
         Column(Modifier.padding(start = ChatComfort.BODY_INDENT, top = if (grouped) 0.dp else 4.dp)) {
             if (isDeleted) {
-                Text("message deleted", color = Color.White.copy(alpha = 0.35f), fontStyle = FontStyle.Italic, fontSize = 14.sp)
+                Text("message deleted", color = inkA(0.35f), fontStyle = FontStyle.Italic, fontSize = 14.sp)
             } else {
                 androidx.compose.runtime.CompositionLocalProvider(LocalMentionName provides (mentionName ?: LocalMentionName.current)) { MessageBody(body) }
-                if (isEdited) Text("(edited)", color = Color.White.copy(alpha = 0.3f), fontSize = 10.sp)
+                if (isEdited) Text("(edited)", color = inkA(0.3f), fontSize = 10.sp)
                 if (sendState != null) SendStateLine(sendState, onRetry = { actions?.onRetry?.invoke(it) }, onDiscard = { actions?.onDiscard?.invoke(it) },
                     heldName = actions?.heldName ?: { "this contact" })
             }
             if (reactions.isNotEmpty() && actions != null) {
                 Row(Modifier.padding(top = 3.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     for (r in reactions) {
-                        val bg = if (r.mine) SkAccent.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f)
+                        val bg = if (r.mine) SkAccent.copy(alpha = 0.28f) else SkInk.copy(alpha = 0.08f)
                         Row(
                             Modifier.background(bg, RoundedCornerShape(1.dp))
-                                .border(1.dp, if (r.mine) SkAccent.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.12f), RoundedCornerShape(1.dp))
+                                .border(1.dp, if (r.mine) SkAccent.copy(alpha = 0.6f) else SkInk.copy(alpha = 0.12f), RoundedCornerShape(1.dp))
                                 .combinedClickable(onClick = { actions.onReact(r.emoji) }, onLongClick = {})
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             EmojiGlyph(r.emoji, 12.sp)
-                            if (r.count > 1) Text(" ${r.count}", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
+                            if (r.count > 1) Text(" ${r.count}", color = inkA(0.7f), fontSize = 11.sp)
                         }
                     }
                 }
@@ -239,7 +239,7 @@ fun MessageRow(
                             .padding(4.dp))
                     }
                     // Any other emoji: the full picker (build 49).
-                    Text("＋", fontSize = 20.sp, color = Color.White.copy(alpha = 0.8f), modifier = Modifier
+                    Text("＋", fontSize = 20.sp, color = inkA(0.8f), modifier = Modifier
                         .combinedClickable(onClick = { menu = false; picker = true }, onLongClick = {})
                         .padding(4.dp))
                 }
@@ -336,8 +336,8 @@ fun MarkdownOrEmoji(text: String, mentions: List<Mentions.Mention> = emptyList()
     if (mentions.isEmpty() && isEmojiOnly(text)) {
         if (squid && SquidEmoji.hasFace(text))
             Text(buildAnnotatedString { with(SquidEmojiViews) { appendSquid(AnnotatedString(text)) } },
-                fontSize = 40.sp, color = Color.White, inlineContent = SquidEmojiViews.inline)
-        else Text(text, fontSize = 40.sp, color = Color.White)
+                fontSize = 40.sp, color = SkInk, inlineContent = SquidEmojiViews.inline)
+        else Text(text, fontSize = 40.sp, color = SkInk)
         return
     }
     var pending by remember { mutableStateOf<String?>(null) }
@@ -362,7 +362,7 @@ fun MarkdownOrEmoji(text: String, mentions: List<Mentions.Mention> = emptyList()
             if (at < text.length) append(messageText(text.substring(at), squid) { pending = it })
         }
     }
-    Text(body, color = Color.White.copy(alpha = 0.92f), inlineContent = if (squid) SquidEmojiViews.inline else emptyMap())
+    Text(body, color = inkA(0.92f), inlineContent = if (squid) SquidEmojiViews.inline else emptyMap())
     pending?.let { url -> ConfirmLinkDialog(url, onClose = { pending = null }) }
     card?.let { (uid, label) -> MentionCard(uid, label, onClose = { card = null }) }
 }
@@ -377,8 +377,8 @@ fun MentionCard(userId: String, label: String, onClose: () -> Unit) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                 AvatarImage(AvatarStore.userKey(userId), label, size = 64)
                 Spacer(Modifier.height(10.dp))
-                Text(label, color = Color.White, fontWeight = FontWeight.SemiBold)
-                Text("User ${userId.take(8)}…", color = Color.White.copy(alpha = 0.45f), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text(label, color = SkInk, fontWeight = FontWeight.SemiBold)
+                Text("User ${userId.take(8)}…", color = inkA(0.45f), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
             }
         },
         confirmButton = { TextButton(onClick = onClose) { Text("Close") } },
@@ -388,7 +388,7 @@ fun MentionCard(userId: String, label: String, onClose: () -> Unit) {
 /** The message body as text with clickable, honest links. `onLink` gets the address to confirm. */
 fun messageText(s: String, squid: Boolean = false, onLink: (String) -> Unit): AnnotatedString = buildAnnotatedString {
     val linkStyle = TextLinkStyles(SpanStyle(color = SkLink, textDecoration = TextDecoration.Underline))
-    val targetStyle = TextLinkStyles(SpanStyle(color = Color.White.copy(alpha = 0.55f)))
+    val targetStyle = TextLinkStyles(SpanStyle(color = inkA(0.55f)))
     for (piece in LinkPolicy.pieces(s)) {
         when (piece) {
             // Squid faces (Settings → Appearance → Emoji) go in as inline pictures; links stay plain text.
@@ -422,10 +422,10 @@ fun ConfirmLinkDialog(url: String, onClose: () -> Unit) {
         title = { Text("Open this link?") },
         text = {
             Column {
-                Text(url, color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+                Text(url, color = SkInk, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
                 Spacer(Modifier.height(10.dp))
                 Text("This link was sent in a message. Open it only if you recognise the address.",
-                    color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                    color = inkA(0.7f), fontSize = 13.sp)
             }
         },
         confirmButton = {
@@ -468,7 +468,7 @@ fun inlineMarkdown(s: String): AnnotatedString = buildAnnotatedString {
         when {
             emphasisRun("**", SpanStyle(fontWeight = FontWeight.Bold)) -> {}
             emphasisRun("`", SpanStyle(fontFamily = FontFamily.Monospace,
-                background = Color.White.copy(alpha = 0.10f))) -> {}
+                background = SkInk.copy(alpha = 0.10f))) -> {}
             emphasisRun("*", SpanStyle(fontStyle = FontStyle.Italic)) -> {}
             emphasisRun("_", SpanStyle(fontStyle = FontStyle.Italic)) -> {}
             else -> { append(s[i]); i++ }
@@ -504,7 +504,7 @@ fun NameTrustMark(shown: ContactTrust.Shown, words: Boolean = false, onVerify: (
         ContactTrust.quiet(shown, words) -> {
             var explaining by remember { mutableStateOf(false) }
             Spacer(Modifier.width(6.dp))
-            Text("?", color = Color.White.copy(alpha = 0.45f), fontSize = 11.sp,
+            Text("?", color = inkA(0.45f), fontSize = 11.sp,
                 modifier = Modifier.clickable { explaining = true }.padding(horizontal = 4.dp)
                     .semantics { contentDescription = "Name not confirmed yet" })
             if (explaining) AlertDialog(
@@ -516,16 +516,16 @@ fun NameTrustMark(shown: ContactTrust.Shown, words: Boolean = false, onVerify: (
         // Strong flags (impersonation, unusual characters, name doesn't match) in red; "couldn't check" in amber.
         shown.flag != ContactTrust.Flag.NONE -> {
             Spacer(Modifier.width(6.dp))
-            Text(shown.flag.mark, color = if (shown.strong) Color(0xFFF87171) else Color(0xFFFFA726), fontSize = 10.sp,
+            Text(shown.flag.mark, color = if (shown.strong) skTone(Color(0xFFF87171)) else skTone(Color(0xFFFFA726)), fontSize = 10.sp,
                 fontWeight = if (shown.strong) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
         }
         shown.verified -> {
             Spacer(Modifier.width(4.dp))
-            Icon(Icons.Filled.VerifiedUser, "Verified", tint = Color(0xFF4ADE80), modifier = Modifier.size(13.dp))
+            Icon(Icons.Filled.VerifiedUser, "Verified", tint = skTone(Color(0xFF4ADE80)), modifier = Modifier.size(13.dp))
         }
         shown.unverified -> {
             Spacer(Modifier.width(6.dp))
-            Text("unverified", color = Color.White.copy(alpha = 0.35f), fontSize = 10.sp, maxLines = 1)
+            Text("unverified", color = inkA(0.35f), fontSize = 10.sp, maxLines = 1)
         }
     }
 }
@@ -549,7 +549,7 @@ fun MentionSuggestions(draft: String, candidates: List<Triple<String, ContactTru
                 .padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 AvatarImage(AvatarStore.userKey(uid), shown.label, size = 24)
                 Spacer(Modifier.width(8.dp))
-                Text(shown.label, color = Color.White, fontSize = 14.sp)
+                Text(shown.label, color = SkInk, fontSize = 14.sp)
                 NameTrustMark(shown)
             }
         }
@@ -560,7 +560,7 @@ fun MentionSuggestions(draft: String, candidates: List<Triple<String, ContactTru
 @Composable
 fun MentionBadge(count: Int, modifier: Modifier = Modifier) {
     if (count <= 0) return
-    Text("@ ${if (count > 99) "99+" else count}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+    Text("@ ${if (count > 99) "99+" else count}", color = SkInk, fontSize = 10.sp, fontWeight = FontWeight.Bold,
         modifier = modifier.background(Color(0xFFEF4444), RoundedCornerShape(50)).padding(horizontal = 5.dp, vertical = 1.dp)
             .semantics { contentDescription = "$count unseen mention${if (count == 1) "" else "s"}" })
 }

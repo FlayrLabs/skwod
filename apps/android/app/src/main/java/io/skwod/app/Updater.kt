@@ -73,12 +73,11 @@ import java.security.spec.X509EncodedKeySpec
  */
 object Updater {
     /** The one manifest every install reads: the newest release's `manifest.json`. */
-    // The ANDROID app's own release channel, run by its maintainer (apps/android/AGENTS.md,
-    // apps/android/RELEASING.md): Android app updates only. Server updates are separate and never
-    // come through here.
-    const val MANIFEST_URL = "https://github.com/meandherin/skwod-android-releases/releases/latest/download/manifest.json"
+    val MANIFEST_URL = "https://github.com/${BuildConfig.OWN_UPDATE_REPO.ifEmpty { OFFICIAL_REPO }}/releases/latest/download/manifest.json"
     /** Everything we ask GitHub for lives under this path of `github.com` (the release repo). */
-    private const val RELEASE_PATH = "/meandherin/skwod-android-releases/releases/"
+    private val RELEASE_PATH = "/${BuildConfig.OWN_UPDATE_REPO.ifEmpty { OFFICIAL_REPO }}/releases/"
+    /** The official releases; someone's own build names its own repo at build time (own-build.properties). */
+    private const val OFFICIAL_REPO = "FlayrLabs/skwod-releases"
 
     /**
      * The only hosts a request may START at or be REDIRECTED to. `github.com` serves
@@ -101,9 +100,10 @@ object Updater {
      * machine). package-release.sh signs the manifest statement ([verifiedStatement]) and
      * [signedMessage] (build number + `SHA256(apk)`) with it.
      */
-    // The Android maintainer's update key (private half: ~/skwod-signing/android-update-ed25519.pem
-    // on their release machine, backed up offline; never on GitHub).
-    private const val UPDATE_PUBLIC_KEY_B64 = "SPkj3kwUE6lI3Y8DKII5bor3z+UVtFiWQB5A1Cc0U+A="
+    private const val UPDATE_PUBLIC_KEY_B64 = "4Sh3oT9eIwxDNLwUYUnZbaGm2lt0jEnBT2EYzGx5pY8="
+
+    /** The key this build trusts: the official one above, or an own build's (fixed at build time). */
+    private val updateKey = BuildConfig.OWN_UPDATE_KEY.ifEmpty { UPDATE_PUBLIC_KEY_B64 }
 
     /** SPKI (X.509) DER header for an Ed25519 public key — prepended to a bare 32-byte key. */
     private val ED25519_SPKI_PREFIX = byteArrayOf(
@@ -251,7 +251,7 @@ object Updater {
      * pinned publisher's Ed25519 signature over [STATEMENT_LABEL] + exactly those bytes. The bytes
      * are parsed AFTER they verified, never before, and nothing outside them is trusted.
      */
-    internal fun verifiedStatement(body: String, pubKeyB64: String = UPDATE_PUBLIC_KEY_B64, nowSec: Long = System.currentTimeMillis() / 1000): Statement {
+    internal fun verifiedStatement(body: String, pubKeyB64: String = updateKey, nowSec: Long = System.currentTimeMillis() / 1000): Statement {
         if (pubKeyB64.isBlank()) return Statement.Invalid
         val (raw, sig) = try {
             val root = JSONObject(body)
@@ -275,7 +275,7 @@ object Updater {
     }
 
     /** True when [body] carries a validly signed statement that has not expired. */
-    internal fun isFresh(body: String, pubKeyB64: String = UPDATE_PUBLIC_KEY_B64, nowSec: Long = System.currentTimeMillis() / 1000): Boolean =
+    internal fun isFresh(body: String, pubKeyB64: String = updateKey, nowSec: Long = System.currentTimeMillis() / 1000): Boolean =
         (verifiedStatement(body, pubKeyB64, nowSec) as? Statement.Valid)?.expired == false
 
     /**
@@ -286,7 +286,7 @@ object Updater {
      * so the app can still say "a newer build exists — get it from the download page". No text,
      * version string or URL is taken from it, and [install] then refuses ([Verify.Unsupported]).
      */
-    internal fun parseManifest(body: String, currentBuild: Int, pubKeyB64: String = UPDATE_PUBLIC_KEY_B64, nowSec: Long = System.currentTimeMillis() / 1000): Available? {
+    internal fun parseManifest(body: String, currentBuild: Int, pubKeyB64: String = updateKey, nowSec: Long = System.currentTimeMillis() / 1000): Available? {
         val entry = when (val st = verifiedStatement(body, pubKeyB64, nowSec)) {
             is Statement.Valid -> st.json.optJSONObject("android") ?: return null
             Statement.Invalid -> return null
@@ -501,7 +501,7 @@ object Updater {
      *                     digest (the real gate).
      * Before either: a build that is not newer than [installedBuild] is refused outright.
      */
-    internal fun verifyDownload(apk: File, info: Available, pubKeyB64: String = UPDATE_PUBLIC_KEY_B64, installedBuild: Int = BuildConfig.VERSION_CODE): Verify {
+    internal fun verifyDownload(apk: File, info: Available, pubKeyB64: String = updateKey, installedBuild: Int = BuildConfig.VERSION_CODE): Verify {
         if (info.build <= installedBuild) return Verify.Downgrade
         val digest = sha256Bytes(apk)
         info.sha256?.let { expected ->
@@ -532,7 +532,7 @@ object Updater {
      * have no vetted verifier in-app, so we refuse the in-app install and point the user at a manual
      * download rather than shipping hand-rolled crypto or silently trusting an unsigned apk.
      */
-    internal fun verifyPublisher(digest: ByteArray, build: Int, sigB64: String?, pubKeyB64: String = UPDATE_PUBLIC_KEY_B64): Verify {
+    internal fun verifyPublisher(digest: ByteArray, build: Int, sigB64: String?, pubKeyB64: String = updateKey): Verify {
         if (pubKeyB64.isBlank()) return Verify.NotProvisioned
         if (sigB64.isNullOrBlank()) return Verify.Bad
         val verifier = try { Signature.getInstance("Ed25519") } catch (_: Exception) { return Verify.Unsupported }

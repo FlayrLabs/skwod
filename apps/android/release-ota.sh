@@ -5,7 +5,7 @@
 #
 #   apps/android/release-ota.sh "What changed, in one or two sentences."
 #
-# Before running: bump versionCode / versionName in app/build.gradle.kts (see RELEASING.md).
+# Before running: bump versionCode / versionName in own-build.properties (see RELEASING.md).
 # Needs: keystore.properties (app signing), ~/skwod-signing/android-update-ed25519.pem (update
 # signing), OpenSSL 3 (brew openssl@3), gh logged in as the maintainer.
 set -euo pipefail
@@ -24,8 +24,10 @@ die() { echo "release-ota: $*" >&2; exit 1; }
 openssl version | grep -q '^OpenSSL 3' || die "OpenSSL 3 needed (brew install openssl@3)"
 grep -q '^selfUpdate=true' keystore.properties || die "keystore.properties must have selfUpdate=true"
 
-BUILD=$(sed -nE 's/^ *versionCode = ([0-9]+).*/\1/p' app/build.gradle.kts | head -1)
-VERSION=$(sed -nE 's/^ *versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
+BUILD=$(sed -nE 's/^versionCode=([0-9]+)$/\1/p' own-build.properties)
+VERSION=$(sed -nE 's/^versionName=([0-9.]+)$/\1/p' own-build.properties)
+[ -n "$BUILD" ] && [ -n "$VERSION" ] || die "own-build.properties must set versionCode and versionName"
+grep -qx "updateRepo=$REPO" own-build.properties || die "own-build.properties names another updateRepo"
 TAG="v$BUILD"
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then die "$TAG is already published: bump versionCode first"; fi
 LATEST=$(gh release list --repo "$REPO" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null | tr -dc 0-9)
@@ -56,7 +58,7 @@ FULL_NOTES="Android app update — not a server update. $NOTES"
   --apk-file "$APK" --apk-url "$URL" --apk-sha256 "$SHA" --notes "$FULL_NOTES" \
   --commit "$(git rev-parse HEAD)" > "$OUT/manifest.json"
 PUB=$(openssl pkey -in "$UPDATE_KEY" -pubout -outform DER | tail -c 32 | base64)
-grep -q "\"$PUB\"" app/src/main/java/io/skwod/app/Updater.kt || die "the app doesn't pin this update key"
+grep -qxF "updatePublicKey=$PUB" own-build.properties || die "the app doesn't pin this update key"
 ../../tools/release/verify-manifest.sh --pub "$PUB" "$OUT/manifest.json" --build "$BUILD" --apk-sha256 "$SHA" --apk-url "$URL" >/dev/null \
   || die "the signed manifest didn't verify"
 

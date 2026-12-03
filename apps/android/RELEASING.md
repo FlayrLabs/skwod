@@ -7,7 +7,7 @@ Android **app** updates are published by the Android maintainer (`meandherin`) t
 are separate and never go through this channel.
 
 ## Each release
-1. Bump `versionCode` and `versionName` in `app/build.gradle.kts`.
+1. Bump `versionCode` and `versionName` in `own-build.properties` (gitignored).
    `versionCode` = server build × 100 + Android release number (5301, 5302, … on top of
    build 53; 5401 for the first on top of 54). It must always go up.
 2. Commit.

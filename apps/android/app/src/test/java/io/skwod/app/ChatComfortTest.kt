@@ -5,44 +5,21 @@ import org.junit.Test
 
 /** The pure rules behind the conversation's keyboard follow and pinch-to-zoom text ([ChatComfort]). */
 class ChatComfortTest {
-    // --- the list follows the keyboard ---
-
-    @Test fun theKeyboardOpeningScrollsForwardByTheHeightItTookAway() {
-        // A 2000 px list shrinks to 1200 px when the keyboard opens: the bottom 800 px would be
-        // hidden behind the message box, so the list scrolls forward exactly that far.
-        assertEquals(800, ChatComfort.followDelta(2000, 1200))
-    }
-
-    @Test fun followsEachStepOfTheKeyboardAnimation() {
-        val heights = listOf(2000, 1900, 1650, 1300, 1200)
-        val total = heights.zipWithNext { a, b -> ChatComfort.followDelta(a, b) }.sum()
-        assertEquals(800, total)
-    }
-
-    @Test fun theKeyboardClosingNeedsNoScroll() {
-        assertEquals(0, ChatComfort.followDelta(1200, 2000))
-    }
-
-    @Test fun theFirstLayoutAndAnEmptyListNeverScroll() {
-        assertEquals(0, ChatComfort.followDelta(0, 1200))   // nothing measured yet
-        assertEquals(0, ChatComfort.followDelta(1200, 0))   // list gone (screen left)
-        assertEquals(0, ChatComfort.followDelta(1200, 1200))
-    }
-
     // --- following new messages ---
 
     @Test fun atTheVeryEndTheNewestIsInView() {
-        assertEquals(true, ChatComfort.showsNewest(canScrollForward = false, lastIndex = 40, total = 41, lastOffset = 1800, lastSize = 120, viewportEnd = 1920))
+        assertEquals(true, ChatComfort.showsNewest(firstIndex = 0, firstOffset = 0, firstSize = 120))
+        assertEquals(true, ChatComfort.showsNewest(0, 0, 0))   // nothing laid out yet
     }
 
     @Test fun aSmallNudgeUpStillCountsAsReadingTheNewest() {
         // The newest row (120 px) is pushed 40 px below the edge: two thirds still show.
-        assertEquals(true, ChatComfort.showsNewest(true, 40, 41, 1840, 120, 1920))
+        assertEquals(true, ChatComfort.showsNewest(0, 40, 120))
     }
 
     @Test fun scrollingUpUntilTheNewestIsMostlyGoneMeansReadingHistory() {
-        assertEquals(false, ChatComfort.showsNewest(true, 40, 41, 1900, 120, 1920))   // 20 px of 120 show
-        assertEquals(false, ChatComfort.showsNewest(true, 30, 41, 1800, 120, 1920))   // newest not on screen at all
+        assertEquals(false, ChatComfort.showsNewest(0, 100, 120))   // 20 px of 120 show
+        assertEquals(false, ChatComfort.showsNewest(3, 0, 120))     // newest not on screen at all
     }
 
     // --- back button / gesture ---

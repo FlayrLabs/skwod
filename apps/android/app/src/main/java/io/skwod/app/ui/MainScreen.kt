@@ -61,6 +61,10 @@ fun MainScreen(onSignOut: () -> Unit) {
     LaunchedEffect(pager.settledPage) {
         chat.chatPageVisible = pager.settledPage == 1
     }
+    // Back in a chat returns to the main screen; on the main screen it leaves the app ([BackRule]).
+    androidx.activity.compose.BackHandler(enabled = BackRule.next(onChatPage = pager.currentPage == 1, gameOpen = false) == BackRule.Step.TO_MAIN) {
+        scope.launch { pager.animateScrollToPage(0) }
+    }
 
     // Updates come from the public release feed, not from the connected skwod: the daily check
     // (Updater.autoCheck, started with the process and on every foreground) fills the banner below.
@@ -813,14 +817,17 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     var showProfile by remember { mutableStateOf(false) }
+    var showPreferences by remember { mutableStateOf(false) }
     var mutingSkwod by remember { mutableStateOf(false) }
     if (mutingSkwod) MuteDialog(model, MuteList.SKWOD) { mutingSkwod = false }
     var status by remember { mutableStateOf(model.myStatus) }
     // My real username on this skwod: stored at login, else resolved from a member list, else the
     // userId prefix as a last resort (never leaves the raw UUID showing when a name is available).
     var myName by remember(model.current?.id) { mutableStateOf(model.current?.username ?: "You") }
-    LaunchedEffect(model.current?.id) {
-        if (model.current?.username == null) model.resolveMyUsername()?.let { myName = it }
+    // Asked again every time (not only when nothing was stored): a username can be changed on the
+    // server, and the one saved at login would otherwise be shown forever.
+    LaunchedEffect(model.current?.id, model.chat.spaces.size) {
+        model.resolveMyUsername()?.let { myName = it }
     }
     // Presence is heartbeated by the app-level background loop (AppModel.startBackgroundSync), which
     // keeps running no matter which screen is shown — so opening a chat no longer flips us offline.
@@ -858,9 +865,12 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
             MuteMenuItem(model, MuteList.SKWOD, onPick = { mutingSkwod = true }, onDone = { menu = false })
             DropdownMenuItem(text = { Text("Profile & Skwods") }, onClick = { menu = false; showProfile = true },
                 leadingIcon = { Icon(Icons.Filled.AccountCircle, null) })
+            DropdownMenuItem(text = { Text("Preferences") }, onClick = { menu = false; showPreferences = true },
+                leadingIcon = { Icon(Icons.Filled.Tune, null) })
         }
     }
 
+    if (showPreferences) PreferencesDialog(onClose = { showPreferences = false })
     if (showProfile) {
         Dialog(onDismissRequest = { showProfile = false }) {
             Surface(color = GlassDialogTone, shape = RoundedCornerShape(20.dp)) {

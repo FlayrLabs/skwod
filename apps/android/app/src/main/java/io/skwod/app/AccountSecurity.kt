@@ -414,7 +414,10 @@ object ScreenSecurityDefault {
      * it. One with no preference is new when it has no workspace yet (→ on); an existing
      * install that never touched the switch keeps what it had (off).
      */
-    fun value(stored: Boolean?, hasWorkspace: Boolean): Boolean = stored ?: !hasWorkspace
+    // Android maintainer's choice: off unless the user turns it on (Profile → Privacy). With it on,
+    // screenshots are blocked and the app is a blank card in recent apps that vanishes on touch.
+    @Suppress("UNUSED_PARAMETER")
+    fun value(stored: Boolean?, hasWorkspace: Boolean): Boolean = stored ?: false
 }
 
 /** One row of Profile → Encryption → Security activity. */

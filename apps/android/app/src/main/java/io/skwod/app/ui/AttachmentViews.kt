@@ -1,5 +1,9 @@
 package io.skwod.app
 
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.border
 import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
@@ -60,7 +64,7 @@ private fun AttachmentContent(a: ChatAttachment) {
 @Composable
 private fun UploadingAttachment(a: ChatAttachment) {
     val row = UploadRules.progressFor(a.blobId, Uploads.progress.values)
-    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(14.dp), modifier = Modifier.widthIn(max = 300.dp)) {
+    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
         Column(Modifier.padding(12.dp)) {
             Text(a.name, color = Color.White, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(6.dp))
@@ -99,25 +103,38 @@ private fun ImageAttachment(a: ChatAttachment) {
             decodeThumb(b64)
         }
     }
-    if (thumb != null) {
-        Box(Modifier.clip(RoundedCornerShape(12.dp)).clickable {
+    // Pictures load in full right away (up to MediaPreview.AUTO_LOAD_BYTES), so the chat shows
+    // a sharp photo instead of the sender's small preview, which stays up until then.
+    LaunchedEffect(a.blobId) { if (MediaPreview.autoLoads(a.size)) fetch(ctx, a, loader) }
+    // Decoded off the main thread: a chat full of photos must not stutter while scrolling.
+    val sharp by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, loader.localFile) {
+        val f = loader.localFile
+        value = if (f == null) null else withContext(Dispatchers.IO) { SafeImage.decodeInboundFile(f, MediaPreview.INLINE_EDGE) }
+    }
+    val shown = sharp ?: thumb
+    if (shown != null) {
+        Box(Modifier.clip(RoundedCornerShape(2.dp)).border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(2.dp)).clickable {
             showFull = true
             scope.launch { fetch(ctx, a, loader) }
         }) {
-            Image(thumb.asImageBitmap(), a.name, Modifier.sizeIn(maxWidth = 260.dp, maxHeight = 260.dp), contentScale = ContentScale.Fit)
+            Image(shown.asImageBitmap(), a.name,
+                Modifier.widthIn(max = MediaPreview.MAX_WIDTH).heightIn(max = MediaPreview.MAX_HEIGHT)
+                    .aspectRatio(MediaPreview.aspect(shown.width, shown.height)),
+                contentScale = ContentScale.Crop)
         }
     } else {
         FileAttachment(a)
     }
     if (showFull) {
-        Dialog(onDismissRequest = { showFull = false }) {
-            Surface(color = Color.Black, shape = RoundedCornerShape(16.dp)) {
-                Box(Modifier.fillMaxWidth().heightIn(min = 240.dp), contentAlignment = Alignment.Center) {
+        // Full screen on black: pinch to zoom, drag to pan, double-tap to zoom, tap or back to close.
+        Dialog(onDismissRequest = { showFull = false }, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     val full = loader.localFile
                     when {
                         full != null -> {
                             val bmp = remember(full) { SafeImage.decodeInboundFile(full) }
-                            if (bmp != null) Image(bmp.asImageBitmap(), a.name, Modifier.fillMaxWidth(), contentScale = ContentScale.Fit)
+                            if (bmp != null) ZoomableImage(remember(bmp) { bmp.asImageBitmap() }, a.name, onTap = { showFull = false })
                             else Text("This image can't be shown safely (it is not a picture, or claims an impossible size).",
                                 color = Color(0xFFFFA726), modifier = Modifier.padding(24.dp))
                         }
@@ -141,18 +158,32 @@ private fun VideoAttachment(a: ChatAttachment) {
             decodeThumb(b64)
         }
     }
-    Box(Modifier.size(300.dp, 200.dp).clip(RoundedCornerShape(12.dp)).background(Color.White.copy(alpha = 0.06f)),
+    // Play/pause, seek, mute and full screen ([VideoWithControls]); position and mute carry over
+    // between the chat and full screen.
+    val session = remember(a.blobId) { VideoSession() }
+    var fullscreen by remember { mutableStateOf(false) }
+    val file = loader.localFile
+    if (fullscreen && file != null) FullscreenVideo(file, session) { fullscreen = false }
+    // Once the video has been fetched, its own first frame replaces the sender's small poster.
+    val frame by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, file) {
+        value = if (file == null) null else withContext(Dispatchers.IO) { MediaPreview.videoFrame(file) }
+    }
+    val cover = frame ?: poster
+    val aspect = cover?.let { MediaPreview.aspect(it.width, it.height) } ?: (16f / 9f)
+    LaunchedEffect(a.blobId) { if (MediaPreview.videoAutoLoads(a.size)) fetch(ctx, a, loader) }
+    Box(Modifier.widthIn(max = MediaPreview.VIDEO_MAX_WIDTH).heightIn(max = MediaPreview.VIDEO_MAX_HEIGHT).aspectRatio(aspect)
+        .clip(RoundedCornerShape(2.dp)).background(Color.Black),
         contentAlignment = Alignment.Center) {
-        val file = loader.localFile
-        if (playing && file != null) {
-            AndroidView(factory = { c ->
-                VideoView(c).apply {
-                    setVideoURI(Uri.fromFile(file)); setOnPreparedListener { it.start() }
-                }
-            }, modifier = Modifier.fillMaxSize())
+        if (playing && file != null && !fullscreen) {
+            VideoWithControls(file, session, fullscreen = false, onToggleFullscreen = { fullscreen = true },
+                modifier = Modifier.fillMaxSize())
+        } else if (playing && file != null) {
+            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
+            Text("Playing full screen", color = Color.White, style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
         } else {
-            if (poster != null) Image(poster.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            IconButton(onClick = { scope.launch { fetch(ctx, a, loader); if (loader.localFile != null) playing = true } }) {
+            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
+            IconButton(onClick = { scope.launch { fetch(ctx, a, loader); if (loader.localFile != null) { session.playing = true; playing = true } } }) {
                 if (loader.busy) CircularProgressIndicator(color = Color.White)
                 else Icon(Icons.Filled.PlayCircle, "Play", tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(48.dp))
             }
@@ -170,7 +201,7 @@ private fun AudioAttachment(a: ChatAttachment) {
     var playing by remember { mutableStateOf(false) }
     DisposableEffect(Unit) { onDispose { player?.release() } }
 
-    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(14.dp), modifier = Modifier.widthIn(max = 300.dp)) {
+    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = {
                 if (playing) { player?.pause(); playing = false; return@IconButton }
@@ -214,7 +245,7 @@ private fun FileAttachment(a: ChatAttachment) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val loader = rememberLoader()
-    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(14.dp), modifier = Modifier.widthIn(max = 300.dp)) {
+    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.InsertDriveFile, null, tint = SkAccent.copy(alpha = 0.8f), modifier = Modifier.size(26.dp))
             Spacer(Modifier.width(12.dp))
@@ -256,7 +287,7 @@ private fun FileAttachment(a: ChatAttachment) {
 internal fun MusicContent(t: MusicTrack) {
     val ctx = LocalContext.current
     val openUrl = t.safeUrl
-    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(14.dp), modifier = Modifier.widthIn(max = 300.dp)
+    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)
         // The URL comes from the sender: it is offered only if it is on one of Apple's own
         // hosts (https, no credentials, default port) — the same allowlist as the Apple app.
         .then(openUrl?.let { url -> Modifier.clickable { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } } } ?: Modifier)
@@ -340,4 +371,31 @@ private fun shareFile(ctx: android.content.Context, file: File) {
         }
         ctx.startActivity(Intent.createChooser(send, "Save or share file").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (_: Exception) {}
+}
+
+/** How pictures and videos sit in the chat (unit-tested in ChatComfortTest). */
+object MediaPreview {
+    val MAX_WIDTH = 260.dp
+    val MAX_HEIGHT = 320.dp
+    val VIDEO_MAX_WIDTH = 240.dp
+    val VIDEO_MAX_HEIGHT = 240.dp
+    /** Decoded size for the in-chat picture: sharp on a phone screen, light on memory. */
+    const val INLINE_EDGE = 1280
+    /** Pictures up to this size load in full as soon as they're on screen. */
+    const val AUTO_LOAD_BYTES = 15L * 1024 * 1024
+    fun autoLoads(size: Long) = size in 1..AUTO_LOAD_BYTES
+    /** Videos up to this size are fetched on sight, so their cover is a sharp frame of the video itself. */
+    const val VIDEO_AUTO_LOAD_BYTES = 30L * 1024 * 1024
+    fun videoAutoLoads(size: Long) = size in 1..VIDEO_AUTO_LOAD_BYTES
+    /** Width ÷ height, kept between a tall phone shot (9:16-ish) and a wide panorama. */
+    fun aspect(width: Int, height: Int): Float =
+        if (width <= 0 || height <= 0) 1f else (width.toFloat() / height).coerceIn(0.56f, 2.4f)
+
+    fun videoFrame(file: java.io.File): android.graphics.Bitmap? = try {
+        val r = android.media.MediaMetadataRetriever()
+        try {
+            r.setDataSource(file.absolutePath)
+            r.getScaledFrameAtTime(500_000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, INLINE_EDGE, INLINE_EDGE)
+        } finally { r.release() }
+    } catch (_: Throwable) { null }
 }

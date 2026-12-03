@@ -159,6 +159,19 @@ object SafeImage {
     }
 
     /** A small upright JPEG (thumbnail, feed photo) from any acceptable image — pixels only. */
+    /**
+     * The preview embedded in an image message: as sharp as fits comfortably inside one message
+     * (the server caps a message at 256 KiB, and the preview travels base64 inside it), stepping
+     * down until it is at most [ThumbRule.MAX_BYTES].
+     */
+    fun previewJpeg(data: ByteArray): ByteArray? {
+        for ((edge, q) in ThumbRule.STEPS) {
+            val j = jpeg(data, edge, q) ?: return null
+            if (j.size <= ThumbRule.MAX_BYTES) return j
+        }
+        return jpeg(data, 320, 40)
+    }
+
     fun jpeg(data: ByteArray, maxEdge: Int, quality: Int): ByteArray? = try {
         decode(data, maxEdge)?.let { bmp ->
             val out = ByteArrayOutputStream()
@@ -194,4 +207,11 @@ object SafeImage {
         listOf(ExifInterface.TAG_GPS_LATITUDE, ExifInterface.TAG_GPS_LONGITUDE, ExifInterface.TAG_MAKE,
             ExifInterface.TAG_MODEL, ExifInterface.TAG_DATETIME_ORIGINAL).any { exif.getAttribute(it) != null }
     } catch (_: Throwable) { false }
+}
+
+/** Preview sizes, sharpest first (unit-tested in ChatComfortTest). */
+object ThumbRule {
+    const val MAX_BYTES = 90 * 1024
+    val STEPS = listOf(960 to 72, 720 to 62, 480 to 50)
+    fun fits(bytes: Int) = bytes <= MAX_BYTES
 }

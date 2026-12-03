@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        EmojiStyle.init(this)               // blob or system emoji, before anything is drawn
         ScreenPrivacy.apply(this)          // recents privacy / FLAG_SECURE before anything is drawn
         // This activity shows chats: it must NEVER appear over the lock screen. (Only
         // IncomingCallActivity may, and it shows nothing but the caller and two buttons.)
@@ -52,7 +53,8 @@ class MainActivity : ComponentActivity() {
                 // indicator (enableEdgeToEdge draws edge-to-edge; we consume the insets here).
                 GlassScreen {
                 Surface(
-                    Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars),
+                    // analogScreen: the CRT layer (scanlines, phosphor grille, vignette) over everything.
+                    Modifier.fillMaxSize().analogScreen().windowInsetsPadding(WindowInsets.systemBars),
                     color = androidx.compose.ui.graphics.Color.Transparent
                 ) {
                     var phase by remember { mutableStateOf(Phase.Loading) }

@@ -57,6 +57,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     var uploading by remember { mutableStateOf(false) }
     var gameMenu by remember { mutableStateOf(false) }
     var activeGame by remember { mutableStateOf<String?>(null) }
+    // Back closes a game or the whiteboard first ([BackRule]).
+    androidx.activity.compose.BackHandler(enabled = activeGame != null) { activeGame = null }
     var showMembers by remember { mutableStateOf(false) }
     // userId -> real username, so channel rows show names instead of an id prefix (matches iOS).
     val memberNames = remember { mutableStateMapOf<String, String>() }
@@ -276,13 +278,21 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) sendAttachment { from -> Uploads.prepare(ctx, model, from, uri, forDm = false) }
     }
-    val cameraPicker = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bmp ->
-        if (bmp != null) {
-            val out = java.io.ByteArrayOutputStream()
-            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
-            val bytes = out.toByteArray()
-            sendAttachment { from -> Uploads.prepareImage(ctx, from, bytes, forDm = false) }
-        }
+    // Full-resolution camera photo ([CameraCapture]); the preview mode only returned a thumbnail.
+    // It goes through Uploads.prepare like a picked photo (metadata stripped, encrypted).
+    var cameraUri by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<android.net.Uri?>(null) }
+    val cameraPicker = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val uri = cameraUri; cameraUri = null
+        if (ok && uri != null) sendAttachment { from ->
+            try { Uploads.prepare(ctx, model, from, uri, forDm = false) } finally { CameraCapture.discard(ctx, uri) }
+        } else if (uri != null) CameraCapture.discard(ctx, uri)
+    }
+    fun takePhoto() {
+        val uri = CameraCapture.newUri(ctx); cameraUri = uri
+        try { cameraPicker.launch(uri) } catch (_: Exception) { cameraUri = null; CameraCapture.discard(ctx, uri); sendError = "Couldn't open the camera." }
+    }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) takePhoto() else sendError = "Skwod needs the camera permission to take a photo."
     }
 
     if (showInvite) {
@@ -380,7 +390,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     var atBottom by remember(space.channelId) { mutableStateOf(true) }
     var followingDown by remember { mutableStateOf(false) }
     LaunchedEffect(listState) {
-        snapshotFlow { !listState.canScrollForward to listState.isScrollInProgress }.collect { (atEnd, scrolling) ->
+        // "At the end" = the newest message is still (mostly) in view ([ChatComfort.showsNewest]).
+        snapshotFlow { listState.showsNewest() to listState.isScrollInProgress }.collect { (atEnd, scrolling) ->
             if (atEnd) followingDown = false
             atBottom = if (followingDown) true else ChatScrollRule.stillAtBottom(atBottom, scrolling, atEnd)
         }
@@ -441,9 +452,13 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     }
 
 
-    // imePadding lifts the composer above the on-screen keyboard so the input stays visible.
-    Column(Modifier.fillMaxSize().imePadding().padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    // imePadding lifts the composer above the on-screen keyboard so the input stays visible, and
+    // KeepBottomInView lifts the newest messages with it. Narrow side margins: the conversation
+    // gets the width.
+    val textScale = rememberChatTextScale()
+    KeepBottomInView(listState)
+    Column(Modifier.fillMaxSize().imePadding().padding(start = 2.dp, end = 2.dp, top = 0.dp, bottom = 4.dp)) {
+        Row(Modifier.fillMaxWidth().titleBar().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
             Text("#${space.channelName}", color = Color.White, style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.weight(1f))
@@ -470,7 +485,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             }
             IconButton(onClick = { showInvite = true }) { Icon(Icons.Filled.PersonAdd, "Invite", tint = SkAccent) }
         }
-        Spacer(Modifier.height(8.dp))
+        AccentHairline(Modifier.padding(top = 2.dp, bottom = 6.dp))
         // Index bodies so a reply can show a one-line preview of its parent.
         val bodyById = remember(visible) {
             visible.filter { !it.isDeleted && !it.isSystem && !it.isUndecryptable }.associate { it.messageId to
@@ -483,7 +498,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             onRefresh = { scope.launch { refreshingByPull = true; try { refreshOrRetry() } finally { refreshingByPull = false } } },
             modifier = Modifier.fillMaxSize(),
         ) {
-        LazyColumn(Modifier.fillMaxSize().dismissKeyboardOnTapOrDrag(listState), state = listState) {
+        ScaledChatText(textScale) {
+        LazyColumn(Modifier.fillMaxSize().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
+            contentPadding = PaddingValues(bottom = ChatComfort.BOTTOM_GAP)) {
             item {
                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
                     when {
@@ -565,10 +582,13 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             }
         }
         }
+        }
         // Build 51: "Reconnecting…" / "Couldn't load new messages · Retry" — never a silent stale list.
         SyncStatusChip(FetchRetryRule.status(fetchFailures, connectionStripShowing(model)), Modifier.align(Alignment.TopCenter).padding(top = if (barText != null) 52.dp else 6.dp)) {
             fetchFailures = 0; scope.launch { refreshOrRetry() }
         }
+        // Scrolled up: an arrow back down to the newest message.
+        JumpToLatestArrow(listState, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp))
         // "N new messages since …" across the top, and "↓ N new" while scrolled up.
         barText?.let { text ->
             NewMessagesBar(text, Modifier.align(Alignment.TopCenter).padding(horizontal = 4.dp, vertical = 6.dp),
@@ -644,16 +664,22 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             } }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
-                IconButton(onClick = { attachMenu = true }, enabled = !uploading) {
+                IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
                     if (uploading) CircularProgressIndicator(Modifier.size(22.dp), color = SkAccent)
                     else Icon(Icons.Filled.AddCircle, "Attach", tint = SkAccent)
                 }
                 DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
-                    DropdownMenuItem(text = { Text("Take Photo") }, onClick = { attachMenu = false; cameraPicker.launch(null) },
-                        leadingIcon = { Icon(Icons.Filled.PhotoCamera, null) })
-                    DropdownMenuItem(text = { Text("Photo Library") }, onClick = {
+                    DropdownMenuItem(text = { Text("Take Photo") }, onClick = {
                         attachMenu = false
-                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA) ==
+                            android.content.pm.PackageManager.PERMISSION_GRANTED) takePhoto()
+                        else cameraPermission.launch(android.Manifest.permission.CAMERA)
+                    },
+                        leadingIcon = { Icon(Icons.Filled.PhotoCamera, null) })
+                    // Photos AND videos in one gallery, like the phone's own messaging app.
+                    DropdownMenuItem(text = { Text("Photos & videos") }, onClick = {
+                        attachMenu = false
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     }, leadingIcon = { Icon(Icons.Filled.Image, null) })
                     DropdownMenuItem(text = { Text("Upload a file") }, onClick = { attachMenu = false; picker.launch("*/*") },
                         leadingIcon = { Icon(Icons.Filled.AttachFile, null) })
@@ -661,16 +687,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         leadingIcon = { Icon(Icons.Filled.MusicNote, null) })
                 }
             }
-            OutlinedTextField(draft, { draft = it; announceTyping(it) }, placeholder = { Text("Message #${space.channelName}…", color = Color.White.copy(alpha = 0.4f)) },
-                modifier = Modifier.weight(1f), maxLines = 4,
-                textStyle = LocalTextStyle.current.copy(color = Color.White),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-                    cursorColor = SkAccent,
-                    focusedBorderColor = Color.White.copy(alpha = 0.3f),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.15f)))
-            Spacer(Modifier.width(8.dp))
-            FilledIconButton(onClick = {
+            SlimMessageField(draft, { draft = it; announceTyping(it) }, "Message #${space.channelName}…", Modifier.weight(1f))
+            Spacer(Modifier.width(6.dp))
+            FilledIconButton(modifier = Modifier.size(ChatComfort.SEND_BUTTON), onClick = {
                 if (!Landing.maySend(composedIn, model.chat.conversationKey(space))) return@FilledIconButton
                 // (Nothing is taken from the composer unless it can be handed over now.)
                 val c = Compose.sender(model.bound, home)?.client ?: run { sendError = Compose.OPENING; return@FilledIconButton }
@@ -707,7 +726,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         }
                     }
                 }
-            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(50)) {
+            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
                 Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
             }
         }
@@ -839,19 +858,15 @@ private fun JumpToNewPill(count: Int, modifier: Modifier, onTap: () -> Unit) {
 }
 
 /**
- * Build 49: the keyboard goes away the usual ways — a tap on the conversation, or dragging it.
- * The tap is watched on the Initial pass and never consumed, so links, pictures, reactions and
- * the long press still get theirs.
+ * The keyboard goes away with a TAP on the conversation (or the back button, which Android gives
+ * the keyboard first). Scrolling never closes it: the Android maintainer reads back through the
+ * chat while typing. The tap is watched on the Initial pass and never consumed, so links,
+ * pictures, reactions and the long press still get theirs.
  */
 @Composable
 internal fun Modifier.dismissKeyboardOnTapOrDrag(listState: androidx.compose.foundation.lazy.LazyListState): Modifier {
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    LaunchedEffect(listState) {
-        androidx.compose.runtime.snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (scrolling) { keyboard?.hide(); focus.clearFocus() }
-        }
-    }
     return this.pointerInput(Unit) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = androidx.compose.ui.input.pointer.PointerEventPass.Initial)

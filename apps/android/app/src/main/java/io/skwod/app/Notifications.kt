@@ -1,5 +1,6 @@
 package io.skwod.app
 
+import androidx.compose.ui.graphics.toArgb
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -18,7 +19,13 @@ import androidx.core.app.Person
  * decrypted. There is no FCM, no push gateway and no Google dependency on Android.
  */
 object Notifications {
-    const val CHANNEL_CONNECTION = "skwod.connection"
+    /**
+     * The connection notification's channel, at MINIMUM importance: no status-bar icon, folded
+     * into the silent section. (A channel's importance can't be lowered after it exists, so this
+     * is a new id; the old "skwod.connection" channel is deleted in [ensureChannels].)
+     */
+    const val CHANNEL_CONNECTION = "skwod.connection.quiet"
+    private const val OLD_CHANNEL_CONNECTION = "skwod.connection"
     const val CHANNEL_MESSAGES = "skwod.messages"
     const val CHANNEL_CALLS = "skwod.calls"
     const val CHANNEL_ONGOING_CALL = "skwod.call.ongoing"
@@ -42,8 +49,9 @@ object Notifications {
     fun ensureChannels(ctx: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val mgr = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        mgr.createNotificationChannel(NotificationChannel(CHANNEL_CONNECTION, "Connection", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "Shown while Skwod stays connected to your Skwod so new messages can notify you."
+        try { mgr.deleteNotificationChannel(OLD_CHANNEL_CONNECTION) } catch (_: Exception) {}
+        mgr.createNotificationChannel(NotificationChannel(CHANNEL_CONNECTION, "Connection", NotificationManager.IMPORTANCE_MIN).apply {
+            description = "Android requires this while Skwod stays connected so new messages can reach you. You can turn this category off: Skwod stays connected."
             setShowBadge(false); enableVibration(false); setSound(null, null)
             lockscreenVisibility = Notification.VISIBILITY_SECRET
         })
@@ -84,7 +92,7 @@ object Notifications {
     fun connection(ctx: Context, status: String): Notification {
         ensureChannels(ctx)
         return NotificationCompat.Builder(ctx, CHANNEL_CONNECTION)
-            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setSmallIcon(R.drawable.ic_stat_skwod)
             .setContentTitle("Skwod")
             .setContentText(status)
             .setOngoing(true).setSilent(true).setShowWhen(false)
@@ -124,10 +132,10 @@ object Notifications {
         @Suppress("NAME_SHADOWING") val text = shape.text
         ensureChannels(ctx)
         val public = NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(R.drawable.ic_stat_message).setColor(SkAccent.toArgb())
             .setContentTitle(NotifyPolicy.GENERIC_TITLE).setContentText(NotifyPolicy.GENERIC_TEXT).build()
         val n = NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(R.drawable.ic_stat_message).setColor(SkAccent.toArgb())
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -209,7 +217,7 @@ object Notifications {
     fun updateAvailable(ctx: Context, version: String, build: Int) {
         ensureChannels(ctx)
         val n = NotificationCompat.Builder(ctx, CHANNEL_UPDATES)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setSmallIcon(R.drawable.ic_stat_skwod_other)
             .setContentTitle("Update available")
             .setContentText("Skwod $version ($build) is ready. Tap to open Skwod and update.")
             .setAutoCancel(true)

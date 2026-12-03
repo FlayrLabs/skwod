@@ -407,7 +407,7 @@ class Build44AccountTest {
     }
 
     @Test fun screenshotsAreBlockedByDefaultOnNewInstallsOnly() {
-        assertTrue(ScreenSecurityDefault.value(stored = null, hasWorkspace = false))      // new install
+        assertFalse(ScreenSecurityDefault.value(stored = null, hasWorkspace = false))     // new install: off (Android maintainer)
         assertFalse(ScreenSecurityDefault.value(stored = null, hasWorkspace = true))      // existing install keeps "off"
         assertTrue(ScreenSecurityDefault.value(stored = true, hasWorkspace = true))       // a choice is a choice
         assertFalse(ScreenSecurityDefault.value(stored = false, hasWorkspace = false))

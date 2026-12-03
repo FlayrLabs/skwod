@@ -210,7 +210,8 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
     var dmAtBottom by remember { mutableStateOf(true) }
     var dmFollowing by remember { mutableStateOf(false) }
     LaunchedEffect(listState) {
-        snapshotFlow { !listState.canScrollForward to listState.isScrollInProgress }.collect { (atEnd, scrolling) ->
+        // "At the end" = the newest message is still (mostly) in view ([ChatComfort.showsNewest]).
+        snapshotFlow { listState.showsNewest() to listState.isScrollInProgress }.collect { (atEnd, scrolling) ->
             if (atEnd) dmFollowing = false
             dmAtBottom = if (dmFollowing) true else ChatScrollRule.stillAtBottom(dmAtBottom, scrolling, atEnd)
         }
@@ -448,6 +449,11 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) sendFile { from -> Uploads.prepare(ctx, model, from, uri, forDm = true) }
     }
+    // The phone's photo gallery, photos and videos together (the same as a channel's).
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) sendFile { from -> Uploads.prepare(ctx, model, from, uri, forDm = true) }
+    }
+    var attachMenu by remember { mutableStateOf(false) }
 
     // Build 51: keyed on the client too — opened before it was up, or kept across a re-bind,
     // the conversation reloads from (and catches up through) the client that is up now.
@@ -532,8 +538,11 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
             onClose = { showVerify = false; scope.launch { refreshStatus() } })
     }
 
-    Column(Modifier.fillMaxSize().imePadding().padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    // The newest messages rise with the keyboard; narrow side margins give the conversation the width.
+    val textScale = rememberChatTextScale()
+    KeepBottomInView(listState)
+    Column(Modifier.fillMaxSize().imePadding().padding(start = 2.dp, end = 2.dp, top = 0.dp, bottom = 4.dp)) {
+        Row(Modifier.fillMaxWidth().titleBar().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
             if (group != null) {
                 Icon(Icons.Filled.Groups, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(28.dp)); Spacer(Modifier.width(8.dp))
@@ -541,7 +550,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 TextButton(onClick = { showPeople = true }) { Text("People", color = SkAccent) }
             } else {
-                AvatarImage(AvatarStore.userKey(dm.peerUserId), peerName, size = 32); Spacer(Modifier.width(8.dp))
+                TappableAvatar(AvatarStore.userKey(dm.peerUserId), peerName, size = 32); Spacer(Modifier.width(8.dp))
                 Text(peerName, color = if (shown.strong) Color(0xFFF87171) else Color.White, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                 NameTrustMark(shown)
                 Spacer(Modifier.weight(1f))
@@ -554,7 +563,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
+        AccentHairline(Modifier.padding(top = 2.dp, bottom = 6.dp))
         // An unverified name, or one that imitates someone the user knows: say so, and offer
         // the two ways to settle it (compare safety numbers; or vouch for the contact).
         (if (group == null) shown.warning else null)?.let { (text, strong) ->
@@ -581,7 +590,9 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
             onRefresh = { scope.launch { refreshingByPull = true; try { model.realtime.catchUps.tryEmit(Unit); model.syncDmsNow(); reload() } catch (_: Exception) {} finally { refreshingByPull = false } } },
             modifier = Modifier.fillMaxSize(),
         ) {
-        LazyColumn(Modifier.fillMaxSize().dismissKeyboardOnTapOrDrag(listState), state = listState) {
+        ScaledChatText(textScale) {
+        LazyColumn(Modifier.fillMaxSize().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
+            contentPadding = PaddingValues(bottom = ChatComfort.BOTTOM_GAP)) {
             item {
                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
                     if (reachedStart) Text(if (group != null) "This is the beginning of this group" else "This is the beginning of your conversation with ${peerName}", color = Color.White.copy(alpha = 0.4f),
@@ -649,6 +660,9 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
             }
         }
         }
+        }
+        // Scrolled up: an arrow back down to the newest message.
+        JumpToLatestArrow(listState, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp))
         SyncStatusChip(FetchRetryRule.status(fetchFailures, connectionStripShowing(model)), Modifier.align(Alignment.TopCenter).padding(top = 6.dp)) {
             fetchFailures = 0; model.realtime.catchUps.tryEmit(Unit)
         }
@@ -732,28 +746,31 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                 }
             } }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { picker.launch("*/*") }, enabled = !uploading) {
-                if (uploading) CircularProgressIndicator(Modifier.size(22.dp), color = SkAccent)
-                else Icon(Icons.Filled.AddCircle, "Attach", tint = SkAccent)
+            Box {
+                IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
+                    if (uploading) CircularProgressIndicator(Modifier.size(22.dp), color = SkAccent)
+                    else Icon(Icons.Filled.AddCircle, "Attach", tint = SkAccent)
+                }
+                DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
+                    DropdownMenuItem(text = { Text("Photos & videos") }, onClick = {
+                        attachMenu = false
+                        mediaPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                    }, leadingIcon = { Icon(Icons.Filled.Image, null) })
+                    DropdownMenuItem(text = { Text("Upload a file") }, onClick = { attachMenu = false; picker.launch("*/*") },
+                        leadingIcon = { Icon(Icons.Filled.AttachFile, null) })
+                }
             }
-            IconButton(onClick = { showMusic = true }) { Icon(Icons.Filled.MusicNote, "Share a song", tint = SkAccent) }
-            OutlinedTextField(draft, { draft = it; announceTyping(it) }, placeholder = { Text("Encrypted message…", color = Color.White.copy(alpha = 0.4f)) },
-                modifier = Modifier.weight(1f), singleLine = false, maxLines = 4,
-                textStyle = LocalTextStyle.current.copy(color = Color.White),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-                    cursorColor = SkAccent,
-                    focusedBorderColor = Color.White.copy(alpha = 0.3f),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.15f)))
-            Spacer(Modifier.width(8.dp))
-            FilledIconButton(onClick = {
+            IconButton(onClick = { showMusic = true }, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) { Icon(Icons.Filled.MusicNote, "Share a song", tint = SkAccent) }
+            SlimMessageField(draft, { draft = it; announceTyping(it) }, "Encrypted message…", Modifier.weight(1f))
+            Spacer(Modifier.width(6.dp))
+            FilledIconButton(modifier = Modifier.size(ChatComfort.SEND_BUTTON), onClick = {
                 // A pasted picture goes exactly like one picked with + (stripped, encrypted, queued).
                 pasted?.takeIf { editing == null }?.let { pic ->
                     pasted = null
                     sendFile { from -> Uploads.prepareImage(ctx, from, pic.bytes, forDm = true) }
                 }
                 sendDraft()
-            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(50)) {
+            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
                 Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
             }
         }

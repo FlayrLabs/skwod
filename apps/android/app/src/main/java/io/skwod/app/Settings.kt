@@ -19,8 +19,20 @@ class AppSettings(ctx: Context) {
     }
 
     private val hideContentFlag = flag("hideMessageContent", false)
+    private val blobEmojiFlag = flag("blobEmoji", true)
+    private val crtLookFlag = flag("crtLook", true)
+
+    /** Preferences: draw emoji as Google's old "blob" emoji (Blobmoji). Applies after a restart. */
+    var blobEmoji: Boolean
+        get() = blobEmojiFlag.value
+        set(v) { blobEmojiFlag.value = v }
+
+    /** Preferences: the analogue-display look (scanlines, phosphor grille, vignette, grain). Live. */
+    var crtLook: Boolean
+        get() = crtLookFlag.value
+        set(v) { crtLookFlag.value = v }
     private val screenSecurityFlag = flag("screenSecurity", false)
-    private val recentsPrivacyFlag = flag("recentsPrivacy", true)
+    private val recentsPrivacyFlag = flag("recentsPrivacy", false)   // off: a normal preview and swipe-away in recent apps
     private val publicFallbackFlag = flag("p2pPublicFallback", true)
     private val keepConnectedFlag = flag("keepConnected", true)
     private val batteryAskedFlag = flag("batteryAsked", false)
@@ -134,6 +146,11 @@ class AppSettings(ctx: Context) {
     var updateNotifiedBuild: Int
         get() = prefs.getInt("updateNotifiedBuild", 0)
         set(v) { prefs.edit().putInt("updateNotifiedBuild", v).apply() }
+
+    /** Conversation text size from the pinch, relative to the system size (1 = unchanged). */
+    var chatTextScale: Float
+        get() = ChatComfort.sanitize(prefs.getFloat("chatTextScale", 1f))
+        set(v) { prefs.edit().putFloat("chatTextScale", ChatComfort.sanitize(v)).apply() }
 
     companion object {
         @Volatile private var instance: AppSettings? = null

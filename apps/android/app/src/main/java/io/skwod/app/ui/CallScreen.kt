@@ -157,6 +157,7 @@ fun VoiceCallScreen(serverId: String, onClose: () -> Unit) {
                     val room = LiveKit.create(
                         appContext = ctx.applicationContext,
                         options = RoomOptions(e2eeOptions = E2EEOptions(keyProvider = keyProvider)),
+                        overrides = io.livekit.android.LiveKitOverrides(okHttpClient = io.skwod.app.CallSignalAuth.client()),
                     )
                     roomState.value = room
                     // `connect` covers signaling only; the room is CONNECTED once the media path is up.

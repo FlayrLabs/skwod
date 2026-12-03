@@ -228,7 +228,7 @@ fun NotificationSettings() {
             dismissButton = { TextButton(onClick = { explainBattery = false; settings.batteryAsked = true }) { Text("Not now") } },
             title = { Text("Let Skwod stay connected?") },
             text = {
-                Text("Skwod doesn't use Google's push service, so nobody but your own Skwod knows when you get a message. The price is that the app has to keep its own connection open.\n\nWhen the phone sleeps, Android cuts that connection unless Skwod is exempt from battery optimization. Android will ask you to allow it next. Without it, notifications and calls can arrive late — you can change this any time in Android's settings.")
+                Text("When Google's push service isn't in use, nobody but your own Skwod knows when you get a message. The price is that the app has to keep its own connection open.\n\nWhen the phone sleeps, Android cuts that connection unless Skwod is exempt from battery optimization. Android will ask you to allow it next. Without it, notifications and calls can arrive late — you can change this any time in Android's settings.")
             }
         )
     }

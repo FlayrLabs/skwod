@@ -291,16 +291,17 @@ fun BatteryPromptOnce() {
     val ctx = LocalContext.current
     val settings = AppSettings.get(ctx)
     var show by remember { mutableStateOf(settings.keepConnected && !settings.batteryAsked && !ConnectionService.isBatteryExempt(ctx)) }
-    if (!show) return
+    // Push through Google carries the wakes: there is no connection to keep awake, nothing to ask.
+    if (!show || FcmPush.active(ctx)) return
     AlertDialog(
         onDismissRequest = { show = false; settings.batteryAsked = true },
         confirmButton = {
             TextButton(onClick = { show = false; settings.batteryAsked = true; ConnectionService.requestBatteryExemption(ctx) }) { Text("Continue") }
         },
         dismissButton = { TextButton(onClick = { show = false; settings.batteryAsked = true }) { Text("Not now") } },
-        title = { Text("Notifications without Google") },
+        title = { Text("Notifications on time") },
         text = {
-            Text("Skwod never uses Google's push service. Instead it keeps a quiet connection to your Skwod open (you'll see a small “Skwod” notification) and notifies you itself.\n\nAndroid pauses that connection when the phone sleeps unless Skwod is exempt from battery optimization. Allow it on the next screen to get messages and calls on time. You can change this later in Settings (the cog at the bottom left) → Notifications.")
+            Text("When Google's push service isn't in use, Skwod keeps a quiet connection to your Skwod open (you'll see a small “Skwod” notification) and notifies you itself.\n\nAndroid pauses that connection when the phone sleeps unless Skwod is exempt from battery optimization. Allow it on the next screen to get messages and calls on time. You can change this later in Settings (the cog at the bottom left) → Notifications.")
         }
     )
 }

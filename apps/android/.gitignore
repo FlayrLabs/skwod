@@ -5,4 +5,5 @@ local.properties
 core/src/main/jniLibs/
 core/src/main/java/io/skwod/core/uniffi/
 fcm.properties
+own-build.properties
 .kotlin/

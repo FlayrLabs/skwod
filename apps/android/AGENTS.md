@@ -42,8 +42,8 @@ The official APK **cannot** be installed over it: it has another signing certifi
   maintainer's build: needs X"), send private values privately, and allow their certificate.
   Their certificate's SHA-256 is
   `b3524df608989f4ec60397f81b5127ad15cb494566318d3abca801a92879cb29` (not a secret).
-- Their update feed, update key and version numbers live in their own build and are not in this
-  repository's defaults. Say when an app update is needed because of a server update, or the reverse.
+- Their update feed, update key and version numbers come from `own-build.properties` (gitignored; see
+  the `.example`) and are not in this repository's defaults. Don't remove that file's support. Say when an app update is needed because of a server update, or the reverse.
 - **Ask first on overlap.** If a change replaces or alters a feature or design choice listed below, get the
   maintainer's answer before it is merged, also when the project owner asked for it. Listing it afterwards
   is not asking. An urgent security fix may go first: make it as small as possible, and say so at the top.

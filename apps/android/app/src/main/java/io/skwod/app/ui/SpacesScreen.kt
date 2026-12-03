@@ -56,11 +56,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     var uploading by remember { mutableStateOf(false) }
     var gameMenu by remember { mutableStateOf(false) }
     var activeGame by remember { mutableStateOf<String?>(null) }
-    // The in-conversation soundboard: hidden, quiet messages on the game lane (Soundboard.kt).
-    val soundboard = rememberSoundboard(remember(space.channelId) { ChannelSoundboardLink(model, space.channelId) }, me, onScreen = inFront)
     // Back closes a game or the whiteboard first ([BackRule]).
     androidx.activity.compose.BackHandler(enabled = activeGame != null) { activeGame = null }
-    androidx.activity.compose.BackHandler(enabled = activeGame == null && soundboard.panelOpen) { soundboard.panelOpen = false }
     var showMembers by remember { mutableStateOf(false) }
     // userId -> real username, so channel rows show names instead of an id prefix (matches iOS).
     val memberNames = remember { mutableStateMapOf<String, String>() }
@@ -492,9 +489,6 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         leadingIcon = { Icon(Icons.Filled.GridOn, null) })
                     DropdownMenuItem(text = { Text("Whiteboard") }, onClick = { gameMenu = false; activeGame = "whiteboard" },
                         leadingIcon = { Icon(Icons.Filled.Brush, null) })
-                    // Covers the messages, not the conversation: it stays open over the chat (Soundboard.kt).
-                    DropdownMenuItem(text = { Text("Soundboard") }, onClick = { gameMenu = false; soundboard.panelOpen = true },
-                        leadingIcon = { Icon(Icons.Filled.GraphicEq, null) })
                 }
             }
             IconButton(onClick = { showInvite = true }) { Icon(Icons.Filled.PersonAdd, "Invite", tint = SkAccent) }
@@ -622,16 +616,6 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         if (newBelow > 0) JumpToNewPill(newBelow, Modifier.align(Alignment.BottomEnd).padding(10.dp)) {
             scope.launch { listState.animateScrollToItem(visible.size) }
         }
-        if (soundboard.panelOpen) SoundboardOverlay(soundboard,
-            recent = visible.filter { !it.isDeleted && !it.isSystem && !it.isUndecryptable }.takeLast(3).map {
-                val mine = it.authorId == "__me__" || it.authorId == me
-                SoundboardChatLine(it.messageId, MemberLabel.of(model.contacts.shown(it.authorId ?: "", memberNames[it.authorId]), it.authorId ?: ""),
-                    ChatTags.parse(it.content ?: "").text, mine)
-            },
-            nameOf = { MemberLabel.of(model.contacts.shown(it, memberNames[it]), it) },
-            onClose = { soundboard.panelOpen = false }, modifier = Modifier.fillMaxSize())
-        SoundboardSpeaker(soundboard, nameOf = { MemberLabel.of(model.contacts.shown(it, memberNames[it]), it) },
-            Modifier.align(Alignment.TopEnd).padding(10.dp))
         }
         // Reply / edit banner above the composer, with a cancel.
         (editing?.let { "Editing message" } ?: replyingTo?.let { r -> "Replying to ${if (r.authorId == "__me__" || r.authorId == me) "yourself" else MemberLabel.of(model.contacts.shown(r.authorId, memberNames[r.authorId]), r.authorId)}" })?.let { label ->

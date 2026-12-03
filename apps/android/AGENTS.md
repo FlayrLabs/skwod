@@ -86,15 +86,6 @@ Unless the Android maintainer asks for it in the task you were given:
     and the emoji picker; every other emoji stays a blob. Settings → Appearance → Emoji is a choice
     of Squid (outline), Blob or Phone's own (`EmojiChoice`), not an on/off switch. Only this phone
     is affected: messages still carry the normal emoji characters.
-  - In-conversation soundboard (`Soundboard.kt`, `ui/SoundboardViews.kt`, `res/raw/sb_*.wav` from
-    `tools/sounds/soundboard.py`): opened from the games menu at the top of a channel (with chess and the
-    whiteboard); it covers the messages with big pads, but the newest messages keep coming in at its top
-    (`SoundboardOverlay`). Others see a faint,
-    shaking, MUTED speaker while someone presses; it lingers 8 s, then fades. Tapping it listens; listening
-    always switches off again when the app goes to the background, the screen locks, the conversation
-    closes, or it's tapped again (`SpeakerRule.keepListening`, `rememberSoundboard`). The presser sees who
-    is listening. Presses travel as hidden game-lane messages (no server change, no notifications).
-    The debug-only `SoundboardLabActivity` (two simulated people, loopback link) is its test bench.
   - App settings live behind the cog at the bottom left of the main sidebar (`AppSettingsScreen`
     in `ui/Preferences.kt`): Notifications, Appearance (blob emoji, CRT effect, link previews),
     Privacy, Connection, App updates, About. Profile is only you and your Skwods (photo, Skwods,

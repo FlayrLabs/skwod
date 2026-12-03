@@ -228,55 +228,55 @@ struct NewDevicePairingSheet: View {
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: "iphone.and.arrow.forward").font(.system(size: 36)).foregroundStyle(.skAccent)
-            Text("Add this device").font(.title2.bold()).foregroundStyle(.white)
+            Text("Add this device").font(.skTitle.bold()).foregroundStyle(.white)
             Text(pairing.header)
-                .font(.subheadline.monospaced()).foregroundStyle(.white.opacity(0.75))
+                .font(.skSubhead.monospaced()).foregroundStyle(.white.opacity(0.75))
                 .multilineTextAlignment(.center)
                 .accessibilityIdentifier("pair.header")
             switch pairing.phase {
             case .join:
-                Text(pairing.joinPrompt).font(.headline).foregroundStyle(.white)
+                Text(pairing.joinPrompt).font(.skHeadline).foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .accessibilityIdentifier("pair.join")
                 Text(PairingCopy.joinDetail)
-                    .font(.caption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 Button("Continue") { pairing.confirmJoin(app: app) }
                     .buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
                     .accessibilityIdentifier("pair.join.continue")
             case .connecting:
                 ProgressView().tint(.skAccent)
-                Text("Reaching the Skwod…").font(.caption).foregroundStyle(.white.opacity(0.55))
+                Text("Reaching the Skwod…").font(.skCaption).foregroundStyle(.white.opacity(0.55))
             case .waiting:
                 ProgressView().tint(.skAccent)
-                Text(PairingCopy.waitingForOther).font(.caption).foregroundStyle(.white.opacity(0.55))
+                Text(PairingCopy.waitingForOther).font(.skCaption).foregroundStyle(.white.opacity(0.55))
                     .multilineTextAlignment(.center)
             case .confirm(let emoji):
                 Text(emoji).font(.system(size: 40)).accessibilityIdentifier("pair.confirm.new")
                 Text(PairingCopy.confirmInstruction())
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                    .font(.skSubhead).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     let left = PairingCopy.secondsLeft(expiresAt: pairing.offer.expiresAt, now: now)
                     Text(String(format: "Waiting for approval · %d:%02d", left / 60, left % 60))
-                        .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.5))
+                        .font(.skCaption.monospacedDigit()).foregroundStyle(.white.opacity(0.5))
                 }
             case .approved:
                 Label(PairingCopy.approved(shortKey: pairing.shortKey), systemImage: "checkmark.seal.fill")
-                    .font(.callout.monospaced()).foregroundStyle(.green).multilineTextAlignment(.center)
+                    .font(.skBody.monospaced()).foregroundStyle(.green).multilineTextAlignment(.center)
                     .accessibilityIdentifier("pair.approved")
                 Button("Continue") { pairing.enter(app: app) }
                     .buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
                     .accessibilityIdentifier("pair.enter")
             case .finishing:
                 ProgressView().tint(.skAccent)
-                Text("Setting up this device…").font(.caption).foregroundStyle(.white.opacity(0.55))
+                Text("Setting up this device…").font(.skCaption).foregroundStyle(.white.opacity(0.55))
             case .done:
                 Label("This device is linked.", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
             case .failed(let why):
                 Label(why, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(.orange).multilineTextAlignment(.center)
+                    .font(.skBody).foregroundStyle(.orange).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("pair.failed")
             }

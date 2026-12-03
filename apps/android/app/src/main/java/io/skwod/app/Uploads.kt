@@ -50,7 +50,9 @@ object Uploads {
     class Prepared(val body: String, val uploadId: String, val attachment: ChatAttachment)
 
     /**
-     * A picked file → staged, (photos) stripped of metadata, encrypted by the core. The
+     * A picked file → staged, (photos) stripped of metadata, (videos) re-written with picture
+     * and sound only, encrypted by the core. Photo or video is decided by the file's CONTENT as
+     * well as its type ([MediaSniff]): every path that sends a file comes through here. The
      * descriptor names the blob by the core's placeholder; the body is `<tag>{json}` with that
      * placeholder as a whole string value, which is how the core later sets the real id.
      */
@@ -69,7 +71,11 @@ object Uploads {
             try { input.use { copyBounded(it, staged, limit) } }
             catch (_: AttachmentLimits.TooLarge) { throw AttachmentException(UploadLimit.tooLargeSentence(limit)) }
             catch (_: java.io.IOException) { throw AttachmentException("Couldn't read the file.") }
-            val kind = AttachmentService.kind(mime)
+            val head = ByteArray(MediaSniff.HEAD_BYTES)
+            val headLen = staged.inputStream().use { i -> var n = 0; while (n < head.size) { val r = i.read(head, n, head.size - n); if (r < 0) break; n += r }; n }
+            val start = head.copyOf(headLen)
+            val decision = MediaSniff.decide(AttachmentService.kind(mime), MediaSniff.sniff(start)) { VideoScrub.tracks(staged, MediaSniff.isIso(start)) }
+            val kind = decision.kind
             var thumb: String? = null
             when (kind) {
                 "image" -> {
@@ -77,18 +83,69 @@ object Uploads {
                     // one kind is read whole — bounded, and only for pictures.
                     if (staged.length() > MAX_PHOTO_BYTES) throw AttachmentException("That photo is too large to prepare for sending.")
                     var data = staged.readBytes()
-                    if (!SafeImage.sendAsIs(data)) {
+                    // An animated picture goes as it is (a re-encode would freeze it), with
+                    // only its frames ([AnimatedImageRules]: WebP rewritten, GIF refused).
+                    if (SafeImage.sendAsIs(data)) {
+                        val clean = AnimatedImageRules.clean(data)
+                            ?: throw AttachmentException("That animated picture carries details about where or how it was made, so it wasn't sent.")
+                        if (!clean.contentEquals(data)) { data = clean; staged.writeBytes(data) }
+                        mime = if (data.size >= 3 && String(data, 0, 3, Charsets.ISO_8859_1) == "GIF") "image/gif" else "image/webp"
+                        // The picked name often holds the capture time: a neutral one from now.
+                        name = MediaSniff.neutralName("image", mime.substringAfter('/'))
+                    } else {
                         // Pixels only: no GPS position, camera model or capture time. One that
                         // can't be re-encoded is refused rather than sent with what it carries.
                         val clean = SafeImage.stripped(data) ?: throw AttachmentException("Couldn't prepare that photo for sending.")
                         data = clean.data
                         staged.writeBytes(data)
-                        if (clean.mime != mime) { mime = clean.mime; name = name.substringBeforeLast('.', name) + "." + clean.extension }
+                        mime = clean.mime
+                        name = MediaSniff.neutralName("image", clean.extension)
                     }
                     thumb = SafeImage.previewJpeg(data)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
                 }
-                "video" -> thumb = AttachmentService.videoThumbBase64(ctx, uri)
-                "audio" -> thumb = AttachmentService.audioArtworkBase64(ctx, uri)
+                "video" -> {
+                    thumb = AttachmentService.videoThumbBase64(ctx, uri)
+                    // Every video, from every path: re-written with picture and sound only (no
+                    // place, device, software or date; see [VideoScrub]), or not sent at all.
+                    val clean = File(staged.parentFile, "clean-${System.nanoTime()}.mp4")
+                    try { VideoScrub.scrub(staged, clean) }
+                    catch (_: VideoScrub.Refused) {
+                        throw AttachmentException("Couldn't prepare that video without its details (where and on what it was taken), so it wasn't sent.")
+                    }
+                    staged.delete()
+                    if (!clean.renameTo(staged)) { clean.delete(); throw AttachmentException("Couldn't prepare that video for sending.") }
+                    mime = "video/mp4"
+                    // The picked name often holds the capture time: a neutral one from now.
+                    name = MediaSniff.neutralName("video", "mp4")
+                }
+                "audio" -> {
+                    val refused = "Couldn't prepare that file without its details (where and on what it was recorded), so it wasn't sent."
+                    if (decision.refuseAudio || !(decision.cleanAudio || decision.remuxAudio)) throw AttachmentException(refused)
+                    if (decision.cleanAudio) {
+                        // MP3, FLAC, WAV: only the sound goes, without its tags or cover art
+                        // ([PlainAudio]), or nothing. No artwork thumbnail: it would carry the art.
+                        val clean = File(staged.parentFile, "clean-${System.nanoTime()}")
+                        val format = try { PlainAudio.clean(staged, clean) }
+                        catch (_: PlainAudio.Refused) { throw AttachmentException(refused) }
+                        staged.delete()
+                        if (!clean.renameTo(staged)) { clean.delete(); throw AttachmentException("Couldn't prepare that file for sending.") }
+                        mime = format.mime
+                        name = MediaSniff.neutralName("audio", format.extension)
+                    } else {
+                        // Sound in a container (MP4, Matroska…): its boxes can carry a place or a
+                        // device, so only the sound goes, re-written into a new file — or nothing.
+                        // No thumbnail either: the embedded cover art is the file's, not the
+                        // sender's choice, and it would leave with the message (0.54 review L4).
+                        val clean = File(staged.parentFile, "clean-${System.nanoTime()}.m4a")
+                        try { VideoScrub.scrubAudio(staged, clean) }
+                        catch (_: VideoScrub.Refused) { throw AttachmentException(refused) }
+                        staged.delete()
+                        if (!clean.renameTo(staged)) { clean.delete(); throw AttachmentException("Couldn't prepare that file for sending.") }
+                        mime = "audio/mp4"
+                        // A recorder's name often holds the date: a neutral one from now.
+                        name = MediaSniff.neutralName("audio", "m4a")
+                    }
+                }
             }
             seal(ctx, from, staged, name, mime, kind, thumb, forDm)
         } finally { staged.delete() }
@@ -131,7 +188,7 @@ object Uploads {
         try {
             staged.writeBytes(clean.data)
             val thumb = SafeImage.previewJpeg(clean.data)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
-            seal(ctx, from, staged, "photo-${System.currentTimeMillis()}.${clean.extension}", clean.mime, "image", thumb, forDm)
+            seal(ctx, from, staged, MediaSniff.neutralName("image", clean.extension), clean.mime, "image", thumb, forDm)
         } finally { staged.delete() }
     }
 

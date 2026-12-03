@@ -228,7 +228,7 @@ struct SectionHeader: View {
     var body: some View {
         HStack(spacing: 8) {
             if let systemImage { Image(systemName: systemImage).foregroundStyle(.skAccent) }
-            Text(title).font(.headline).foregroundStyle(.white)
+            Text(title).font(.skHeadline).foregroundStyle(.white)
             Spacer()
         }
         .padding(.horizontal, 4)
@@ -248,6 +248,18 @@ extension Color {
 
 /// A copy-to-clipboard button with clear tactile feedback: the icon flips to a green checkmark and
 /// the label reads "Copied" for ~1.5s, so a tap never feels like it did nothing. Cross-platform.
+/// What every copy of a link or code does besides copying: the button says "Copied" with a
+/// checkmark for about two seconds, and an iPhone gives a light tap.
+enum CopyFeedback {
+    static let shown: Duration = .seconds(2)
+
+    static func tap() {
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+    }
+}
+
 struct CopyButton: View {
     let value: String
     var compact: Bool = false
@@ -262,8 +274,9 @@ struct CopyButton: View {
     var body: some View {
         Button {
             Clipboard.copy(value, sensitive: sensitive)
+            CopyFeedback.tap()
             withAnimation(.snappy) { copied = true }
-            Task { try? await Task.sleep(for: .seconds(1.5)); withAnimation(.snappy) { copied = false } }
+            Task { try? await Task.sleep(for: CopyFeedback.shown); withAnimation(.snappy) { copied = false } }
         } label: {
             if compact {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")

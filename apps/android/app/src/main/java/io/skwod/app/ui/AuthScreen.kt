@@ -62,14 +62,18 @@ internal fun authError(e: Exception, signup: Boolean): String {
 }
 
 /**
- * Connect to a skwod — visually matched to the iOS AuthView: centered logo tile, segmented Sign
- * up/Log in, and pill fields with leading icons.
+ * Connect to a skwod — visually matched to the iOS AuthView: centered logo tile, pill fields with
+ * leading icons, one "Continue".
  *
- * Joining takes ONE thing from the host: an invite. It can be tapped (`skwod://join/…` opens the
- * app), scanned as a QR code, or pasted. Every route goes through [InviteLink.parse] — the invite
- * only ever PREFILLS this form; the user still chooses a name and password and presses the button.
- * Classic `https://host#code` links and bare `https://` addresses keep working for VPS hosts.
- * Hosting is a Mac / Docker feature, so there's no host option here.
+ * One way in ([AccountFlow]): paste or open a link (an invite, or the Skwod link from a device you
+ * already use), type a username and password, "Continue". What Continue sends first depends on
+ * the link: a skwod this device knows → sign in (a refused sign-in on an invite OFFERS a new
+ * account, made only after a confirm and the password again); a new skwod with an invite code →
+ * create the account (the password twice; a sign-in there only after an explicit "Sign in"); a new
+ * skwod without a code → a one-time "Sign in to …?" with its key, then sign in. No password goes
+ * to a host whose pinned key failed its check. Every route goes through [LoginAddress.parse] —
+ * a link only ever PREFILLS this form. Hosting is a Mac / Docker feature, so there's no host
+ * option here.
  */
 @Composable
 fun AuthScreen(onDone: () -> Unit) {
@@ -84,41 +88,50 @@ fun AuthScreen(onDone: () -> Unit) {
         d.setBounds(0, 0, 192, 192); d.draw(canvas)
         bmp.asImageBitmap()
     }
-    // "Create account" needs an invite; "Log in" (an account made on another device) needs only
-    // the address, username and password. Someone who has used a skwod here starts on Log in.
-    var signup by remember { mutableStateOf(model.workspaces.isEmpty() && model.knownServers().isEmpty()) }
-    var server by remember { mutableStateOf("") }
-    var inviteLink by remember { mutableStateOf("") }
-    // The invite's code typed by hand, when the link (or host key) came without it. Create account only.
-    var code by remember { mutableStateOf("") }
+    // Hosts the person said yes to in "Sign in to …?" — addresses only, nothing secret.
+    var confirmedHosts by remember { mutableStateOf(ConfirmedHosts.all(ctx)) }
+    fun rememberConfirmed(address: String) { confirmedHosts = ConfirmedHosts.add(ctx, address) }
+    var link by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var passwordAgain by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var info by remember { mutableStateOf<String?>(null) }
     var reconnectName by remember { mutableStateOf<String?>(null) }
     var scanning by remember { mutableStateOf(false) }
-    // A device pairing by a scanned "Add a device" QR (build 48).
+    // A device pairing by a scanned or pasted "Add a device" code (build 48).
     var pairing by remember { mutableStateOf<uniffi.skwod_core.PairingOffer?>(null) }
     // What the host says about the invite in the form, asked BEFORE any name or password is
-    // typed: an expired / used / unknown invite is reported here, not after "Create account".
+    // typed: an expired / used / unknown invite is reported here.
     var inviteProblem by remember { mutableStateOf<String?>(null) }
     var inviteNote by remember { mutableStateOf<String?>(null) }
     var checkingInvite by remember { mutableStateOf(false) }
     // What a link, a scanned code or the clipboard put into the form (as opposed to what the
     // user typed): while the field still holds exactly this, no host is contacted ([InviteDial]).
     var adopted by remember { mutableStateOf<String?>(null) }
+    // After a refused sign-in on an invite to a known skwod: offer, then confirm, a new account.
+    var offerCreate by remember { mutableStateOf(false) }
+    var confirmCreate by remember { mutableStateOf(false) }
+    // On a new skwod's invite: "Sign in" was tapped after "already taken" (the only way a
+    // password is tried there as a sign-in), and the "already taken" that offers it.
+    var chosenSignIn by remember { mutableStateOf(false) }
+    var takenName by remember { mutableStateOf(false) }
+    // "Sign in to …?" is on screen (a new skwod reached by a link without a code).
+    var confirmingHost by remember { mutableStateOf(false) }
     fun mayDial(field: String, address: SkwodAddress): Boolean = InviteDial.mayDial(field, adopted, knownHost = model.workspaceFor(address) != null)
 
+    fun backToForm() { offerCreate = false; confirmCreate = false; passwordAgain = "" }
+
     /**
-     * Take an invite from a deep link, a QR scan or the clipboard: validate, then prefill.
-     * [fromUser]: the user pressed Scan / Paste, so the mode they picked stays ([AuthForm.modeAfterAdopting]).
+     * Take an invite (or Skwod link) from a deep link, a QR scan or the clipboard: validate, then
+     * prefill. An "Add a device" code goes to pairing instead.
      */
-    fun adoptInvite(raw: String, fromUser: Boolean = false) {
+    fun adoptInvite(raw: String) {
         // An "Add a device" QR (build 48). Anyone can print a QR, so a scanned one never leads to a
         // password prompt: pairing needs none. The dialog names the host and account, and the
         // person approves on the device they already use (PairNewDeviceDialog).
-        if (raw.trim().startsWith("skwod-pair:")) {
+        if (PairingCopy.looksLikePairingCode(raw)) {
             try {
                 pairing = uniffi.skwod_core.pairingQrDecode(raw.trim(), (System.currentTimeMillis() / 1000).toULong())
                 error = null; info = null
@@ -129,31 +142,54 @@ fun AuthScreen(onDone: () -> Unit) {
         }
         val parsed = try { LoginAddress.parse(raw) } catch (e: InviteException) { error = e.message; info = null; return }
         error = null
-        signup = AuthForm.modeAfterAdopting(signup, parsed.joinCode != null, fromUser)
-        if (signup) {
-            inviteLink = raw.trim(); adopted = inviteLink
-            info = when {
-                parsed.joinCode == null -> "Address ready. Type the invite code your host gave you, then pick a username and password."
-                // Build 52: the owner's one-time setup link is said as that, not as an invite.
-                OwnerSetupLink.isSetupCode(parsed.joinCode) -> OwnerSetupLink.OWNER_NOTE
-                parsed.address is SkwodAddress.P2p -> "Invite ready. Pick a username and password to join."
-                else -> "Invite ready for ${Workspace.defaultName(parsed.address.stored)}. Pick a username and password to join."
-            }
-        } else {
-            // Log in: the address is all that is needed; a code in the link is ignored.
-            server = parsed.address.stored; adopted = server
-            info = "Address ready. Log in with your username and password."
+        link = raw.trim(); adopted = link
+        info = when {
+            parsed.joinCode == null -> "Skwod link ready. Sign in with your username and password."
+            // Build 52: the owner's one-time setup link is said as that, not as an invite.
+            OwnerSetupLink.isSetupCode(parsed.joinCode) -> OwnerSetupLink.OWNER_NOTE
+            else -> "Invite ready."
         }
     }
 
     // A tapped skwod:// link (or one handed over while the app was already open), or a skwod
-    // asking to be logged in to again (address + username prefilled).
+    // asking to be signed in to again (address + username prefilled).
     LaunchedEffect(model.pendingInvite) {
         model.pendingInvite?.let {
             adoptInvite(it); model.pendingInvite = null
-            model.pendingLoginName?.let { name -> if (!signup && username.isEmpty()) username = name }
+            model.pendingLoginName?.let { name -> if (username.isEmpty()) username = name }
             model.pendingLoginName = null
         }
+    }
+    LaunchedEffect(link) { chosenSignIn = false; takenName = false; confirmingHost = false; backToForm() }
+    LaunchedEffect(username, password) { if (offerCreate || confirmCreate) { backToForm(); error = null } }
+    LaunchedEffect(username) { takenName = false }
+
+    val parsed = try { LoginAddress.parse(link) } catch (_: InviteException) { null }
+    // The invite's code, normalised — only ever sent to CREATE an account.
+    val inviteCode = parsed?.joinCode?.let { AuthForm.signupCode(it, "") }
+    // By key for a p2p skwod; a classic https one counts only with a pinned key, checked before
+    // the password goes ([pinCheck]) — an address alone is not proof.
+    val knownHost = when (val a = parsed?.address) {
+        is SkwodAddress.P2p -> model.workspaceFor(a) != null || model.knownServers().any { it.first == a.stored }
+        is SkwodAddress.Https -> model.workspaceFor(a)?.pinnedKey != null
+        null -> false
+    }
+    val request = AccountFlow.firstRequest(knownHost, inviteCode != null,
+        hostConfirmed = parsed?.address?.stored?.let { it in confirmedHosts } == true,
+        chosenSignIn = chosenSignIn)
+    val newSkwodSignUp = !offerCreate && !confirmCreate && request == AccountFlow.Request.SIGN_UP
+    // The name this device already knows for that skwod (or a classic server's domain);
+    // the host tells its name to members only, and nothing is asked of it for this.
+    val entryName: String? = remember(parsed?.address, model.workspaces) {
+        parsed?.address?.let { a ->
+            model.workspaceFor(a)?.displayName ?: model.knownServers().firstOrNull { it.first == a.stored }?.second
+                ?: (a as? SkwodAddress.Https)?.url?.let { try { java.net.URI(it).host } catch (_: Exception) { null } }
+        }
+    }
+    val fingerprint: String? = when (val a = parsed?.address) {
+        is SkwodAddress.P2p -> "Host key ${InviteLink.shortKey(a.nodeId)}"
+        is SkwodAddress.Https -> try { java.net.URI(a.url).host } catch (_: Exception) { null }
+        null -> null
     }
 
     val usernameHint: String? = when {
@@ -162,26 +198,23 @@ fun AuthScreen(onDone: () -> Unit) {
             "Usernames are 3–32 characters: a–z, 0–9, underscore."
         else -> null
     }
-    val passwordHint: String? = if (signup && password.isNotEmpty() && password.length < 8)
-        "Passwords need at least 8 characters." else null
-    // What the Create-account field holds, and the code to sign up with (the link's, or the typed one).
-    val signupParsed = if (signup) try { LoginAddress.parse(inviteLink) } catch (_: InviteException) { null } else null
-    val linkHasCode = signupParsed?.joinCode != null
-    val signupCode = if (signup) AuthForm.signupCode(signupParsed?.joinCode, code) else null
-    val formValid = usernameHint == null &&
-        AuthForm.canSubmit(signup, if (signup) inviteLink else server, username, password, signupCode) &&
-        (!signup || inviteProblem == null)
+    val creating = confirmCreate || newSkwodSignUp
+    val createCheck = AccountFlow.createCheck(creating, inviteCode, username.trim().lowercase(), password, passwordAgain)
+    val createHint: String? = if (passwordAgain.isEmpty() && createCheck != AccountFlow.CreateCheck.TOO_SHORT &&
+        createCheck != AccountFlow.CreateCheck.NO_INVITE_CODE) null else AccountFlow.problem(createCheck)
+    val formValid = usernameHint == null && parsed != null && username.isNotBlank() && password.isNotBlank()
+    val createValid = createCheck == AccountFlow.CreateCheck.OK && inviteProblem == null
 
     // Debounced, classic https skwods only: if the pasted address is a skwod you already belong to
     // (its tunnel address just moved), offer a credential-free Reconnect. A p2p address is a key
     // and never moves, so there is nothing to look up for it.
-    val pastedAddr = if (signup) inviteLink.substringBefore("#") else server
+    val pastedAddr = link.substringBefore("#")
     LaunchedEffect(pastedAddr) {
         reconnectName = null
         val a = try { LoginAddress.forLogin(pastedAddr) } catch (_: InviteException) { return@LaunchedEffect }
         if (a !is SkwodAddress.Https || !a.url.startsWith("https://")) return@LaunchedEffect
         // An address that only arrived in a link is not contacted until the user acts.
-        if (!mayDial(if (signup) inviteLink else server, a)) return@LaunchedEffect
+        if (!mayDial(link, a)) return@LaunchedEffect
         delay(600)
         reconnectName = try { model.knownSkwodName(a.url) } catch (_: Exception) { null }
     }
@@ -189,20 +222,19 @@ fun AuthScreen(onDone: () -> Unit) {
     // Debounced so typing / pasting settles first. The check is unauthenticated and sends only
     // the code to the host the link names; it never joins anything. It runs for what the user
     // typed or pasted into the field themselves — not for a link that was merely opened.
-    LaunchedEffect(inviteLink, signupCode, signup) {
+    LaunchedEffect(link, inviteCode) {
         inviteProblem = null; inviteNote = null; checkingInvite = false
-        if (!signup) return@LaunchedEffect
-        val parsed = try { LoginAddress.parse(inviteLink.trim()) } catch (_: InviteException) { return@LaunchedEffect }
-        val code = signupCode ?: return@LaunchedEffect
+        val p = try { LoginAddress.parse(link.trim()) } catch (_: InviteException) { return@LaunchedEffect }
+        val code = inviteCode ?: return@LaunchedEffect
         // A tapped link only prefills: its host learns nothing (this device's address, that
         // Skwod is installed) until the user presses the button — the join itself then checks.
-        if (!mayDial(inviteLink, parsed.address)) { inviteNote = InviteDial.HELD_NOTE; return@LaunchedEffect }
+        if (!mayDial(link, p.address)) { inviteNote = InviteDial.HELD_NOTE; return@LaunchedEffect }
         delay(500)
         checkingInvite = true
         try {
-            val check = withContext(Dispatchers.IO) { model.checkInvite(parsed.address, code) }
+            val check = withContext(Dispatchers.IO) { model.checkInvite(p.address, code) }
             inviteProblem = InviteProblems.message(check.valid, check.reason, code)
-            if (check.valid && check.requiresApproval) inviteNote = "After you sign up, the host has to let you in. You'll get in as soon as they do."
+            if (check.valid && check.requiresApproval) inviteNote = "If you're new here, the host has to let you in after you sign up."
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (_: Exception) {
             // Could not ask (host off / asleep): say so, but do not block — the join decides.
@@ -210,65 +242,140 @@ fun AuthScreen(onDone: () -> Unit) {
         } finally { checkingInvite = false }
     }
 
-    fun submit() {
+    /**
+     * The host's key check, before anything that carries a password. A p2p host proves its key by
+     * answering at all (the dial is by key); an https host that claims to be a skwod you're in
+     * (instanceId match) but fails the pinned-key proof is an impostor echoing public values.
+     */
+    suspend fun pinCheck(address: SkwodAddress): AccountFlow.PinCheck = when (address) {
+        is SkwodAddress.P2p -> AccountFlow.PinCheck.KEY_PROVEN
+        is SkwodAddress.Https -> withContext(Dispatchers.IO) {
+            when {
+                address.url.startsWith("https://") && model.impersonatesKnownSkwod(address.url) -> AccountFlow.PinCheck.MISMATCH
+                else -> when (model.provesPinnedKey(address)) {
+                    true -> AccountFlow.PinCheck.KEY_PROVEN
+                    false -> AccountFlow.PinCheck.MISMATCH
+                    null -> AccountFlow.PinCheck.UNPINNED
+                }
+            }
+        }
+    }
+    val impostor = "That address claims to be a Skwod you're in but failed its security check — don't enter your password."
+
+    /** Sign in. Never creates an account. */
+    fun signIn(hostJustConfirmed: Boolean = false) {
         if (busy) return
-        error = null
-        val raw = (if (signup) inviteLink else server).trim()
-        // Log in needs the address only; Create account needs the address and an invite code.
-        val address = try { if (signup) LoginAddress.parse(raw).address else LoginAddress.forLogin(raw) }
-            catch (e: InviteException) { error = e.message; return }
-        val joinCode = if (signup) signupCode ?: run {
-            error = "Type the invite code from your host — or choose Log in if you already have an account."
-            return
-        } else null
-        // Classic links may still carry a beacon suffix after the code (address-move lookup).
-        val beacon = if (signup && address is SkwodAddress.Https && raw.contains('#')) InviteBeacon.parse(raw.substringAfter('#')) else null
+        // A new skwod reached without a code: never before "Sign in to …?" was answered.
+        if (request == AccountFlow.Request.CONFIRM_HOST && !hostJustConfirmed) { confirmingHost = true; return }
+        error = null; offerCreate = false; confirmCreate = false
+        val raw = link.trim()
+        val address = try { LoginAddress.forLogin(raw) } catch (e: InviteException) { error = e.message; return }
+        val hasCode = inviteCode != null
         val name = username.trim().lowercase()
+        val afterTaken = chosenSignIn && !knownHost
         busy = true
         scope.launch {
             try {
-                // Already in this skwod with this account: switch to it, and let the invite's code
-                // join one more of its servers — no second account.
+                // Already in this skwod with this account: switch to it. The invite's code may join
+                // one more of its servers — no second account — but only after the same explicit
+                // "Join a server in …?" a tapped link gets ([AppModel.confirmJoin]); nothing is
+                // joined until the person says yes.
                 val existing = model.workspaceFor(address)
-                if (existing != null && signup && existing.username == name && !existing.isSignedOut) {
+                if (existing != null && existing.username == name && !existing.isSignedOut) {
                     withContext(Dispatchers.IO) { model.activate(existing) }
-                    joinCode?.let { model.joins.begin(it) }
+                    inviteCode?.let { model.confirmJoin = AppModel.PendingJoin(it, existing.displayName, existing.id) }
                     onDone(); return@launch
                 }
                 if (address is SkwodAddress.Https && address.url.startsWith("https://")) {
                     // A skwod you're already in that just moved: reconnect silently (verified
                     // against the pinned key) — no re-login, all history/keys intact.
                     if (model.reconnectIfKnown(address.url)) { onDone(); return@launch }
-                    // If it CLAIMS to be a skwod you're in (instanceId match) but failed the pinned-key
-                    // proof, it's an impostor echoing public values — refuse rather than send creds there.
-                    if (withContext(Dispatchers.IO) { model.impersonatesKnownSkwod(address.url) }) {
-                        error = "That address claims to be a Skwod you're in but failed its security check — don't enter your password."
-                        return@launch
-                    }
                 }
+                if (!AccountFlow.maySendPassword(pinCheck(address))) { error = impostor; return@launch }
                 val ok = withContext(Dispatchers.IO) {
                     try {
-                        if (signup) model.signUp(address, name, password, joinCode ?: "", beacon?.second, beacon?.third)
-                        else model.logIn(address, name, password)
+                        // Signing in never sends the invite's code: only a new account uses one up.
+                        model.logIn(address, name, password)
                     } catch (e: Exception) {
                         val detail = (e as? uniffi.skwod_core.CoreException.Engine)?.detail ?: e.message ?: ""
-                        error = (if (signup) OwnerSetupLink.signupRefused(joinCode, detail) else null) ?: authError(e, signup); false
+                        when (AccountFlow.afterSignIn(false, detail, hasCode)) {
+                            // "Sign in" after "already taken": it was a sign-in, nothing more is offered.
+                            AccountFlow.Outcome.OFFER_CREATE -> if (afterTaken) error = "Wrong username or password." else offerCreate = true
+                            AccountFlow.Outcome.NEEDS_INVITE -> error = AccountFlow.needsInvite(entryName)
+                            else -> error = authError(e, signup = false)
+                        }
+                        false
                     }
                 }
-                if (ok) { password = ""; onDone() }
+                if (ok) { password = ""; passwordAgain = ""; onDone() }
             } finally { busy = false }
         }
     }
 
-    // DEBUG e2e hook (compiled out of release): once an invite is in the form, fill in the
-    // configured credentials and press the real button.
-    LaunchedEffect(inviteLink, server) {
+    /** Create the account with the invite's code — only after [AccountFlow.createCheck] says OK. */
+    fun createAccount() {
+        if (busy) return
+        val check = createCheck
+        val joinCode = inviteCode
+        if (check != AccountFlow.CreateCheck.OK || joinCode == null) { error = AccountFlow.problem(check); return }
+        error = null
+        val raw = link.trim()
+        val address = try { LoginAddress.parse(raw).address } catch (e: InviteException) { error = e.message; return }
+        // Classic links may still carry a beacon suffix after the code (address-move lookup).
+        val beacon = if (address is SkwodAddress.Https && raw.contains('#')) InviteBeacon.parse(raw.substringAfter('#')) else null
+        val name = username.trim().lowercase()
+        val wasNewSkwod = request == AccountFlow.Request.SIGN_UP
+        busy = true
+        scope.launch {
+            try {
+                if (!AccountFlow.maySendPassword(pinCheck(address))) { error = impostor; return@launch }
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        model.signUp(address, name, password, joinCode, beacon?.second, beacon?.third)
+                    } catch (e: Exception) {
+                        val detail = (e as? uniffi.skwod_core.CoreException.Engine)?.detail ?: e.message ?: ""
+                        if (wasNewSkwod && AccountFlow.isTaken(detail)) {
+                            error = AccountFlow.taken(entryName, name); takenName = true
+                        } else {
+                            error = OwnerSetupLink.signupRefused(joinCode, detail) ?: authError(e, signup = true)
+                            // A spent or refused invite on a new skwod: a member who reinstalled signs in instead.
+                            if (wasNewSkwod && AccountFlow.offersSignIn(detail, inviteRefused = false)) takenName = true
+                        }
+                        false
+                    }
+                }
+                if (ok) { password = ""; passwordAgain = ""; onDone() }
+            } finally { busy = false }
+        }
+    }
+
+    /** "Continue": the first request this link allows. */
+    fun submit() {
+        if (confirmCreate) { createAccount(); return }
+        when (request) {
+            AccountFlow.Request.SIGN_IN -> signIn()
+            AccountFlow.Request.SIGN_UP -> createAccount()
+            AccountFlow.Request.CONFIRM_HOST -> {
+                // Automation (debug builds) has no one to answer "Sign in to …?".
+                if (E2E.credentials() != null) {
+                    parsed?.address?.stored?.let { rememberConfirmed(it) }
+                    signIn(hostJustConfirmed = true)
+                } else { error = null; confirmingHost = true }
+            }
+        }
+    }
+
+    // DEBUG e2e hook (compiled out of release): once a link is in the form, fill in the
+    // configured credentials and press the real button — the latest one, after the credentials
+    // have recomposed into it.
+    val latestSubmit by rememberUpdatedState(::submit)
+    LaunchedEffect(link) {
         val creds = E2E.credentials() ?: return@LaunchedEffect
-        if (inviteLink.isBlank() && server.isBlank()) return@LaunchedEffect
+        if (link.isBlank()) return@LaunchedEffect
         delay(1500)
-        username = creds.first; password = creds.second
+        username = creds.first; password = creds.second; passwordAgain = creds.second
         delay(300)
-        submit()
+        latestSubmit()
     }
 
     pairing?.let { offer -> PairNewDeviceDialog(offer) { pairing = null } }
@@ -277,8 +384,13 @@ fun AuthScreen(onDone: () -> Unit) {
         QrScannerDialog(
             title = "Scan a QR code",
             hint = "Point the camera at your host's invite, or at “Add a device” on your other device. Works offline.",
-            onResult = { scanning = false; adoptInvite(it, fromUser = true) },
+            onResult = { scanning = false; adoptInvite(it) },
             onClose = { scanning = false })
+    }
+
+    fun clipboardText(): String? {
+        val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        return try { cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString() } catch (_: Exception) { null }
     }
 
     Column(
@@ -297,98 +409,103 @@ fun AuthScreen(onDone: () -> Unit) {
         Spacer(Modifier.height(22.dp))
 
         // Build 48: signing in on a new phone is one scan of the QR your other device shows
-        // (Profile → Devices → Add a device). The link field below stays as the fallback.
+        // (Profile → Devices → Add a device) — or a paste of the same code. The link field below
+        // stays as the fallback.
         run {
             Button(onClick = { scanning = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(50)) {
                 Icon(Icons.Filled.QrCodeScanner, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Scan from your other device")
             }
+            TextButton(onClick = {
+                val text = clipboardText()
+                if (text == null || !PairingCopy.looksLikePairingCode(text)) { error = PairingCopy.NOT_A_PAIRING_CODE; info = null }
+                else adoptInvite(text)
+            }) { Text(PairingCopy.PASTE_CODE, color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp) }
             Text("Have a link instead? Paste it below.", color = Color.White.copy(alpha = 0.45f), fontSize = 12.sp)
             Spacer(Modifier.height(12.dp))
         }
-        // Segmented Create account / Log in.
-        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-            SegmentedButton(selected = signup, onClick = { if (!signup && inviteLink.isBlank()) inviteLink = server; signup = true; error = null },
-                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)) { Text("Create account") }
-            SegmentedButton(selected = !signup, onClick = {
-                // The address carries over; the invite's code is simply not needed to log in.
-                if (signup && server.isBlank()) server = try { LoginAddress.parse(inviteLink).address.stored } catch (_: InviteException) { "" }
-                signup = false; error = null
-            },
-                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)) { Text("Log in") }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(if (signup) "New to this Skwod? You need an invite from its host."
-             else "Already have an account (on another device)? Just the address, your username and password — no invite code.",
-            color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp, modifier = Modifier.fillMaxWidth(),
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-        Spacer(Modifier.height(12.dp))
 
-        if (signup) {
-            PillField(inviteLink, { inviteLink = it; info = null }, "Invite link or host key", Icons.Filled.Link, KeyboardType.Uri)
-            if (inviteLink.isNotBlank() && !linkHasCode) {
-                Spacer(Modifier.height(8.dp))
-                // Typing is never blocked or rewritten here: the code is tidied up on submit (JoinCode.normalise).
-                PillField(code, { code = it; info = null }, "Invite code (e.g. ABCD2345)", Icons.Filled.Key, KeyboardType.Ascii, characters = true)
-            }
-        } else {
-            PillField(server, { server = it; info = null },
-                "Skwod address, host key or invite link", Icons.Filled.Dns, KeyboardType.Uri)
-        }
+        PillField(link, { link = it; info = null }, "Invite link or Skwod link", Icons.Filled.Link, KeyboardType.Uri)
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { scanning = true }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(50)) {
                 Icon(Icons.Filled.QrCodeScanner, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Scan QR")
             }
             OutlinedButton(onClick = {
-                val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                val text = try { cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString() } catch (_: Exception) { null }
-                if (text.isNullOrBlank()) error = "There's no invite on the clipboard." else adoptInvite(text, fromUser = true)
+                val text = clipboardText()
+                if (text.isNullOrBlank()) error = "There's no invite on the clipboard." else adoptInvite(text)
             }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(50)) {
                 Icon(Icons.Filled.ContentPaste, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Paste")
             }
         }
-        if (!signup) {
-            // One-tap "log back into a skwod you've used" — addresses only, kept across sign-out.
-            val known = remember { model.knownServers() }
-            if (known.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                    known.forEach { (address, name) ->
-                        Surface(color = Color.White.copy(alpha = 0.08f), shape = RoundedCornerShape(50),
-                            modifier = Modifier.padding(end = 8.dp).clickable { server = address }) {
-                            Row(Modifier.padding(horizontal = 11.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.History, null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text(name, color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, maxLines = 1)
-                            }
+        // The skwod the link names: the name this device knows for it, and the host key.
+        if (parsed?.address is SkwodAddress.P2p) {
+            Spacer(Modifier.height(6.dp))
+            Text((entryName?.let { "$it · " } ?: "") + (fingerprint ?: ""),
+                color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                modifier = Modifier.fillMaxWidth())
+        }
+        // One-tap "sign back into a skwod you've used" — addresses only, kept across sign-out.
+        val known = remember { model.knownServers() }
+        if (known.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                known.forEach { (address, name) ->
+                    Surface(color = Color.White.copy(alpha = 0.08f), shape = RoundedCornerShape(50),
+                        modifier = Modifier.padding(end = 8.dp).clickable { link = address }) {
+                        Row(Modifier.padding(horizontal = 11.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.History, null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(name, color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, maxLines = 1)
                         }
                     }
                 }
             }
         }
-        if (signup && inviteProblem != null) {
+        if (inviteProblem != null) {
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Warning, null, tint = Color(0xFFF87171), modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(inviteProblem!!, color = Color(0xFFF87171), fontSize = 13.sp)
             }
+            if (newSkwodSignUp && AccountFlow.offersSignIn(null, inviteRefused = true)) {
+                // The invite can't make an account: a member who reinstalled signs in instead —
+                // the only way a password is tried as a sign-in on a new skwod's invite.
+                Spacer(Modifier.height(6.dp))
+                Text(AccountFlow.inviteRefusedSignIn(entryName), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth())
+                OutlinedButton(onClick = { chosenSignIn = true; error = null; signIn() },
+                    enabled = !busy && formValid, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(50)) {
+                    Text(AccountFlow.SIGN_IN)
+                }
+            }
         } else {
             info?.let {
                 Spacer(Modifier.height(8.dp))
                 Text(it, color = Color(0xFF4ADE80), fontSize = 13.sp, modifier = Modifier.fillMaxWidth())
             }
-            if (signup) (if (checkingInvite) "Checking this invite with the host…" else inviteNote)?.let {
+            (if (checkingInvite) "Checking this invite with the host…" else inviteNote)?.let {
                 Spacer(Modifier.height(6.dp))
                 Text(it, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.fillMaxWidth())
             }
         }
         Spacer(Modifier.height(12.dp))
+        if (newSkwodSignUp) {
+            // A new skwod: the account is made here, so the password must be new too.
+            Text(AccountFlow.newHere(entryName), color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp,
+                modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+        }
         PillField(username, { username = it.lowercase() }, "Username", Icons.Filled.AlternateEmail, isError = usernameHint != null)
         usernameHint?.let { FieldHint(it) }
         Spacer(Modifier.height(12.dp))
-        PillField(password, { password = it }, "Password", Icons.Filled.Lock, KeyboardType.Password, secure = true, isError = passwordHint != null)
-        passwordHint?.let { FieldHint(it) }
+        PillField(password, { password = it }, "Password", Icons.Filled.Lock, KeyboardType.Password, secure = true)
+        if (creating) {
+            Spacer(Modifier.height(12.dp))
+            PillField(passwordAgain, { passwordAgain = it }, AccountFlow.PASSWORD_AGAIN, Icons.Filled.Lock, KeyboardType.Password,
+                secure = true, isError = createHint != null)
+            createHint?.let { FieldHint(it) }
+        }
         Spacer(Modifier.height(20.dp))
 
         reconnectName?.let { name ->
@@ -423,26 +540,92 @@ fun AuthScreen(onDone: () -> Unit) {
                 Text(it, color = Color(0xFFF87171), fontSize = 13.sp)
             }
             Spacer(Modifier.height(8.dp))
+            if (takenName && it != AccountFlow.taken(entryName, username.trim().lowercase())) {
+                Text(AccountFlow.inviteRefusedSignIn(entryName), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+            }
+            if (takenName) {
+                // The only way a password is tried as a sign-in on a new skwod's invite.
+                OutlinedButton(onClick = { takenName = false; chosenSignIn = true; error = null; signIn() },
+                    enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(50)) {
+                    Text(AccountFlow.SIGN_IN)
+                }
+                Spacer(Modifier.height(8.dp))
+            }
         }
 
-        Button(
-            onClick = { submit() },
-            enabled = !busy && formValid,
-            shape = RoundedCornerShape(50),
-            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black,
-                disabledContainerColor = Color.White.copy(alpha = 0.25f), disabledContentColor = Color.Black.copy(alpha = 0.5f)),
-            modifier = Modifier.fillMaxWidth().height(52.dp)
-        ) { Text(if (busy) "Connecting to your host…" else if (signup) "Create account" else "Log in", fontWeight = FontWeight.SemiBold) }
+        when {
+            confirmingHost -> AuthPanel {
+                // A new skwod reached by a link without a code: say where the password is going.
+                Text(AccountFlow.confirmHost(entryName), color = Color.White, fontSize = 14.sp)
+                fingerprint?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        parsed?.address?.stored?.let { rememberConfirmed(it) }
+                        confirmingHost = false
+                        signIn(hostJustConfirmed = true)
+                    }, enabled = !busy, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
+                        Text(AccountFlow.SIGN_IN, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(onClick = { confirmingHost = false }, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f)) {
+                        Text(AccountFlow.CANCEL)
+                    }
+                }
+            }
+            offerCreate -> AuthPanel {
+                // The host refused the sign-in and the link is an invite: maybe this person has
+                // no account HERE yet. Nothing is created until they say so.
+                Text(AccountFlow.offerCreate(entryName, username.trim().lowercase()), color = Color.White, fontSize = 14.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { offerCreate = false; confirmCreate = true; passwordAgain = ""; error = null },
+                        shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
+                        Text(AccountFlow.CREATE, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(onClick = { offerCreate = false; password = "" }, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f)) {
+                        Text(AccountFlow.TRY_AGAIN)
+                    }
+                }
+            }
+            else -> {
+                Button(
+                    onClick = { submit() },
+                    enabled = !busy && (if (creating) createValid else formValid),
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black,
+                        disabledContainerColor = Color.White.copy(alpha = 0.25f), disabledContentColor = Color.Black.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth().height(52.dp)
+                ) { Text(if (busy) "Connecting to your host…" else if (confirmCreate) AccountFlow.CREATE else AccountFlow.CONTINUE, fontWeight = FontWeight.SemiBold) }
+                if (confirmCreate) TextButton(onClick = { backToForm(); error = null }, enabled = !busy) {
+                    Text(AccountFlow.TRY_AGAIN, color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                }
+            }
+        }
 
         Spacer(Modifier.height(10.dp))
         Text(
-            (if (signup) "Ask your host for an invite — tap it, scan it, or paste it here."
-            else "Log in with the address you joined with — a link, the host key, or pick one above.") +
-                (if (signup) PaywallGate.SIGNUP_NOTE else ""),
+            "New here? Open your host's invite. Signing in on another device? Use the Skwod link from one you already use (server menu → Copy Skwod link) — no invite needed." +
+                (if (inviteCode != null) PaywallGate.SIGNUP_NOTE else ""),
             color = Color.White.copy(alpha = 0.4f), fontSize = 12.sp,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center
         )
         Spacer(Modifier.height(40.dp))
+    }
+}
+
+/** A rounded panel for the offer / confirm steps (the same surface as the Reconnect card). */
+@Composable
+private fun AuthPanel(content: @Composable ColumnScope.() -> Unit) {
+    Surface(color = Color.White.copy(alpha = 0.06f), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), content = content)
     }
 }
 

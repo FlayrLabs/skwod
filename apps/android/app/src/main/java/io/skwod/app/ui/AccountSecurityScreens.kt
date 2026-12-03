@@ -257,6 +257,7 @@ fun KeyBackupDialog(enabled: Boolean, onClose: () -> Unit) {
     }
 
     AlertDialog(
+        properties = SecretDialog.properties,   // M1: never in a screenshot
         onDismissRequest = { if (!busy) onClose() },
         confirmButton = {
             TextButton(enabled = !busy && !ok && passphrase.isNotEmpty() && problem == null, onClick = {

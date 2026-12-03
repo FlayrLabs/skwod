@@ -69,6 +69,10 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     val reactionsByMsg = remember { mutableStateMapOf<String, List<ReactionPill>>() }
     /** Queued sends of this channel, by message id ([Outbox]). */
     val sendStates = remember { mutableStateMapOf<String, SendState>() }
+    // Build 55: authors here whose new key is on hold for me (a note by their name), and the
+    // one whose note was tapped. Everyone else chats as usual.
+    var keyHeld by remember(space.channelId) { mutableStateOf(emptyMap<String, String>()) }
+    var keyNoteFor by remember(space.channelId) { mutableStateOf<String?>(null) }
     var blocking by remember { mutableStateOf<SafetyTarget?>(null) }
     var reporting by remember { mutableStateOf<SafetyTarget?>(null) }
 
@@ -105,6 +109,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         val view = Outbox.states(model, "channel:${space.channelId}")
         sendStates.clear(); sendStates.putAll(view.byMessage)
         view.problem?.let { sendError = it }
+        keyHeld = keyHeldMembers(model, messages.takeLast(200).mapNotNull { it.authorId }, me)
     }
 
     /** Redraw from this device's cache and the outbox — no network (a queued send, a delivery, a block). */
@@ -212,6 +217,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     // @mentions: who was picked in the composer (user id → the "@name" inserted), the server's
     // pinned owner (whose @everyone counts), and how a mentioned account is named here.
     val mentionPicks = remember { mutableStateListOf<Pair<String, String>>() }
+    // Build 54: the preview of the link being typed (fetched on this device only on "Add preview"; none for an edit).
+    val linkPreview = rememberComposerLinkPreview(if (editing == null) draft else "", model.settings.linkPreviews, space.channelId)
     var pinnedOwner by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(space.serverId) { pinnedOwner = model.pinnedServerOwner(space.serverId); model.refreshEveryoneSenders(space.serverId) }
     // Whose @everyone counts here: the pinned owner and the server's admins ([Mentions.everyoneSenders]).
@@ -223,9 +230,10 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         else model.contacts.shown(uid, memberNames[uid] ?: typed).let { s -> s.labelFor(NameSurface.MENTION_CHIP) + chipMark(s) }
     }
     /** The draft as it goes out: the picks still in it ride along, invisibly ([Mentions]). */
-    fun withMentions(text: String): String {
+    fun withMentions(text: String, carried: String = text): String {
         val everyone = Regex("(^|\\s)@everyone(\\b|$)").containsMatchIn(text)
-        return Mentions.encode(text, Mentions.locate(text, mentionPicks.toList()), everyone)
+        // [carried]: the text with a link preview's trailer, which sits before the mentions'.
+        return Mentions.encode(carried, Mentions.locate(text, mentionPicks.toList()), everyone)
     }
     // "I'm typing" at most every few seconds, never for an empty composer ([TypingState]).
     var lastTyping by remember { mutableLongStateOf(0L) }
@@ -570,6 +578,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     onBlock = m.authorId?.let { id -> { blocking = SafetyTarget(id, author, serverId = space.serverId) } },
                     onRetry = { Outbox.retry(model, it) },
                     onDiscard = { Outbox.discard(model, it, "channel:${space.channelId}", m.messageId) },
+                    onKeyNote = m.authorId?.takeIf { !mine && it in keyHeld }?.let { id -> { keyNoteFor = id } },
                 )
                 val myId = model.session?.userId ?: ""
                 val replyToMine = m.replyToId?.let { id -> visible.firstOrNull { it.messageId == id }?.authorId }?.let { it == "__me__" || it == myId } == true
@@ -662,6 +671,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     result.onSuccess { pasted = it; sendError = null }.onFailure { sendError = it.message }
                 }
             } }
+        if (editing == null) ComposerLinkPreviewSlot(linkPreview, model.settings)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
                 IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
@@ -700,7 +710,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 }
                 val text = draft.trim(); if (text.isEmpty()) return@FilledIconButton
                 lastTyping = 0L
-                val outgoing = withMentions(text); mentionPicks.clear()
+                val outgoing = withMentions(text, if (editing == null) linkPreview.text(text, model.settings.linkPreviews) else text)
+                mentionPicks.clear(); linkPreview.reset()
                 val replyTarget = replyingTo; val editTarget = editing
                 sendError = null; draft = ""; replyingTo = null; editing = null
                 // Nothing here waits for the network: the message is queued in the core (it is
@@ -741,6 +752,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             queue("Couldn't share that song — try again.") { c -> c.queueChannelMessage(space.channelId, ChatTags.MUSIC + track.toJson(), null, emptyList(), emptyList()) }
         },
         onClose = { showMusic = false })
+    keyNoteFor?.let { uid ->
+        KeyHoldDialog(model, uid, model.contacts.shown(uid, memberNames[uid] ?: uid.take(6)).name, IdentityHold.shownFor(uid, keyHeld)) { keyNoteFor = null; scope.launch { refreshSendStates() } }
+    }
     if (forwarding != null) {
         val target = forwarding!!
         AlertDialog(

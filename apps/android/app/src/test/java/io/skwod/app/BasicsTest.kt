@@ -462,8 +462,8 @@ class BasicsTest {
         assertFalse(AttachmentLimits.acceptable(AttachmentLimits.MAX_BYTES + 1))
         assertFalse(AttachmentLimits.acceptable(-1))
         assertFalse(AttachmentLimits.acceptable(Long.MAX_VALUE))
-        assertFalse(AttachmentLimits.acceptable(11 * mb, AttachmentLimits.AUTO_MAX_BYTES))
-        assertEquals(100 * mb, AttachmentLimits.MAX_BYTES); assertEquals(10 * mb, AttachmentLimits.AUTO_MAX_BYTES)
+        assertFalse(AttachmentLimits.acceptable(16 * mb, AttachmentLimits.AUTO_MAX_BYTES))
+        assertEquals(100 * mb, AttachmentLimits.MAX_BYTES); assertEquals(15 * mb, AttachmentLimits.AUTO_MAX_BYTES)
         // The ciphertext allowance follows the DECLARED size, with room for padding + IV + MAC…
         assertTrue(AttachmentLimits.maxCiphertext(1000) in 1000 + 64..10_000)
         assertTrue(AttachmentLimits.maxCiphertext(10 * mb) in (10 * mb + 10 * mb / 20)..(12 * mb))
@@ -481,10 +481,12 @@ class BasicsTest {
         for (size in listOf(1L, 2 * mb, 10 * mb, 90 * mb)) for (metered in listOf(true, false)) {
             assertFalse("$size $metered", auto("image", size, feed = true, metered = metered))
         }
-        // Chat: the small cap applies on a metered connection.
-        assertFalse(auto("image", 11 * mb, feed = false, metered = true))
-        assertTrue(auto("image", 5 * mb, feed = false, metered = true))
-        assertTrue(auto("image", 11 * mb, feed = false, metered = false))
+        // Chat: pictures up to 15 MB (the maintainer's in-chat size; owner decision), and nothing at all on a metered / Data Saver connection.
+        assertFalse(auto("image", 5 * mb, feed = false, metered = true))
+        assertTrue(auto("image", 5 * mb, feed = false, metered = false))
+        assertTrue(auto("image", AttachmentLimits.AUTO_MAX_BYTES, feed = false, metered = false))
+        assertFalse(auto("image", AttachmentLimits.AUTO_MAX_BYTES + 1, feed = false, metered = false))
+        assertFalse(auto("image", 16 * mb, feed = false, metered = false))
         // Never anything but a picture, never over the hard cap, never a nonsense size.
         for (kind in listOf("video", "audio", "file", "")) assertFalse(kind, auto(kind, 1000, feed = false, metered = false))
         assertFalse(auto("image", AttachmentLimits.MAX_BYTES + 1, feed = false, metered = false))

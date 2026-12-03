@@ -32,6 +32,13 @@ export interface Env {
   RL_SOURCE_DEVICE_PER_MINUTE?: string;
   /** "0" refuses the legacy raw-token wake shape. Anything else (or unset) accepts it. */
   LEGACY_RAW_WAKES?: string;
+  /** Comma-separated Android package names FCM registrations may name. Empty: Android refused. */
+  ALLOWED_FCM_PACKAGES?: string;
+  /** Tests only: FCM's origin and Google's OAuth2 token endpoint, honoured only with FCM_TEST_ENDPOINTS = "1". */
+  FCM_HOST?: string;
+  FCM_OAUTH_URL?: string;
+  /** "1" lets FCM_HOST / FCM_OAUTH_URL replace Google's hosts. Set by the tests only; never in production. */
+  FCM_TEST_ENDPOINTS?: string;
 
   // secrets
   APNS_KEY_P8?: string;
@@ -41,4 +48,10 @@ export interface Env {
   RATE_KEY_SALT?: string;
   /** Seals wake credentials (>= 32 characters). Without it only legacy raw wakes work. */
   WAKE_CRED_SECRET?: string;
+  /**
+   * The Google service-account key file (JSON) of the Firebase project, for FCM HTTP v1. Only
+   * `project_id`, `client_email`, `private_key` and `private_key_id` are read. Without it (or
+   * with one that does not parse) Android routes answer 503; APNs is unaffected.
+   */
+  FCM_SERVICE_ACCOUNT_JSON?: string;
 }

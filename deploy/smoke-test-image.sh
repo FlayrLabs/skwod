@@ -48,7 +48,7 @@ CONTAINERS=()
 WORK="$(mktemp -d)"
 PIDS=()
 cleanup() {
-  for p in "${PIDS[@]}"; do kill "$p" >/dev/null 2>&1 || true; done
+  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" >/dev/null 2>&1 || true; done
   rm -rf "$WORK"
   for c in "${CONTAINERS[@]}"; do docker rm -f "$c" >/dev/null 2>&1 || true; done
   docker volume rm -f "$TAG-started" "$TAG-unraid" >/dev/null 2>&1 || true
@@ -200,6 +200,16 @@ elif [ "${SKWOD_SMOKE_CALL:-}" = required ]; then
   fail "the call test is required but was not run: $call_skip"
 else
   echo "  - call test skipped: $call_skip"
+fi
+
+# (After the call: a restart drops the page session and may move the random admin port.)
+# A restart (and every Unraid update) starts as root again on the server's own 0700 folder,
+# which root without DAC capabilities cannot open: that must be a quiet no-op.
+docker restart "$c" >/dev/null
+if wait_for "$TIMEOUT" healthy "$c" && ! logs_have "$c" 'could not fix data volume ownership'; then
+  pass "a restart on its own data folder is healthy and quiet"
+else
+  fail "after a restart: not healthy, or 'could not fix data volume ownership' in the log"
 fi
 [ "$fails" = 0 ] || show_logs "$c"
 

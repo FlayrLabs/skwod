@@ -34,7 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * The E2EE Feed: posts and stories that ride the active space's channel. Instagram-style square
+ * The E2EE Feed: posts and stories that ride the active space's channel. photo-app style square
  * photos with the caption below, likes (synced reactions), and comments (E2EE channel messages).
  */
 @Composable
@@ -53,12 +53,15 @@ fun FeedView(chat: AppChat) {
     var showPostEditor by remember { mutableStateOf(false) }
     /** A song picked for the post being written (iTunes Search, Apple hosts only). */
     var song by remember { mutableStateOf<MusicTrack?>(null) }
+    /** Which part of the post's song plays (build 55: the same picker stories have). */
+    var songClip by remember { mutableStateOf(MusicClip.FALLBACK) }
     var showMusic by remember { mutableStateOf(false) }
-    if (showMusic) MusicSearchDialog(onPick = { song = it; showMusic = false }, onClose = { showMusic = false })
+    if (showMusic) MusicSearchDialog(onPick = { song = it; songClip = MusicClip.FALLBACK; showMusic = false }, onClose = { showMusic = false })
     // Something was queued, delivered or failed — or someone was blocked: read the feed again.
     val outboxRevision = Outbox.revision.intValue
     LaunchedEffect(outboxRevision) { if (outboxRevision > 0) try { feed.refresh() } catch (_: Exception) {} }
 
+    val takePostPhoto = rememberCameraCapture { bytes -> pending = bytes }
     val postPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) scope.launch {
             pending = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
@@ -89,7 +92,7 @@ fun FeedView(chat: AppChat) {
         return
     }
     if (showStoryEditor) {
-        // Instagram-style editor: photo + filters + draggable/recolorable text, flattened to one image.
+        // photo-app style editor: photo + filters + draggable/recolorable text, flattened to one image.
         StoryEditorScreen(square = false, onClose = { showStoryEditor = false },
             onDone = { bytes, music, clip ->
                 showStoryEditor = false
@@ -213,10 +216,20 @@ fun FeedView(chat: AppChat) {
                     }
                     OutlinedTextField(caption, { caption = it }, placeholder = { Text("Share something…") },
                         modifier = Modifier.fillMaxWidth(), maxLines = 4)
+                    // The song's part: picked and heard here, as for a story.
+                    song?.let { s ->
+                        Spacer(Modifier.height(8.dp))
+                        androidx.compose.runtime.key(s.id) {
+                            MusicClipTrimmer(s, songClip, onClip = { songClip = it }, onRemove = { song = null }, what = "post")
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = { postPicker.launch("image/*") }) {
                             Icon(Icons.Filled.Image, "Photo", tint = SkAccent)
+                        }
+                        IconButton(onClick = { takePostPhoto() }) {
+                            Icon(Icons.Filled.PhotoCamera, "Take a photo", tint = SkAccent)
                         }
                         if (pending != null) {
                             IconButton(onClick = { showPostEditor = true }) {
@@ -235,7 +248,7 @@ fun FeedView(chat: AppChat) {
                             if (posting) return@Button
                             scope.launch {
                                 // Keep the draft when it did not go out (the reason is shown above).
-                                if (feed.post(caption.trim(), pending, song)) { caption = ""; pending = null; song = null }
+                                if (feed.post(caption.trim(), pending, song, songClip.takeIf { song != null })) { caption = ""; pending = null; song = null }
                             }
                         // A song alone is a post.
                         }, enabled = !posting && (caption.isNotBlank() || pending != null || song != null)) {
@@ -283,7 +296,7 @@ private fun PostCard(post: FeedItem, comments: Int, onLike: () -> Unit, onCommen
                 FeedPhoto(post, "photo", Modifier.fillMaxWidth().aspectRatio(1f), ContentScale.Crop)
             }
             // A shared song — also when it is the whole post.
-            post.music?.let { Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { MusicContent(it) } }
+            post.music?.let { Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { MusicContent(it, playable = true, clip = post.clip) } }
             if (post.serverName.isNotEmpty()) Text(post.serverName, color = Color.White.copy(alpha = 0.4f),
                 style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 12.dp, top = 6.dp))
             Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -413,7 +426,7 @@ private fun FeedPhoto(item: FeedItem, description: String, modifier: Modifier, s
         val store = AppModel.get(ctx).blobStore() ?: run { failed = "Not connected."; return@LaunchedEffect }
         loading = true; failed = null
         try {
-            full = withContext(Dispatchers.IO) { SafeImage.decodeInboundFile(AttachmentService.localFile(ctx, att, store, AttachmentLimits.MAX_BYTES)) }
+            full = withContext(Dispatchers.IO) { SafeImage.decodeInboundFile(AttachmentService.localFile(ctx, att, store, AttachmentLimits.MAX_BYTES, generation = AttachmentService.cacheGeneration())) }
             if (full == null) failed = "This picture can't be shown."
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
         } catch (e: Exception) { failed = (e as? AttachmentException)?.message ?: "Couldn't load the full picture." }

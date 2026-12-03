@@ -9,6 +9,8 @@
 // Nothing here is stored: the gateway keeps state only for revocations and minting counts, keyed
 // by HMACs (see ratelimit.ts).
 
+import type { Platform } from "./validate";
+
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 
@@ -38,7 +40,14 @@ export interface Registration {
    * only the sealed credential, never sees it.
    */
   id: string;
+  /**
+   * The push service. Sealed as `"p":"fcm"` for Android; APNs credentials carry no `p` at all,
+   * so every credential minted before Android opens exactly as it did.
+   */
+  platform: Platform;
+  /** The PROVEN push token: an APNs token, or for `platform: "fcm"` the FCM registration token. */
   apns: string;
+  /** The PushKit token (APNs only; always null for FCM, whose one token takes both kinds). */
   voip: string | null;
   topic: string;
   tag?: string;
@@ -126,7 +135,7 @@ export interface Minted {
 
 export async function mint(
   secret: string,
-  input: { apns: string; voip: string | null; topic: string; tag?: string },
+  input: { apns: string; voip: string | null; topic: string; tag?: string; platform?: Platform },
   ttlS: number,
   nowMs: number = Date.now(),
   id: string = newRegistrationId(),
@@ -134,6 +143,7 @@ export async function mint(
   const k = await keys(secret);
   const registration: Registration = {
     id,
+    platform: input.platform ?? "apns",
     apns: input.apns,
     voip: input.voip,
     topic: input.topic,
@@ -141,7 +151,7 @@ export async function mint(
     issued: nowMs,
   };
   if (input.tag !== undefined) registration.tag = input.tag;
-  const plain = JSON.stringify({
+  const sealedFields: Record<string, unknown> = {
     i: registration.id,
     a: registration.apns,
     v: registration.voip,
@@ -149,7 +159,9 @@ export async function mint(
     g: registration.tag ?? null,
     e: registration.exp,
     s: registration.issued,
-  });
+  };
+  if (registration.platform === "fcm") sealedFields["p"] = "fcm";
+  const plain = JSON.stringify(sealedFields);
   const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
   const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, k.seal, enc.encode(plain)));
   const blob = new Uint8Array(NONCE_BYTES + sealed.length);
@@ -177,10 +189,14 @@ export async function open(secret: string, credential: string): Promise<Registra
   } catch {
     return null;
   }
-  const { i, a, v, t, g, e, s } = data as Record<string, unknown>;
+  const { i, a, v, t, g, e, s, p } = data as Record<string, unknown>;
   if (typeof i !== "string" || typeof a !== "string" || typeof t !== "string" || typeof e !== "number" || typeof s !== "number") return null;
   if (v !== null && typeof v !== "string") return null;
-  const registration: Registration = { id: i, apns: a, voip: v, topic: t, exp: e, issued: s };
+  if (p !== undefined && p !== "fcm") return null;
+  const platform: Platform = p === "fcm" ? "fcm" : "apns";
+  // An FCM credential names one token; a VoIP token in one is not something this gateway sealed.
+  if (platform === "fcm" && v !== null) return null;
+  const registration: Registration = { id: i, platform, apns: a, voip: v, topic: t, exp: e, issued: s };
   if (typeof g === "string") registration.tag = g;
   return registration;
 }

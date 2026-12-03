@@ -43,6 +43,8 @@ class IncomingCallActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val model = AppModel.get(this)
         if (!accept(intent)) { finish(); return }
+        // The user's screen privacy (screenshots / recent apps), as in MainActivity.
+        ScreenPrivacy.apply(this)
         val answerNow = intent.action == Notifications.ACTION_ANSWER
         setContent {
             SkwodTheme {

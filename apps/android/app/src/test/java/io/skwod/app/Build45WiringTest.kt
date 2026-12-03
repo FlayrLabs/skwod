@@ -56,28 +56,25 @@ class Build45WiringTest {
 
     @Test fun theBannerComesFromTheContactsStatusNotFromANotice() {
         // A refused impersonation: an identity_changed notice, but nothing is held — no banner.
-        assertEquals(IdentityHold.Banner.NONE, IdentityHold.banner(sendsHeld = false, devices = 1, unvouchedDevices = 0, sendFailedHeld = false))
-        // A verified contact's devices changed.
-        assertEquals(IdentityHold.Banner.HELD, IdentityHold.banner(true, 1, 0, false))
-        // They replaced their phone and this device only looked afterwards: their only device is unvouched.
-        assertEquals(IdentityHold.Banner.HELD, IdentityHold.banner(false, 0, 1, false))
-        // A send just failed because it reached nobody.
-        assertEquals(IdentityHold.Banner.HELD, IdentityHold.banner(false, 1, 0, true))
-        // A further, unvouched device beside trusted ones: sends still go to the trusted ones.
-        assertEquals(IdentityHold.Banner.UNVOUCHED_DEVICE, IdentityHold.banner(false, 2, 1, false))
-        assertEquals("sam's security key changed. Messages to them are on hold until you accept or verify",
-            IdentityHold.title(IdentityHold.Banner.HELD, "sam"))
+        assertEquals(IdentityHold.Banner.NONE, IdentityHold.banner(sendsHeld = false, keyBlocked = false, heldSends = false))
+        // Their key changed (verified or not, build 55): on hold.
+        assertEquals(IdentityHold.Banner.HELD, IdentityHold.banner(true, false, false))
+        // A send waiting on their key holds the conversation whatever the status says.
+        assertEquals(IdentityHold.Banner.HELD, IdentityHold.banner(false, false, true))
+        assertEquals("sam's security key changed", IdentityHold.title("sam"))
     }
 
-    @Test fun whatFailedWhileHeldIsRetriedAndReadsAsNotDelivered() {
-        // The core outbox's own sentence for an IdentityChanged send.
+    @Test fun whatFailedOnTheirKeysIsRetriedAndWhatIsHeldWaits() {
+        // The core outbox's sentences for a send refused on the contact's keys (old and new).
         assertTrue(IdentityHold.isHeldFailure("Their safety number changed. Check it, then send again."))
+        assertTrue(IdentityHold.isHeldFailure("Not sent: you blocked their new security key."))
         assertFalse(IdentityHold.isHeldFailure("That is too big to send."))
         val states = linkedMapOf<String, SendState>("m1" to SendState.Failed("l1", "Their safety number changed. Check it, then send again."),
-            "m2" to SendState.Sending, "m3" to SendState.Failed("l3", "The server refused it (500)."))
-        assertEquals(listOf("l1", "l3"), IdentityHold.toRetry(states))
-        // A send the server refused keeps a state (never shown as sent).
-        val view = OutboxPolicy.view(listOf(OutboxPolicy.Row("l1", "m1", "send", "failed", null)))
+            "m2" to SendState.Sending, "m3" to SendState.Failed("l3", "The server refused it (500)."), "m4" to SendState.Held("l4", "u-sam"))
+        // Only what failed on their keys (a held send goes by itself; a 500 is the user's Retry).
+        assertEquals(listOf("l1"), IdentityHold.toRetry(states))
+        val view = OutboxPolicy.view(listOf(OutboxPolicy.Row("l1", "m1", "send", "failed", null), OutboxPolicy.Row("l2", "m2", "send", "held", null, "u-sam")))
         assertTrue(view.byMessage["m1"] is SendState.Failed)
+        assertEquals(SendState.Held("l2", "u-sam"), view.byMessage["m2"])
     }
 }

@@ -73,6 +73,8 @@ mod build47_tests;
 mod build52_tests;
 #[cfg(test)]
 mod build53_tests;
+#[cfg(test)]
+mod build531_tests;
 
 use clap::{Parser, Subcommand};
 use sqlx::any::AnyPoolOptions;
@@ -547,7 +549,12 @@ fn main() {
     // Before the runtime exists (no threads yet): the container-entrypoint step — repair the
     // volume's ownership if we were started as root, then stop being root. See `privs.rs`.
     match &cli.command {
-        Command::Run { data, .. } => privs::enter(data),
+        Command::Run { data, .. } => {
+            // Takes SKWOD_ADMIN_PASSWORD out of the environment while there is one thread, so
+            // nothing this process starts (LiveKit) inherits it.
+            admin::capture_env();
+            privs::enter(data)
+        }
         Command::Healthcheck { listen } => std::process::exit(if healthcheck(listen) { 0 } else { 1 }),
         Command::FixOwnership { data, owner } => std::process::exit(fix_ownership_cmd(data, owner.as_deref())),
         _ => {}

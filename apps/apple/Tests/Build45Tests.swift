@@ -398,19 +398,14 @@ final class Build45Tests: XCTestCase {
     func testTheConversationBannerFollowsTheContactsStatusNotTheNotice() {
         typealias H = IdentityHold
         // Nothing held (also after a refused impersonation: the notice came, nothing changed).
-        XCTAssertEqual(H.decide(sendsHeld: false, devices: 1, unvouchedDevices: 0, failedOnIdentity: false), .none)
-        // Verified, then their devices changed: on hold.
-        XCTAssertEqual(H.decide(sendsHeld: true, devices: 2, unvouchedDevices: 0, failedOnIdentity: false), .onHold)
-        // Replaced phone: the only device left is one nobody of theirs vouched for — on hold too.
-        XCTAssertEqual(H.decide(sendsHeld: false, devices: 0, unvouchedDevices: 1, failedOnIdentity: false), .onHold)
-        // A new, unvouched device next to one that still gets messages.
-        XCTAssertEqual(H.decide(sendsHeld: false, devices: 1, unvouchedDevices: 1, failedOnIdentity: false), .unacceptedDevice)
-        // A send that failed on their keys holds the conversation whatever the status says.
-        XCTAssertEqual(H.decide(sendsHeld: false, devices: 1, unvouchedDevices: 0, failedOnIdentity: true), .onHold)
-        XCTAssertEqual(H.onHold.headline(name: "Sam"), "Sam's security key changed. Messages to them are on hold until you accept or verify.")
-        XCTAssertNil(H.none.headline(name: "Sam"))
-        // The core outbox's sentence for a send refused on the contact's keys.
+        XCTAssertEqual(H.decide(sendsHeld: false, keyBlocked: false, heldSends: false), .none)
+        // Their key changed (verified or not, build 55): on hold.
+        XCTAssertEqual(H.decide(sendsHeld: true, keyBlocked: false, heldSends: false), .onHold)
+        // A send waiting on their key holds the conversation whatever the status says.
+        XCTAssertEqual(H.decide(sendsHeld: false, keyBlocked: false, heldSends: true), .onHold)
+        // The core outbox's sentence for a send refused on the contact's keys (old and new).
         XCTAssertTrue(H.isIdentityFailure("Their safety number changed. Check it, then send again."))
+        XCTAssertTrue(H.isIdentityFailure("Not sent: you blocked their new security key."))
         XCTAssertFalse(H.isIdentityFailure("That is too big to send."))
     }
 

@@ -1,48 +1,56 @@
 import SwiftUI
 
-/// Connect to a friend's skwod: open (or paste, or scan) their invite, then sign up / log in.
-/// skwod hosts nothing — every skwod is run by a friend, and the invite is both where it lives
-/// (`skwod://join/<host key>`) and how they let you in (`#<code>`). Classic `https://` servers
-/// (a VPS on a domain) keep working with the same form.
+/// Connect to a skwod: paste or open a link, type a username and password, "Continue".
+/// skwod hosts nothing — every skwod is run by a friend. The link is where it lives
+/// (`skwod://join/<host key>`, or the `https://skwod.io/join#…` share form) and, in an invite,
+/// how they let you in (`#<code>`). Classic `https://` servers (a VPS on a domain) keep working
+/// with the same form.
+///
+/// One way in (`AccountFlow`): "Continue" always tries to sign in first. If the host says the
+/// username and password don't match and the link is an invite, it OFFERS to create a new account
+/// on this skwod (accounts don't carry over between skwods), and creates one only after the person
+/// says so and types the password again. Without an invite code it explains that a new account
+/// needs an invite link.
 struct AuthView: View {
     @EnvironmentObject private var app: AppState
     /// Called after a successful connect (used when adding a workspace from a sheet).
     var onConnected: (() -> Void)? = nil
-    /// "Log in again" for one signed-out skwod (from its rail tile): opens on Log in with its
-    /// address filled in.
+    /// "Log in again" for one signed-out skwod (from its rail tile): opens with its address filled in.
     var relogin: Workspace? = nil
-    /// Create account (needs the invite's code) vs Log in (an existing account: the skwod's
-    /// address, username and password — never a code). Set on appear: a device that already
-    /// knows a skwod opens on Log in.
-    @State private var isSignup = true
-    /// The user picked "Log in" themselves: a pasted or scanned link never flips it back.
-    @State private var userChoseLogIn = false
-    /// Create account with an address that carries no code: the code, typed on its own.
-    @State private var typedCode = ""
-    @State private var server = ""
+    /// The link in the form: an invite, a Skwod link (no code), a host key or an address.
+    @State private var link = ""
     /// What we're doing while the button spins ("Finding your host…").
     @State private var statusText = ""
     @State private var showScanner = false
-    /// Sign-up takes ONE paste: the host's invite link, validated and split at submit.
-    @State private var inviteLink = ""
     @State private var username = ""
     @State private var password = ""
+    /// Create account only: the password typed once more.
+    @State private var passwordAgain = ""
     @State private var busy = false
     @State private var errorText = ""
     /// The last attempt could not reach a p2p host: the button says "Try again" and tips show.
     @State private var hostUnreachable = false
-    /// A device pairing by a scanned QR (build 48).
+    /// A device pairing by a scanned (or pasted) "Add a device" code (build 48).
     @State private var pairing: NewDevicePairing?
     @State private var showHost = false
     /// If the pasted address is a skwod you already belong to (it just moved), its name — for a
     /// credential-free Reconnect instead of making you sign in again.
     @State private var reconnectName: String?
     /// Addresses (no credentials) the user has signed into before — kept across sign-out for a
-    /// one-tap log back in. Loaded on appear.
+    /// one-tap sign in again. Loaded on appear.
     @State private var knownServers: [KnownServer] = []
     /// What the host said about the invite in the link field — asked the moment a link is
-    /// opened, scanned or pasted, BEFORE anyone picks a name and a password for it.
+    /// scanned or pasted, BEFORE anyone picks a name and a password for it.
     @State private var inviteState: InviteState = .unknown
+    /// Where the form is: the sign-in, the offer to create an account, or its confirmation.
+    @State private var step: Step = .form
+    /// On a new skwod's invite: the person tapped "Sign in" after "already taken" — the only way
+    /// a password is tried there as a sign-in.
+    @State private var chosenSignIn = false
+    /// The last sign-up on a new skwod said the username is taken: offer "Sign in".
+    @State private var takenName = false
+    /// "Sign in to …?" is on screen (a new skwod reached by a link without a code).
+    @State private var confirmingHost = false
     @FocusState private var focus: Field?
 
     private enum InviteState: Equatable {
@@ -50,11 +58,20 @@ struct AuthView: View {
         case valid(requiresApproval: Bool)
         /// Expired, used up / revoked, or not a code this skwod knows. The sentence to show.
         case invalid(String)
-        /// The host did not answer, so nothing is known yet (signing up will ask again).
+        /// The host did not answer, so nothing is known yet (creating an account will ask again).
         case unreachable
     }
 
-    private enum Field { case server, joinCode, code, username, password }
+    private enum Step: Equatable {
+        /// Link, username, password, "Continue" (signs in).
+        case form
+        /// The sign-in was refused and the link is an invite: Create account / Try again.
+        case offerCreate
+        /// "Create account" was chosen: the password once more, then sign-up with the invite code.
+        case confirmCreate
+    }
+
+    private enum Field { case link, username, password, passwordAgain }
 
     var body: some View {
         ZStack {
@@ -74,37 +91,42 @@ struct AuthView: View {
         #if os(macOS)
         .frame(minWidth: 560, idealWidth: 620, minHeight: 720, idealHeight: 800)
         #endif
-        .task(id: entry) {
+        .task(id: link) {
             // "You're already in X — it just moved": only probed for https addresses. A p2p host is
             // never dialed just because text was typed; that happens when the user submits.
             reconnectName = nil
             // Nor for an address that only ARRIVED (a tapped link): nothing is dialed for it
             // until the user submits, or changes the field themselves.
-            guard InviteDialRule.mayProbe(entry: entry, outsideEntry: outsideEntry) else { return }
-            guard case .https(let a)? = (try? InviteLink.parse(entry))?.address, a.count > 10 else { return }
+            guard InviteDialRule.mayProbe(entry: link, outsideEntry: outsideEntry) else { return }
+            guard case .https(let a)? = (try? InviteLink.parse(link))?.address, a.count > 10 else { return }
             try? await Task.sleep(for: .milliseconds(600))
             reconnectName = await app.knownSkwodName(a)
         }
         .onAppear {
             knownServers = KnownServerStore.all()
-            // Someone who has used Skwod on this device before is most likely logging in.
-            if !knownServers.isEmpty || !app.workspaces.isEmpty { isSignup = false }
             if let relogin {
-                isSignup = false; userChoseLogIn = true
-                server = relogin.server
+                link = relogin.server
                 focus = .username
             }
             adoptSignedOut()
             adoptIncomingInvite()
             #if DEBUG
-            if let invite = E2E.env("SKWOD_E2E_INVITE"), inviteLink.isEmpty, server.isEmpty { adopt(invite) }
+            if let invite = E2E.env("SKWOD_E2E_INVITE"), link.isEmpty { adopt(invite) }
             if let qr = E2E.env("SKWOD_E2E_PAIR_QR"), pairing == nil, app.workspaces.isEmpty { adopt(qr) }
             #endif
         }
         .onChange(of: app.incomingInvite) { _, _ in adoptIncomingInvite() }
         .sheet(item: $pairing) { p in NewDevicePairingSheet(pairing: p).environmentObject(app) }
         .onChange(of: app.signedOut) { _, _ in adoptSignedOut() }
-        .onChange(of: inviteLink) { _, _ in if !checkingLink { inviteState = .unknown } }
+        .onChange(of: link) { _, _ in
+            if !checkingLink { inviteState = .unknown }
+            chosenSignIn = false; confirmingHost = false; takenName = false
+            backToForm()
+        }
+        // An offer names the username it would create: a changed name or password goes back to
+        // "Continue" (sign in first), so nothing is ever created that wasn't shown.
+        .onChange(of: username) { _, _ in takenName = false; backToForm() }
+        .onChange(of: password) { _, _ in backToForm() }
         #if os(iOS)
         .sheet(isPresented: $showScanner) {
             QRScannerSheet(prompt: "Point the camera at your host's invite, or at “Add a device” on your other device.") { scanned in
@@ -116,7 +138,12 @@ struct AuthView: View {
         #endif
     }
 
-    /// True when this Mac runs its own skwod server, so log-in can pin a "This Mac" chip.
+    private func backToForm() {
+        guard step != .form else { return }
+        step = .form; passwordAgain = ""; errorText = ""
+    }
+
+    /// True when this Mac runs its own skwod server, so the form can pin a "This Mac" chip.
     private var hostsThisMac: Bool {
         #if os(macOS)
         return HostManager.shared.hasHostedBefore
@@ -134,7 +161,7 @@ struct AuthView: View {
         #endif
     }
 
-    /// A one-tap server-address chip under the log-in field.
+    /// A one-tap server-address chip under the link field.
     private func serverChip(icon: String, name: String, accented: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
@@ -148,13 +175,73 @@ struct AuthView: View {
         .buttonStyle(.plain)
     }
 
-    /// The text currently in the address field (invite link on sign-up, address on log-in).
-    private var entry: String { isSignup ? inviteLink : server }
+    /// The link parsed, if it is valid so far. A bare 52-character host key counts.
+    private var parsedEntry: ParsedInvite? { try? InviteLink.parse(LoginEntry.canonical(link)) }
 
-    /// The entry parsed, if it is valid so far. A bare 52-character host key counts.
-    private var parsedEntry: ParsedInvite? { try? InviteLink.parse(LoginEntry.canonical(entry)) }
+    /// The name this device already knows for the skwod in the field (a workspace, or one it has
+    /// signed into before), else a classic server's domain. nil otherwise: the host tells its name
+    /// to members only, and nothing is asked of it for this.
+    private var entryName: String? {
+        guard let address = parsedEntry?.address else { return nil }
+        if let w = app.workspaces.first(where: { (address.nodeId != nil && $0.nodeId == address.nodeId) || $0.server == address.stored }) {
+            return w.displayName
+        }
+        if let known = knownServers.first(where: { $0.address == address.stored }) { return known.name }
+        if case .https(let url) = address { return URL(string: url)?.host }
+        return nil
+    }
 
-    /// Take an invite that arrived from outside (deep link). Shown in the form; nothing is sent
+    /// The link's host is a workspace of this device, or one it signed into before — by its key
+    /// for a p2p skwod (the stored `skwod://join/<key>` names the key itself).
+    /// A classic https skwod counts only with a pinned key, checked before the password goes
+    /// (`pinCheck`); an address alone is not proof.
+    private var knownHost: Bool {
+        guard let address = parsedEntry?.address else { return false }
+        if let nodeId = address.nodeId {
+            return app.workspaces.contains { $0.nodeId == nodeId } || knownServers.contains { $0.address == address.stored }
+        }
+        return app.workspaces.contains { $0.nodeId == nil && $0.server == address.stored && $0.pinnedKey != nil }
+    }
+
+    /// What "Continue" sends first (`AccountFlow.firstRequest`).
+    private var request: AccountFlow.Request {
+        AccountFlow.firstRequest(knownHost: knownHost, hasInviteCode: inviteCode != nil,
+                                 hostConfirmed: parsedEntry.map { HostConfirmStore.contains($0.address.stored) } ?? false,
+                                 chosenSignIn: chosenSignIn)
+    }
+
+    /// A new skwod opened from an invite: "Continue" creates the account (the password twice).
+    private var newSkwodSignUp: Bool { step == .form && request == .signUp }
+
+    /// A short, comparable form of the host's key for "Sign in to …?" (a classic server: its domain).
+    private var hostFingerprint: String? {
+        guard let address = parsedEntry?.address else { return nil }
+        if let nodeId = address.nodeId { return "Host key \(InviteLink.shortKey(nodeId))" }
+        if case .https(let url) = address { return URL(string: url)?.host }
+        return nil
+    }
+
+    /// "Continue": the first request this link allows.
+    private func submit() async {
+        if step == .confirmCreate { await createAccount(); return }
+        switch request {
+        case .signIn: await authenticate()
+        case .signUp: await createAccount()
+        case .confirmHost:
+            #if DEBUG
+            // Automation has no one to answer "Sign in to …?".
+            if E2E.env("SKWOD_E2E_USER") != nil, let p = parsedEntry {
+                HostConfirmStore.add(p.address.stored)
+                await authenticate()
+                return
+            }
+            #endif
+            errorText = ""
+            withAnimation(.smooth) { confirmingHost = true }
+        }
+    }
+
+    /// Take a link that arrived from outside (deep link). Shown in the form; nothing is sent
     /// anywhere until the user fills in credentials and submits.
     private func adoptIncomingInvite() {
         guard let raw = app.incomingInvite else { return }
@@ -168,15 +255,14 @@ struct AuthView: View {
         if onConnected == nil { app.incomingInvite = nil }
     }
 
-    /// The server ended this skwod's session: open on "Log in", with its address filled in.
+    /// The server ended this skwod's session: open with its address filled in.
     private func adoptSignedOut() {
-        guard onConnected == nil, let notice = app.signedOut, inviteLink.isEmpty, server.isEmpty else { return }
-        isSignup = false
-        server = notice.address
+        guard onConnected == nil, let notice = app.signedOut, link.isEmpty else { return }
+        link = notice.address
         #if DEBUG
-        // End-to-end automation: after a `signout` command, log back in with the test account
+        // End-to-end automation: after a `signout` command, sign back in with the test account
         // (the same form, the same `authenticate()`), a little later so the signed-out screen
-        // can be observed first. `SKWOD_E2E_RELOGIN=any` also logs back in when the session was
+        // can be observed first. `SKWOD_E2E_RELOGIN=any` also signs back in when the session was
         // ended for the user (a superseded install after "Set up this device again").
         let relogin = E2E.env("SKWOD_E2E_RELOGIN")
         if (notice.byUser && relogin == "1") || relogin == "any",
@@ -204,7 +290,7 @@ struct AuthView: View {
 
     /// Ask the host whether this invite still lets someone in. Runs when the USER scans or
     /// pastes a link — not while typing, and not for a link that merely arrived from outside
-    /// — and again when the form is submitted.
+    /// — and again before an account is created.
     /// Returns false only when the host said the invite is no good.
     @discardableResult
     private func checkInviteNow(_ invite: ParsedInvite) async -> Bool {
@@ -236,66 +322,60 @@ struct AuthView: View {
         }
     }
 
-    /// Put a link (deep link, QR scan, pasteboard) into the right field. Invalid input is shown
-    /// as an error and never placed in a field.
+    /// Put a link (deep link, QR scan, pasteboard) into the field. Invalid input is shown as an
+    /// error and never placed in the field.
     private func adopt(_ raw: String, source: InviteDialRule.Source = .userAction) {
-        if raw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("skwod-pair:") {
+        if PairingCopy.looksLikePairingCode(raw) {
             adoptPairing(raw)
             return
         }
         do {
             let parsed = try InviteLink.parse(LoginEntry.canonical(raw))
             errorText = ""
-            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            // A link with a code suggests a new member — unless the user chose "Log in" (a
-            // second device pasting the invite it once joined with).
-            let mode = LoginEntry.modeAfterAdopting(hasCode: parsed.joinCode != nil,
-                                                     userChoseLogIn: userChoseLogIn && !isSignup)
-            if mode == .createAccount {
-                isSignup = true
-                checkingLink = true
-                inviteLink = text
-                // Before the name and password are even asked for: is this invite still good?
-                // (Asked only when the user brought the link in; see `adoptIncomingInvite`.)
-                let precheck = Task { () -> Bool in
-                    guard InviteDialRule.mayDialBeforeSubmit(source) else {
-                        inviteState = .unknown
-                        checkingLink = false
-                        return true
-                    }
-                    let ok = await checkInviteNow(parsed)
+            checkingLink = true
+            link = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Before the name and password are even asked for: is this invite still good?
+            // (Asked only when the user brought the link in; see `adoptIncomingInvite`.)
+            let precheck = Task { () -> Bool in
+                guard parsed.joinCode != nil, InviteDialRule.mayDialBeforeSubmit(source) else {
+                    inviteState = .unknown
                     checkingLink = false
-                    return ok
+                    return true
                 }
-                #if DEBUG
-                if E2E.env("SKWOD_E2E_USER") != nil {
-                    Task {
-                        guard !(await precheck.value), case .invalid(let why) = inviteState else { return }
-                        try? FileManager.default.createDirectory(at: E2E.outDir, withIntermediateDirectories: true)
-                        try? why.write(to: E2E.outDir.appendingPathComponent("auth-error.txt"), atomically: true, encoding: .utf8)
-                    }
-                }
-                #endif
-            } else {
-                isSignup = false
-                server = text
+                let ok = await checkInviteNow(parsed)
+                checkingLink = false
+                return ok
             }
             focus = .username
             #if DEBUG
             // End-to-end automation (E2EHooks.swift): fill in the test account and submit.
             if let u = E2E.env("SKWOD_E2E_USER"), let p = E2E.env("SKWOD_E2E_PASSWORD") {
-                username = u; password = p; focus = nil
+                username = u; password = p; passwordAgain = p; focus = nil
+                Task {
+                    if !(await precheck.value), case .invalid(let why) = inviteState {
+                        try? FileManager.default.createDirectory(at: E2E.outDir, withIntermediateDirectories: true)
+                        try? why.write(to: E2E.outDir.appendingPathComponent("auth-error.txt"), atomically: true, encoding: .utf8)
+                    }
+                }
                 Task {
                     try? await Task.sleep(for: .seconds(E2E.submitDelay))
                     // An invite the host already refused never reaches the form's submit.
                     if case .invalid = inviteState { return }
-                    await authenticate()
+                    await submit()
+                    // Automation has no one to press "Create account": a new test account is
+                    // confirmed with the same password, the way a person would.
+                    if step == .offerCreate {
+                        step = .confirmCreate; passwordAgain = p
+                        await createAccount()
+                    }
                     if !errorText.isEmpty {
                         try? FileManager.default.createDirectory(at: E2E.outDir, withIntermediateDirectories: true)
                         try? errorText.write(to: E2E.outDir.appendingPathComponent("auth-error.txt"), atomically: true, encoding: .utf8)
                     }
                 }
             }
+            #else
+            _ = precheck
             #endif
         } catch {
             errorText = error.localizedDescription
@@ -306,11 +386,21 @@ struct AuthView: View {
         if let text = Clipboard.string() { adopt(text) }
     }
 
+    /// "Paste a code from your other device": the text under the QR of "Add a device", for a
+    /// device with no camera. It takes exactly the path a scanned QR takes (`adoptPairing`).
+    private func pastePairingCode() {
+        guard let text = Clipboard.string(), PairingCopy.looksLikePairingCode(text) else {
+            errorText = PairingCopy.notAPairingCode
+            return
+        }
+        adoptPairing(text)
+    }
+
     private var header: some View {
         VStack(spacing: 12) {
             SkwodLogoTile(size: 96)
             Text("Skwod").font(.system(size: 36, weight: .bold, design: .rounded)).foregroundStyle(.white)
-            Text("end-to-end encrypted").font(.subheadline).foregroundStyle(.white.opacity(0.55))
+            Text("end-to-end encrypted").font(.skSubhead).foregroundStyle(.white.opacity(0.55))
         }
         .padding(.bottom, 6)
     }
@@ -321,112 +411,76 @@ struct AuthView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(notice.byUser ? "You signed out of \(notice.name)" : "You've been signed out of \(notice.name)",
                           systemImage: notice.byUser ? "person.crop.circle.badge.checkmark" : "person.crop.circle.badge.exclamationmark")
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                        .font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
                     Text(notice.byUser
-                         ? "Your messages and keys are still on this device, locked. Log in again to carry on where you left off — no relinking."
-                         : "Your session there ended — it expired, or it was closed from another device. Log in again to carry on; your messages and keys on this device are still here.")
-                        .font(.caption).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
+                         ? "Your messages and keys are still on this device, locked. Sign in again to carry on where you left off — no relinking."
+                         : "Your session there ended — it expired, or it was closed from another device. Sign in again to carry on; your messages and keys on this device are still here.")
+                        .font(.skCaption).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
                     ForEach(app.workspaces.filter { !$0.isSignedOut && $0.id != notice.workspaceId }) { other in
                         Button("Open \(other.displayName) instead") { Task { await app.activate(other) } }
-                            .font(.caption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
+                            .font(.skCaption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
                     }
                 }
                 .padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
                 .accessibilityIdentifier("auth.signedOut")
             }
-            #if os(iOS)
-            // Build 48: signing in on a new phone is one scan of the QR your other device shows
-            // (Profile → Devices → Add a device). The link field below stays as the fallback.
-            do {
-                VStack(spacing: 6) {
-                    Button { showScanner = true } label: {
-                        Label("Scan from your other device", systemImage: "qrcode.viewfinder")
-                            .fontWeight(.semibold).frame(maxWidth: .infinity).padding(.vertical, 6)
-                    }
-                    .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
-                    .accessibilityIdentifier("auth.scanPairing")
-                    Text("Have a link instead? Paste it below.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+            // Build 48: signing in on a new device is one scan of the QR your other device shows
+            // (Profile → Devices → Add a device) — or, with no camera, a paste of the same code.
+            // The link field below stays as the fallback.
+            VStack(spacing: 6) {
+                #if os(iOS)
+                Button { showScanner = true } label: {
+                    Label("Scan from your other device", systemImage: "qrcode.viewfinder")
+                        .fontWeight(.semibold).frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
+                .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
+                .accessibilityIdentifier("auth.scanPairing")
+                #endif
+                Button { pastePairingCode() } label: {
+                    Label(PairingCopy.pasteCodeButton, systemImage: "doc.on.clipboard")
+                }
+                .font(.skCaption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
+                .accessibilityIdentifier("auth.pastePairing")
+                Text("Have a link instead? Paste it below.")
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.45))
             }
-            #endif
-            Picker("", selection: Binding(get: { isSignup }, set: { new in
-                withAnimation(.smooth) { isSignup = new }
-                userChoseLogIn = !new
-                // The same link serves both modes: carry it across instead of starting over.
-                if new, inviteLink.isEmpty, !server.isEmpty { inviteLink = server }
-                if !new, server.isEmpty, !inviteLink.isEmpty { server = inviteLink }
-            })) {
-                Text("Log in").tag(false)
-                Text("Create account").tag(true)
-            }
-            .pickerStyle(.segmented).labelsHidden()
-            .accessibilityIdentifier("auth.mode")
 
-            if isSignup {
-                // Joining = one paste (or one tap on the link). It carries where the skwod is AND the code.
-                glassField(icon: "link", placeholder: "Invite link from your host", text: $inviteLink, field: .joinCode)
-                entryTools
-                // An address without a code (or a bare host key): the code on its own.
-                if let p = parsedEntry, p.joinCode == nil {
-                    glassField(icon: "number", placeholder: "Invite code (e.g. SKWD-AB12-CD34)", text: $typedCode, field: .code)
-                        .onChange(of: typedCode) { _, v in
-                            // Upper case as they type; spaces and dashes are tolerated.
-                            let upper = v.uppercased()
-                            if upper != v { typedCode = upper }
-                        }
-                }
-                inviteStatus
-                // A second account on a skwod this device is already in is a second entry in the
-                // rail (it has its own keys): almost always a mistake — say so before it happens.
-                if let node = parsedEntry?.address.nodeId, let known = app.workspaces.first(where: { $0.nodeId == node }) {
+            // One field for every link: an invite, the Skwod link from a device you already use,
+            // a skwod:// link, a host key or an https:// address. The text is never cut at "#":
+            // in the share link the host key itself is after the "#".
+            glassField(icon: "link", placeholder: "Invite link or Skwod link", text: $link, field: .link)
+            entryTools
+            inviteStatus
+            // One-tap "sign back into a skwod you've used" — addresses only, kept across sign-out.
+            // When this Mac hosts a skwod, a pinned "This Mac" chip comes first so the host never
+            // faces a blank address field, even with an empty history.
+            if hostsThisMac || !knownServers.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        Text("You already have an account on \(known.displayName) on this device.")
-                            .font(.caption2).foregroundStyle(.orange.opacity(0.9))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button("Log in instead") {
-                            withAnimation(.smooth) { isSignup = false }
-                            userChoseLogIn = true
-                            if server.isEmpty { server = inviteLink }
-                        }
-                        .font(.caption2.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
-                    }
-                    .padding(.horizontal, 8)
-                    .accessibilityIdentifier("auth.alreadyMember")
-                }
-            } else {
-                // A full invite link works here too (its code is simply not used), and so do a
-                // skwod:// link and the bare host key. The text is never cut at "#": in the share
-                // link the host key itself is after the "#".
-                glassField(icon: "server.rack", placeholder: "Invite link, skwod:// link or host key", text: $server, field: .server)
-                entryTools
-                if parsedEntry?.joinCode != nil {
-                    fieldHint("Logging in doesn't need the invite code — only your username and password.")
-                }
-                // One-tap "log back into a skwod you've used" — addresses only, kept across sign-out.
-                // When this Mac hosts a skwod, a pinned "This Mac" chip comes first so the host never
-                // faces a blank address field, even with an empty history.
-                if hostsThisMac || !knownServers.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            if hostsThisMac {
-                                serverChip(icon: "desktopcomputer", name: "This Mac", accented: true) {
-                                    server = Self.localHostURL
-                                    focus = .username
-                                }
-                            }
-                            ForEach(knownServers.filter { !hostsThisMac || $0.address != Self.localHostURL }) { known in
-                                serverChip(icon: "clock.arrow.circlepath", name: known.name) {
-                                    server = known.address
-                                    focus = .username
-                                }
+                        if hostsThisMac {
+                            serverChip(icon: "desktopcomputer", name: "This Mac", accented: true) {
+                                link = Self.localHostURL
+                                focus = .username
                             }
                         }
-                        .padding(.horizontal, 2)
+                        ForEach(knownServers.filter { !hostsThisMac || $0.address != Self.localHostURL }) { known in
+                            serverChip(icon: "clock.arrow.circlepath", name: known.name) {
+                                link = known.address
+                                focus = .username
+                            }
+                        }
                     }
+                    .padding(.horizontal, 2)
                 }
+            }
+            if newSkwodSignUp {
+                // A new skwod: the account is made here, so the password must be new too.
+                Text(AccountFlow.newHere(entryName))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("auth.newHere")
             }
             glassField(icon: "at", placeholder: "Username", text: $username, field: .username)
                 .onChange(of: username) { _, v in
@@ -438,14 +492,18 @@ struct AuthView: View {
                 fieldHint(hint)
             }
             glassField(icon: "lock.fill", placeholder: "Password", text: $password, field: .password, secure: true)
-            if let hint = passwordHint {
-                fieldHint(hint)
+            if step == .confirmCreate || newSkwodSignUp {
+                glassField(icon: "lock.fill", placeholder: AccountFlow.passwordAgain, text: $passwordAgain, field: .passwordAgain, secure: true)
+                    .accessibilityIdentifier("auth.passwordAgain")
+                if let hint = createHint {
+                    fieldHint(hint)
+                }
             }
 
             if let name = reconnectName {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("You're already in “\(name)” — it just moved.")
-                        .font(.subheadline).foregroundStyle(.white)
+                        .font(.skSubhead).foregroundStyle(.white)
                     Button(action: { Task { await reconnect(name) } }) {
                         HStack(spacing: 8) {
                             if busy { ProgressView().controlSize(.small) }
@@ -462,18 +520,18 @@ struct AuthView: View {
 
             if !errorText.isEmpty {
                 Label(errorText, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.red.opacity(0.9))
+                    .font(.skCaption).foregroundStyle(.red.opacity(0.9))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                 if hostUnreachable {
                     Text(HostUnreachableHint.tips)
-                        .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.6))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                     // The relay setting lives in Profile, which a signed-out device can't open.
                     if !P2PManager.publicFallback {
                         Text(HostUnreachableHint.relaysOff)
-                            .font(.caption2).foregroundStyle(.orange.opacity(0.9))
+                            .font(.skMicro).foregroundStyle(.orange.opacity(0.9))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                         Button("Use a relay when needed, and try again") {
@@ -481,34 +539,124 @@ struct AuthView: View {
                             NotificationState.publicFallback = true
                             Task {
                                 _ = await P2PManager.shared.applyRelaySetting()
-                                await authenticate()
+                                await submit()
                             }
                         }
-                        .font(.caption.weight(.semibold)).buttonStyle(.glass).tint(.skAccent)
+                        .font(.skCaption.weight(.semibold)).buttonStyle(.glass).tint(.skAccent)
                         .accessibilityIdentifier("auth.enableRelays")
                     }
                 }
             }
 
-            Button(action: { Task { await authenticate() } }) {
-                HStack(spacing: 8) {
-                    if busy { ProgressView().controlSize(.small).tint(.white) }
-                    Text(busy && !statusText.isEmpty ? statusText
-                         : hostUnreachable ? "Try again"
-                         : (isSignup ? "Create account" : "Log in")).fontWeight(.semibold)
+            if takenName || (newSkwodSignUp && inviteRefused) {
+                // The only way a password is tried as a sign-in on a new skwod's invite.
+                if errorText != AccountFlow.taken(entryName, username: username) {
+                    Text(AccountFlow.inviteRefusedSignIn(entryName))
+                        .font(.skCaption).foregroundStyle(.white.opacity(0.7))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity).padding(.vertical, 6)
+                Button(AccountFlow.signInButton) {
+                    takenName = false; chosenSignIn = true
+                    Task { await authenticate() }
+                }
+                .font(.skCaption.weight(.semibold)).buttonStyle(.glass).tint(.skAccent)
+                .disabled(busy)
+                .accessibilityIdentifier("auth.takenSignIn")
             }
-            .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
-            .disabled(busy || !formValid)
+
+            if confirmingHost {
+                // A new skwod reached by a link without a code: say where the password is going.
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(AccountFlow.confirmHost(entryName))
+                        .font(.skSubhead).foregroundStyle(.white)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("auth.confirmHost")
+                    if let fp = hostFingerprint {
+                        Label(fp, systemImage: "key.fill")
+                            .font(.skMicro.monospaced()).foregroundStyle(.white.opacity(0.6))
+                    }
+                    HStack(spacing: 10) {
+                        Button {
+                            if let p = parsedEntry { HostConfirmStore.add(p.address.stored) }
+                            withAnimation(.smooth) { confirmingHost = false }
+                            Task { await authenticate() }
+                        } label: {
+                            Text(AccountFlow.signInButton).fontWeight(.semibold).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
+                        .accessibilityIdentifier("auth.confirmHost.signIn")
+                        Button {
+                            withAnimation(.smooth) { confirmingHost = false }
+                        } label: {
+                            Text(AccountFlow.cancelButton).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glass).tint(.skAccent)
+                    }
+                    .controlSize(.large)
+                }
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
+            } else if step == .offerCreate {
+                // The host refused the sign-in and the link is an invite: maybe this person has
+                // no account HERE yet. Nothing is created until they say so.
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(AccountFlow.offerCreate(entryName, username: username))
+                        .font(.skSubhead).foregroundStyle(.white)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("auth.offerCreate")
+                    HStack(spacing: 10) {
+                        Button {
+                            withAnimation(.smooth) { step = .confirmCreate }
+                            passwordAgain = ""; errorText = ""
+                            focus = .passwordAgain
+                        } label: {
+                            Text(AccountFlow.createButton).fontWeight(.semibold).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
+                        .accessibilityIdentifier("auth.offerCreate.create")
+                        Button {
+                            withAnimation(.smooth) { step = .form }
+                            password = ""; focus = .password
+                        } label: {
+                            Text(AccountFlow.tryAgainButton).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glass).tint(.skAccent)
+                        .accessibilityIdentifier("auth.offerCreate.tryAgain")
+                    }
+                    .controlSize(.large)
+                }
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
+            } else {
+                Button(action: { Task { await submit() } }) {
+                    HStack(spacing: 8) {
+                        if busy { ProgressView().controlSize(.small).tint(.white) }
+                        Text(busy && !statusText.isEmpty ? statusText
+                             : hostUnreachable ? "Try again"
+                             : (step == .confirmCreate ? AccountFlow.createButton : AccountFlow.continueButton)).fontWeight(.semibold)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
+                .disabled(busy || !(step == .confirmCreate || newSkwodSignUp ? createValid : formValid))
+                .accessibilityIdentifier("auth.submit")
+                if step == .confirmCreate {
+                    Button(AccountFlow.tryAgainButton) {
+                        withAnimation(.smooth) { step = .form }
+                        passwordAgain = ""; errorText = ""; focus = .password
+                    }
+                    .font(.skCaption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
+                    .disabled(busy)
+                }
+            }
 
             Text(footerText)
-                .font(.caption2).foregroundStyle(.white.opacity(0.4)).multilineTextAlignment(.center)
+                .font(.skMicro).foregroundStyle(.white.opacity(0.4)).multilineTextAlignment(.center)
 
             #if os(macOS)
             Divider().overlay(.white.opacity(0.12)).padding(.vertical, 4)
             VStack(spacing: 6) {
-                Text("Want to host your own Skwod?").font(.caption).foregroundStyle(.white.opacity(0.5))
+                Text("Want to host your own Skwod?").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                 Button { showHost = true } label: {
                     Label("Start a server", systemImage: "server.rack").frame(maxWidth: .infinity).padding(.vertical, 2)
                 }
@@ -544,13 +692,24 @@ struct AuthView: View {
         return valid ? nil : "Usernames are 3–32 characters: a–z, 0–9, underscore."
     }
 
-    private var passwordHint: String? {
-        guard isSignup, !password.isEmpty, password.count < 8 else { return nil }
-        return "Passwords need at least 8 characters."
+    /// The invite's code, normalised — only ever sent to CREATE an account.
+    private var inviteCode: String? { LoginEntry.codeToSend(parsedEntry?.joinCode, mode: .createAccount) }
+
+    private var createCheck: AccountFlow.CreateCheck {
+        AccountFlow.createCheck(confirmed: step == .confirmCreate || newSkwodSignUp, inviteCode: inviteCode,
+                                username: username, password: password, passwordAgain: passwordAgain)
     }
 
-    /// Under the link field: paste / scan shortcuts, and — once the link parses as a p2p invite —
-    /// the host's key in short form, so "is this really my friend's skwod?" has something to compare.
+    /// Under "Password again": a short password at once, the rest once something is typed.
+    private var createHint: String? {
+        let check = createCheck
+        if passwordAgain.isEmpty && check != .tooShort && check != .noInviteCode { return nil }
+        return AccountFlow.problem(check)
+    }
+
+    /// Under the link field: paste / scan shortcuts, and — once the link parses as a p2p link —
+    /// the skwod's name if this device knows it and the host's key in short form, so "is this
+    /// really my friend's skwod?" has something to compare.
     @ViewBuilder private var entryTools: some View {
         HStack(spacing: 10) {
             Button { pasteFromClipboard() } label: { Label("Paste", systemImage: "doc.on.clipboard") }
@@ -563,16 +722,17 @@ struct AuthView: View {
             #endif
             Spacer()
         }
-        .font(.caption).buttonStyle(.plain).foregroundStyle(.skAccent)
+        .font(.skCaption).buttonStyle(.plain).foregroundStyle(.skAccent)
         .padding(.horizontal, 8)
         if let nodeId = parsedEntry?.address.nodeId {
-            Label("Host key \(InviteLink.shortKey(nodeId))", systemImage: "key.fill")
-                .font(.caption2.monospaced()).foregroundStyle(.white.opacity(0.5))
+            Label((entryName.map { "\($0) · " } ?? "") + "Host key \(InviteLink.shortKey(nodeId))", systemImage: "key.fill")
+                .font(.skMicro.monospaced()).foregroundStyle(.white.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
+                .accessibilityIdentifier("auth.skwodName")
         }
     }
 
-    /// Under the invite field: what the host said about this invite.
+    /// Under the link field: what the host said about this invite.
     @ViewBuilder private var inviteStatus: some View {
         switch inviteState {
         case .unknown:
@@ -580,51 +740,51 @@ struct AuthView: View {
         case .checking:
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
-                Text("Checking this invite with the host…").font(.caption2).foregroundStyle(.white.opacity(0.6))
+                Text("Checking this invite with the host…").font(.skMicro).foregroundStyle(.white.opacity(0.6))
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
         case .valid(let requiresApproval):
             Label(OwnerSetupLink.validNote(code: parsedEntry?.joinCode)
-                  ?? (requiresApproval ? "Invite is valid. The host will need to let you in after you sign up."
+                  ?? (requiresApproval ? "Invite is valid. If you're new here, the host will need to let you in after you sign up."
                                        : "Invite is valid."), systemImage: "checkmark.circle.fill")
-                .font(.caption2).foregroundStyle(.green.opacity(0.9))
+                .font(.skMicro).foregroundStyle(.green.opacity(0.9))
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
                 .fixedSize(horizontal: false, vertical: true)
         case .invalid(let why):
             Label(why, systemImage: "xmark.octagon.fill")
-                .font(.caption).foregroundStyle(.red.opacity(0.95))
+                .font(.skCaption).foregroundStyle(.red.opacity(0.95))
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("auth.inviteInvalid")
         case .unreachable:
             Label("Couldn't reach the host to check this invite yet. You can still try — their computer may be asleep.", systemImage: "wifi.exclamationmark")
-                .font(.caption2).foregroundStyle(.orange.opacity(0.9))
+                .font(.skMicro).foregroundStyle(.orange.opacity(0.9))
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
+    /// The host already said this invite is no good: an account can't be created with it (a
+    /// member can still sign in).
     private var inviteRefused: Bool {
-        if isSignup, case .invalid = inviteState { return true }
+        if case .invalid = inviteState { return true }
         return false
     }
 
     private var formValid: Bool {
-        usernameHint == nil && !username.isEmpty && !password.isEmpty && !inviteRefused
-            && (!isSignup || (password.count >= 8 && !inviteLink.isEmpty
-                              && (parsedEntry?.joinCode != nil || !JoinCode.normalize(typedCode).isEmpty)))
-            && (isSignup || !server.isEmpty)
+        usernameHint == nil && !username.isEmpty && !password.isEmpty && parsedEntry != nil
     }
 
+    private var createValid: Bool { createCheck == .ok && !inviteRefused }
+
     private func fieldHint(_ text: String) -> some View {
-        Text(text).font(.caption2).foregroundStyle(.orange.opacity(0.9))
+        Text(text).font(.skMicro).foregroundStyle(.orange.opacity(0.9))
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var footerText: String {
-        isSignup
-            ? "New here? Open or paste your host's invite — it already says where their Skwod is."
-            : "Already have an account? Paste the invite link or address you joined with, or pick a skwod above — no code needed."
+        "New here? Open your host's invite. Signing in on another device? Use the Skwod link from one you already use (server menu → Copy Skwod link) — no invite needed."
     }
 
     private func glassField(icon: String, placeholder: String, text: Binding<String>, field: Field, secure: Bool = false) -> some View {
@@ -636,7 +796,7 @@ struct AuthView: View {
             .textFieldStyle(.plain).foregroundStyle(.white)
             #if os(iOS)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
-            .keyboardType(field == .server ? .URL : .default)
+            .keyboardType(field == .link ? .URL : .default)
             #endif
             .focused($focus, equals: field)
         }
@@ -648,9 +808,10 @@ struct AuthView: View {
         .simultaneousGesture(TapGesture().onEnded { if focus != field { focus = field } })
     }
 
-    /// A scanned "Add a device" QR (build 48): it names a skwod (by key), a relay and an account,
-    /// and carries a one-time code and a commitment. Nothing here touches the network: the next
-    /// screen first asks "Join … as …?", and only then dials and pairs (`NewDevicePairing`).
+    /// A scanned (or pasted) "Add a device" code (build 48): it names a skwod (by key), a relay
+    /// and an account, and carries a one-time code and a commitment. Nothing here touches the
+    /// network: the next screen first asks "Join … as …?", and only then dials and pairs
+    /// (`NewDevicePairing`).
     ///
     /// Security: anyone can print a QR, so a scanned one is never a reason to type a password, and
     /// pairing needs none. The skwod is named by a workspace this device already has, otherwise by
@@ -658,7 +819,8 @@ struct AuthView: View {
     /// emoji on the device they already use.
     private func adoptPairing(_ raw: String) {
         do {
-            let offer = try pairingQrDecode(text: raw, now: UInt64(Date().timeIntervalSince1970))
+            let offer = try pairingQrDecode(text: raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                                            now: UInt64(Date().timeIntervalSince1970))
             let mine = app.workspaces.first { $0.nodeId == offer.nodeId }
             errorText = ""
             pairing = NewDevicePairing(offer: offer, known: mine != nil, knownName: mine?.name)
@@ -682,80 +844,141 @@ struct AuthView: View {
         if ok { onConnected?() } else { errorText = "Couldn't verify that address is really “\(name).”" }
     }
 
-    private func authenticate() async {
-        busy = true; errorText = ""; statusText = ""; hostUnreachable = false; focus = nil
-        defer { busy = false; statusText = "" }
-        // 1) Validate what was entered. Nothing touches the network before this passes.
+    /// Validate the link and reach the skwod. Nothing touches the network before the link
+    /// passes. nil: the reason is in `errorText`.
+    private func reach() async -> (invite: ParsedInvite, base: String)? {
         let invite: ParsedInvite
-        do { invite = try InviteLink.parse(LoginEntry.canonical(entry)) } catch {
+        do { invite = try InviteLink.parse(LoginEntry.canonical(link)) } catch {
             errorText = error.localizedDescription
-            return
+            return nil
         }
-        // Only a NEW account needs the code — from the link, or typed on its own.
-        let joinCode = LoginEntry.codeToSend(invite.joinCode ?? typedCode, mode: isSignup ? .createAccount : .logIn)
-        if isSignup && joinCode == nil {
-            errorText = "Creating an account needs the invite code. Paste the full invite link, or type the code. Already have an account? Choose Log in."
-            return
-        }
-        // 2) Reach the skwod. For a p2p host this finds the host by its key and connects — the
-        //    connection only succeeds if the other end holds that key.
-        let base: String
+        // For a p2p host this finds the host by its key and connects — the connection only
+        // succeeds if the other end holds that key.
         if let nodeId = invite.address.nodeId {
             statusText = "Finding your host…"
             RelayHintStore.set(invite.relayHint, for: nodeId)
         }
         // Bounded: the core gives up after ~20 s and P2PManager has its own backstop, so this
         // always ends in either a connection or the error below — never an endless spinner.
-        do { base = try await app.liveBase(for: invite.address) } catch {
+        do {
+            let base = try await app.liveBase(for: invite.address)
+            statusText = ""
+            return (invite, base)
+        } catch {
             hostUnreachable = invite.address.nodeId != nil
             errorText = invite.address.nodeId != nil
                 ? HostUnreachableHint.message
                 : "Can't reach that Skwod. Check the address."
-            return
+            return nil
         }
-        statusText = ""
-        // A typed link was never checked: ask now, before an account is created for nothing.
-        if isSignup, let code = joinCode, let check = try? await checkInvite(baseUrl: base, joinCode: code) {
-            #if DEBUG
-            E2E.noteInviteCheck(valid: check.valid, reason: check.reason, requiresApproval: check.requiresApproval)
-            #endif
-            if !check.valid {
-                inviteState = .invalid(Self.inviteProblem(check.reason, code: code))
-                return
-            }
-            inviteState = .valid(requiresApproval: check.requiresApproval)
+    }
+
+    /// The host's key check, before anything that carries a password. A p2p host proved its key by
+    /// answering at all; a host that claims to be a skwod this device is in (instance id) but
+    /// fails the pinned-key proof is an impostor echoing public values.
+    private func pinCheck(_ invite: ParsedInvite, base: String) async -> AccountFlow.PinCheck {
+        if await app.impersonatesKnownSkwod(base) { return .mismatch }
+        if invite.address.nodeId != nil { return .keyProven }
+        switch await app.provesPinnedKey(for: invite.address, base: base) {
+        case .some(true): return .keyProven
+        case .some(false): return .mismatch
+        case .none: return .unpinned
         }
+    }
+
+    /// Sign in. Never creates an account (`AccountFlow`).
+    private func authenticate() async {
+        // A new skwod reached without a code: never before "Sign in to …?" was answered.
+        if request == .confirmHost { withAnimation(.smooth) { confirmingHost = true }; return }
+        busy = true; errorText = ""; statusText = ""; hostUnreachable = false; focus = nil
+        step = .form
+        defer { busy = false; statusText = "" }
+        guard let reached = await reach() else { return }
+        let (invite, base) = reached
         // If this is a skwod you're already in (it moved, or you now have its skwod:// address),
         // reconnect silently — no re-login.
         if await app.reconnectIfKnown(invite.address, liveBase: base) { onConnected?(); return }
         // If the address CLAIMS to be a skwod you're in (instanceId match) but failed the pinned-key
         // proof, it is an impostor echoing public identity values — refuse rather than fall through
         // to sending username+password there (credential-phishing defense).
-        if await app.impersonatesKnownSkwod(base) {
+        guard AccountFlow.maySendPassword(await pinCheck(invite, base: base)) else {
             errorText = "That address claims to be a Skwod you're in but failed its security check — don't enter your password."
             return
         }
         do {
-            let s: AuthSession = isSignup
-                ? try await signup(baseUrl: base, username: username, password: password, joinCode: joinCode ?? "")
-                : try await login(baseUrl: base, username: username, password: password)
+            // Signing in never sends the invite's code: only a new account uses one up.
+            let s = try await login(baseUrl: base, username: username, password: password)
+            await app.signIn(s, address: invite.address, liveBase: base)
+            onConnected?()
+        } catch {
+            switch AccountFlow.afterSignIn(succeeded: false, errorText: String(describing: error),
+                                           hasInviteCode: invite.joinCode != nil) {
+            case .offerCreate where chosenSignIn && !knownHost:
+                // "Sign in" after "already taken": it was a sign-in, nothing more is offered.
+                errorText = "Wrong username or password."
+            case .offerCreate:
+                withAnimation(.smooth) { step = .offerCreate }
+            case .needsInvite:
+                errorText = AccountFlow.needsInvite(entryName)
+            case .signedIn, .failed:
+                errorText = AuthView.message(for: error, signup: false)
+            }
+        }
+    }
+
+    /// "Create account", after the offer and with the password typed twice: sign up with the
+    /// invite's code (which uses one of its uses), then join.
+    private func createAccount() async {
+        // The ONLY gate in front of sign-up: confirmed, with a code, the same password twice.
+        let check = createCheck
+        guard check == .ok, let joinCode = inviteCode else {
+            errorText = AccountFlow.problem(check) ?? ""
+            return
+        }
+        busy = true; errorText = ""; statusText = ""; hostUnreachable = false; focus = nil
+        defer { busy = false; statusText = "" }
+        guard let reached = await reach() else { return }
+        let (invite, base) = reached
+        // Ask now, before an account is created for nothing.
+        if let check = try? await checkInvite(baseUrl: base, joinCode: joinCode) {
+            #if DEBUG
+            E2E.noteInviteCheck(valid: check.valid, reason: check.reason, requiresApproval: check.requiresApproval)
+            #endif
+            if !check.valid {
+                inviteState = .invalid(Self.inviteProblem(check.reason, code: joinCode))
+                return
+            }
+            inviteState = .valid(requiresApproval: check.requiresApproval)
+        }
+        guard AccountFlow.maySendPassword(await pinCheck(invite, base: base)) else {
+            errorText = "That address claims to be a Skwod you're in but failed its security check — don't enter your password."
+            return
+        }
+        let wasNewSkwod = request == .signUp
+        do {
+            let s = try await signup(baseUrl: base, username: username, password: password, joinCode: joinCode)
             // Sign-up only creates the account — the shell joins the server with the same code
             // (membership + auto-provisioned keys + channel discovery) once the workspace is live.
-            if isSignup {
-                app.pendingJoinCode = joinCode
-                // …and remember it on disk until the join is finished: if the app is closed
-                // before then, the next launch carries on instead of leaving an account that
-                // is in no server.
-                if let code = joinCode { PendingJoinStore.set(PendingJoin(code: code), address: invite.address.stored) }
-            }
+            app.pendingJoinCode = joinCode
+            // …and remember it on disk until the join is finished: if the app is closed before
+            // then, the next launch carries on instead of leaving an account that is in no server.
+            PendingJoinStore.set(PendingJoin(code: joinCode), address: invite.address.stored)
             await app.signIn(s, address: invite.address, liveBase: base)
             // When the shell is already up (adding a second skwod), nothing re-runs its setup —
             // nudge it to run the join now.
-            if isSignup { app.pendingJoinTick += 1 }
+            app.pendingJoinTick += 1
             onConnected?()
         } catch {
-            errorText = (isSignup ? OwnerSetupLink.signupRefused(code: joinCode, errorText: String(describing: error)) : nil)
-                ?? AuthView.message(for: error, signup: isSignup)
+            let text = String(describing: error)
+            if wasNewSkwod, AccountFlow.isTaken(text) {
+                errorText = AccountFlow.taken(entryName, username: username)
+                takenName = true
+                return
+            }
+            // A spent or refused invite on a new skwod: a member who reinstalled signs in instead.
+            if wasNewSkwod, AccountFlow.offersSignIn(afterSignUpError: text, inviteRefused: false) { takenName = true }
+            errorText = OwnerSetupLink.signupRefused(code: joinCode, errorText: String(describing: error))
+                ?? AuthView.message(for: error, signup: true)
         }
     }
 

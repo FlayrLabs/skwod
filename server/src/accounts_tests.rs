@@ -1211,7 +1211,7 @@ async fn filings_are_rationed_per_session_and_a_pin_bypasses_the_limits() {
 }
 
 /// Move the whole recovery-key history of `user_id` back in time by `ms` (as time would).
-async fn elapse(state: &AppState, user_id: &str, ms: i64) {
+pub(crate) async fn elapse(state: &AppState, user_id: &str, ms: i64) {
     sqlx::query("UPDATE backup_keys SET set_at = set_at - $1, replaced_at = replaced_at - $1, retired_at = retired_at - $1 WHERE user_id = $2")
         .bind(ms)
         .bind(user_id)

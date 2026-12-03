@@ -7,6 +7,9 @@ enum SendState: Hashable {
     /// The server refused it (or it cannot be delivered as it is): shown with the reason and
     /// Retry / Discard.
     case failed(localId: String, reason: String)
+    /// Build 55: waits for the user to accept `name`'s new security key (`IdentityHold`). Not a
+    /// failure: it goes out by itself, in order, once they accept; Discard takes it back.
+    case held(localId: String, name: String)
 }
 
 extension Notification.Name {
@@ -75,12 +78,18 @@ enum Outbox {
     /// The send state of every queued message of `scope` (`channel:<id>` / `dm:<id>`), by
     /// message id — and the first sentence to show for an edit, delete or reaction that failed
     /// (those have no row to hang a state on; they are dropped once reported).
-    static func states(_ client: SkwodClient, scope: String) async -> (byMessage: [String: SendState], problem: String?) {
+    /// `nameOf`: what the reader calls a contact (for "On hold — waiting for you to accept …").
+    static func states(_ client: SkwodClient, scope: String,
+                       nameOf: (String) -> String = { _ in "this contact" }) async -> (byMessage: [String: SendState], problem: String?) {
         var out: [String: SendState] = [:]
         var problem: String?
         for p in await client.pendingSends(scope: scope) {
             if p.kind == "send" {
-                out[p.messageId] = p.state == "failed" ? .failed(localId: p.localId, reason: p.error ?? "This message wasn't sent.") : .sending
+                switch p.state {
+                case "failed": out[p.messageId] = .failed(localId: p.localId, reason: p.error ?? "This message wasn't sent.")
+                case "held": out[p.messageId] = .held(localId: p.localId, name: nameOf(p.heldFor ?? ""))
+                default: out[p.messageId] = .sending
+                }
             } else if p.state == "failed" {
                 if problem == nil { problem = p.error ?? "That change could not be made." }
                 await client.discardSend(localId: p.localId)
@@ -115,26 +124,39 @@ struct SendStateLine: View {
         switch state {
         case .sending:
             HStack(spacing: 5) {
-                Image(systemName: "clock").font(.system(size: 9))
-                Text("Sending…").font(.system(size: 10))
+                Image(systemName: "clock").font(.skMicro)
+                Text("Sending…").font(.skMicro)
             }
             .foregroundStyle(.white.opacity(0.4))
             .accessibilityLabel("Sending")
         case .failed(let localId, let reason):
             HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.circle.fill").font(.system(size: 11)).foregroundStyle(.orange)
-                Text("Not delivered — \(IdentityHold.isIdentityFailure(reason) ? "on hold until you accept or verify their new security key" : reason)")
-                    .font(.system(size: 11)).foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.circle.fill").font(.skCaption).foregroundStyle(.orange)
+                Text("Not delivered — \(reason)")
+                    .font(.skCaption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
                 if let onRetry {
                     Button("Retry") { onRetry(localId) }.buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(Color.skAccent)
+                        .font(.skCaption.weight(.semibold)).foregroundStyle(Color.skAccent)
                 }
                 if let onDiscard {
                     Button("Discard") { onDiscard(localId) }.buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.6))
+                        .font(.skCaption.weight(.semibold)).foregroundStyle(.white.opacity(0.6))
                 }
             }
+        case .held(let localId, let name):
+            HStack(spacing: 8) {
+                Image(systemName: "pause.circle").font(.skCaption)
+                Text(IdentityHold.heldOutgoing(name: name))
+                    .font(.skCaption)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let onDiscard {
+                    Button("Discard") { onDiscard(localId) }.buttonStyle(.plain)
+                        .font(.skCaption.weight(.semibold)).foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            .foregroundStyle(.white.opacity(0.55))
+            .accessibilityIdentifier("send.held")
         }
     }
 }

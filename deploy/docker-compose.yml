@@ -15,7 +15,8 @@
 # The admin page is published on 127.0.0.1 only. It is plain HTTP, and while the skwod has no
 # owner it shows the owner setup code, so it must not cross a network. From another computer,
 # tunnel to it:  ssh -L 3477:127.0.0.1:3477 you@this-machine   then open http://127.0.0.1:3477
-# (SKWOD_ADMIN_BIND=0.0.0.0 publishes it to the LAN again; only on a network you fully trust.)
+# To open it on the LAN instead: SKWOD_ADMIN_BIND=0.0.0.0 SKWOD_ADMIN_ACCESS=lan and an
+# SKWOD_ADMIN_PASSWORD of 12+ characters (the page refuses LAN devices without all three).
 #
 # No domain, no port forwarding, no account: friends reach the server by its key (docs/P2P.md).
 # Also the bundle `skwod init` writes and starts.
@@ -64,6 +65,9 @@ services:
       SKWOD_PUBLIC_FALLBACK: ${SKWOD_PUBLIC_FALLBACK:-}
       SKWOD_NO_P2P: ${SKWOD_NO_P2P:-}
       SKWOD_PUSH_GATEWAYS: ${SKWOD_PUSH_GATEWAYS:-}
+      # Admin page: local (default) answers this machine only; lan needs the password.
+      SKWOD_ADMIN_ACCESS: ${SKWOD_ADMIN_ACCESS:-}
+      SKWOD_ADMIN_PASSWORD: ${SKWOD_ADMIN_PASSWORD:-}
     ports:
       - "${SKWOD_ADMIN_BIND:-127.0.0.1}:${SKWOD_ADMIN_PORT:-3477}:3477"   # admin page, this machine only
       - "${SKWOD_P2P_PORT:-47474}:${SKWOD_P2P_PORT:-47474}/udp"           # p2p (QUIC)

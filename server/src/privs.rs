@@ -75,7 +75,18 @@ pub fn fix_ownership(data: &Path, to: RunAs) -> std::io::Result<Fixed> {
     let is_dir = |st: &nix::sys::stat::FileStat| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR;
 
     // The volume root: opened once, judged and re-owned through its descriptor.
-    let top = Dir::open(&root, dir_flags, Mode::empty()).map_err(io)?;
+    let top = match Dir::open(&root, dir_flags, Mode::empty()) {
+        Ok(top) => top,
+        // The server's own folder after its first start: it made it 0700 as `to`, and root with
+        // only CAP_CHOWN (no DAC_READ_SEARCH) may not open it. That is the normal state of every
+        // later start, not an error; the old error here made `skwod fix-ownership` exit 1, so the
+        // compose bundle's init service failed and the server never came up again.
+        Err(nix::errno::Errno::EACCES) if std::fs::metadata(&root).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.uid() == to.uid && m.gid() == to.gid
+        }) => return Ok(Fixed::default()),
+        Err(e) => return Err(io(e)),
+    };
     let top_stat = fstat(top.as_raw_fd()).map_err(io)?;
     let device = top_stat.st_dev;
     let mut fixed = Fixed::default();
@@ -282,6 +293,29 @@ mod tests {
         // (On macOS /etc canonicalizes to /private/etc; the list is for Linux containers.)
         #[cfg(target_os = "linux")]
         assert!(fix_ownership(Path::new("/etc"), to).is_err());
+    }
+
+    /// Every start after the first: the folder is already the server user's and 0700, so root
+    /// without DAC_READ_SEARCH cannot open it. Nothing to do, and not an error. (As an ordinary
+    /// user, a 0000 folder of our own is refused the same way.)
+    #[test]
+    fn an_unreadable_folder_that_already_belongs_to_the_target_is_a_no_op() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let me = std::fs::metadata(&data).unwrap();
+        let to = RunAs { uid: me.uid(), gid: me.gid() };
+        let other = RunAs { uid: me.uid() + 1, gid: me.gid() };
+        let (mine, theirs) = (fix_ownership(&data, to), fix_ownership(&data, other));
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if nix::unistd::Uid::effective().is_root() {
+            return; // root opens it anyway; nothing to show
+        }
+        assert_eq!(mine.unwrap(), Fixed::default());
+        // Somebody else's unreadable folder is still an error.
+        assert!(theirs.is_err());
     }
 
     /// The race the fd-relative walk exists for: a directory that is swapped for a symlink to

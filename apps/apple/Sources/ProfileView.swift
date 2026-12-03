@@ -93,10 +93,15 @@ struct ProfileView: View {
                     }
                     .controlSize(.large).buttonStyle(.glass).tint(.red)
                     if !deleteError.isEmpty {
-                        Text(deleteError).font(.caption).foregroundStyle(.orange)
+                        Text(deleteError).font(.skCaption).foregroundStyle(.orange)
                     }
                 }
                 .padding()
+                #if os(macOS)
+                // A settings column, not a full-width sheet: cards stretched across a wide window read oddly.
+                .frame(maxWidth: 680)
+                .frame(maxWidth: .infinity)
+                #endif
             }
             .confirmationDialog("Sign out of all Skwods?",
                                 isPresented: $confirmSignOut, titleVisibility: .visible) {
@@ -137,7 +142,7 @@ struct ProfileView: View {
         VStack(alignment: .leading, spacing: 10) {
             SectionHeader(title: "Your own server", systemImage: "server.rack")
             Text("Run your own Skwod on this Mac so friends can join. One click — no account, no domain, and this Mac only ever stores ciphertext.")
-                .font(.caption).foregroundStyle(.white.opacity(0.55))
+                .font(.skCaption).foregroundStyle(.white.opacity(0.55))
             if HostManager.shared.phase == .running {
                 Button {
                     // No owner account on this Mac yet (the server was started from the menu
@@ -174,7 +179,7 @@ struct ProfileView: View {
                 }
             }
             .buttonStyle(.plain)
-            Text(app.current?.name ?? "Signed in").font(.title3.bold()).foregroundStyle(.white)
+            Text(app.current?.name ?? "Signed in").font(.skTitle3.bold()).foregroundStyle(.white)
         }
         .padding(.top, 8)
         .sheet(isPresented: $showAvatarPicker) {
@@ -204,15 +209,15 @@ struct ProfileView: View {
                 Button { Task { await app.activate(w) } } label: {
                     HStack(spacing: 12) {
                         Circle().fill(Color.seeded(w.displayName).gradient).frame(width: 34, height: 34)
-                            .overlay(Text(w.displayName.prefix(1).uppercased()).font(.subheadline.bold()).foregroundStyle(.white))
+                            .overlay(Text(w.displayName.prefix(1).uppercased()).font(.skSubhead.bold()).foregroundStyle(.white))
                         VStack(alignment: .leading, spacing: 1) {
                             Text(w.displayName).foregroundStyle(.white)
                             Text(w.nodeId.map { "Host key \(InviteLink.shortKey($0))" } ?? w.server)
-                                .font(.caption2).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+                                .font(.skMicro).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
                         }
                         Spacer()
                         if w.isSignedOut {
-                            Text("Signed out").font(.caption2).foregroundStyle(.white.opacity(0.5))
+                            Text("Signed out").font(.skMicro).foregroundStyle(.white.opacity(0.5))
                         } else if w.id == app.current?.id {
                             Image(systemName: "checkmark.circle.fill").foregroundStyle(.skAccent)
                         }
@@ -238,7 +243,7 @@ struct ProfileView: View {
                         .buttonStyle(.glass).tint(.white.opacity(0.8))
                 }
             }
-            .controlSize(.regular).font(.subheadline)
+            .controlSize(.regular).font(.skSubhead)
         }
         .padding(16)
         .glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
@@ -252,17 +257,17 @@ struct ProfileView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Reports").foregroundStyle(.white)
                     Text(app.reports.isEmpty ? "Nothing waiting" : "\(app.reports.count) waiting for you")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
                 Spacer()
                 if !app.reports.isEmpty {
-                    Text("\(app.reports.count)").font(.caption.weight(.bold)).foregroundStyle(.black)
+                    Text("\(app.reports.count)").font(.skCaption.weight(.bold)).foregroundStyle(.black)
                         .padding(.horizontal, 8).padding(.vertical, 2).background(.skAccent, in: Capsule())
                         .accessibilityLabel("\(app.reports.count) reports")
                 }
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.4))
+                Image(systemName: "chevron.right").font(.skCaption).foregroundStyle(.white.opacity(0.4))
             }
-            .font(.subheadline).contentShape(Rectangle())
+            .font(.skSubhead).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .padding(16).glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
@@ -281,50 +286,50 @@ struct ProfileView: View {
             row("Key storage", Keychain.backing == .dataProtection ? "Protected keychain" : "Login keychain")
             if Keychain.backing != .dataProtection {
                 Text("This build isn't signed for the protected keychain, so keys are in your login keychain. Release builds use the protected one.")
-                    .font(.caption2).foregroundStyle(.orange.opacity(0.85))
+                    .font(.skMicro).foregroundStyle(.orange.opacity(0.85))
             }
             Divider().overlay(.white.opacity(0.1))
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Devices").foregroundStyle(.white.opacity(0.55))
                     if let deviceCount {
-                        Text("\(deviceCount.count) of \(deviceCount.max)").font(.caption2).foregroundStyle(.white.opacity(0.4))
+                        Text("\(deviceCount.count) of \(deviceCount.max)").font(.skMicro).foregroundStyle(.white.opacity(0.4))
                     }
                 }
                 Spacer()
-                Button { showDevices = true } label: { Text("Manage…").font(.subheadline) }
+                Button { showDevices = true } label: { Text("Manage…").font(.skSubhead) }
                     .buttonStyle(.glass).controlSize(.small).tint(.skAccent)
                     .accessibilityIdentifier("profile.devices")
             }
-            .font(.subheadline)
+            .font(.skSubhead)
             Divider().overlay(.white.opacity(0.1))
             keyBackupRow
             Divider().overlay(.white.opacity(0.1))
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Account PIN").foregroundStyle(.white.opacity(0.55))
-                    Text("Recover faster if you lose every device").font(.caption2).foregroundStyle(.white.opacity(0.4))
+                    Text("Recover faster if you lose every device").font(.skMicro).foregroundStyle(.white.opacity(0.4))
                 }
                 Spacer()
-                Button { showPin = true } label: { Text("Set or change…").font(.subheadline) }
+                Button { showPin = true } label: { Text("Set or change…").font(.skSubhead) }
                     .buttonStyle(.glass).controlSize(.small).tint(.skAccent)
             }
-            .font(.subheadline)
+            .font(.skSubhead)
             Divider().overlay(.white.opacity(0.1))
             Button { showActivity = true } label: {
                 HStack {
                     Text("Security activity").foregroundStyle(.white.opacity(0.55))
                     Spacer()
                     if !app.securityActivity.isEmpty {
-                        Text("\(app.securityActivity.count)").font(.caption).foregroundStyle(.white.opacity(0.45))
+                        Text("\(app.securityActivity.count)").font(.skCaption).foregroundStyle(.white.opacity(0.45))
                     }
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.4))
+                    Image(systemName: "chevron.right").font(.skCaption).foregroundStyle(.white.opacity(0.4))
                 }
-                .font(.subheadline).contentShape(Rectangle())
+                .font(.skSubhead).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             if !accountError.isEmpty {
-                Text(accountError).font(.caption2).foregroundStyle(.orange.opacity(0.9))
+                Text(accountError).font(.skMicro).foregroundStyle(.orange.opacity(0.9))
             }
         }
         .sheet(isPresented: $showDevices, onDismiss: { Task { await refreshAccountRows() } }) { DevicesView() }
@@ -389,23 +394,23 @@ struct ProfileView: View {
                 Text("Recovery key").foregroundStyle(.white.opacity(0.55))
                 if backupEnabled {
                     Text(instantFrom.map { Double($0) / 1000 > Date().timeIntervalSince1970 ? "Instant from \(AccountDates.day($0))" : "Instant restore ready" } ?? "Instant restore ready")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.4))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.4))
                 }
             }
             Spacer()
             if backupEnabled {
                 Label("On", systemImage: "checkmark.seal.fill")
-                    .font(.subheadline).foregroundStyle(.green)
+                    .font(.skSubhead).foregroundStyle(.green)
             } else {
-                Text("Not set").font(.subheadline).foregroundStyle(.orange)
+                Text("Not set").font(.skSubhead).foregroundStyle(.orange)
                 Button { app.recoveryKeyPrompt = .manual } label: {
-                    Text("Save a recovery key…").font(.subheadline)
+                    Text("Save a recovery key…").font(.skSubhead)
                 }
                 .buttonStyle(.glass).controlSize(.small).tint(.skAccent)
                 .accessibilityIdentifier("profile.recoverykey")
             }
         }
-        .font(.subheadline)
+        .font(.skSubhead)
         if backupEnabled {
             HStack(spacing: 14) {
                 Button("Replace…") { app.recoveryKeyPrompt = .manual }
@@ -413,10 +418,10 @@ struct ProfileView: View {
                 Spacer()
                 Button("Turn off…") { confirmDisableBackup = true }.foregroundStyle(.white.opacity(0.5))
             }
-            .buttonStyle(.plain).font(.caption).foregroundStyle(.skAccent)
+            .buttonStyle(.plain).font(.skCaption).foregroundStyle(.skAccent)
         } else {
             Text("Without one, losing every device means losing your messages.")
-                .font(.caption2).foregroundStyle(.orange.opacity(0.85))
+                .font(.skMicro).foregroundStyle(.orange.opacity(0.85))
         }
     }
 
@@ -430,14 +435,14 @@ struct ProfileView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Hide Skwod in the app switcher").foregroundStyle(.white)
                     Text("Shows the logo instead of your chats when Skwod isn't in front.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
             }
             Toggle(isOn: $screenSecurity) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Block screenshots and screen recording").foregroundStyle(.white)
                     Text("Keeps Skwod out of screenshots, recordings and screen sharing on this device. It can't stop someone photographing the screen.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
             }
             Toggle(isOn: Binding(get: { TypingSetting.isOn() },
@@ -445,22 +450,31 @@ struct ProfileView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Send typing indicators").foregroundStyle(.white)
                     Text("Others see when you're typing, and you see when they are. Off: neither. The host can see when you're typing in a chat, just as it sees when you send.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
             }
             .accessibilityIdentifier("privacy.typing")
+            Toggle(isOn: Binding(get: { LinkPreviewSetting.isOn() },
+                                 set: { UserDefaults.standard.set($0, forKey: LinkPreviewSetting.key); previewsTick += 1 })) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Link previews").foregroundStyle(.white)
+                    Text("A link you type or paste offers “Add preview”. Only when you tap it does this device fetch the page's title and picture, and send them inside your encrypted message, so the people you send it to never contact that site. That site sees this device's IP address. Off: no previews, nothing is fetched.")
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
+                }
+            }
+            .accessibilityIdentifier("privacy.linkPreviews")
             Toggle(isOn: Binding(get: { SoundSettings.received }, set: { SoundSettings.received = $0; previewsTick += 1 })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Sound for new messages").foregroundStyle(.white)
                     Text("A short sound when a message arrives in a chat you're not looking at. Never under Do Not Disturb.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
             }
             Toggle(isOn: Binding(get: { SoundSettings.sent }, set: { SoundSettings.sent = $0; previewsTick += 1 })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Sound when a message is sent").foregroundStyle(.white)
                     Text("A soft sound once your message has been delivered to the skwod.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
             }
             #if os(macOS)
@@ -469,7 +483,7 @@ struct ProfileView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Show message text in notifications").foregroundStyle(.white)
                     Text("Off: notifications only say “New message”.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
             }
             #endif
@@ -477,7 +491,7 @@ struct ProfileView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Play story music only when I tap").foregroundStyle(.white)
                     Text("A story's song is fetched for you by this Skwod's host, never straight from Apple — so Apple doesn't see you, but the host sees which song you played and when. Off: it starts when you open the story. On: nothing is fetched until you tap the song. Song cards in chats and posts follow it too: on, not even their cover loads until you tap play.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45)).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45)).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .accessibilityIdentifier("privacy.storyMusicTapToPlay")
@@ -496,9 +510,9 @@ struct ProfileView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Play full songs with my Apple Music account").foregroundStyle(.white)
                     Text("Uses your Apple Music subscription on this device, so Apple sees which songs you play. For song cards in chats and posts; without a subscription they play the short preview as before. Stories always play the part their author chose.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45)).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45)).fixedSize(horizontal: false, vertical: true)
                     if !fullSongsNote.isEmpty {
-                        Text(fullSongsNote).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        Text(fullSongsNote).font(.skMicro).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -510,7 +524,7 @@ struct ProfileView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Show message text in notifications").foregroundStyle(.white)
                         Text("Decrypted on this device after the notification arrives. Off: notifications only say “New message”.")
-                            .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                            .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                     }
                 }
                 .id(previewsTick)
@@ -518,7 +532,7 @@ struct ProfileView: View {
                     // A host older than build 45 is given no push registration (it would need
                     // this phone's raw push tokens, which cannot be taken back).
                     Text("This skwod's host needs updating before it can send notifications to this phone. Until then you'll see messages and calls only while Skwod is open.")
-                        .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("privacy.pushHostNeedsUpdate")
                 }
             }
@@ -532,7 +546,7 @@ struct ProfileView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Use a relay when needed").foregroundStyle(.white)
                     Text("On: if a direct connection to your host isn't possible, an independent relay passes the encrypted traffic along and can see that your two devices are talking — never what is said. Off: direct connections only; some networks won't be able to reach your host.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45)).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45)).fixedSize(horizontal: false, vertical: true)
                 }
             }
             HStack {
@@ -540,9 +554,9 @@ struct ProfileView: View {
                 Spacer()
                 ConnectionPill()
             }
-            .font(.subheadline)
+            .font(.skSubhead)
         }
-        .tint(.skAccent).font(.subheadline)
+        .tint(.skAccent).font(.skSubhead)
         .padding(16)
         .glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
     }
@@ -558,15 +572,15 @@ struct ProfileView: View {
                 Spacer()
                 Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
             }
-            .font(.subheadline)
+            .font(.skSubhead)
             Divider().overlay(.white.opacity(0.1))
             Button { showLicenses = true } label: {
                 HStack {
                     Text("Licenses & acknowledgements").foregroundStyle(.white.opacity(0.55))
                     Spacer()
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.4))
+                    Image(systemName: "chevron.right").font(.skCaption).foregroundStyle(.white.opacity(0.4))
                 }
-                .font(.subheadline).contentShape(Rectangle())
+                .font(.skSubhead).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -584,7 +598,7 @@ struct ProfileView: View {
                 Text("Updates").foregroundStyle(.white.opacity(0.55))
                 Spacer()
                 Button { sparkle.checkForUpdates() } label: {
-                    Text("Check for updates").font(.subheadline).foregroundStyle(.skAccent)
+                    Text("Check for updates").font(.skSubhead).foregroundStyle(.skAccent)
                 }
                 .buttonStyle(.plain)
                 .disabled(!sparkle.canCheckForUpdates)
@@ -594,12 +608,12 @@ struct ProfileView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Check for updates automatically").foregroundStyle(.white)
                         Text("Once a day Skwod asks GitHub, where its releases are published, whether a new version is out, and installs it when you quit. While this Mac is hosting a Skwod it asks before any install that would restart the server. GitHub sees your IP address and nothing else.")
-                            .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                            .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                     }
                 }
             }
         }
-        .font(.subheadline)
+        .font(.skSubhead)
         #else
         HStack {
             Text("Updates").foregroundStyle(.white.opacity(0.55))
@@ -609,7 +623,7 @@ struct ProfileView: View {
                     Task { await updater.install(serverURL: app.serverURL) }
                 } label: {
                     Label("Update available", systemImage: "arrow.down.circle.fill")
-                        .font(.subheadline).foregroundStyle(.skAccent)
+                        .font(.skSubhead).foregroundStyle(.skAccent)
                 }
                 .buttonStyle(.plain)
             } else if case .checking = updater.phase {
@@ -619,12 +633,12 @@ struct ProfileView: View {
                     Task { await updater.check(serverURL: app.serverURL, manual: true) }
                 } label: {
                     Text(updater.lastCheckWasManual ? "Up to date" : "Check for updates")
-                        .font(.subheadline).foregroundStyle(.skAccent)
+                        .font(.skSubhead).foregroundStyle(.skAccent)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .font(.subheadline)
+        .font(.skSubhead)
         #endif
     }
 
@@ -635,7 +649,7 @@ struct ProfileView: View {
             Text(value.count > 22 ? value.prefix(22) + "…" : value)
                 .font(.system(.subheadline, design: .monospaced)).foregroundStyle(.white)
         }
-        .font(.subheadline)
+        .font(.skSubhead)
     }
 }
 

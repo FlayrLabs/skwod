@@ -125,8 +125,23 @@ enum ComposerIntake {
 /// remove button.
 struct StagedAttachmentsTray: View {
     @Binding var staged: [StagedAttachment]
+    /// A staged picture being edited before it is sent (build 55: filters, crop, rotate).
+    @State private var editing: StagedAttachment?
+    /// An edited picture that could not be taken in (build 54 review, M4): said, and the
+    /// unedited original is taken off the tray rather than sent in its place.
+    @State private var editProblem: String?
 
     var body: some View {
+        // The alert sits outside the tray: removing the last picture takes the tray away.
+        tray
+            .alert("Couldn't use the edit", isPresented: Binding(get: { editProblem != nil }, set: { if !$0 { editProblem = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(editProblem ?? "")
+            }
+    }
+
+    @ViewBuilder private var tray: some View {
         if !staged.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -138,7 +153,7 @@ struct StagedAttachmentsTray: View {
                                 } else {
                                     VStack(spacing: 4) {
                                         Image(systemName: "doc.fill").font(.system(size: 22)).foregroundStyle(.white.opacity(0.7))
-                                        Text(item.name).font(.caption2).foregroundStyle(.white.opacity(0.7))
+                                        Text(item.name).font(.skMicro).foregroundStyle(.white.opacity(0.7))
                                             .lineLimit(2).multilineTextAlignment(.center)
                                     }
                                     .padding(6)
@@ -147,6 +162,17 @@ struct StagedAttachmentsTray: View {
                             .frame(width: 72, height: 72)
                             .background(.white.opacity(0.06))
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(alignment: .bottomLeading) {
+                                if case .image = item.payload {
+                                    Image(systemName: "slider.horizontal.3").font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white).padding(4)
+                                        .background(.black.opacity(0.55), in: Circle()).padding(4)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .onTapGesture { if case .image = item.payload { editing = item } }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityHint("Edit the picture")
                             Button {
                                 staged.removeAll { $0.id == item.id }
                             } label: {
@@ -164,6 +190,22 @@ struct StagedAttachmentsTray: View {
             }
             .frame(height: 76)
             .accessibilityIdentifier("composer.staged")
+            .photoEditorCover(item: $editing) { item in
+                if case .image(let data) = item.payload {
+                    PhotoEditorView(original: data, onDone: { edited in
+                        if let i = staged.firstIndex(where: { $0.id == item.id }) {
+                            switch ComposerIntake.image(edited, name: item.name) {
+                            case .success(let replaced): staged[i] = replaced
+                            case .failure(let problem):
+                                // Never the unedited original in place of the edit (M4).
+                                staged.remove(at: i)
+                                editProblem = ComposerIntake.sentence(problem) + " The picture was removed, so nothing unedited is sent."
+                            }
+                        }
+                        editing = nil
+                    }, onCancel: { editing = nil })
+                }
+            }
         }
     }
 }

@@ -219,3 +219,37 @@ async fn passphrase_backup_restores_identity_and_space_keys_on_a_fresh_device() 
     c.unregister_device(interim.clone()).await.expect("unregister own device");
     assert!(c.unregister_device(interim).await.is_err(), "second delete is a 404");
 }
+
+/// 0.53.1: a backup that names an OLDER row id of its identity — the identity lives on under
+/// another row (an erase and a restore later, say) — restores onto that existing row by a
+/// re-key: the server refuses to register the identity again (409, naming the row), and the
+/// re-key proves the identity key and this install. Same device id as the live row,
+/// generation up, and never a second row for the identity.
+#[tokio::test]
+async fn a_backup_naming_an_old_row_restores_onto_the_identitys_row() {
+    let Some(server) = start_server().await else { return };
+    let caches = tempfile::tempdir().unwrap();
+    let _session = ApiClient::new(&server.base).signup("renamed", "password123").await.expect("signup");
+    let a = SkwodClient::new(server.base.clone(), fresh_token(&server.base.clone(), "renamed", "password123").await);
+    assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), KEY_A.into()).await.expect("attach a"));
+    let old_id = a.register_device().await.expect("register a");
+    a.enable_key_backup("correct horse battery".into()).await.expect("enable backup");
+    // The identity now lives under another row id; the backup still names the old one.
+    let live_id = "0b742000-0000-4000-8000-000000000001";
+    let db = server._dir.path().join("skwod.db");
+    let sql = |q: String| {
+        let out = Command::new("sqlite3").arg(&db).arg(q).output().expect("sqlite3");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sql(format!("UPDATE user_devices SET device_id = '{live_id}' WHERE device_id = '{old_id}'"));
+    season_recovery_key(&server);
+
+    let b = SkwodClient::new(server.base.clone(), fresh_token(&server.base.clone(), "renamed", "password123").await);
+    assert!(!b.attach_cache(cache_path(&caches, "b.sqlite3"), KEY_B.into()).await.expect("attach b"));
+    assert!(b.restore_key_backup("correct horse battery".into()).await.expect("restore"));
+    assert_eq!(b.device_state().await, skwod_core::DeviceState::Active);
+    assert_eq!(b.current_device_id().await.as_deref(), Some(live_id), "the identity's existing row");
+    assert_eq!(sql(format!("SELECT generation FROM user_devices WHERE device_id = '{live_id}'")), "1", "moved here by a re-key");
+    assert_eq!(sql("SELECT count(*) FROM user_devices".into()), "1", "never a second row");
+}

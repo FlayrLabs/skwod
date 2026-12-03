@@ -678,3 +678,180 @@ async fn a_password_change_keeps_the_unused_successor_only_with_the_key() {
         assert_eq!(alive(&server.base, &next.token).await, with_key, "with_key = {with_key}");
     }
 }
+
+/// Let Bob's registration-lock PIN age past the reset hold (only then does a reset with it
+/// complete at once), as time would.
+fn season_pin(server: &ServerGuard) {
+    let status = Command::new("sqlite3")
+        .arg(server._dir.path().join("skwod.db"))
+        .arg("UPDATE e2ee_accounts SET pin_set_at = 1")
+        .status()
+        .expect("sqlite3 (to age the PIN)");
+    assert!(status.success());
+}
+
+/// Build 55, end to end: Bob — NOT verified by Alice — loses his phone and resets his account
+/// on a new install (a new key nobody vouched for). On Alice's device everything with that key
+/// is held, both ways, until SHE accepts: her DM waits in the outbox as "held" (never sealed to
+/// the new key), his DM is held (not shown, one content-free arrival), the channel goes on
+/// without his new device. Accept delivers his DM, sends hers, in order, and keys the channel
+/// for him from then on — what was written in the channel before stays unreadable to him.
+#[tokio::test]
+async fn a_contacts_reset_is_held_both_ways_until_this_member_accepts() {
+    let Some(p) = pair().await else { return };
+    let dm = p.bobs.open_dm(p.alice.clone()).await.unwrap();
+    p.bobs.send_dm(dm.clone(), p.alice.clone(), p.phone_dev.clone(), "before".into()).await.unwrap();
+    settle(&[(&p.phone, &p.alice), (&p.bobs, &p.bob)]).await;
+    let _ = p.phone.sync_dms().await;
+    assert!(!p.phone.contact_status(p.bob.clone()).await.verified);
+
+    // Bob's phone is gone; a new install resets the account with his (seasoned) PIN.
+    p.bobs.set_registration_pin(Some("482913".into()), None).await.expect("pin");
+    season_pin(&p.server);
+    let new_bob = install(&p.server, &p.caches, "bobby", "bob-new.sqlite3", 'f', "Bob's new phone").await;
+    assert!(matches!(new_bob.register_device().await, Err(CoreError::LinkRequired { .. })));
+    new_bob.reset_devices(Some("482913".into())).await.expect("reset with the seasoned PIN");
+
+    // Alice writes to Bob: held, not failed, not sealed to anyone.
+    let held_id = p.phone.queue_dm(dm.clone(), vec![p.bob.clone()], "while held".into(), None, vec![]).await.unwrap();
+    let report = p.phone.flush_outbox().await;
+    assert_eq!((report.held, report.sent, report.failed), (1, 0, 0), "{report:?}");
+    let pending = p.phone.pending_sends(Some(format!("dm:{dm}"))).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!((pending[0].state.as_str(), pending[0].held_for.as_deref(), pending[0].message_id.as_str()), ("held", Some(p.bob.as_str()), held_id.as_str()));
+    let status = p.phone.contact_status(p.bob.clone()).await;
+    assert!(status.sends_held && status.unvouched_devices == 1 && status.devices == 0, "{status:?}");
+    let notices = p.phone.take_security_notices().await;
+    assert_eq!(notices.iter().filter(|n| n.user_id == p.bob && (n.kind == "identity_changed" || n.kind == "unverified_contact_device")).count(), 1, "ONE notice for the key change");
+    // The channel goes on: Alice posts, and her key does not go to Bob's new device.
+    p.phone.sync_channel_membership(p.channel.clone(), p.server_id.clone(), p.alice.clone()).await.expect("channel key round");
+    p.phone.send_channel_message(p.channel.clone(), "channel while held".into()).await.expect("the channel is not held");
+
+    // Bob (new phone) writes to Alice: held on her side — not in history, counted, announced once.
+    let new_dm = new_bob.open_dm(p.alice.clone()).await.unwrap();
+    assert_eq!(new_dm, dm);
+    new_bob.send_dm(dm.clone(), p.alice.clone(), p.phone_dev.clone(), "it's me, new phone".into()).await.expect("bob sends");
+    new_bob.send_dm(dm.clone(), p.alice.clone(), p.phone_dev.clone(), "really".into()).await.expect("bob sends again");
+    settle(&[(&p.phone, &p.alice)]).await;
+    let _ = p.phone.sync_dms().await;
+    let shown: Vec<String> = p.phone.history(format!("dm:{dm}")).await.into_iter().filter_map(|m| m.content).collect();
+    assert!(!shown.iter().any(|t| t.contains("new phone") || t == "really"), "held, not shown: {shown:?}");
+    assert_eq!(p.phone.contact_status(p.bob.clone()).await.held_incoming, 2);
+    assert_eq!(p.phone.take_held_arrivals().await, std::slice::from_ref(&p.bob));
+    assert!(p.phone.take_held_arrivals().await.is_empty());
+    let _ = new_bob.fetch_channel_messages(p.channel.clone(), p.bob.clone()).await;
+    assert!(!texts(&new_bob, &p.channel, &p.bob).await.contains(&"channel while held".to_string()));
+
+    // While held, the safety number on Alice's screen is the one on Bob's NEW phone (it covers
+    // the held key), so the two can compare and Verify is a way out too.
+    let on_alices = p.phone.safety_number(p.alice.clone(), p.bob.clone(), String::new()).await.expect("a number while held");
+    let on_bobs_new = new_bob.safety_number(p.bob.clone(), p.alice.clone(), String::new()).await.expect("his number");
+    assert_eq!(on_alices, on_bobs_new);
+    // Alice accepts the key the banner showed: his messages appear in order, hers goes out.
+    let shown_fp = p.phone.contact_status(p.bob.clone()).await.accept_fingerprint;
+    p.phone.accept_identity_change(p.bob.clone(), String::new(), shown_fp).await.expect("accept");
+    let after: Vec<String> = p.phone.history(format!("dm:{dm}")).await.into_iter().filter_map(|m| m.content).collect();
+    let (i, j) = (after.iter().position(|t| t == "it's me, new phone"), after.iter().position(|t| t == "really"));
+    assert!(i.is_some() && j.is_some() && i < j, "{after:?}");
+    assert!(p.phone.pending_sends(Some(format!("dm:{dm}"))).await.is_empty(), "the held DM went out");
+    let status = p.phone.contact_status(p.bob.clone()).await;
+    assert!(!status.sends_held && status.held_incoming == 0, "{status:?}");
+    settle(&[(&new_bob, &p.bob)]).await;
+    let _ = new_bob.sync_dms().await;
+    let bobs: Vec<String> = new_bob.history(format!("dm:{dm}")).await.into_iter().filter_map(|m| m.content).collect();
+    assert!(bobs.contains(&"while held".to_string()), "{bobs:?}");
+    // The channel: keyed for his new device from now on; what was written while held is not
+    // handed over (forward secrecy holds for the new key).
+    p.phone.sync_channel_membership(p.channel.clone(), p.server_id.clone(), p.alice.clone()).await.expect("channel key round");
+    p.phone.send_channel_message(p.channel.clone(), "after accept".into()).await.unwrap();
+    settle(&[(&new_bob, &p.bob), (&p.phone, &p.alice)]).await;
+    let seen = texts(&new_bob, &p.channel, &p.bob).await;
+    settle(&[(&new_bob, &p.bob), (&p.phone, &p.alice)]).await;
+    let seen_again = texts(&new_bob, &p.channel, &p.bob).await;
+    assert!(seen.contains(&"after accept".to_string()) || seen_again.contains(&"after accept".to_string()), "{seen_again:?}");
+    assert!(!seen_again.contains(&"channel while held".to_string()), "{seen_again:?}");
+}
+
+/// Build 55, the field report: a contact's reinstall must hold only what is between this member
+/// and that contact. With Bob's reset on hold at Alice: (a) her channel posts, the channel key
+/// for a member, and her DMs to Carol go out as usual — the held DM to Bob does not stand in
+/// front of them; (b) Alice's OTHER device (her Mac) holds Bob's new-key DM too — never a
+/// "couldn't decrypt" row — and (c) the accept she makes on her phone releases it there.
+#[tokio::test]
+async fn a_held_contact_holds_nothing_else_and_a_siblings_accept_releases_it_here() {
+    let Some(p) = pair().await else { return };
+    // Carol is in the space too; Alice has a second device (her Mac).
+    let c = ApiClient::new(&p.server.base).signup("carol", PASSWORD).await.expect("signup carol");
+    let carols = install(&p.server, &p.caches, "carol", "carol.sqlite3", 'e', "Carol's phone").await;
+    carols.register_device().await.expect("register carol");
+    let invite = p.phone.invite_to_space(p.server_id.clone(), "code".into(), None).await.unwrap();
+    assert!(carols.join_by_code(invite).await.unwrap().pending);
+    p.phone.approve_join_request(p.server_id.clone(), c.user_id.clone()).await.unwrap();
+    p.phone.approve_member(p.server_id.clone(), c.user_id.clone()).await.unwrap();
+    let (mac, _) = link(&p, "mac.sqlite3", 'd', "Alice's Mac").await;
+    let everyone = [(&p.phone, &p.alice), (&mac, &p.alice), (&p.bobs, &p.bob), (&carols, &c.user_id)];
+    settle(&everyone).await;
+    for (cl, me) in everyone {
+        cl.sync_channel_membership(p.channel.clone(), p.server_id.clone(), me.clone()).await.expect("channel key");
+    }
+    settle(&everyone).await;
+    // Both of Alice's devices know Bob (first contact: trusted on first use).
+    let dm = p.bobs.open_dm(p.alice.clone()).await.unwrap();
+    p.bobs.send_dm(dm.clone(), p.alice.clone(), p.phone_dev.clone(), "before".into()).await.unwrap();
+    for cl in [&p.phone, &mac] {
+        let _ = cl.sync_dms().await;
+        assert!(!cl.contact_status(p.bob.clone()).await.sends_held);
+    }
+
+    // Bob resets onto a new install.
+    p.bobs.set_registration_pin(Some("482913".into()), None).await.expect("pin");
+    season_pin(&p.server);
+    let new_bob = install(&p.server, &p.caches, "bobby", "bob-new.sqlite3", 'f', "Bob's new phone").await;
+    assert!(matches!(new_bob.register_device().await, Err(CoreError::LinkRequired { .. })));
+    new_bob.reset_devices(Some("482913".into())).await.expect("reset");
+
+    // (a) A held DM to Bob first in the queue; then a DM to Carol and a channel post.
+    let carol_dm = p.phone.open_dm(c.user_id.clone()).await.unwrap();
+    p.phone.queue_dm(dm.clone(), vec![p.bob.clone()], "to bob, held".into(), None, vec![]).await.unwrap();
+    p.phone.queue_dm(carol_dm.clone(), vec![c.user_id.clone()], "to carol".into(), None, vec![]).await.unwrap();
+    let report = p.phone.flush_outbox().await;
+    assert_eq!((report.held, report.sent, report.failed), (1, 1, 0), "only Bob's DM waits: {report:?}");
+    p.phone.sync_channel_membership(p.channel.clone(), p.server_id.clone(), p.alice.clone()).await.expect("channel key round");
+    p.phone.send_channel_message(p.channel.clone(), "channel while bob is held".into()).await.expect("the channel is not held");
+    settle(&everyone).await;
+    let _ = carols.sync_dms().await;
+    let carol_dms: Vec<String> = carols.history(format!("dm:{carol_dm}")).await.into_iter().filter_map(|m| m.content).collect();
+    assert!(carol_dms.contains(&"to carol".to_string()), "{carol_dms:?}");
+    let carol_sees = texts(&carols, &p.channel, &c.user_id).await;
+    assert!(carol_sees.contains(&"channel while bob is held".to_string()), "{carol_sees:?}");
+    assert!(!carol_sees.iter().any(|t| is_placeholder(t)), "{carol_sees:?}");
+    let mac_sees = texts(&mac, &p.channel, &p.alice).await;
+    assert!(mac_sees.contains(&"channel while bob is held".to_string()), "{mac_sees:?}");
+
+    // (b) Bob's new phone writes to Alice: held on BOTH her devices; nothing undecryptable.
+    new_bob.send_dm(dm.clone(), p.alice.clone(), p.phone_dev.clone(), "new phone, who dis".into()).await.expect("bob sends");
+    settle(&[(&p.phone, &p.alice), (&mac, &p.alice)]).await;
+    for (cl, name) in [(&p.phone, "phone"), (&mac, "mac")] {
+        let _ = cl.sync_dms().await;
+        let rows: Vec<String> = cl.history(format!("dm:{dm}")).await.into_iter().filter_map(|m| m.content).collect();
+        assert!(!rows.iter().any(|t| t.contains("who dis") || is_placeholder(t)), "{name}: held, never shown nor 'couldn't decrypt': {rows:?}");
+        let st = cl.contact_status(p.bob.clone()).await;
+        assert!(st.sends_held && st.held_incoming == 1, "{name}: {st:?}");
+    }
+
+    // (c) Alice accepts on her phone; her Mac follows (sibling sync) and shows the DM.
+    let shown = p.phone.contact_status(p.bob.clone()).await.accept_fingerprint;
+    p.phone.accept_identity_change(p.bob.clone(), String::new(), shown).await.expect("accept");
+    let mut released = Vec::new();
+    for _ in 0..4 {
+        settle(&[(&mac, &p.alice), (&p.phone, &p.alice)]).await;
+        let _ = mac.sync_dms().await;
+        released = mac.history(format!("dm:{dm}")).await.into_iter().filter_map(|m| m.content).collect();
+        if released.iter().any(|t| t.contains("who dis")) {
+            break;
+        }
+    }
+    assert!(released.iter().any(|t| t.contains("who dis")), "the Mac released it: {released:?}");
+    let st = mac.contact_status(p.bob.clone()).await;
+    assert!(!st.sends_held && st.held_incoming == 0, "{st:?}");
+}

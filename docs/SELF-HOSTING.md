@@ -154,8 +154,10 @@ ssh -L 3477:127.0.0.1:3477 you@the-box      # keep it open; then browse http://1
 ```
 
 Synology: enable SSH (Control Panel → Terminal & SNMP) for the setup and switch it off again.
-`SKWOD_ADMIN_BIND=0.0.0.0` puts the page back on the LAN; do that only on a network where you
-trust every device, and never on a VPS (Docker's published ports bypass `ufw`).
+To put the page on the LAN, set all three: `SKWOD_ADMIN_BIND=0.0.0.0`, `SKWOD_ADMIN_ACCESS=lan`
+and `SKWOD_ADMIN_PASSWORD` (12+ characters). With the default `SKWOD_ADMIN_ACCESS=local` the page
+refuses every device but this machine, whatever it is bound to. Only on a network where you trust
+every device (it is plain HTTP), and never on a VPS (Docker's published ports bypass `ufw`).
 
 **Unraid**: see **[UNRAID.md](UNRAID.md)**. In short: download
 [`deploy/unraid/skwod.xml`](../deploy/unraid/skwod.xml) to
@@ -469,7 +471,10 @@ All optional environment variables of `skwod run`; the defaults suit a group of 
 |---|---|---|
 | `SKWOD_REQUIRE_BOUND_SESSIONS` | on | Once an account has a device, a sign-in that has not proved which install it is (the password alone) reaches only linking, restoring and binding. Build-45 apps bind before their first request; an app from before build 45 stops working against this server until it is updated. `0` (or `false`, `no`, `off`) turns it off for hosts whose members cannot update yet — update the host first, the members next, then remove the `0`. A superseded or removed install is refused everything regardless of this. Devices registered before build 44 keep working until their own install has claimed them. |
 | `SKWOD_REQUIRE_DEVICE_PROOFS` | on | Clearing a channel, clearing, purging or deleting a space and changing the voice server need a request signed by the device of whoever does it, not just a session of it. Build-45 apps sign them. `0` turns it off (an unsigned request from a current install is then accepted again). |
-| `SKWOD_ADMIN_LOCAL_PEERS` | none | Addresses or CIDRs, besides this machine, that the admin page may send the **owner setup code** to. The page is plain HTTP: name only addresses on the host itself (for example a container network gateway that is not detected). |
+| `SKWOD_ADMIN_ACCESS` | `local` | Who may open the admin page. `local`: this machine only; on a non-loopback bind (a container, host networking) every other peer is refused. `lan`: anyone who reaches the port, signing in with `SKWOD_ADMIN_PASSWORD` only (no one-time token); refused, and `local` used instead, without a valid password. |
+| `SKWOD_ADMIN_PASSWORD` | none | Admin page password, 12+ characters, common or repetitive ones refused (the log says why). Works next to the one-time token with `local`; required for `lan`. Kept only as an Argon2id hash in `<data>/admin-password`; removed from the process environment at start; changing it replaces the hash, clearing it removes it. |
+| `SKWOD_ADMIN_HOSTS` | none | Extra names (comma-separated) the admin page may be opened by, on a non-loopback bind. Addresses, one-label names (`tower`) and `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain` names are always accepted (add a private-network name here if you reach the box by one); other DNS names are refused (DNS rebinding). |
+| `SKWOD_ADMIN_LOCAL_PEERS` | none | Addresses or CIDRs, besides this machine, that the admin page treats as this machine: they may see the **owner setup code**, and password sign-ins from each get their own allowance, outside the network's slowdown. The page is plain HTTP: name only addresses on the host itself, or your own computer. The container's gateway counts by itself only on a Docker default bridge network (172.16.0.0/12, or 192.168.0.0/16 in /20 or larger); other networks need it named here, and macvlan/ipvlan (Unraid br0) is not supported for `local` access. **Locked out in `lan` mode** (the page answers *"busy, try again shortly"* or signs in very slowly because something on the network keeps guessing): add your own computer's address here and restart, or switch to `SKWOD_ADMIN_ACCESS=local`, restart, and sign in through an SSH tunnel with the new one-time token from the log. |
 | `SKWOD_MAX_UPLOAD_MB` | `100` | The largest **single file** a member may send, in megabytes (1 to 1900). The apps read it from the server, refuse a larger file before encrypting it and show this number; the server refuses it too, whatever the app believed. |
 | `SKWOD_BLOB_QUOTA_MB` | `5120` | Attachment storage one account may hold (declared sizes of all its uploads). A member who hits it is told to delete messages with attachments or ask you for more. |
 | `SKWOD_BLOB_FREE_FLOOR_MB` | `1024` | Uploads are refused while the data volume has less free space than this, so attachments cannot fill your disk. |

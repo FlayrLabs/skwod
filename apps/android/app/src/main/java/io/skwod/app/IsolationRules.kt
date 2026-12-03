@@ -69,7 +69,7 @@ object RealtimeRules {
 /** Notices that were raised for one workspace, once another is in use. */
 object NoticeRules {
     /**
-     * Every notice is still shown — but its action ("Accept devices") was offered for the
+     * Every notice is still shown — but its action ("Open conversation") was offered for the
      * workspace that raised it, and would now run against whichever client is current.
      * After a switch a notice can only be acknowledged.
      */

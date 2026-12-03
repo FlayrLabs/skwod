@@ -310,6 +310,8 @@ class UpdaterTest {
     @Test fun packagedReleaseVerifiesWithThePinnedKey() {
         val dir = System.getenv("SKWOD_RELEASE_DIR")
         assumeTrue("SKWOD_RELEASE_DIR not set", !dir.isNullOrEmpty())
+        // The official build is the one with the updater (package-release.sh passes -Pskwod.selfUpdate=true).
+        assertTrue("an official release must be built with -Pskwod.selfUpdate=true", BuildConfig.SKWOD_SELF_UPDATE)
         val manifest = File(dir, "manifest.json")
         assertTrue("missing ${manifest.path}", manifest.isFile)
         // Build 0 = "any build is newer": we are checking the artifact, not this checkout's version.

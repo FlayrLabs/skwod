@@ -159,6 +159,11 @@ final class ChatModel: ObservableObject {
     private var refused: Set<String> = []
     /// Servers this account may create channels in.
     @Published private(set) var channelCreators: Set<String> = []
+    /// Servers where this account may create invites (owner, Manage Invites, Administrator), and
+    /// the servers that has been asked for: an unasked server offers every invite tool (the host
+    /// enforces it either way).
+    @Published private(set) var inviteCreators: Set<String> = []
+    @Published private(set) var inviteRightsKnown: Set<String> = []
     /// Unsent text by conversation (memory only), and what was left in the one that went away.
     private var drafts: [String: String] = [:]
     @Published private(set) var closedDraft: String?
@@ -235,7 +240,7 @@ final class ChatModel: ObservableObject {
     private func resetLanding() {
         memory = ChannelMemory(); memoryRead = false; memoryWrite = nil
         listsReady = false; overview = false
-        refused = []; channelCreators = []; drafts = [:]; closedDraft = nil
+        refused = []; channelCreators = []; inviteCreators = []; inviteRightsKnown = []; drafts = [:]; closedDraft = nil
         backStack = []; forwardStack = []
         landing.asked(.init(reveal: landing.want?.reveal == true))
     }
@@ -892,6 +897,9 @@ final class ChatModel: ObservableObject {
             pinnedOwners[sid] = .some(pinned)
             if Landing.mayCreateChannels(isOwner: pinned == me, permissions: ServerRoleRule.permissions(myRoleIds: mine, roles: ruleRoles)) { channelCreators.insert(sid) }
             else { channelCreators.remove(sid) }
+            if InviteRule.mayCreateInvites(isOwner: pinned == me, permissions: ServerRoleRule.permissions(myRoleIds: mine, roles: ruleRoles)) { inviteCreators.insert(sid) }
+            else { inviteCreators.remove(sid) }
+            inviteRightsKnown.insert(sid)
             serverRoles[sid] = ServerRoleRule.role(me: me, ownerId: pinned, myRoleIds: mine, roles: ruleRoles)
             var perms: [String: Int64] = [:]
             for m in members.prefix(5000) {

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { linksFromManifest, resolveRelease } from './release.mjs'
+import { linksFromManifest, resolveRelease, stableLinks } from './release.mjs'
 
 const repo = 'FlayrLabs/skwod-releases'
 const base = `https://github.com/${repo}/releases/download/v41`
@@ -27,11 +27,25 @@ test('anything unexpected falls back (null)', () => {
 
 test('resolveRelease keeps only files that exist and never throws', async () => {
   const ok = (body) => ({ ok: true, json: async () => body })
-  const all = await resolveRelease(repo, { fetchImpl: async (url, o) => (o.method === 'GET' ? ok(manifest()) : { ok: true }) })
+  const versionedOnly = (url) => !url.includes('/latest/download/')
+  const all = await resolveRelease(repo, { fetchImpl: async (url, o) => (o.method === 'GET' ? ok(manifest()) : { ok: versionedOnly(url) }) })
   assert.deepEqual(all, { build: 41, apk: `${base}/skwod-41.apk`, dmg: `${base}/Skwod-41.dmg`, testflight: null })
-  const noDmg = await resolveRelease(repo, { fetchImpl: async (url, o) => (o.method === 'GET' ? ok(manifest()) : { ok: !url.endsWith('.dmg') }) })
+  const noDmg = await resolveRelease(repo, { fetchImpl: async (url, o) => (o.method === 'GET' ? ok(manifest()) : { ok: versionedOnly(url) && !url.endsWith('.dmg') }) })
   assert.equal(noDmg.dmg, null)
   assert.equal(noDmg.apk, `${base}/skwod-41.apk`)
   assert.equal(await resolveRelease(repo, { fetchImpl: async () => ({ ok: false }) }), null)
   assert.equal(await resolveRelease(repo, { fetchImpl: async () => { throw new Error('offline') } }), null)
+})
+
+test('fixed-name copies win: the buttons then always give the newest release', async () => {
+  const ok = (body) => ({ ok: true, json: async () => body })
+  const latest = stableLinks(repo)
+  assert.equal(latest.dmg, `https://github.com/${repo}/releases/latest/download/Skwod.dmg`)
+  assert.equal(latest.apk, `https://github.com/${repo}/releases/latest/download/skwod.apk`)
+  const r = await resolveRelease(repo, { fetchImpl: async (url, o) => (o.method === 'GET' ? ok(manifest()) : { ok: true }) })
+  assert.deepEqual(r, { build: 41, apk: latest.apk, dmg: latest.dmg, testflight: null, always_latest: true })
+  // Only one of the two copies there: neither is used (both buttons stay consistent).
+  const half = await resolveRelease(repo, { fetchImpl: async (url, o) => (o.method === 'GET' ? ok(manifest()) : { ok: !url.endsWith('/latest/download/Skwod.dmg') }) })
+  assert.equal(half.dmg, `${base}/Skwod-41.dmg`)
+  assert.equal(half.apk, `${base}/skwod-41.apk`)
 })

@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
@@ -34,6 +35,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Plays the chosen part of a story's song — the Android peer of the Apple app's
@@ -55,7 +58,6 @@ class StoryClipPlayer(private val ctx: Context) {
     /** The host is being asked for the audio. */
     var loading by mutableStateOf(false)
         private set
-    private var file: java.io.File? = null
     var playing by mutableStateOf(false)
         private set
     /** The real length of the loaded preview (null until it is known). */
@@ -65,36 +67,39 @@ class StoryClipPlayer(private val ctx: Context) {
     private var player: MediaPlayer? = null
     private var prepared = false
     private var clip = MusicClip.FALLBACK
+    /** A post's song: its part plays once, then stops (a story's loops). */
+    private var once = false
     private var held = false
     private var muted = false
+    /** Paused because another app took the audio for a moment: it comes back with the focus. */
+    private var pausedByFocus = false
     private var focus: AudioFocusRequest? = null
     private val audio get() = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     /**
-     * Ask the host for the preview, then play [clip] of it. Suspends while the host answers;
-     * cancelling (the story closed) abandons it.
+     * Ask the host for the preview (or take the copy kept from an earlier open), then play
+     * [clip] of it — looped, or once when [once] (posts; null clip = the whole preview). Suspends
+     * while the host answers; cancelling (the story closed) abandons it.
      */
-    suspend fun start(track: MusicTrack, clip: MusicClip, muted: Boolean, store: BlobStore?) {
+    suspend fun start(track: MusicTrack, clip: MusicClip?, muted: Boolean, store: BlobStore?, once: Boolean = false) {
         stop()
-        this.clip = clip
+        this.once = once
+        this.clip = clip ?: if (once) MusicClip.of(0, MusicClip.MAX_DURATION_MS) else MusicClip.FALLBACK
         this.muted = muted
         val url = StoryMusicPolicy.hostFetchable(track.previewUrl)
         if (url == null || store == null) { problem = "no preview to play"; unavailable = true; return }
         unavailable = false
         loading = true
-        val dir = java.io.File(ctx.cacheDir, "skwod-story-music").apply { mkdirs() }
-        val dest = java.io.File(dir, "${java.util.UUID.randomUUID()}.m4a")
-        try { store.musicPreview(url, dest) }
+        val file = try { MusicPreviewCache.file(ctx, url, store) }
         catch (e: BlobStore.MusicPreviewException) {
             loading = false
             problem = if (e.hostTooOld) "this Skwod's host needs an update to play story music" else "couldn't load the song"
             unavailable = true
             return
         }
-        catch (e: kotlinx.coroutines.CancellationException) { dest.delete(); loading = false; throw e }
+        catch (e: kotlinx.coroutines.CancellationException) { loading = false; throw e }
         loading = false
-        file = dest
-        begin(dest.absolutePath)
+        begin(file.absolutePath)
     }
 
     /** Play the audio the host handed over. */
@@ -112,27 +117,34 @@ class StoryClipPlayer(private val ctx: Context) {
                 applyVolume()
                 loop()
             }
-            p.setOnCompletionListener { if (player === p) loop() }
+            p.setOnCompletionListener { if (player === p) { if (once) finish() else loop() } }
             p.setOnErrorListener { _, _, _ -> if (player === p) { unavailable = true; release() }; true }
             p.prepareAsync()
         } catch (_: Exception) { unavailable = true; release() }
     }
+
+    private fun window(): Pair<Int, Int> = if (once) MusicPlaybackRules.postWindow(clip, previewMs) else clip.window(previewMs)
 
     /** Back to the start of the chosen part, and on (unless held). */
     private fun loop() {
         val p = player ?: return
         if (!prepared) return
         try {
-            p.seekTo(clip.window(previewMs).first)
+            p.seekTo(window().first)
             if (held) { if (p.isPlaying) p.pause(); playing = false } else { requestFocus(); p.start(); playing = true }
         } catch (_: IllegalStateException) {}
     }
+
+    /** A post's part has played: stop, keeping nothing open. */
+    private fun finish() { release(); previewMs = null }
 
     /** Called a few times a second while a story is open: the end of the part loops it. */
     fun tick() {
         val p = player ?: return
         if (!prepared || !playing) return
-        try { if (p.currentPosition >= clip.window(previewMs).second) loop() } catch (_: IllegalStateException) {}
+        try {
+            if (p.currentPosition >= window().second) { if (once) finish() else loop() }
+        } catch (_: IllegalStateException) {}
     }
 
     fun setClip(next: MusicClip) { if (next != clip) { clip = next; loop() } }
@@ -143,7 +155,7 @@ class StoryClipPlayer(private val ctx: Context) {
         val p = player ?: return
         if (!prepared) return
         try {
-            if (held) { if (p.isPlaying) p.pause(); playing = false } else { requestFocus(); p.start(); playing = true }
+            if (held) { if (p.isPlaying) p.pause(); playing = false } else { requestFocus(); p.start(); playing = true; pausedByFocus = false }
         } catch (_: IllegalStateException) {}
     }
 
@@ -155,25 +167,70 @@ class StoryClipPlayer(private val ctx: Context) {
         if (focus != null) return
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-            .setOnAudioFocusChangeListener { change -> if (change < 0) setHeldByFocus() }
+            .setOnAudioFocusChangeListener { change -> onFocus(change >= 0) }
             .build()
         runCatching { audio.requestAudioFocus(request) }
         focus = request
     }
 
-    /** Another app (or a call) took the audio: stop sounding; the story has to be reopened. */
-    private fun setHeldByFocus() { try { player?.takeIf { prepared && it.isPlaying }?.pause() } catch (_: IllegalStateException) {}; playing = false }
+    /** Another app (or a call) took the audio: pause; when it gives it back, carry on. */
+    private fun onFocus(gained: Boolean) {
+        val p = player?.takeIf { prepared } ?: return
+        try {
+            when (MusicPlaybackRules.onFocusChange(gained, pausedByFocus, held)) {
+                MusicPlaybackRules.FocusAction.PAUSE -> { if (p.isPlaying) { p.pause(); pausedByFocus = true }; playing = false }
+                MusicPlaybackRules.FocusAction.RESUME -> { p.start(); playing = true; pausedByFocus = false }
+                MusicPlaybackRules.FocusAction.NONE -> {}
+            }
+        } catch (_: IllegalStateException) {}
+    }
 
     private fun release() {
         try { player?.release() } catch (_: Exception) {}
-        player = null; prepared = false; playing = false
+        player = null; prepared = false; playing = false; pausedByFocus = false
         focus?.let { runCatching { audio.abandonAudioFocusRequest(it) } }
         focus = null
     }
 
+    /** Stop and let go. The preview file stays in [MusicPreviewCache] for the next open. */
     fun stop() {
         release(); held = false; previewMs = null; unavailable = false; loading = false
-        file?.delete(); file = null
+    }
+}
+
+/**
+ * Song previews kept on this phone after the host fetched them ([MusicPlaybackRules]): a few
+ * files, for a day, under hashed names, cleared at sign-out with the decrypted attachments.
+ */
+object MusicPreviewCache {
+    private fun dir(ctx: Context) = java.io.File(ctx.cacheDir, "skwod-music-cache")
+    private val lock = kotlinx.coroutines.sync.Mutex()
+
+    /** The preview for [url]: the kept copy when fresh, else fetched through the host now. */
+    suspend fun file(ctx: Context, url: String, store: BlobStore): java.io.File = lock.withLock {
+        val d = dir(ctx).apply { mkdirs() }
+        val f = java.io.File(d, MusicPlaybackRules.cacheName(url))
+        val now = System.currentTimeMillis()
+        if (f.isFile && f.length() > 0 && MusicPlaybackRules.fresh(f.lastModified(), now)) {
+            f.setLastModified(now)
+            return@withLock f
+        }
+        val part = java.io.File(d, f.name + ".part")
+        try { store.musicPreview(url, part) } catch (e: Exception) { part.delete(); throw e }
+        if (!part.renameTo(f)) { part.delete(); throw BlobStore.MusicPreviewException(false) }
+        f.setLastModified(now)
+        val listed = d.listFiles()?.filter { it.isFile && it.name.endsWith(".m4a") }?.map { it.name to it.lastModified() } ?: emptyList()
+        MusicPlaybackRules.evict(listed, now).forEach { java.io.File(d, it).delete() }
+        f
+    }
+
+    /** Sign-out, wipe: nothing kept. */
+    fun wipe(ctx: Context) { runCatching { dir(ctx).deleteRecursively() } }
+
+    /** Older than a day: gone (called with the attachment expiry). */
+    fun expire(ctx: Context) {
+        val now = System.currentTimeMillis()
+        runCatching { dir(ctx).listFiles()?.forEach { if (!MusicPlaybackRules.fresh(it.lastModified(), now)) it.delete() } }
     }
 }
 
@@ -186,7 +243,7 @@ object StoryMute {
 }
 
 @Composable
-private fun rememberClipPlayer(): StoryClipPlayer {
+internal fun rememberClipPlayer(): StoryClipPlayer {
     val ctx = LocalContext.current.applicationContext
     val player = remember { StoryClipPlayer(ctx) }
     DisposableEffect(Unit) { onDispose { player.stop() } }
@@ -204,8 +261,9 @@ fun StoryMusicBar(track: MusicTrack, clip: MusicClip?, held: Boolean, modifier: 
     val ctx = LocalContext.current
     val player = rememberClipPlayer()
     var muted by remember { mutableStateOf(StoryMute.get(ctx)) }
-    // Never over a call: the call owns the audio.
-    val inCall = remember { (ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager).mode == AudioManager.MODE_IN_COMMUNICATION }
+    // Never over a call: the call owns the audio. The app's own call state — the phone's audio
+    // mode can stay "in communication" after a call has ended (build 55).
+    val inCall = CallState.active.value
     // "Play story music only when I tap": nothing is fetched until this story's song is tapped.
     val tapToPlay = AppSettings.get(ctx).storyMusicTapToPlay
     var tapped by remember(track.id, track.previewUrl) { mutableStateOf(false) }
@@ -254,7 +312,8 @@ fun StoryMusicBar(track: MusicTrack, clip: MusicClip?, held: Boolean, modifier: 
  * (the same for a given song each time), not the measured waveform.
  */
 @Composable
-fun MusicClipTrimmer(track: MusicTrack, clip: MusicClip, onClip: (MusicClip) -> Unit, onRemove: () -> Unit, modifier: Modifier = Modifier) {
+fun MusicClipTrimmer(track: MusicTrack, clip: MusicClip, onClip: (MusicClip) -> Unit, onRemove: () -> Unit, modifier: Modifier = Modifier,
+                     /** What the song is going on: "story" or "post". */ what: String = "story") {
     val ctx = LocalContext.current
     val player = rememberClipPlayer()
     val previewMs = player.previewMs ?: MusicClip.ASSUMED_PREVIEW_MS
@@ -281,7 +340,7 @@ fun MusicClipTrimmer(track: MusicTrack, clip: MusicClip, onClip: (MusicClip) -> 
         }
         Spacer(Modifier.height(10.dp))
         if (player.unavailable) {
-            Text("This song can't be played here (${player.problem}), so it will show on your story without sound.",
+            Text("This song can't be played here (${player.problem}), so it will show on your $what without sound.",
                 color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelSmall)
             return@Column
         }
@@ -336,4 +395,28 @@ private fun barHeight(index: Int, seed: String): Float {
     h = (h xor (index + 1).toLong()) * 1099511628211L
     h = h xor (h ushr 29)
     return 0.25f + 0.75f * (((h % 1000) + 1000) % 1000) / 1000f
+}
+
+/**
+ * Build 55: the play button of a post's song. Nothing is fetched until it is tapped (a post
+ * scrolling into view never asks the host for anything); then the part the author chose plays
+ * once — or, for a post from before build 55, the preview from its start.
+ */
+@Composable
+fun PostSongButton(track: MusicTrack, clip: MusicClip?) {
+    val ctx = LocalContext.current
+    val player = rememberClipPlayer()
+    val scope = rememberCoroutineScope()
+    val canPlay = StoryMusicPolicy.hostFetchable(track.previewUrl) != null && !CallState.active.value
+    var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val active = player.loading || player.playing
+    Box(Modifier.size(36.dp).clip(CircleShape).background(if (canPlay) SkAccent else Color.White.copy(alpha = 0.15f))
+        .clickable(enabled = canPlay) {
+            if (active) { job?.cancel(); player.stop() }
+            else job = scope.launch { player.start(track, clip, false, AppModel.get(ctx).blobStore(), once = true) }
+        }.testTag("post-song-play"), contentAlignment = Alignment.Center) {
+        if (player.loading) CircularProgressIndicator(Modifier.size(18.dp), color = Color.Black, strokeWidth = 2.dp)
+        else Icon(if (player.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+            if (player.playing) "Pause song" else "Play song", tint = Color.Black, modifier = Modifier.size(20.dp))
+    }
 }

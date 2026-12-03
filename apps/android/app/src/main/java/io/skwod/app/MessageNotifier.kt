@@ -53,9 +53,13 @@ class MessageNotifier(private val model: AppModel, private val ctx: Context) {
     private fun coreNotifies(body: String): Boolean =
         try { uniffi.skwod_core.messageNotifies(body) } catch (_: Throwable) { NotifyPolicy.notifies(body) }
 
-    private fun owed(m: uniffi.skwod_core.Message, me: String): Boolean =
+    private fun synced(m: uniffi.skwod_core.Message) = AttachmentPrefetch.Synced(m.content, m.authorId,
+        system = m.isSystem, undecryptable = m.isUndecryptable, deleted = m.isDeleted)
+
+    private fun owed(m: uniffi.skwod_core.Message, me: String, blockedCounts: Boolean = true): Boolean =
         NotifyPolicy.shouldNotify(m.content, m.authorId, me, m.isDeleted,
-            isSystem = m.isSystem, isUndecryptable = m.isUndecryptable, isBlocked = model::isBlockedUser, coreNotifies = ::coreNotifies) &&
+            isSystem = m.isSystem, isUndecryptable = m.isUndecryptable,
+            isBlocked = if (blockedCounts) model::isBlockedUser else { _ -> false }, coreNotifies = ::coreNotifies) &&
             (m.content == null || NotifyPolicy.preview(m.content!!) != null)
 
     /**
@@ -78,7 +82,12 @@ class MessageNotifier(private val model: AppModel, private val ctx: Context) {
             // `since` is only a floor (nothing older than what the user saw). Whether a message
             // was announced is decided by its ID, kept across restarts: a message the server
             // dated in the future passes the floor every time, and is still announced once.
-            val fresh = rows.filter { m -> m.createdAt > since && owed(m, me) }.filter { m -> ledger.announce(m.messageId, sure = m.content != null) }
+            // A blocked account's message passes the same steps up to the prefetch (which fetches
+            // its picture and throws it away unread: the host must not see who is blocked), and
+            // is then left out — it is never announced.
+            val arrived = rows.filter { m -> m.createdAt > since && owed(m, me, blockedCounts = false) }.filter { m -> ledger.announce(m.messageId, sure = m.content != null) }
+            AttachmentPrefetch.synced(ctx, model, asked, arrived.map(::synced))
+            val fresh = arrived.filter { m -> !model.isBlockedUser(m.authorId) }
             if (fresh.isEmpty()) continue
             // Stored before it is posted: a process killed in between announces nothing twice.
             saveLedger(ledger)
@@ -116,7 +125,7 @@ class MessageNotifier(private val model: AppModel, private val ctx: Context) {
      * this exact message has been fetched, decrypted and found to be real chat from someone
      * else. A message that cannot be found is not announced at all (no phantom "New message").
      */
-    suspend fun channelMessage(channelId: String, messageId: String) {
+    suspend fun channelMessage(channelId: String, messageId: String, announce: Boolean = true) {
         val c = model.client ?: return
         val me = model.current?.userId ?: return
         val space = model.chat.spaces.firstOrNull { it.channelId == channelId } ?: return
@@ -131,6 +140,9 @@ class MessageNotifier(private val model: AppModel, private val ctx: Context) {
         // Game moves are filed out of the chat history by the core, and anything else that is
         // not in the window is not chat this device can show: either way, silence.
         val m = rows.lastOrNull { it.messageId == messageId } ?: return
+        // Its small picture, fetched as it syncs ([AttachmentPrefetch]) — on screen or not.
+        AttachmentPrefetch.synced(ctx, model, asked, listOf(synced(m)))
+        if (!announce) return
         if (!owed(m, me)) return
         val ledger = ledger() ?: return
         val first = ledger.announce(m.messageId, sure = m.content != null)
@@ -218,6 +230,22 @@ class MessageNotifier(private val model: AppModel, private val ctx: Context) {
             now = System.currentTimeMillis()))
         if (out.inAppSound) Sounds.play(ctx, Sounds.RECEIVED)
         if (out.banner) Notifications.message(ctx, topic, title, text, NotifyPolicy.Text.PERSONAL, silent = !out.bannerSound)
+    }
+
+    /**
+     * Build 55: messages the core HELD because their sender's security key changed are never
+     * shown — at most "Message held: <Name>'s security key changed", once per key change, and
+     * only with a name the contact book trusts for that person (none: nothing). Not for someone
+     * blocked, nor in a muted skwod, nor with previews hidden (then nothing at all).
+     */
+    fun heldArrivals(userIds: List<String>) {
+        if (quiet() || model.muteHolds(MuteList.SKWOD)) return
+        for (uid in userIds.distinct()) {
+            if (model.isBlockedUser(uid)) continue
+            val shown = model.contacts.shown(uid, null)
+            val line = IdentityHold.notification(shown.name.takeIf { shown.trusted }) ?: continue
+            post("held:$uid", line.first, line.second)
+        }
     }
 
     private val invited = ConcurrentHashMap.newKeySet<String>()

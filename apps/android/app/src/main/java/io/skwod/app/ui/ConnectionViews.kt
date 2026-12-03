@@ -185,7 +185,9 @@ fun PrivacySection() {
         }
     }
     SettingRow("Stay connected for notifications",
-        "Skwod uses no Google push service. To notify you about new messages and calls it keeps a connection to your Skwod open, shown as a small silent notification.",
+        // With push through Google in use the first sentence would be false ([FcmPush]).
+        if (FcmPush.active(ctx)) "Skwod wakes your phone through Google's push service. Google sees when your phone is woken — never what was said, by whom, or which Skwod. Without it, Skwod keeps a connection to your Skwod open, shown as a small silent notification."
+        else "Skwod uses no Google push service. To notify you about new messages and calls it keeps a connection to your Skwod open, shown as a small silent notification.",
         settings.keepConnected) { v ->
         settings.keepConnected = v
         if (v && Build.VERSION.SDK_INT >= 33 &&
@@ -217,6 +219,9 @@ fun PrivacySection() {
     SettingRow("Send typing indicators",
         "Others in a chat see when you're typing, and you see when they are. The host can see when you're typing in a chat, just as it sees when you send.",
         settings.typingIndicators) { settings.typingIndicators = it }
+    SettingRow("Link previews",
+        "When your message has a link, you can tap “Add preview”: only then does this device fetch the page's title and picture, and send them inside your encrypted message, so the people you send it to never contact that site. The site sees this device's address. Off: no “Add preview”, and nothing is fetched.",
+        settings.linkPreviews) { settings.linkPreviews = it }
     SettingRow("Hide Skwod in recent apps",
         "The app switcher shows a blank card instead of your chats.",
         settings.recentsPrivacy) { v -> settings.recentsPrivacy = v; ScreenPrivacy.apply(ctx) }

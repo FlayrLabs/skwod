@@ -12,7 +12,7 @@ struct NewDMSheet: View {
         ZStack {
             SkwodBackground()
             VStack(spacing: 18) {
-                Text("New chat").font(.title2.bold()).foregroundStyle(.white)
+                Text("New chat").font(.skTitle.bold()).foregroundStyle(.white)
                 HStack {
                     Image(systemName: "at").foregroundStyle(.skAccent)
                     TextField("username", text: $username).textFieldStyle(.plain).foregroundStyle(.white)
@@ -22,7 +22,7 @@ struct NewDMSheet: View {
                 }
                 .padding(14).glassEffect(.regular.interactive(), in: .capsule)
                 if !error.isEmpty {
-                    Text(error).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
+                    Text(error).font(.skCaption).foregroundStyle(.red).multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Button { Task { await start() } } label: {
@@ -79,10 +79,14 @@ struct DMChatView: View {
     @State private var replyingTo: ChatMessage?
     @State private var editing: ChatMessage?
     private var isBlocked: Bool { blocks.ids.contains(convo.peerUserId) }
-    /// Where this contact's keys stand (`IdentityHold`): sends on hold (`ContactStatus`, or a
-    /// send that failed on their keys), or a device of theirs waiting to be accepted.
+    /// Where this contact's keys stand (`IdentityHold`, build 55): messages with them on hold
+    /// until the user accepts or verifies their new key, or the new key blocked.
     @State private var hold: IdentityHold = .none
     private var sendsHeld: Bool { hold == .onHold }
+    /// Messages from their new key held until the user accepts (`ContactStatus.heldIncoming`).
+    @State private var heldIncoming: UInt32 = 0
+    /// "Accept new key" asks once.
+    @State private var confirmAccept = false
     /// Whether I have verified this contact's account (shield in the header).
     @State private var verified = false
     @State private var accepting = false
@@ -122,7 +126,7 @@ struct DMChatView: View {
             onDelete: { msg in deleteMessage(msg) },
             // "View safety number" on a system row about this contact's devices.
             onSystemAction: { _ in showVerify = true },
-            notice: hold != .none ? AnyView(heldBanner) : (shown.badge == .none || shown.badge == .verified ? nil : AnyView(unverifiedBanner)),
+            notice: hold == .onHold ? AnyView(heldBanner) : hold == .keyBlocked ? AnyView(blockedNote) : (shown.badge == .none || shown.badge == .verified ? nil : AnyView(unverifiedBanner)),
             composingBanner: composingBanner,
             onCancelCompose: { if editing != nil { draft = "" }; replyingTo = nil; editing = nil },
             conversationId: convo.conversationId,
@@ -134,11 +138,12 @@ struct DMChatView: View {
                 AnyView(
                     HStack(spacing: 10) {
                         Button { showVerify = true } label: {
-                            Image(systemName: sendsHeld ? "exclamationmark.shield.fill" : (verified ? "checkmark.shield.fill" : "shield.lefthalf.filled"))
-                                .foregroundStyle(sendsHeld ? Color.orange : (verified ? Color.green : .white.opacity(0.7)))
+                            // Verified: the quiet outlined shield (never green — green is "online").
+                            Image(systemName: sendsHeld ? "exclamationmark.shield.fill" : (verified ? "checkmark.shield" : "shield.lefthalf.filled"))
+                                .foregroundStyle(sendsHeld ? Color.orange : .white.opacity(0.7))
                         }.buttonStyle(.plain)
                             .help(sendsHeld ? "Safety number changed" : (verified ? "Verified — view safety number" : "View safety number"))
-                            .accessibilityLabel("Safety number")
+                            .accessibilityLabel(verified ? "Safety number, verified" : "Safety number")
                         // User-safety actions for this peer: block (server-enforced, symmetric)
                         // and report to the instance operator (E2EE-preserving, see safety.rs).
                         Menu {
@@ -162,6 +167,12 @@ struct DMChatView: View {
         // Verified (or accepted) on the safety-number screen: what was held goes out now.
         .onChange(of: showVerify) { _, open in if !open { Task { if let c = app.client { await retryHeldSends(c) }; await refreshStatus() } } }
         .safetyActions(blocking: $blocking, reporting: $reporting)
+        .confirmationDialog(IdentityHold.acceptConfirmTitle(name: shown.text), isPresented: $confirmAccept, titleVisibility: .visible) {
+            Button(IdentityHold.acceptLabel) { Task { await acceptAndSend() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(IdentityHold.acceptConfirmMessage(name: shown.text))
+        }
         .environment(\.messageExtras, MessageExtras(
             onReport: { msg in reporting = ReportTarget(userId: convo.peerUserId, name: convo.name, messageText: msg.body.isEmpty ? nil : msg.body, serverId: nil) },
             onBlock: { _ in blocking = ReportTarget(userId: convo.peerUserId, name: convo.name) },
@@ -197,6 +208,13 @@ struct DMChatView: View {
             if note.object as? String == convo.conversationId { Task { await reloadFromCache() } }
         }
         .onReceive(NotificationCenter.default.publisher(for: .skwodLiveConnected)) { _ in Task { await refresh() } }
+        // Their held keys changed while the banner was up: draw it again for what is held now
+        // (the fingerprint it was drawn for would be refused anyway).
+        .onReceive(NotificationCenter.default.publisher(for: .skwodIdentityChanged)) { note in
+            guard note.object as? String == convo.peerUserId else { return }
+            acceptShown = ""
+            Task { await refreshStatus() }
+        }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: .skwodE2EShowSafety)) { _ in showVerify = true }
         #endif
@@ -213,11 +231,11 @@ struct DMChatView: View {
         return VStack(alignment: .leading, spacing: 8) {
             Label(strong ? "Possible impersonation" : "Skwod can't confirm who this is",
                   systemImage: strong ? "exclamationmark.octagon.fill" : "person.crop.circle.badge.questionmark")
-                .font(.subheadline.weight(.semibold)).foregroundStyle(strong ? .red : .orange)
+                .font(.skSubhead.weight(.semibold)).foregroundStyle(strong ? .red : .orange)
             Text(strong
                  ? "The server gives this account a name that looks like someone you know — or one with characters no Skwod name has — and it is a DIFFERENT account. Don't trust it because of the name."
                  : "This conversation's name comes from the server, not from the person. Check with them another way — or compare safety numbers — before trusting it.")
-                .font(.caption).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 Button { showVerify = true } label: { Label("View safety number", systemImage: "shield.lefthalf.filled") }
                     .buttonStyle(DecisionButtonStyle(primary: true))
@@ -234,31 +252,80 @@ struct DMChatView: View {
         .accessibilityIdentifier("dm.unverified")
     }
 
-    /// Shown above the composer while sends are held, or a device of the contact waits to be
-    /// accepted. It says what happened, what it means and offers the two ways forward —
-    /// verify (the safety number), or accept and deliver what was held.
+    /// Build 55: shown above the composer while messages with this contact are on hold (their
+    /// security key changed and this user has not accepted it). What happened, what it means,
+    /// and the ways forward: Verify (the safety number), Accept new key (asks once), or — quieter
+    /// — Block this key. Everything their new key sent is ONE row here, never its content.
     private var heldBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(hold.headline(name: shown.text) ?? "", systemImage: "exclamationmark.shield.fill")
-                .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
+            Label(IdentityHold.title(name: shown.text), systemImage: "exclamationmark.shield.fill")
+                .font(.skSubhead.weight(.semibold)).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("dm.keyChanged")
-            Text("That is usually a new phone or a reinstall, but it is also what someone intercepting the conversation would look like. Check with \(shown.text) another way, or compare safety numbers, before you accept.")
-                .font(.caption).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
+            Text(IdentityHold.body(name: shown.text))
+                .font(.skCaption).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
+            if let line = IdentityHold.heldIncoming(count: heldIncoming, name: shown.text) {
+                Label(line, systemImage: "tray.and.arrow.down")
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.6))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("dm.heldIncoming")
+            }
             HStack(spacing: 10) {
-                Button { showVerify = true } label: { Label("Verify", systemImage: "shield.lefthalf.filled") }
+                Button { showVerify = true } label: { Label(IdentityHold.verifyLabel, systemImage: "shield.lefthalf.filled") }
                     .buttonStyle(DecisionButtonStyle(primary: true))
-                Button { Task { await acceptAndSend() } } label: {
-                    Text(draft.trimmingCharacters(in: .whitespaces).isEmpty ? "Accept" : "Accept & send")
-                }
-                .buttonStyle(DecisionButtonStyle()).disabled(accepting)
-                .accessibilityIdentifier("dm.acceptKey")
+                Button(IdentityHold.acceptLabel) { confirmAccept = true }
+                    .buttonStyle(DecisionButtonStyle()).disabled(accepting)
+                    .accessibilityIdentifier("dm.acceptKey")
                 if accepting { ProgressView().controlSize(.small) }
             }
+            Button(IdentityHold.blockLabel) { Task { await blockKey() } }
+                .buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(.white.opacity(0.55))
+                .disabled(accepting)
+                .accessibilityIdentifier("dm.blockKey")
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.orange.opacity(0.10))
         .overlay(Rectangle().fill(.orange.opacity(0.35)).frame(height: 1), alignment: .top)
+    }
+
+    /// The new key was blocked here: one quiet line, with Undo.
+    private var blockedNote: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "hand.raised").foregroundStyle(.white.opacity(0.6))
+            Text(IdentityHold.blockedNote(name: shown.text))
+                .font(.skCaption).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(IdentityHold.unblockLabel) {
+                Task {
+                    await app.client?.unblockIdentityChange(userId: convo.peerUserId)
+                    await refreshStatus()
+                }
+            }
+            .buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(Color.skAccent)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.04))
+    }
+
+    /// "Block this key": what their new key sent is discarded and later messages from it are
+    /// dropped; the core is told exactly the set the banner showed.
+    private func blockKey() async {
+        guard let client = Outbox.client(of: home, app) else { sendError = Compose.opening; return }
+        accepting = true
+        defer { accepting = false }
+        do {
+            try await client.rejectIdentityChange(userId: convo.peerUserId, shown: acceptShown)
+        } catch CoreError.IdentityChanged {
+            acceptShown = ""
+            await refreshStatus()
+            sendError = "Their devices changed again while you were deciding. Check the banner and decide again."
+            return
+        } catch {
+            sendError = "Couldn't block the new key — check your connection."
+            return
+        }
+        await reloadFromCache()
+        await refreshStatus()
     }
 
     /// Continue without verifying: accept the devices listed now (the contact becomes
@@ -266,8 +333,6 @@ struct DMChatView: View {
     /// composer.
     private func acceptAndSend() async {
         guard let client = Outbox.client(of: home, app) else { sendError = Compose.opening; return }
-        // What is sent after it is what was waiting when the user decided.
-        let waiting = draft
         accepting = true
         defer { accepting = false }
         do {
@@ -275,16 +340,18 @@ struct DMChatView: View {
         } catch CoreError.IdentityChanged {
             // The server listed something else since the banner was drawn: nothing was
             // accepted. Show the banner for what is listed now; the user decides again.
+            acceptShown = ""
             await refreshStatus()
             sendError = "Their devices changed again while you were deciding. Check the banner and decide again."
             return
         } catch {
-            sendError = "Couldn't accept the new devices — check your connection."
+            sendError = "Couldn't accept the new key — check your connection."
             return
         }
+        // (The core already sent what was on hold; this picks up sends a build ≤ 54 failed.)
         await retryHeldSends(client)
+        await reloadFromCache()
         await refreshStatus()
-        if !sendsHeld, draft == waiting { _ = send(waiting) }
     }
 
     /// The contact's keys were accepted (here or on the safety-number screen): what failed
@@ -292,18 +359,18 @@ struct DMChatView: View {
     private func retryHeldSends(_ client: SkwodClient) async {
         // Only once the core sends to them again — a retry while still held fails the same way.
         let status = await client.contactStatus(userId: convo.peerUserId)
-        guard IdentityHold.decide(sendsHeld: status.sendsHeld, devices: status.devices,
-                                  unvouchedDevices: status.unvouchedDevices, failedOnIdentity: false) != .onHold else { return }
+        guard !status.sendsHeld else { return }
         let queued = await Outbox.states(client, scope: scope)
         var retried = false
         for case .failed(let localId, let reason) in queued.byMessage.values where IdentityHold.isIdentityFailure(reason) {
             await client.retrySend(localId: localId)
             retried = true
         }
-        guard retried else { return }
+        // Held sends go out by themselves on the next flush; failed ones were just queued again.
+        _ = retried
+        await Outbox.flush(app)
         await loadOverlays(client)
         messages = map(allRows)
-        await Outbox.flush(app)
     }
 
     private func refreshStatus() async {
@@ -311,9 +378,13 @@ struct DMChatView: View {
         let status = await client.contactStatus(userId: convo.peerUserId)
         // This workspace's answer is only for this workspace's contact book.
         guard app.client === client else { return }
-        hold = IdentityHold.decide(sendsHeld: status.sendsHeld, devices: status.devices,
-                                   unvouchedDevices: status.unvouchedDevices, failedOnIdentity: failedOnIdentity)
-        acceptShown = status.acceptFingerprint
+        hold = IdentityHold.decide(sendsHeld: status.sendsHeld, keyBlocked: status.keyBlocked, heldSends: heldSends)
+        heldIncoming = status.heldIncoming
+        // The key set the banner is drawn for is captured ONCE, when the hold is first shown, and
+        // kept while it stays up: a background refresh never swaps what Accept / Block decide
+        // for. Only the core's "it changed" (IdentityChanged) — with a visible message — or the
+        // hold ending lets it be read again (`IdentityHold.frozenShown`).
+        acceptShown = IdentityHold.frozenShown(current: acceptShown, read: status.acceptFingerprint, held: status.sendsHeld)
         verified = status.verified
         // Verifying the safety number is what makes a contact VERIFIED (and losing it, not).
         // A read of the core's state: it may only demote (raising is the safety-number screen's).
@@ -323,9 +394,9 @@ struct DMChatView: View {
     private var scope: String { "dm:\(convo.conversationId)" }
     private var draftKey: String? { home.map { Compose.directKey(workspaceId: $0, conversationId: convo.conversationId) } }
 
-    /// A queued send of this conversation failed on the contact's keys (shown "Not delivered").
-    private var failedOnIdentity: Bool {
-        sendStates.values.contains { if case .failed(_, let why) = $0 { return IdentityHold.isIdentityFailure(why) } else { return false } }
+    /// A queued send of this conversation waits for the user's decision on the contact's key.
+    private var heldSends: Bool {
+        sendStates.values.contains { if case .held = $0 { return true } else { return false } }
     }
 
     /// Seed instantly from the local encrypted cache (works offline), then sync once. After
@@ -358,7 +429,7 @@ struct DMChatView: View {
         let reactions = await client.dmReactions(conversationId: convo.conversationId)
             .filter { ContactTrust.reactionCounts(from: $0.userId, me: me, participants: [convo.peerUserId]) }
         reactionsByMessage = SpaceChannelView.pills(reactions, me: me)
-        let queued = await Outbox.states(client, scope: scope)
+        let queued = await Outbox.states(client, scope: scope, nameOf: { _ in shown.text })
         sendStates = queued.byMessage
         if let problem = queued.problem { sendError = problem }
     }
@@ -414,7 +485,8 @@ struct DMChatView: View {
                                attachment: parsed.attachment, music: parsed.music,
                                replyToId: m.replyToId, replyPreview: replyPreview,
                                isEdited: m.isEdited, isDeleted: m.isDeleted,
-                               sendState: mine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(m.content ?? ""))
+                               sendState: mine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(m.content ?? ""),
+                               linkPreview: ChatTags.linkPreview(m.content ?? ""))
         }
     }
 

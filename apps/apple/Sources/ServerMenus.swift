@@ -13,6 +13,8 @@ final class ServerActions: ObservableObject {
     @Published var confirmLeave: ServerRef?
     @Published var confirmDelete: ServerRef?
     @Published var outcome: String?
+    /// "Copy Skwod link" was just used: a "Copied" note shows for a moment (the menu is gone).
+    @Published var copied = false
     /// The Leave being confirmed is for a server with no owner pinned on this device.
     @Published var unverifiedLeave = false
 }
@@ -41,7 +43,12 @@ struct ServerMenuItems: View {
                 Button { actions.settings = ref } label: { Label("Server settings", systemImage: "gearshape") }
             case .copyLink:
                 if let link = skwodLink {
-                    Button { Clipboard.copy(link, sensitive: true) } label: { Label("Copy Skwod link", systemImage: "link") }
+                    Button {
+                        Clipboard.copy(link, sensitive: true)
+                        CopyFeedback.tap()
+                        actions.copied = true
+                        Task { try? await Task.sleep(for: CopyFeedback.shown); actions.copied = false }
+                    } label: { Label(InviteRule.copyLinkTitle, systemImage: "link") }
                 }
             case .leave:
                 Button(role: .destructive) { actions.unverifiedLeave = false; actions.confirmLeave = ref } label: { Label("Leave server…", systemImage: "rectangle.portrait.and.arrow.right") }
@@ -108,6 +115,18 @@ struct ServerActionsHost: ViewModifier {
             } message: {
                 Text("Every channel and message in it is deleted on the host, for every member. This can't be undone.")
             }
+            .overlay(alignment: .top) {
+                if actions.copied {
+                    Label("Copied", systemImage: "checkmark")
+                        .font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(.top, 12)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .accessibilityIdentifier("server.linkCopied")
+                }
+            }
+            .animation(.snappy, value: actions.copied)
             .alert("Couldn't do that", isPresented: Binding(get: { actions.outcome != nil }, set: { if !$0 { actions.outcome = nil } })) {
                 Button("OK", role: .cancel) { actions.outcome = nil }
             } message: { Text(actions.outcome ?? "") }

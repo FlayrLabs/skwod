@@ -29,8 +29,11 @@ async fn read_body_capped(mut res: reqwest::Response, max: usize) -> Result<Stri
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    /// `retry_after`: the seconds a `Retry-After` header asked for (delta-seconds only; capped
+    /// at [`MAX_RETRY_AFTER_S`]), when the answer carried one. Not part of the message: the apps
+    /// read `http status <NNN>: <body>` from it.
     #[error("http status {status}: {body}")]
-    Status { status: u16, body: String },
+    Status { status: u16, body: String, retry_after: Option<u64> },
     #[error("transport error: {0}")]
     Transport(String),
     #[error("unexpected response shape")]
@@ -417,7 +420,8 @@ pub const SEALED_JITTER_MS: u64 = 200;
 fn front_answer(status: u16, out: Vec<u8>) -> Result<Value, ClientError> {
     let text = String::from_utf8(out).map_err(|_| ClientError::Shape)?;
     if !(200..300).contains(&status) {
-        return Err(ClientError::Status { status, body: text });
+        // (A front's host answers in process with a status and a body: no headers.)
+        return Err(ClientError::Status { status, body: text, retry_after: None });
     }
     if text.is_empty() {
         return Ok(Value::Null);
@@ -425,16 +429,28 @@ fn front_answer(status: u16, out: Vec<u8>) -> Result<Value, ClientError> {
     serde_json::from_str(&text).map_err(|_| ClientError::Shape)
 }
 
+/// The longest wait a `Retry-After` is taken at: a day. A server (or anyone in the middle) can
+/// slow this client down with it, never stop it.
+pub const MAX_RETRY_AFTER_S: u64 = 24 * 60 * 60;
+
+/// The seconds a `Retry-After` header asks for. Only the delta-seconds form is read; an HTTP
+/// date (or anything else) counts as no header, and the caller's own backoff applies.
+pub fn retry_after_of(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let v = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    v.parse::<u64>().ok().map(|s| s.min(MAX_RETRY_AFTER_S))
+}
+
 /// An HTTP answer into the client's result (body capped at [`MAX_RESPONSE`]).
 async fn answer(res: reqwest::Response) -> Result<Value, ClientError> {
     let status = res.status();
+    let retry_after = retry_after_of(res.headers());
     // Fast reject: if the server advertises a Content-Length over the cap, don't even buffer it.
     if res.content_length().is_some_and(|len| len > MAX_RESPONSE as u64) {
         return Err(ClientError::Transport("response body exceeds maximum size".into()));
     }
     let text = read_body_capped(res, MAX_RESPONSE).await?;
     if !status.is_success() {
-        return Err(ClientError::Status { status: status.as_u16(), body: text });
+        return Err(ClientError::Status { status: status.as_u16(), body: text, retry_after });
     }
     if text.is_empty() {
         return Ok(Value::Null);
@@ -845,7 +861,8 @@ impl ApiClient {
         let status = res.status();
         let header = |name: &str| res.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
         if !status.is_success() {
-            return Err(ClientError::Status { status: status.as_u16(), body: read_body_capped(res, MAX_RESPONSE).await.unwrap_or_default() });
+            let retry_after = retry_after_of(res.headers());
+            return Err(ClientError::Status { status: status.as_u16(), body: read_body_capped(res, MAX_RESPONSE).await.unwrap_or_default(), retry_after });
         }
         Ok((header("upload-offset").ok_or(ClientError::Shape)?, header("upload-complete") == Some(1)))
     }
@@ -869,7 +886,10 @@ impl ApiClient {
             (204 | 200, Some(offset)) => Ok(ChunkOutcome::Accepted { offset, complete: header("upload-complete") == Some(1) }),
             // The resume answer: a 409 that names where the server actually is.
             (409, Some(offset)) => Ok(ChunkOutcome::Mismatch { offset }),
-            _ => Err(ClientError::Status { status: status.as_u16(), body: read_body_capped(res, MAX_RESPONSE).await.unwrap_or_default() }),
+            _ => {
+                let retry_after = retry_after_of(res.headers());
+                Err(ClientError::Status { status: status.as_u16(), body: read_body_capped(res, MAX_RESPONSE).await.unwrap_or_default(), retry_after })
+            }
         }
     }
 

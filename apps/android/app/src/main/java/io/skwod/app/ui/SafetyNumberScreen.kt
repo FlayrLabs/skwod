@@ -123,9 +123,7 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
     suspend fun changedUnderneath(asked: BoundClient<uniffi.skwod_core.SkwodClient>) {
         scan = null
         compute(asked)
-        problem = if ((status?.unvouchedDevices ?: 0u) > 0u)
-            "Not verified: the server now lists a device for $peerName that none of their devices vouched for. Decide about it first."
-        else "Not verified: the safety number changed while you were comparing — a device was added or removed. The number above is the new one; compare it again."
+        problem = "Not verified: the safety number changed while you were comparing — a device was added or removed. The number above is the new one; compare it again."
     }
 
     /**
@@ -174,6 +172,22 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
         } catch (_: Exception) { if (Asked.holds(asked, model.bound)) problem = "Couldn't accept the change. Check your connection and try again." }
     }
 
+    /** "Block this key", for exactly the set this screen showed. */
+    suspend fun block() {
+        val asked = model.bound ?: return
+        problem = null
+        try {
+            withContext(Dispatchers.IO) { asked.client.rejectIdentityChange(peerUserId, status?.acceptFingerprint ?: "") }
+            if (!Asked.holds(asked, model.bound)) return
+            compute(asked)
+            onChanged()
+        } catch (_: uniffi.skwod_core.CoreException.IdentityChanged) {
+            if (!Asked.holds(asked, model.bound)) return
+            compute(asked)
+            problem = "Their devices changed while you were deciding. Nothing was blocked — look again and decide."
+        } catch (_: Exception) { if (Asked.holds(asked, model.bound)) problem = "Couldn't block the new key. Check your connection and try again." }
+    }
+
     /** A live camera scan of the other person's screen. */
     suspend fun check(scanned: String) {
         val asked = model.bound ?: return
@@ -214,7 +228,7 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
     }
 
     val verified = status?.verified == true
-    Dialog(onDismissRequest = onClose) {
+    Dialog(onDismissRequest = onClose, properties = SecretDialog.properties) {
         Surface(color = GlassDialogTone, shape = RoundedCornerShape(20.dp)) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(if (verified) Icons.Filled.VerifiedUser else Icons.Filled.Shield, null,
@@ -228,9 +242,9 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
                 Text("This is the one safety number you share with $peerName — it covers all of their devices and all of yours$deviceNote. If it is the same number on their screen, nobody is in the middle.",
                     style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center, color = Color.White.copy(alpha = 0.65f))
 
-                status?.takeIf { it.sendsHeld || it.unvouchedDevices > 0u }?.let { s ->
+                status?.takeIf { it.sendsHeld }?.let { s ->
                     Spacer(Modifier.height(14.dp))
-                    ChangedCard(peerName, s, onAccept = { scope.launch { accept() } })
+                    ChangedCard(peerName, s, onAccept = { scope.launch { accept() } }, onBlock = { scope.launch { block() } })
                 }
 
                 Spacer(Modifier.height(16.dp))
@@ -259,20 +273,20 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
                                 modifier = Modifier.fillMaxWidth().background(tint.copy(alpha = 0.12f), RoundedCornerShape(12.dp)).padding(12.dp))
                         }
                         Spacer(Modifier.height(10.dp))
-                        val blockedByDevice = (status?.unvouchedDevices ?: 0u) > 0u
+                        // Build 55: the number covers a held new key too, so verifying decides about it.
                         if (verified) {
                             Text("You verified $peerName for the devices they have now. If their devices ever change, Skwod pauses sending and asks you to check again.",
                                 color = Green, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
                             TextButton(onClick = { scope.launch { unverify() } }) { Text("Remove verification") }
                         } else {
-                            Button(onClick = { scan = null; scanning = true }, enabled = !blockedByDevice, modifier = Modifier.fillMaxWidth()) {
+                            Button(onClick = { scan = null; scanning = true }, modifier = Modifier.fillMaxWidth()) {
                                 Icon(Icons.Filled.QrCodeScanner, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp))
                                 Text("Scan the code on $peerName's screen")
                             }
-                            OutlinedButton(onClick = { confirmManual = true }, enabled = !blockedByDevice, modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(onClick = { confirmManual = true }, modifier = Modifier.fillMaxWidth()) {
                                 Text("I compared the digits myself…")
                             }
-                            Text(if (blockedByDevice) "Decide about the unconfirmed device above before verifying." else "Verifying covers every device $peerName has now.",
+                            Text("Verifying covers every device $peerName has now.",
                                 style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.5f), textAlign = TextAlign.Center)
                         }
                     }
@@ -291,24 +305,33 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
     }
 }
 
-/** A verified contact's devices changed, or the server lists a device nobody vouched for. */
+/**
+ * Build 55: the contact's security key changed and messages with them are on hold here — the
+ * conversation banner's words and actions (Verify is this screen; Accept new key asks once;
+ * Block this key).
+ */
 @Composable
-private fun ChangedCard(peerName: String, s: ContactStatus, onAccept: () -> Unit) {
+private fun ChangedCard(peerName: String, s: ContactStatus, onAccept: () -> Unit, onBlock: () -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Amber.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
         .border(1.dp, Amber.copy(alpha = 0.35f), RoundedCornerShape(14.dp)).padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.GppMaybe, null, tint = Amber, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp))
-            Text(if (s.sendsHeld) "Sending to $peerName is paused" else "Unconfirmed device", color = Amber, fontWeight = FontWeight.SemiBold)
+            Text(io.skwod.app.IdentityHold.title(peerName), color = Amber, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(8.dp))
-        val parts = ArrayList<String>()
-        if (s.sendsHeld) parts.add("You verified $peerName, and since then their devices changed — one was added, removed or reinstalled. The safety number below is the NEW one. Until you check it, nothing you write is sent to them.")
-        if (s.unvouchedDevices > 0u) parts.add("The server lists ${if (s.unvouchedDevices == 1u) "a device" else "${s.unvouchedDevices} devices"} for $peerName that none of their own devices vouched for. That is what an impostor's device would look like. It is not part of the number below, gets nothing from you, and what it sends is held.")
-        parts.add("Compare the number with $peerName and mark it verified, or — if you would rather not check — accept the change. Accepting leaves $peerName unverified.")
-        Text(parts.joinToString("\n\n"), color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.bodySmall)
-        Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = onAccept, modifier = Modifier.fillMaxWidth()) {
-            Text(if (s.sendsHeld) "Accept the change without verifying" else "Accept this device")
+        Text(io.skwod.app.IdentityHold.body(peerName), color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.bodySmall)
+        io.skwod.app.IdentityHold.heldIncoming(s.heldIncoming.toInt(), peerName)?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(it, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
         }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) { Text(io.skwod.app.IdentityHold.ACCEPT) }
+        TextButton(onClick = onBlock) { Text(io.skwod.app.IdentityHold.BLOCK, color = Color.White.copy(alpha = 0.6f)) }
     }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
+        title = { Text(io.skwod.app.IdentityHold.acceptConfirmTitle(peerName)) },
+        text = { Text(io.skwod.app.IdentityHold.acceptConfirmMessage(peerName)) },
+        confirmButton = { TextButton(onClick = { confirm = false; onAccept() }) { Text(io.skwod.app.IdentityHold.ACCEPT) } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
 }

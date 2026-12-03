@@ -25,13 +25,13 @@ struct AddDeviceSheet: View {
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: "qrcode").font(.system(size: 36)).foregroundStyle(.skAccent)
-            Text("Add a device").font(.title2.bold()).foregroundStyle(.white)
+            Text("Add a device").font(.skTitle.bold()).foregroundStyle(.white)
             if done {
                 Label("Linked. The new device is setting itself up.", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                 Button("Done") { dismiss() }.buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
             } else if let candidate {
-                Text(PairingCopy.pickTitle).font(.headline).foregroundStyle(.white)
+                Text(PairingCopy.pickTitle).font(.skHeadline).foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                 VStack(spacing: 8) {
                     ForEach(Array(candidate.choices.enumerated()), id: \.offset) { i, set in
@@ -43,29 +43,45 @@ struct AddDeviceSheet: View {
                     }
                 }
                 Text(PairingCopy.pickHint)
-                    .font(.caption).foregroundStyle(.white.opacity(0.55)).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.55)).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
+                PairingWarning()
                 Button(PairingCopy.noneOfThese, role: .destructive) { Task { await deny(candidate) } }
                     .buttonStyle(.glass).disabled(busy)
                     .accessibilityIdentifier("pair.deny")
                 if busy { ProgressView().controlSize(.small) }
             } else if let qr, let offer {
                 Text("On the new device, open Skwod and tap “Scan from your other device”.")
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
+                    .font(.skSubhead).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
                 QRCodeView(text: qr, size: 200)
-                Text(remaining(offer)).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.5))
+                // The same code as text, for a new device with no camera (a Mac): it pastes it
+                // on its first screen, and it takes exactly the path a scanned QR takes.
+                VStack(spacing: 6) {
+                    Text(PairingCopy.copyHint)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.55)).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Text(qr).font(.skMicro.monospaced()).foregroundStyle(.white.opacity(0.6))
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        CopyButton(qr, sensitive: true)
+                            .font(.skCaption.weight(.semibold))
+                            .accessibilityIdentifier("pair.copyCode")
+                    }
+                    PairingWarning()
+                }
+                Text(remaining(offer)).font(.skCaption.monospacedDigit()).foregroundStyle(.white.opacity(0.5))
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Waiting for the new device…").font(.caption).foregroundStyle(.white.opacity(0.5))
+                    Text("Waiting for the new device…").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                 }
                 Text("No password is needed on the new device: you approve it here. The code works once, for five minutes.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
             } else if errorText.isEmpty {
                 ProgressView().tint(.skAccent)
             }
             if !errorText.isEmpty {
                 Label(errorText, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.red.opacity(0.9)).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.red.opacity(0.9)).multilineTextAlignment(.center)
                 Button("Make a new code") { Task { await start() } }.buttonStyle(.glass).tint(.skAccent)
             }
             if !done { Button("Cancel") { dismiss() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5)) }
@@ -173,5 +189,16 @@ struct AddDeviceSheet: View {
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return obj["username"] as? String
+    }
+}
+
+/// "Never send this code to anyone…" — beside the code and on the approve step.
+struct PairingWarning: View {
+    var body: some View {
+        Label(PairingCopy.neverSend, systemImage: "exclamationmark.shield.fill")
+            .font(.skCaption.weight(.semibold)).foregroundStyle(.orange)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("pair.neverSend")
     }
 }

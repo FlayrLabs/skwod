@@ -51,7 +51,7 @@ struct EmojiPickerView: View {
                         if !query.isEmpty {
                             let found = EmojiCatalog.search(query)
                             if found.isEmpty {
-                                Text("No emoji match “\(query)”").font(.footnote).foregroundStyle(.white.opacity(0.5))
+                                Text("No emoji match “\(query)”").font(.skFootnote).foregroundStyle(.white.opacity(0.5))
                                     .gridCellColumns(8).padding(.top, 20)
                             }
                             ForEach(found, id: \.self) { cell($0) }

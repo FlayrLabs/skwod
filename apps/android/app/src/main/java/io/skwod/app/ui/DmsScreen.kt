@@ -18,6 +18,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -227,17 +228,21 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
     var uploading by remember { mutableStateOf(false) }
     var showMusic by remember { mutableStateOf(false) }
     var showPeople by remember { mutableStateOf(false) }
-    // Where this contact's keys stand (contactStatus), and whether a send of this conversation
-    // just failed because it reached nobody (CoreException.IdentityChanged). The banner is
-    // decided from these — never from a notice alone ([IdentityHold]).
+    // Build 55: where this contact's keys stand (contactStatus) — messages with them on hold
+    // until the user accepts or verifies the new key, or the new key blocked ([IdentityHold]).
     var status by remember { mutableStateOf<uniffi.skwod_core.ContactStatus?>(null) }
+    /** A queued send of this conversation waits for the decision ([SendState.Held]). */
+    var heldSends by remember(dm.conversationId) { mutableStateOf(false) }
     var failedHeld by remember { mutableStateOf(false) }
-    /** Held failures (outbox ids) already retried once after the contact's status came back clean. */
-    val retriedOnce = remember(dm.conversationId) { HashSet<String>() }
-    var heldIds by remember(dm.conversationId) { mutableStateOf(emptyList<String>()) }
-    val hold = if (group != null) IdentityHold.Banner.NONE else IdentityHold.banner(status?.sendsHeld ?: false,
-        (status?.devices ?: 1u).toInt(), (status?.unvouchedDevices ?: 0u).toInt(), failedHeld)
+    val hold = if (group != null) IdentityHold.Banner.NONE
+        else IdentityHold.banner(status?.sendsHeld ?: false, status?.keyBlocked ?: false, heldSends || failedHeld)
     val sendsHeld = hold == IdentityHold.Banner.HELD
+    var confirmAccept by remember { mutableStateOf(false) }
+    /** The key set the banner was drawn for — frozen while it stays up ([IdentityHold.frozenShown]). */
+    var shownFp by remember(dm.conversationId) { mutableStateOf("") }
+    // Build 55: in a group, the members whose new key is on hold for me (a note by their name).
+    var keyHeld by remember(dm.conversationId) { mutableStateOf(emptyMap<String, String>()) }
+    var keyNoteFor by remember(dm.conversationId) { mutableStateOf<String?>(null) }
     var verified by remember { mutableStateOf(false) }
     var accepting by remember { mutableStateOf(false) }
 
@@ -256,6 +261,8 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
     val reactionsByMsg = remember(dm.conversationId) { mutableStateMapOf<String, List<ReactionPill>>() }
     var replyingTo by remember(dm.conversationId) { mutableStateOf<Message?>(null) }
     var editing by remember(dm.conversationId) { mutableStateOf<Message?>(null) }
+    // Build 54: the preview of the link being typed (fetched on this device only on "Add preview"; none for an edit).
+    val linkPreview = rememberComposerLinkPreview(if (editing == null) draft else "", model.settings.linkPreviews, dm.conversationId)
     SideEffect { if (editing == null) model.chat.keepDraft(composedIn, draft) }
     // @mentions (build 46): who was picked in the composer (user id → the "@name" inserted); they
     // ride inside the encrypted text ([Mentions]). No @everyone in a direct or group conversation.
@@ -274,20 +281,6 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
      */
     val peers = group?.others ?: listOf(dm.peerUserId)
 
-    /**
-     * Held failures while the contact's status is CLEAN (accepted elsewhere — the notice's
-     * Accept, another screen): retried once each, and the banner shows only if a retry fails
-     * again. While the status itself holds, they keep the banner up.
-     */
-    fun settleHeld() {
-        val st = status
-        val clean = st != null && IdentityHold.banner(st.sendsHeld, st.devices.toInt(), st.unvouchedDevices.toInt(), false) == IdentityHold.Banner.NONE
-        if (!clean) { failedHeld = heldIds.isNotEmpty(); return }
-        val fresh = heldIds.filter { it !in retriedOnce }
-        failedHeld = heldIds.any { it in retriedOnce }
-        if (fresh.isNotEmpty()) { retriedOnce += fresh; scope.launch { Outbox.retryAll(model, fresh) } }
-    }
-
     /** Reactions and send states (both local). */
     suspend fun loadOverlays() {
         val c = model.client ?: return
@@ -301,9 +294,8 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         val view = Outbox.states(model, scopeName)
         sendStates.clear(); sendStates.putAll(view.byMessage)
         view.problem?.let { error = it }
-        // A send that reached nobody because this contact's keys changed: it stays "not delivered".
-        heldIds = view.byMessage.values.filterIsInstance<SendState.Failed>().filter { IdentityHold.isHeldFailure(it.reason) }.map { it.localId }
-        settleHeld()
+        heldSends = view.byMessage.values.any { it is SendState.Held }
+        if (group != null) keyHeld = keyHeldMembers(model, group.others, me)
     }
 
     /** Re-read the conversation from the cache (no network). */
@@ -346,18 +338,47 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         val st = try { withContext(Dispatchers.IO) { asked.contactStatus(dm.peerUserId) } } catch (_: Exception) { null } ?: return
         // This workspace's answer is only for this workspace's contact book.
         if (model.client !== asked) return
-        fun statusHolds(s: uniffi.skwod_core.ContactStatus?) = s != null &&
-            IdentityHold.banner(s.sendsHeld, s.devices.toInt(), s.unvouchedDevices.toInt(), false) == IdentityHold.Banner.HELD
-        val wasHeld = statusHolds(status)
+        val wasHeld = status?.sendsHeld == true
         status = st; verified = st.verified
-        // The hold was lifted (accepted, or verified again on the safety-number screen): what
-        // failed while it held goes out now.
-        if (wasHeld && !statusHolds(st)) { failedHeld = false; Outbox.retryAll(model, IdentityHold.toRetry(sendStates)) }
-        else settleHeld()
+        shownFp = IdentityHold.frozenShown(shownFp, st.acceptFingerprint, st.sendsHeld)
+        // The hold was lifted (accepted, or verified on the safety-number screen): held sends go
+        // by themselves; what a build ≤ 54 failed on their keys is queued again.
+        if (wasHeld && !st.sendsHeld) { failedHeld = false; Outbox.retryAll(model, IdentityHold.toRetry(sendStates)) }
         // The contact book follows the safety-number state: verifying promotes to VERIFIED,
         // losing it falls back to KNOWN.
         // A read: only demotes (raising happens in the safety-number screen, on an explicit verify).
         model.contacts.noteStatusRead(wid, dm.peerUserId, st.verified)
+    }
+
+    // Their held key was replaced again (the core repeated `identity_changed`): the frozen
+    // fingerprint no longer names what is held — drop it and draw the banner again.
+    val keyRevision = model.keyChangeRevision[dm.peerUserId] ?: 0
+    LaunchedEffect(keyRevision) { if (keyRevision > 0) { shownFp = ""; refreshStatus() } }
+
+    /** Accept new key / Block this key — for exactly the set the banner was drawn for. */
+    fun decideKey(accept: Boolean) {
+        accepting = true
+        scope.launch {
+            val c = Compose.sender(model.bound, home)?.client
+            val shown = shownFp
+            var changed = false
+            val ok = c != null && try {
+                withContext(Dispatchers.IO) { if (accept) c.acceptIdentityChange(dm.peerUserId, "", shown) else c.rejectIdentityChange(dm.peerUserId, shown) }; true
+            } catch (e: uniffi.skwod_core.CoreException.IdentityChanged) { changed = true; false }
+                catch (e: Exception) { model.routeIfDeviceError(e); false }
+            if (changed) shownFp = ""
+            if (!ok) error = if (changed) "Their devices changed again while you were deciding. Check the banner and decide again."
+                else if (accept) "Couldn't accept the new key — try again." else "Couldn't block the new key — try again."
+            refreshStatus()
+            accepting = false
+            if (ok) {
+                error = null; failedHeld = false
+                // (The core already sent what was on hold; this picks up sends a build ≤ 54 failed.)
+                if (accept) Outbox.retryAll(model, IdentityHold.toRetry(sendStates))
+                Outbox.flush(model)
+                reload()
+            }
+        }
     }
 
     // "I'm typing" at most every few seconds, never for an empty composer ([TypingState]).
@@ -374,8 +395,10 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         val typed = draft.trim(); if (typed.isEmpty()) return
         // (Nothing is taken from the composer unless it can be handed over now.)
         val from = Compose.sender(model.bound, home) ?: run { error = Compose.OPENING; return }
-        val text = Mentions.encode(typed, Mentions.locate(typed, mentionPicks.toList()))
-        mentionPicks.clear()
+        // A link preview's trailer goes before the mentions' ([LinkPreviewWire]); an edit carries none.
+        val carried = if (editing == null) linkPreview.text(typed, model.settings.linkPreviews) else typed
+        val text = Mentions.encode(carried, Mentions.locate(typed, mentionPicks.toList()))
+        mentionPicks.clear(); linkPreview.reset()
         lastTyping = 0L
         val replyTarget = replyingTo; val editTarget = editing
         error = null; draft = ""; replyingTo = null; editing = null
@@ -532,6 +555,12 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         },
         onClose = { showMusic = false })
     if (showPeople && group != null) GroupPeopleDialog(group, onClose = { showPeople = false })
+    keyNoteFor?.let { uid -> KeyHoldDialog(model, uid, shownAuthor(uid).name, IdentityHold.shownFor(uid, keyHeld)) { keyNoteFor = null; scope.launch { reload() } } }
+    if (confirmAccept) AlertDialog(onDismissRequest = { confirmAccept = false },
+        title = { Text(IdentityHold.acceptConfirmTitle(peerName)) },
+        text = { Text(IdentityHold.acceptConfirmMessage(peerName)) },
+        confirmButton = { TextButton(onClick = { confirmAccept = false; decideKey(true) }) { Text(IdentityHold.ACCEPT) } },
+        dismissButton = { TextButton(onClick = { confirmAccept = false }) { Text("Cancel") } })
     if (showVerify && group == null) {
         SafetyNumberDialog(peerName, dm.peerUserId,
             onChanged = { scope.launch { refreshStatus() } },
@@ -641,6 +670,8 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                     onBlock = authorId?.let { id -> { blocking = SafetyTarget(id, rowName) } },
                     onRetry = { Outbox.retry(model, it) },
                     onDiscard = { Outbox.discard(model, it, scopeName, m.messageId) },
+                    heldName = { uid -> if (group != null) shownAuthor(uid).name else peerName },
+                    onKeyNote = authorId?.takeIf { group != null && !mine && it in keyHeld }?.let { id -> { keyNoteFor = id } },
                 )
                 // A reply quotes only what this conversation's two participants wrote: never a
                 // system row, never a row some other account got filed under this conversation id.
@@ -675,51 +706,42 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                 TextButton(onClick = { if (editing != null) draft = ""; editing = null; replyingTo = null }) { Text("Cancel", color = SkAccent) }
             }
         }
-        // While sends are held (or a device nobody vouched for is listed): what happened, what it
-        // means, and the two ways forward.
-        if (hold != IdentityHold.Banner.NONE) {
+        // Build 55: messages with this contact are on hold until the user decides — what
+        // happened, what it means and the ways forward; what their new key sent is ONE row.
+        if (hold == IdentityHold.Banner.HELD) {
             val amber = Color(0xFFFFA726)
             Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)
                 .background(amber.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
-                .border(1.dp, amber.copy(alpha = 0.35f), RoundedCornerShape(12.dp)).padding(12.dp)) {
+                .border(1.dp, amber.copy(alpha = 0.35f), RoundedCornerShape(12.dp)).padding(12.dp).testTag("key-hold-banner")) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.GppMaybe, null, tint = amber, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp))
-                    Text(IdentityHold.title(hold, peerName), color = amber, style = MaterialTheme.typography.titleSmall)
+                    Text(IdentityHold.title(peerName), color = amber, style = MaterialTheme.typography.titleSmall)
                 }
                 Spacer(Modifier.height(6.dp))
-                Text(IdentityHold.body(hold, peerName, wasVerified = status?.sendsHeld == true),
-                    color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.bodySmall)
+                Text(IdentityHold.body(peerName), color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.bodySmall)
+                IdentityHold.heldIncoming((status?.heldIncoming ?: 0u).toInt(), peerName)?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("key-held-incoming"))
+                }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Button(onClick = { showVerify = true }) { Text("Verify") }
+                    Button(onClick = { showVerify = true }) { Text(IdentityHold.VERIFY) }
                     Spacer(Modifier.width(8.dp))
-                    OutlinedButton(enabled = !accepting, onClick = {
-                        accepting = true
-                        scope.launch {
-                            // Continue without verifying: accept the devices listed now (the
-                            // contact becomes unverified), then send again what was not delivered.
-                            val c = Compose.sender(model.bound, home)?.client
-                            val waiting = draft
-                            // Exactly the set the banner was drawn for (audit L2).
-                            val shown = status?.acceptFingerprint ?: ""
-                            var changed = false
-                            val ok = c != null && try { withContext(Dispatchers.IO) { c.acceptIdentityChange(dm.peerUserId, "", shown) }; true }
-                                catch (e: uniffi.skwod_core.CoreException.IdentityChanged) { changed = true; false }
-                                catch (e: Exception) { model.routeIfDeviceError(e); false }
-                            if (!ok) error = if (changed) "Their devices changed again while you were deciding. Check the banner and decide again."
-                                else "Couldn't accept the change — try again."
-                            refreshStatus()
-                            accepting = false
-                            if (ok) {
-                                error = null; failedHeld = false
-                                Outbox.retryAll(model, IdentityHold.toRetry(sendStates))
-                                // What was waiting when the user decided, and nothing typed since.
-                                if (waiting.isNotBlank() && draft == waiting) sendDraft()
-                            }
-                        }
-                    }) { Text(if (draft.isBlank()) "Accept" else "Accept & send") }
+                    OutlinedButton(enabled = !accepting, onClick = { confirmAccept = true }) { Text(IdentityHold.ACCEPT) }
                     if (accepting) { Spacer(Modifier.width(8.dp)); CircularProgressIndicator(Modifier.size(18.dp), color = SkAccent) }
                 }
+                TextButton(enabled = !accepting, onClick = { decideKey(false) }) { Text(IdentityHold.BLOCK, color = Color.White.copy(alpha = 0.6f)) }
+            }
+        } else if (hold == IdentityHold.Banner.KEY_BLOCKED) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(IdentityHold.blockedNote(peerName), color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    scope.launch {
+                        val c = model.client
+                        if (c != null) try { withContext(Dispatchers.IO) { c.unblockIdentityChange(dm.peerUserId) } } catch (_: Exception) {}
+                        refreshStatus()
+                    }
+                }) { Text(IdentityHold.UNBLOCK, color = SkAccent) }
             }
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(4.dp)) }
@@ -745,6 +767,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                     result.onSuccess { pasted = it; error = null }.onFailure { error = it.message }
                 }
             } }
+        if (editing == null) ComposerLinkPreviewSlot(linkPreview, model.settings)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
                 IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {

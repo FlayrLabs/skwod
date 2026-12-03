@@ -55,6 +55,43 @@ enum StreamedUpload {
         return dir
     }
 
+    /// Videos picked from the photo library wait here (plaintext, protected, in no backup)
+    /// until the send encrypts them; the send then removes them, and anything left is swept
+    /// at launch with the other staged files (`sweepStaged`: they are `src-*`).
+    static var pickedDirectory: URL {
+        #if os(iOS)
+        let protection: FileProtectionType? = .complete
+        #else
+        let protection: FileProtectionType? = nil
+        #endif
+        return prepared(root.appendingPathComponent("picked-media", isDirectory: true), protection: protection)
+    }
+
+    /// Re-write a picked video into `pickedDirectory` with no metadata at all — no place,
+    /// device, lens, software or date (`VideoScrub`: samples copied, nothing re-encoded, the
+    /// result read back and refused if anything is left). Too large, unreadable or not clean:
+    /// refused rather than sent.
+    static func stagePickedMovie(_ source: URL) async throws -> URL {
+        // Too large for this skwod: refused before anything is copied.
+        if let size = (try? source.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > AttachmentService.maxBytes {
+            throw AttachmentError.tooLarge
+        }
+        let out = pickedDirectory.appendingPathComponent("src-\(UUID().uuidString).mov")
+        do {
+            try await VideoScrub.scrub(source, to: out)
+        } catch {
+            try? FileManager.default.removeItem(at: out)
+            throw AttachmentError.unreadable
+        }
+        protect(out)
+        return out
+    }
+
+    /// A file `stagePickedMovie` made: the send owns it and removes it once it is encrypted.
+    static func isPicked(_ url: URL) -> Bool {
+        url.standardizedFileURL.deletingLastPathComponent().path == pickedDirectory.standardizedFileURL.path
+    }
+
     private static func safeComponent(_ id: String) -> String {
         let cleaned = String(id.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "-" })
         return cleaned.isEmpty ? "default" : String(cleaned.prefix(80))
@@ -91,7 +128,14 @@ enum StreamedUpload {
         let forDm: Bool = { if case .dm = target { return true } else { return false } }()
         // The host's per-file limit, as fresh as a minute: checked before anything is encrypted.
         await UploadLimitSync.refresh(app)
-        let staged = try await stage(source, in: stagingDirectory(forWorkspace: workspace))
+        let staged: Staged
+        do {
+            staged = try await stage(source, in: stagingDirectory(forWorkspace: workspace))
+        } catch {
+            // A picked video refused here (too large, unreadable) is not left behind.
+            if case .file(let url) = source, isPicked(url) { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
         defer { if staged.temporary { try? FileManager.default.removeItem(at: staged.url) } }
         let prepared: PreparedUpload
         do {
@@ -135,8 +179,9 @@ enum StreamedUpload {
         var thumb: Data?
     }
 
-    /// The file to encrypt, and what the descriptor says about it. A file is used where it
-    /// is; only a photo is rewritten (pixels only — no GPS position, camera model or time).
+    /// The file to encrypt, and what the descriptor says about it. A photo is rewritten (pixels
+    /// only — no GPS position, camera model or time), a video or audio in a container is
+    /// re-encoded with no metadata (`MediaGate`), both by content; any other file is used as is.
     private static func stage(_ source: Source, in staging: URL) async throws -> Staged {
         switch source {
         case .image(let picked):
@@ -146,35 +191,67 @@ enum StreamedUpload {
             let url = try writeTemporary(clean.data, ext: ext, in: staging)
             return Staged(url: url, temporary: true, name: "photo-\(Int(Date().timeIntervalSince1970)).\(ext)",
                           mime: clean.type.preferredMIMEType ?? "image/jpeg", kind: .image,
-                          thumb: FeedMedia.downscaledJPEG(clean.data, maxDimension: 480, quality: 0.4))
+                          thumb: ChatPreview.jpeg(clean.data))
         case .file(let url):
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { throw AttachmentError.unreadable }
             guard size <= AttachmentService.maxBytes else { throw AttachmentError.tooLarge }
             var type = UTType(filenameExtension: url.pathExtension)
-            var name = url.lastPathComponent
-            let kind = AttachmentService.kind(for: type)
+            // What is scrubbed or stripped goes under a neutral name from the send time: a
+            // camera's file name (IMG_20261130_101500…) says when it was taken.
+            let stamp = Int(Date().timeIntervalSince1970)
+            let name = isPicked(url) ? "video-\(stamp).\(url.pathExtension)" : url.lastPathComponent
+            var kind = AttachmentService.kind(for: type)
+            // A picture is one by what it is, not only by its name.
+            if kind != .image, !isPicked(url), let found = SafeImage.contentType(of: url), found.conforms(to: .image) {
+                kind = .image
+                type = found
+            }
             if kind == .image {
+                // Cleaned, or refused — never sent as it is, and always under a neutral name
+                // (build 54 review, M6: `OutboundImage`).
                 guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { throw AttachmentError.unreadable }
-                if let clean = SafeImage.stripped(data) {
-                    if clean.type != type {
-                        type = clean.type
-                        name = (name as NSString).deletingPathExtension + "." + (clean.type.preferredFilenameExtension ?? "jpg")
-                    }
-                    let copy = try writeTemporary(clean.data, ext: clean.type.preferredFilenameExtension ?? "jpg", in: staging)
-                    return Staged(url: copy, temporary: true, name: name, mime: type?.preferredMIMEType ?? "image/jpeg", kind: .image,
-                                  thumb: FeedMedia.downscaledJPEG(clean.data, maxDimension: 480, quality: 0.4))
-                } else if SafeImage.hasPrivateMetadata(data) {
-                    // Not re-encodable AND carrying location/camera data: refuse rather than leak it.
+                switch OutboundImage.decide(data) {
+                case .stripped(let clean, let cleanType):
+                    let ext = cleanType.preferredFilenameExtension ?? "jpg"
+                    let copy = try writeTemporary(clean, ext: ext, in: staging)
+                    return Staged(url: copy, temporary: true, name: OutboundImage.neutralName(ext: ext), mime: cleanType.preferredMIMEType ?? "image/jpeg",
+                                  kind: .image, thumb: ChatPreview.jpeg(clean))
+                case .animated(let frames, let ext, let mime):
+                    // Animated, sent as it is: frames only (`AnimatedImageRules`'s allowlist).
+                    let copy = try writeTemporary(frames, ext: ext, in: staging)
+                    return Staged(url: copy, temporary: true, name: OutboundImage.neutralName(ext: ext), mime: mime, kind: .image,
+                                  thumb: ChatPreview.jpeg(frames))
+                case .refused:
+                    throw AttachmentError.refused(OutboundImage.refusedSentence)
+                }
+            }
+            // Every video — and audio in a container — leaves scrubbed, whatever its name says
+            // (`MediaGate`: by content, fail closed). A library pick was scrubbed already.
+            if !isPicked(url) {
+                let media: MediaGate.Prepared?
+                do {
+                    media = try await MediaGate.prepare(url, declared: type, staging: staging, maxBytes: AttachmentService.maxBytes)
+                } catch MediaGate.Failure.tooLarge {
+                    throw AttachmentError.tooLarge
+                } catch {
                     throw AttachmentError.unreadable
+                }
+                if let media {
+                    protect(media.url)
+                    let thumb = media.isVideo ? await AttachmentService.videoThumb(media.url) : nil
+                    return Staged(url: media.url, temporary: true, name: media.name,
+                                  mime: media.type.preferredMIMEType ?? (media.isVideo ? "video/quicktime" : "audio/mp4"),
+                                  kind: media.isVideo ? .video : .audio, thumb: thumb)
                 }
             }
             // The security scope ends when this function returns, and the encryption runs
             // after it: a scoped file (a document picker's) is copied — streamed, by the
             // system — into the work directory first. A plain path is used where it is.
             var staged = url
-            var temporary = false
+            // A video picked from the library is a copy made for this send (`stagePickedMovie`).
+            var temporary = isPicked(url)
             if scoped {
                 let copy = staging.appendingPathComponent("src-\(UUID().uuidString).\(url.pathExtension)")
                 do { try FileManager.default.copyItem(at: url, to: copy) } catch { throw AttachmentError.unreadable }
@@ -279,16 +356,16 @@ struct UploadingAttachmentView: View {
                 Image(systemName: "arrow.up.doc.fill").font(.system(size: 26)).foregroundStyle(.skAccent.opacity(0.8))
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(attachment.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                Text(attachment.name).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                 if let progress, progress.total > 0 {
                     ProgressView(value: Double(min(progress.sent, progress.total)), total: Double(progress.total))
                         .tint(.skAccent)
                     Text("Uploading… " + StreamedUpload.progressText(sent: progress.sent, total: progress.total))
-                        .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.55))
                 } else {
                     ProgressView().progressViewStyle(.linear).tint(.skAccent)
                     Text("Waiting to upload · \(AttachmentService.formattedSize(attachment.size))")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.55))
                 }
             }
         }

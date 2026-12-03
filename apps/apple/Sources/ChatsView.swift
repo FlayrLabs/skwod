@@ -13,12 +13,12 @@ struct CreateSpaceSheet: View {
         ZStack {
             SkwodBackground()
             VStack(spacing: 16) {
-                Text("Create a server").font(.title2.bold()).foregroundStyle(.white)
+                Text("Create a server").font(.skTitle.bold()).foregroundStyle(.white)
                 Text("A server lives in your Skwod and holds its own channels and members.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.55)).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.55)).multilineTextAlignment(.center)
                 field("Server name", text: $name, icon: "person.3")
                 field("First channel", text: $channel, icon: "number")
-                if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
+                if !error.isEmpty { Text(error).font(.skCaption).foregroundStyle(.red) }
                 Button { Task { await create() } } label: {
                     HStack { if busy { ProgressView().controlSize(.small) }; Text("Create encrypted server") }
                         .frame(maxWidth: .infinity).padding(.vertical, 4)
@@ -76,7 +76,7 @@ struct NewChannelSheet: View {
         ZStack {
             SkwodBackground()
             VStack(spacing: 16) {
-                Text("New channel in \(server.name)").font(.title2.bold()).foregroundStyle(.white)
+                Text("New channel in \(server.name)").font(.skTitle.bold()).foregroundStyle(.white)
                 HStack {
                     Image(systemName: "number").foregroundStyle(.skAccent).frame(width: 22)
                     TextField("channel name", text: $name).textFieldStyle(.plain).foregroundStyle(.white)
@@ -85,7 +85,7 @@ struct NewChannelSheet: View {
                         #endif
                 }
                 .padding(14).glassEffect(.regular.interactive(), in: .capsule)
-                if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
+                if !error.isEmpty { Text(error).font(.skCaption).foregroundStyle(.red) }
                 Button { Task { await create() } } label: {
                     HStack { if busy { ProgressView().controlSize(.small) }; Text("Create channel") }
                         .frame(maxWidth: .infinity).padding(.vertical, 4)
@@ -129,16 +129,16 @@ struct JoinSpaceSheet: View {
         ZStack {
             SkwodBackground()
             VStack(spacing: 14) {
-                Text("Join a server").font(.title2.bold()).foregroundStyle(.white)
+                Text("Join a server").font(.skTitle.bold()).foregroundStyle(.white)
                 if sent {
                     Image(systemName: "paperplane.circle.fill").font(.system(size: 40)).foregroundStyle(.skAccent)
                     Text("Request sent. Once the host approves you, the channels will appear here automatically.")
-                        .font(.callout).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                        .font(.skBody).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
                     Button("Done") { dismiss() }.controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
                 } else {
-                    Text("Enter the invite code a friend shared with you.").font(.caption).foregroundStyle(.white.opacity(0.6))
+                    Text("Enter the invite code a friend shared with you.").font(.skCaption).foregroundStyle(.white.opacity(0.6))
                     field("Invite code", text: $invite, icon: "ticket")
-                    if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
+                    if !error.isEmpty { Text(error).font(.skCaption).foregroundStyle(.red) }
                     Button { Task { await join() } } label: {
                         HStack { if busy { ProgressView().controlSize(.small) }; Text("Join") }
                             .frame(maxWidth: .infinity).padding(.vertical, 4)
@@ -170,7 +170,7 @@ struct JoinSpaceSheet: View {
     @ViewBuilder private func field(_ label: String, text: Binding<String>, icon: String) -> some View {
         HStack {
             Image(systemName: icon).foregroundStyle(.skAccent).frame(width: 22)
-            TextField(label, text: text).textFieldStyle(.plain).foregroundStyle(.white).font(.callout)
+            TextField(label, text: text).textFieldStyle(.plain).foregroundStyle(.white).font(.skBody)
                 #if os(iOS)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 #endif
@@ -222,6 +222,9 @@ struct SpaceChannelView: View {
     @State private var forwarding: ChatMessage?
     /// Queued sends of this channel, by message id (`Outbox`).
     @State private var sendStates: [String: SendState] = [:]
+    /// Build 55: authors on screen whose new key is on hold for me, and the one whose note was tapped.
+    @State private var keyHeldMembers = IdentityHold.Shown()
+    @State private var keyNoteFor: String?
     @State private var blocking: ReportTarget?
     @State private var reporting: ReportTarget?
 
@@ -291,8 +294,11 @@ struct SpaceChannelView: View {
                 .sorted { $0.name.lowercased() < $1.name.lowercased() }
                 + (chat.everyoneHonoured(app.session?.userId, in: space.serverId)
                    ? [(userId: MentionComposer.everyoneId, name: "everyone", username: "")] : []),
-            typingFrom: memberNames))
+            typingFrom: memberNames,
+            keyHeld: { keyHeldMembers.contains($0) },
+            onKeyNote: { keyNoteFor = $0 }))
         .safetyActions(blocking: $blocking, reporting: $reporting)
+        .keyHoldActions(userId: $keyNoteFor, name: { display($0).text }, shown: keyHeldMembers, onDecided: { Task { await reloadLocal() } })
         .onReceive(NotificationCenter.default.publisher(for: .skwodServerChanged)) { note in
             if note.object as? String == space.serverId { Task { await syncMembers() } }
         }
@@ -588,7 +594,8 @@ struct SpaceChannelView: View {
                                createdAt: m.createdAt, attachment: parsed.attachment, music: parsed.music,
                                replyToId: m.replyToId, replyPreview: replyPreview,
                                isEdited: m.isEdited, isDeleted: m.isDeleted,
-                               sendState: mine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(content))
+                               sendState: mine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(content),
+                               linkPreview: ChatTags.linkPreview(content))
         }
     }
 
@@ -600,7 +607,9 @@ struct SpaceChannelView: View {
         let rows = await client.history(scope: scope)
         let queued = await Outbox.states(client, scope: scope)
         let reactions = Self.pills(await client.channelReactions(channelId: channelId), me: me)
+        let held = await KeyHoldMembers.held(client, among: rows.suffix(200).compactMap(\.authorId), me: me)
         guard channelId == space.channelId, app.client === client else { return }
+        keyHeldMembers = held
         latestRows = rows
         sendStates = queued.byMessage
         reactionsByMessage = reactions
@@ -760,6 +769,8 @@ struct SpaceChannelView: View {
             // The fetch may have drained direct messages from the mailbox on its way.
             await app.drainDmEvents()
             guard channelId == space.channelId, !Task.isCancelled, app.holds(asked) else { return }
+            // Pictures in what just synced: fetched now, not as rows scroll into view.
+            app.prefetchSynced(hist, channelId: channelId, ticket: asked)
             // Pick up profile/server/skwod avatar pointers — each only from whoever may set it.
             app.avatars.ingest(hist, authority: await app.avatars.authority(serverId: space.serverId))
             reactionsByMessage = Self.pills(await client.channelReactions(channelId: channelId), me: me)
@@ -824,7 +835,7 @@ struct ForwardPicker: View {
                             Image(systemName: "number").foregroundStyle(.white.opacity(0.5))
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(space.channelName).foregroundStyle(.white)
-                                Text(space.name).font(.caption).foregroundStyle(.white.opacity(0.5))
+                                Text(space.name).font(.skCaption).foregroundStyle(.white.opacity(0.5))
                             }
                         }
                     }
@@ -898,7 +909,7 @@ private struct MembersColumn: View {
                 .padding(8).padding(.top, 8)
             }
             if !status.isEmpty {
-                Text(status).font(.caption2).foregroundStyle(.orange)
+                Text(status).font(.skMicro).foregroundStyle(.orange)
                     .padding(.horizontal, 12).padding(.bottom, 8)
             }
         }
@@ -1078,7 +1089,7 @@ private struct MemberRow: View {
                     .overlay(Circle().strokeBorder(.black.opacity(0.7), lineWidth: 1.5))
                     .offset(x: 1, y: 1)
             }
-            Text(username).font(.system(size: 13)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+            Text(username).font(.skSubhead).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
             if let badge, let userId { TrustBadgeButton(userId: userId, name: username, badge: badge) }
             Spacer(minLength: 0)
         }
@@ -1229,7 +1240,7 @@ struct MembersSheetView: View {
             HStack(spacing: 10) {
                 ZStack(alignment: .bottomTrailing) {
                     Circle().fill(Color.seeded(m.username)).frame(width: 32, height: 32)
-                        .overlay(Text(m.username.prefix(1).uppercased()).font(.caption.bold()).foregroundStyle(.white))
+                        .overlay(Text(m.username.prefix(1).uppercased()).font(.skCaption.bold()).foregroundStyle(.white))
                     Circle().fill(PresenceStyle.color(app.realtime.dot(userId: m.userId))).frame(width: 11, height: 11)
                         .overlay(Circle().strokeBorder(.black.opacity(0.6), lineWidth: 2))
                 }

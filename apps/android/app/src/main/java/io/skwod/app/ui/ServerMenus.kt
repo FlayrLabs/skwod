@@ -19,7 +19,8 @@ fun ServerActionsMenu(
     expanded: Boolean, group: ServerGroup, onDismiss: () -> Unit,
     onInvite: () -> Unit, onIcon: () -> Unit, onPermissions: () -> Unit,
 ) {
-    val model = AppModel.get(LocalContext.current)
+    val ctx = LocalContext.current
+    val model = AppModel.get(ctx)
     val scope = rememberCoroutineScope()
     // The core's PINNED owner decides ([ServerMenu.ownership]); the host's owner_id is only a
     // hint, used when nothing is pinned — and then every choice carries a warning.
@@ -45,6 +46,16 @@ fun ServerActionsMenu(
                 leadingIcon = { Icon(if (muted) Icons.Filled.Notifications else Icons.Filled.NotificationsOff, null) })
             ServerMenu.Item.INVITE -> DropdownMenuItem(text = { Text("Invite people") }, onClick = { onDismiss(); onInvite() },
                 leadingIcon = { Icon(Icons.Filled.PersonAdd, null) })
+            ServerMenu.Item.COPY_LINK -> model.skwodLink()?.let { link ->
+                DropdownMenuItem(text = { Text(InviteRule.COPY_LINK) }, onClick = {
+                    onDismiss()
+                    SecureClipboard.copy(ctx, link)
+                    // The menu is gone, so nothing on screen can say "Copied": Android 13+ shows its
+                    // own confirmation; older releases get a short toast.
+                    if (!CopyFeedback.systemConfirms(android.os.Build.VERSION.SDK_INT))
+                        android.widget.Toast.makeText(ctx, "Copied", android.widget.Toast.LENGTH_SHORT).show()
+                }, leadingIcon = { Icon(Icons.Filled.Link, null) })
+            }
             ServerMenu.Item.RENAME -> DropdownMenuItem(text = { Text("Rename server…") }, onClick = { onDismiss(); renameText = group.name; renaming = true },
                 leadingIcon = { Icon(Icons.Filled.Edit, null) })
             ServerMenu.Item.ICON -> DropdownMenuItem(text = { Text("Change server icon") }, onClick = { onDismiss(); onIcon() },

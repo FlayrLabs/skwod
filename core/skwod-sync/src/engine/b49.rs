@@ -254,7 +254,7 @@ impl Engine {
             if live.is_empty() || live.len() > MAX_KEYS_PER_CONTACT {
                 continue;
             }
-            if c.is_verified() {
+            if c.verified.is_some() && !c.blocked_unless(self.keyhold.rejected.get(user)) {
                 verified.push((user.clone(), live.clone(), self.b49.verified_at.get(user).copied().unwrap_or(0)));
             }
             identities.push((user.clone(), live));
@@ -442,11 +442,13 @@ impl Engine {
 
     /// Apply a sibling's verification of `set` to a contact this device holds devices for.
     fn settle_sibling_verification(&mut self, user: &str, set: Vec<Vec<u8>>, at: i64) -> bool {
+        // (A key the user blocked here does not stand in the way: it is not theirs to this user.)
+        let held = !self.held_devices(user).is_empty();
         let Some(c) = self.contacts.get_mut(user) else { return false };
         if let Some(ours) = &c.verified {
             return ours == &set;
         }
-        if !c.unvouched.is_empty() {
+        if held {
             return false;
         }
         let agrees = c.live_identities() == set;

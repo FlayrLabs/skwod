@@ -328,3 +328,26 @@ devices; blocked sends to verified contacts after a device change; auto-join inv
 owner's tap; build-42 clients keep working against a build-43 server except that they cannot
 refill prekeys (device proof now required) and cannot read wire-v3 channel messages — they must
 update.
+
+---
+
+## ADR-013 — Android push through FCM, via the blind gateway — **Accepted (2026-12; gateway built, app side pending)**
+
+**Context.** Until now Android had no push: the app kept a foreground service with a permanent
+"connected" notification open to every Skwod, at a real battery cost, so that Google would not be
+involved at all. iPhones already wake through the blind push gateway (APNs), which tells Apple
+only *when* a phone is woken.
+
+**Decision.** Android phones with Google Play services are woken through Firebase Cloud Messaging,
+by the same blind gateway and under the same rules as APNs: device-registered credentials proven
+by a challenge, data-only messages with no content, the Google service account held only by the
+gateway, the Skwod never seeing the token or the platform. Phones without Play services keep the
+persistent connection. The app links Firebase Messaging only — no Analytics, Crashlytics or other
+measurement.
+
+**Consequences.** With FCM, Google sees WHEN an Android phone is woken and an opaque
+per-registration id (`skwod_cred`) with each wake — so it can count how many Skwods wake the
+phone and tell their wakes apart while a credential lasts, never which Skwods, content or
+sender (amended at review 0.54; `docs/PUSH.md` "Android (FCM)"); the Firebase SDK also registers a
+Firebase Installation on the phone. No permanent notification, better battery life. The contract
+is `docs/PUSH.md` "Android (FCM)"; the app's side is `apps/android/PUSH-GATEWAY-SPEC.md`.

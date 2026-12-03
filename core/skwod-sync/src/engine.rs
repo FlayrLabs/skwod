@@ -23,6 +23,8 @@ mod accounts;
 mod b49;
 mod content;
 mod guard;
+mod keyhold;
+mod pacing;
 mod legacy;
 mod rest;
 mod trust;
@@ -70,9 +72,8 @@ const PREKEY_LOW_WATER: i64 = 15;
 const SIGNED_PREKEY_ROTATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Refresh the sender certificate when it has less than this left.
 const CERT_REFRESH_MARGIN_MS: u64 = 60 * 60 * 1000;
-/// Minimum spacing of prekey maintenance checks and of session repairs per peer.
+/// Minimum spacing of prekey maintenance checks. (Session repairs: `pacing::REPAIR_MIN_MS`.)
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
-const REPAIR_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// The least time between two EARLY rotations of the signed prekey + last-resort key.
 const PRESSURE_ROTATION_GAP: Duration = Duration::from_secs(60 * 60);
 
@@ -286,30 +287,41 @@ fn recovery_pending_text(completes_at: i64, contested: bool) -> String {
     }
 }
 
+/// A 0.53.1 server's refusal to register an identity the account already has a device row
+/// for: that row's device id.
+fn already_a_device(e: &EngineError) -> Option<String> {
+    let EngineError::Client(ClientError::Status { status: 409, body, .. }) = e else { return None };
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if v["error"].as_str() != Some("this device is already on the account") {
+        return None;
+    }
+    v["device_id"].as_str().filter(|d| !d.is_empty() && d.len() <= 128).map(str::to_string)
+}
+
 impl From<ClientError> for EngineError {
     fn from(e: ClientError) -> Self {
         match e {
-            ClientError::Status { status: 403, body } if body.contains("device link required") => EngineError::LinkRequired,
-            ClientError::Status { status: 403, body } if body.contains("device reset pending") => EngineError::ResetPending(
+            ClientError::Status { status: 403, body, .. } if body.contains("device link required") => EngineError::LinkRequired,
+            ClientError::Status { status: 403, body, .. } if body.contains("device reset pending") => EngineError::ResetPending(
                 serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["completes_at"].as_i64()).unwrap_or_default(),
             ),
-            ClientError::Status { status: 403, body } if body.contains("device recovery pending") => {
+            ClientError::Status { status: 403, body, .. } if body.contains("device recovery pending") => {
                 let v = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
                 // `contested_at`: build-45 servers and later; older ones never contest.
                 EngineError::RecoveryPending(v["completes_at"].as_i64().unwrap_or_default(), v["contested_at"].as_i64().is_some())
             }
-            ClientError::Status { status: 403, body } if body.contains("registration pin required") => EngineError::PinRequired,
-            ClientError::Status { status: 403, body } if body.contains("registration pin incorrect") => {
+            ClientError::Status { status: 403, body, .. } if body.contains("registration pin required") => EngineError::PinRequired,
+            ClientError::Status { status: 403, body, .. } if body.contains("registration pin incorrect") => {
                 let v = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
                 EngineError::PinIncorrect { attempts_left: v["attempts_left"].as_i64().unwrap_or(0), locked_until: v["locked_until"].as_i64() }
             }
-            ClientError::Status { status: 403, body } if body.contains("device removed") => EngineError::DeviceRemoved,
-            ClientError::Status { status: 409, body } if body.contains("device superseded") => EngineError::Superseded,
-            ClientError::Status { status: 409, body } if body.contains("5 devices") => EngineError::DeviceLimit,
-            ClientError::Status { status: 409, body } if body.contains("restore") && body.contains("this device") => EngineError::RestoreRefused(
+            ClientError::Status { status: 403, body, .. } if body.contains("device removed") => EngineError::DeviceRemoved,
+            ClientError::Status { status: 409, body, .. } if body.contains("device superseded") => EngineError::Superseded,
+            ClientError::Status { status: 409, body, .. } if body.contains("5 devices") => EngineError::DeviceLimit,
+            ClientError::Status { status: 409, body, .. } if body.contains("restore") && body.contains("this device") => EngineError::RestoreRefused(
                 serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| "this restore was refused".into()),
             ),
-            ClientError::Status { status: 426, body } => {
+            ClientError::Status { status: 426, body, .. } => {
                 let msg = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|v| v["error"].as_str().map(str::to_string))
@@ -418,6 +430,11 @@ enum Content {
     SiblingState { v: u8, share: u64, chunk: (u16, u16), verified: Vec<(String, Vec<Vec<u8>>, i64)>, identities: Vec<(String, Vec<Vec<u8>>)>, app: Vec<(String, Vec<u8>)> },
     /// From one of our own verified devices (a newly linked one): "send me your state".
     SiblingStateRequest,
+    // ---- build 55, appended; older builds cannot decode it and drop it (they keep holding) ----
+    /// From one of our own verified devices: the user accepted (or blocked) `user`'s new
+    /// key(s) there. `fingerprint`: the accept fingerprint of the set decided on, as that
+    /// device had it; `keys`: (device id, identity key) of the held devices it covered.
+    KeyDecision { user: String, fingerprint: String, keys: Vec<(String, Vec<u8>)>, accept: bool, at: i64 },
 }
 
 impl Content {
@@ -871,12 +888,12 @@ pub struct Engine {
     /// conversation_id → participant user ids (from the server's DM list).
     dm_participants: HashMap<String, Vec<String>>,
     voice: Vec<VoiceCall>,
-    repaired: HashMap<String, Instant>,
     last_maintenance: Option<Instant>,
     /// When the signed prekey + last-resort key were last rotated EARLY (replay-memory pressure).
     last_pressure_rotation: Option<Instant>,
     last_sibling_check: Option<Instant>,
-    /// Unverified own-account devices already reported this session.
+    /// Channel remaps already reported this session (`guard::note_remap`). Account notices are
+    /// gated by the persisted [`accounts::NoticeLedger`] instead.
     flagged_devices: HashSet<String>,
     /// When we last re-checked a user's directory entry because of inbound traffic.
     dir_refreshed: HashMap<String, Instant>,
@@ -927,8 +944,12 @@ pub struct Engine {
     state_sink: Option<StateSink>,
     /// This session has been bound to this device (in memory: once per engine).
     bound: bool,
-    /// Recovery requests on this account already reported this session.
-    flagged_recoveries: HashSet<String>,
+    /// The account notices this install has already raised (persisted).
+    ledger: accounts::NoticeLedger,
+    /// Restore requests raised since the state was loaded. Deliberately NOT persisted: the
+    /// apps hold their approve/block prompt in memory only, so a request still waiting is
+    /// raised again after a load (the apps drop one they already queued).
+    raised_recoveries: HashSet<String>,
     /// The row of a message that was persisted but has not gone out yet (see `take_unsent`).
     unsent: Option<(String, String)>,
     /// From when a recovery-key restore is instant (as last listed by the server).
@@ -975,6 +996,18 @@ pub struct Engine {
     passive: bool,
     /// Abuse reports sealed to this account as the instance owner, not yet taken.
     reports: Vec<content::InboundReport>,
+    // ---- build 55 (`keyhold`) ----
+    /// Decisions about contacts' key changes (Blocks, accept times, siblings' accepts that
+    /// wait). Persisted in its own section, and in the key backup.
+    keyhold: keyhold::KeyHoldState,
+    /// 0.54: holds on contacts' prekey bundles, how owed deliveries last failed, and the
+    /// backoff of session repairs (`pacing.rs`). Persisted; not in the backup.
+    pacing: pacing::PacingState,
+    /// Contacts a held message arrived from since `take_held_arrivals` (in memory).
+    held_arrivals: Vec<String>,
+    /// Contacts a sibling's accept released, whose held payloads are delivered after the
+    /// current inbox pass (in memory).
+    releasable: BTreeSet<String>,
 }
 
 impl Engine {
@@ -1023,7 +1056,6 @@ impl Engine {
             stale_scopes: HashSet::new(),
             dm_participants: HashMap::new(),
             voice: Vec::new(),
-            repaired: HashMap::new(),
             last_maintenance: None,
             last_pressure_rotation: None,
             last_sibling_check: None,
@@ -1048,7 +1080,8 @@ impl Engine {
             sent: Box::new(MemorySentStore::default()),
             state_sink: None,
             bound: false,
-            flagged_recoveries: HashSet::new(),
+            ledger: accounts::NoticeLedger::default(),
+            raised_recoveries: HashSet::new(),
             unsent: None,
             recovery_key_instant_from: None,
             dm_ops: Vec::new(),
@@ -1063,6 +1096,10 @@ impl Engine {
             linked_here: BTreeSet::new(),
             passive: false,
             reports: Vec::new(),
+            keyhold: keyhold::KeyHoldState::default(),
+            pacing: pacing::PacingState::default(),
+            held_arrivals: Vec::new(),
+            releasable: BTreeSet::new(),
         }
     }
 
@@ -1170,6 +1207,12 @@ impl Engine {
         // Build 45: delivery-key rotation bookkeeping (written first so the two build-44
         // sections stay last). Skipped by a build that does not know it.
         // (Audit M2, written first so the later sections keep their order at the end.)
+        // 0.53.1: the account notices already raised (written first, same reason).
+        accounts::write_section(&mut out, accounts::SECTION_NOTICES, &postcard::to_stdvec(&self.ledger).expect("engine state serialization is infallible"));
+        // 0.54: bundle holds, delivery failures, repair backoff (written first, same reason).
+        accounts::write_section(&mut out, pacing::SECTION_PACING, &self.pacing_export());
+        // Build 55: key-change decisions (written first, same reason).
+        accounts::write_section(&mut out, keyhold::SECTION_KEYHOLD, &self.keyhold_export());
         let restore_trust = (&self.unconfirmed_siblings, self.restored_install, &self.linked_here);
         accounts::write_section(&mut out, SECTION_UNCONFIRMED, &postcard::to_stdvec(&restore_trust).expect("engine state serialization is infallible"));
         accounts::write_section(&mut out, SECTION_PEEKED, &postcard::to_stdvec(&self.peeked).expect("engine state serialization is infallible"));
@@ -1234,6 +1277,13 @@ impl Engine {
             self.b45 = section(SECTION_BUILD45).and_then(|body| postcard::from_bytes(body).ok()).unwrap_or_default();
             // Absent (a build ≤ 48 state): no name versions seen, nothing from siblings.
             self.b49 = Self::b49_import(section(b49::SECTION_BUILD49));
+            // Absent (a build ≤ 53 state): nothing raised yet — each standing notice once more.
+            self.ledger = section(accounts::SECTION_NOTICES).and_then(|body| postcard::from_bytes(body).ok()).unwrap_or_default();
+            // Absent (a build ≤ 54 state): no key blocked, no sibling accept waiting. The holds
+            // themselves follow from the contacts, which every build keeps.
+            self.keyhold = keyhold::KeyHoldState::import(section(keyhold::SECTION_KEYHOLD));
+            // Absent (a build ≤ 0.53 state) or unreadable: nothing held, nothing backed off.
+            self.pacing = pacing::PacingState::import(section(pacing::SECTION_PACING));
             // Absent: no restore is waiting for its siblings to confirm.
             let restore_trust: (BTreeMap<String, Vec<u8>>, bool, BTreeSet<Vec<u8>>) =
                 section(SECTION_UNCONFIRMED).and_then(|body| postcard::from_bytes(body).ok()).unwrap_or_default();
@@ -1268,7 +1318,12 @@ impl Engine {
             self.pending_link = s.pending_link;
             self.known_devices = s.known_devices;
             self.backfill_key_times();
+            // Placeholders an earlier build left for a device it did not accept (once).
+            self.sweep_refused_asks();
             self.reset_session_bookkeeping();
+            // Review 0.54 M3: what was held is kept within its age and byte budgets from the
+            // start, whatever wrote the state.
+            self.prune_held();
             return LoadOutcome::Restored;
         }
         match legacy::parse(bytes) {
@@ -1297,14 +1352,13 @@ impl Engine {
         self.stale_scopes.clear();
         self.dm_participants.clear();
         self.voice.clear();
-        self.repaired.clear();
         self.last_maintenance = None;
         self.last_sibling_check = None;
         self.flagged_devices.clear();
         self.dir_refreshed.clear();
         self.identity_rejects.clear();
         self.pending_voice.clear();
-        self.flagged_recoveries.clear();
+        self.raised_recoveries.clear();
     }
 
     /// The long-term state a key backup stores: the identity, space keys, owner pins WITH their
@@ -1380,10 +1434,41 @@ impl Engine {
             }
             _ => {
                 self.device_id = None;
-                self.register_restored().await?;
+                self.seat_restored(pin, false).await
+            }
+        }
+    }
+
+    /// The restored identity is to have a device row of its own: register it (on proof of the
+    /// recovery key when we hold it). A 0.53.1 server refuses that when the identity already
+    /// HAS a row — the backup named an older row id, or this install's own — and names the row
+    /// (`already_a_device`): it is then re-keyed, which proves the identity key and this
+    /// install (with the recovery key's proof when held, else it waits for an approval, the
+    /// PIN or the hold, like any restore). A registration never moves a row.
+    async fn seat_restored(&mut self, pin: Option<&str>, clear_key: bool) -> Result<(), EngineError> {
+        match self.register_restored().await {
+            Ok(_) => {
+                if clear_key {
+                    self.acct.recovery_backup_key = None;
+                }
                 self.finish_restore().await;
                 Ok(())
             }
+            Err(e) => match already_a_device(&e) {
+                Some(device_id) => {
+                    self.device_id = Some(device_id.clone());
+                    self.acct.recovery_pending = Some(0);
+                    // Not `rekey_restored`: a 404 here is not answered by registering again.
+                    match self.rekey_here(&device_id, pin).await {
+                        Ok(resp) => {
+                            self.rekey_completed(&resp).await;
+                            Ok(())
+                        }
+                        Err(e) => Err(self.rekey_refused(e)),
+                    }
+                }
+                None => Err(e),
+            },
         }
     }
 
@@ -1421,11 +1506,60 @@ impl Engine {
     /// Complete a restore that was left waiting ([`EngineError::RecoveryPending`]): ask the
     /// server again — after another device approved, with the PIN, or once the wait is over.
     pub async fn retry_recovery(&mut self, pin: Option<&str>) -> Result<(), EngineError> {
+        self.rekey_restored(pin, true).await
+    }
+
+    /// [`Engine::retry_recovery`]. `may_register`: a device row that is gone (404) is seated
+    /// afresh (`seat_restored`), which re-keys the row a refused registration names itself.
+    async fn rekey_restored(&mut self, pin: Option<&str>, may_register: bool) -> Result<(), EngineError> {
         let (Some(device_id), Some(_)) = (self.device_id.clone(), self.acct.recovery_pending) else {
             return Err(EngineError::Protocol("no restore is waiting"));
         };
-        // The keys generated for an attempt that was refused are dropped again.
+        match self.rekey_here(&device_id, pin).await {
+            Ok(resp) => {
+                self.rekey_completed(&resp).await;
+                Ok(())
+            }
+            // The device is no longer on the account at all (it was erased): come back as a
+            // device of our own, under the same identity.
+            Err(EngineError::Client(ClientError::Status { status: 404, .. })) if may_register => {
+                self.device_id = None;
+                self.seat_restored(pin, true).await
+            }
+            Err(e) => Err(self.rekey_refused(e)),
+        }
+    }
+
+    /// A restore's re-key went through: this install is the device now.
+    async fn rekey_completed(&mut self, resp: &serde_json::Value) {
+        self.note_recovery_key_consumed(resp);
+        self.acct.recovery_pending = None;
+        self.acct.recovery_backup_key = None;
+        self.bound = true;
+        self.finish_restore().await;
+    }
+
+    /// A restore's re-key was refused: still waiting (and how), or failed.
+    fn rekey_refused(&mut self, e: EngineError) -> EngineError {
+        if let EngineError::RecoveryPending(at, contested) = &e {
+            self.acct.recovery_pending = Some(*at);
+            self.recovery_contested = Some(*contested);
+        }
+        e
+    }
+
+    /// Re-key `device_id` from this install: fresh keys, this install's secret, a fresh device
+    /// proof by our identity over exactly those — and the recovery key's proof when we hold it.
+    /// What the server answers is the caller's to act on; the keys made for a refused attempt
+    /// are dropped again.
+    async fn rekey_here(&mut self, device_id: &str, pin: Option<&str>) -> Result<serde_json::Value, EngineError> {
+        let user_id = self.user_id.clone().ok_or(EngineError::NotRegistered)?;
         let snapshot = self.store.to_bytes();
+        let restore_store = |e: &mut Self| {
+            if let Ok(store) = SignalStore::from_bytes(&snapshot) {
+                e.store = store;
+            }
+        };
         let (mut body, payload) = self.key_upload_body()?;
         let install_hash = self.install_hash();
         body["delivery_key"] = serde_json::json!(B64.encode(self.delivery_key));
@@ -1445,41 +1579,48 @@ impl Engine {
         // hash: the server refuses a rekey on a session token alone.
         let payload = skwod_crypto::link::op_payload(&[&payload, &install_hash]);
         let ts = now_ms();
-        let user_id = self.user_id.clone().ok_or(EngineError::NotRegistered)?;
-        let proof = format!("{ts}.{}", B64.encode(self.store.sign_device_op("rekey", &user_id, &device_id, ts, &payload)?));
-        match self.api.signed(reqwest::Method::POST, &format!("/api/e2ee/devices/{}/rekey", enc(&device_id)), Some(body), &proof).await {
-            Ok(resp) => {
-                self.note_recovery_key_consumed(&resp);
-                self.acct.recovery_pending = None;
-                self.acct.recovery_backup_key = None;
-                self.bound = true;
-                self.finish_restore().await;
-                Ok(())
-            }
-            // The device is no longer on the account at all (it was erased): come back as a
-            // device of our own, under the same identity.
-            Err(ClientError::Status { status: 404, .. }) => {
-                if let Ok(store) = SignalStore::from_bytes(&snapshot) {
-                    self.store = store;
-                }
-                self.device_id = None;
-                self.register_restored().await?;
-                self.acct.recovery_backup_key = None;
-                self.finish_restore().await;
-                Ok(())
-            }
+        let signature = match self.store.sign_device_op("rekey", &user_id, device_id, ts, &payload) {
+            Ok(s) => s,
             Err(e) => {
-                if let Ok(store) = SignalStore::from_bytes(&snapshot) {
-                    self.store = store;
-                }
-                let e = EngineError::from(e);
-                if let EngineError::RecoveryPending(at, contested) = &e {
-                    self.acct.recovery_pending = Some(*at);
-                    self.recovery_contested = Some(*contested);
-                }
-                Err(e)
+                restore_store(self);
+                return Err(e.into());
+            }
+        };
+        let proof = format!("{ts}.{}", B64.encode(signature));
+        let resp = self.api.signed(reqwest::Method::POST, &format!("/api/e2ee/devices/{}/rekey", enc(device_id)), Some(body), &proof).await;
+        if resp.is_err() {
+            restore_store(self);
+        }
+        Ok(resp?)
+    }
+
+    /// A registration of an identity this account already has a row for was refused with that
+    /// row's id (`already_a_device`). After a registration whose answer was LOST (it did go
+    /// through), that row is this install's own: binding to it proves so (the server checks
+    /// this install's secret against the row's). It is adopted, and re-keyed at once — the
+    /// keys the lost attempt uploaded were dropped here when it failed. Anyone else's row is
+    /// not ours to take: the original refusal stands.
+    async fn adopt_own_row(&mut self, refused: EngineError) -> Result<String, EngineError> {
+        let Some(device_id) = already_a_device(&refused) else { return Err(refused) };
+        let was = (self.device_id.clone(), self.user_id.clone(), self.bound);
+        if self.user_id.is_none() {
+            match self.api.get("/api/e2ee/devices").await {
+                Ok(v) => self.user_id = v["user_id"].as_str().map(str::to_string),
+                Err(_) => return Err(refused),
             }
         }
+        self.device_id = Some(device_id.clone());
+        self.bound = false;
+        let bound = self.ensure_bound().await.is_ok() && self.bound;
+        let rekeyed = if bound { self.rekey_here(&device_id, None).await.ok() } else { None };
+        let Some(_) = rekeyed else {
+            (self.device_id, self.user_id, self.bound) = was;
+            return Err(refused);
+        };
+        self.delivery = rest::DeliveryRotation { rotated_at: now_ms(), due_since: None };
+        self.cert = None;
+        self.bound = true;
+        Ok(device_id)
     }
 
     /// When a waiting restore can complete by itself (unix ms), if one is waiting.
@@ -1615,7 +1756,10 @@ impl Engine {
     ///
     /// Refuses (with [`EngineError::UpdateRequired`]) a server that does not speak protocol v2.
     pub async fn register(&mut self) -> Result<String, EngineError> {
-        self.register_with(None, None, false).await
+        match self.register_with(None, None, false).await {
+            Err(e) if already_a_device(&e).is_some() => self.adopt_own_row(e).await,
+            other => other,
+        }
     }
 
     /// Recovery when no device of the account is left to link from (and there is no key backup):
@@ -2011,7 +2155,11 @@ impl Engine {
         // neither read nor replace it. Taken BEFORE registering (the name is sealed under the
         // account key).
         self.apply_link_bundle(&code, &user_id, &linker_identity, v["bundle"].as_str());
-        let device_id = self.register_with(Some((linker_device.clone(), signature)), None, false).await?;
+        let device_id = match self.register_with(Some((linker_device.clone(), signature)), None, false).await {
+            // A retry of a registration whose answer was lost: the row is already ours.
+            Err(e) if already_a_device(&e).is_some() => self.adopt_own_row(e).await?,
+            other => other?,
+        };
         self.siblings.insert(linker_device.clone(), linker_identity);
         self.pending_link = None;
         // Tell the linker its set arrived (it re-sends until it hears this).
@@ -2211,7 +2359,8 @@ impl Engine {
         let removed_identity = self.siblings.get(device_id).cloned();
         let proof = self.device_proof("delete", device_id, if lost { b"lost" } else { b"" })?;
         let path = format!("/api/e2ee/devices/{}{}", enc(device_id), if lost { "?lost=1" } else { "" });
-        self.api.signed(reqwest::Method::DELETE, &path, None, &proof).await.map_err(|e| self.fatal(e.into()))?;
+        let resp = self.api.signed(reqwest::Method::DELETE, &path, None, &proof).await.map_err(|e| self.fatal(e.into()))?;
+        self.note_own_recovery_key_change(&resp);
         if self.device_id.as_deref() == Some(device_id) {
             // We unregistered ourselves ("erase this device").
             self.acct.removed = true;
@@ -2271,7 +2420,7 @@ impl Engine {
         match self.api.signed(reqwest::Method::POST, &format!("/api/e2ee/devices/{}/recovery/{decision}", enc(device_id)), Some(body), &proof).await {
             Ok(_) => Ok(()),
             // Replaced between our look and the server's: the server refuses on the id too.
-            Err(ClientError::Status { status: 409, body }) if body.contains("recovery request changed") => {
+            Err(ClientError::Status { status: 409, body, .. }) if body.contains("recovery request changed") => {
                 if let Ok(v) = self.api.get("/api/e2ee/devices").await {
                     self.note_recoveries(&v);
                 }
@@ -2289,12 +2438,20 @@ impl Engine {
         // approving device shows never matches the one on the restoring install.
         const RECOVERY_CODE_LEN: usize = 19;
         let Some(user_id) = self.user_id.clone() else { return };
+        // The notification extension raises nothing (it shows none): the app does, next time.
+        if self.passive {
+            return;
+        }
+        // Only requests the server still lists are remembered: a long session fed fresh ids on
+        // every refresh must not grow this set without bound.
+        let listed: Vec<&str> = listing["recoveries"].as_array().into_iter().flatten().take(MAX_SERVER_ARRAY).filter_map(|r| r["request_id"].as_str()).collect();
+        self.raised_recoveries.retain(|id| listed.contains(&id.as_str()));
         for r in listing["recoveries"].as_array().into_iter().flatten().take(MAX_SERVER_ARRAY) {
             let (Some(device), Some(request_id)) = (r["device_id"].as_str(), r["request_id"].as_str()) else { continue };
             if r["approved"].as_bool() == Some(true) || device.contains('|') || request_id.contains('|') || request_id.len() > 128 {
                 continue;
             }
-            if self.flagged_recoveries.insert(request_id.to_string()) {
+            if self.raised_recoveries.insert(request_id.to_string()) {
                 let code: String = r["fingerprint"].as_str().unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(RECOVERY_CODE_LEN).collect();
                 self.notices.push(SecurityNotice {
                     kind: "recovery_requested".into(),
@@ -2328,8 +2485,6 @@ impl Engine {
             None => payload,
         };
         let proof = self.device_proof("backup-put", "backup", &payload)?;
-        // (So this device does not raise "your recovery key was changed" about its own change.)
-        self.acct.recovery_key_set_at = Some(now_ms() as i64);
         self.acct.recovery_key_needed = false;
         let body = serde_json::json!({
             "auth_verifier": verifier.map(|v| B64.encode(v)),
@@ -2338,7 +2493,8 @@ impl Engine {
             "version": version,
             "kdf_params": { "m_kib": kdf.m_kib, "t": kdf.t, "p": kdf.p },
         });
-        self.api.signed(reqwest::Method::PUT, "/api/e2ee/key-backup", Some(body), &proof).await?;
+        let resp = self.api.signed(reqwest::Method::PUT, "/api/e2ee/key-backup", Some(body), &proof).await?;
+        self.note_own_recovery_key_change(&resp);
         self.backup_uploaded();
         Ok(())
     }
@@ -2349,8 +2505,8 @@ impl Engine {
         self.local()?;
         self.ensure_bound().await?;
         let proof = self.device_proof("backup-compromised", "backup", b"")?;
-        self.api.signed(reqwest::Method::POST, "/api/e2ee/key-backup/compromised", None, &proof).await.map_err(|e| self.fatal(e.into()))?;
-        self.acct.recovery_key_set_at = Some(now_ms() as i64);
+        let resp = self.api.signed(reqwest::Method::POST, "/api/e2ee/key-backup/compromised", None, &proof).await.map_err(|e| self.fatal(e.into()))?;
+        self.note_own_recovery_key_change(&resp);
         Ok(())
     }
 
@@ -2375,7 +2531,8 @@ impl Engine {
         self.ensure_bound().await?;
         let proof = self.device_proof("tombstone-remove", "tombstone", identity_key)?;
         let body = serde_json::json!({ "identity_key": B64.encode(identity_key) });
-        self.api.signed(reqwest::Method::POST, "/api/e2ee/devices/tombstones/remove", Some(body), &proof).await.map_err(|e| self.fatal(e.into()))?;
+        let resp = self.api.signed(reqwest::Method::POST, "/api/e2ee/devices/tombstones/remove", Some(body), &proof).await.map_err(|e| self.fatal(e.into()))?;
+        self.note_own_recovery_key_change(&resp);
         // The server just converted its record for exactly this identity: it was ours.
         self.acct.past_siblings.insert(identity_key.to_vec());
         self.tombstone(identity_key.to_vec());
@@ -2398,12 +2555,26 @@ impl Engine {
         self.recovery_key_instant_from
     }
 
+    /// A call of ours changed the recovery key: the server says when it recorded that, on ITS
+    /// clock — the very value its device listing reports (`recovery_key_changed_at`). That
+    /// change is ours, so it is not announced here. A server before 0.53.1 says nothing (nor
+    /// does one whose call changed nothing): then nothing is recorded, and an own change is
+    /// announced here once, like anyone else's (this device's clock is never compared with
+    /// the server's).
+    fn note_own_recovery_key_change(&mut self, resp: &serde_json::Value) {
+        if let Some(at) = resp["recovery_key_changed_at"].as_i64() {
+            self.acct.recovery_key_set_at = Some(at);
+            self.ledger.recovery_key_changed_at = Some(at);
+        }
+    }
+
     /// Delete the server's copy of the key backup (signed by this device).
     pub async fn delete_backup(&mut self) -> Result<(), EngineError> {
         self.local()?;
         self.ensure_bound().await?;
         let proof = self.device_proof("backup-delete", "backup", b"")?;
-        self.api.signed(reqwest::Method::DELETE, "/api/e2ee/key-backup", None, &proof).await?;
+        let resp = self.api.signed(reqwest::Method::DELETE, "/api/e2ee/key-backup", None, &proof).await?;
+        self.note_own_recovery_key_change(&resp);
         Ok(())
     }
 
@@ -2472,17 +2643,33 @@ impl Engine {
         // backup, a device removed): every device says so, once per change. If it was not the
         // user: the key it replaced still restores at once for 7 days, and using it retires
         // the new one — or simply save a new recovery key from a device you trust.
+        // Once per change per INSTALL (0.53.1: it was once per load, and iOS loads on every
+        // return to the front), and never to the device that made it (`recovery_key_set_at`
+        // is the server's own time for that change). The extension raises nothing.
         if let Some(changed_at) = v["recovery_key_changed_at"].as_i64() {
-            if self.flagged_recoveries.insert(format!("recovery-key:{changed_at}")) && self.acct.recovery_key_set_at != Some(changed_at) {
-                self.notices.push(SecurityNotice { kind: "recovery_key_changed".into(), user_id: local.user_id.clone(), device_id: String::new(), at_ms: changed_at.max(0) as u64, was_verified: false });
+            let ours = self.acct.recovery_key_set_at == Some(changed_at);
+            if !self.passive && self.ledger.recovery_key_changed_at != Some(changed_at) {
+                self.ledger.recovery_key_changed_at = Some(changed_at);
+                if !ours {
+                    self.notices.push(SecurityNotice { kind: "recovery_key_changed".into(), user_id: local.user_id.clone(), device_id: String::new(), at_ms: changed_at.max(0) as u64, was_verified: false });
+                }
             }
         }
         self.recovery_key_instant_from = v["recovery_key_instant_from"].as_i64();
         // The account had a recovery key and has none in force (retired as compromised, or
-        // used up): say so once per session, on every device.
-        if v["recovery_key_needed"].as_bool() == Some(true) && self.flagged_recoveries.insert("recovery-key-needed".into()) {
-            self.acct.recovery_key_needed = true;
-            self.notices.push(SecurityNotice { kind: "recovery_key_needed".into(), user_id: local.user_id.clone(), device_id: String::new(), at_ms: now_ms(), was_verified: false });
+        // used up): every device knows it, and asks for a new one — once, then at most once a
+        // day while it lasts (not on every reload).
+        match v["recovery_key_needed"].as_bool() {
+            Some(true) => {
+                self.acct.recovery_key_needed = true;
+                let now = now_ms() as i64;
+                if !self.passive && self.ledger.recovery_key_needed_at.is_none_or(|at| now.saturating_sub(at) >= accounts::NOTICE_REMIND_MS) {
+                    self.ledger.recovery_key_needed_at = Some(now);
+                    self.notices.push(SecurityNotice { kind: "recovery_key_needed".into(), user_id: local.user_id.clone(), device_id: String::new(), at_ms: now as u64, was_verified: false });
+                }
+            }
+            Some(false) => self.ledger.recovery_key_needed_at = None,
+            None => {}
         }
         // A device whose generation went up was restored onto another install (with the
         // recovery key, or an approval): every other device says so.
@@ -2609,6 +2796,8 @@ impl Engine {
                 break;
             }
         }
+        // Devices no longer listed (under that key) are forgotten: one that comes back is raised again.
+        self.ledger.unverified.retain(|(id, key)| rows.iter().any(|r| &r.device_id == id && &r.identity == key));
         for r in &rows {
             // An approved sibling whose directory key no longer matches what was vouched for is
             // treated exactly like an unvouched device.
@@ -2618,13 +2807,20 @@ impl Engine {
             // Anything else not trusted — a device vouched for only by an unconfirmed one
             // included — is flagged as usual; its trust is decided once its linker is confirmed.
             let waiting = self.unconfirmed_siblings.get(&r.device_id) == Some(&r.identity);
+            // Trusted (or waiting for the user's confirmation) now: if it ever falls back to
+            // untrusted under this same key, that is news again.
+            if trusted || waiting {
+                self.ledger.unverified.remove(&(r.device_id.clone(), r.identity.clone()));
+            }
             if !trusted && waiting {
                 self.siblings.remove(&r.device_id);
                 continue;
             }
             if !trusted {
                 self.siblings.remove(&r.device_id);
-                if self.flagged_devices.insert(r.device_id.clone()) {
+                // Raised once per (device, key) per INSTALL — not on every reload (0.53.1). It
+                // stays untrusted and ignored either way. The extension raises nothing.
+                if !self.passive && self.ledger.unverified.insert((r.device_id.clone(), r.identity.clone())) {
                     self.notices.push(SecurityNotice {
                         kind: "unverified_device".into(),
                         user_id: local.user_id.clone(),
@@ -2817,13 +3013,33 @@ impl Engine {
             }
             return Err(EngineError::NoSession(name));
         }
-        let v = self
+        // 0.54: the server counts bundle fetches per (our account, their account), refused ones
+        // too, for all of our devices together. After a 429 for this contact nothing asks again
+        // until the hold ends — answered here, as the same 429, without a request.
+        let now = now_ms() as i64;
+        if let Some(hold) = self.pacing.bundle_hold(&peer.user_id, now) {
+            let left_s = ((hold.until_ms - now) as u64).div_ceil(1000);
+            return Err(ClientError::Status { status: 429, body: pacing::HELD_BODY.into(), retry_after: Some(left_s) }.into());
+        }
+        let v = match self
             .api
             .post(
                 "/api/e2ee/prekey-bundle",
                 serde_json::json!({ "protocol_version": PROTOCOL_VERSION, "user_id": peer.user_id, "device_id": peer.device_id }),
             )
-            .await?;
+            .await
+        {
+            Ok(v) => {
+                self.pacing.bundle_holds.remove(&peer.user_id);
+                v
+            }
+            Err(e) => {
+                if let ClientError::Status { status: 429, retry_after, .. } = &e {
+                    self.pacing.hold_bundles(&peer.user_id, now, *retry_after);
+                }
+                return Err(e.into());
+            }
+        };
         let bytes = |val: &serde_json::Value| -> Result<Vec<u8>, EngineError> {
             B64.decode(val.as_str().ok_or(EngineError::Protocol("bundle field missing"))?).map_err(|_| EngineError::Protocol("bundle field not base64"))
         };
@@ -3109,13 +3325,22 @@ impl Engine {
             }
         }
         self.collect_identity_changes();
+        // Contacts whose new key a sibling accepted: what they sent is delivered now, in order.
+        self.release_sibling_accepts().await;
         for peer in repairs {
             self.repair_session(&peer).await;
         }
-        // On the repaired sessions: show a placeholder and ask for each one again.
+        // On the repaired sessions: show a placeholder and ask for each one again. A sender the
+        // ask could not reach for want of a session is not tried again for its other envelopes
+        // in this pass (each would ask for its bundle once more); those get their placeholder
+        // all the same. A failure with a session in place (a busy mailbox) costs no bundle.
+        let mut unreachable: HashSet<DeviceAddress> = HashSet::new();
         for (sender, envelope, received_at) in undecryptable {
             if !self.blocked.contains(&sender.user_id) {
-                self.ask_envelope_again(&sender, &envelope, received_at).await;
+                let send = !unreachable.contains(&sender);
+                if !self.ask_envelope_again(&sender, &envelope, received_at, send).await && !self.store.has_session(&sender) {
+                    unreachable.insert(sender);
+                }
             }
         }
         // Many peers set sessions up on our last-resort key: replace it (and the signed prekey)
@@ -3166,7 +3391,7 @@ impl Engine {
             // Anything else — an own-account device no sibling vouched for, a device that is
             // not listed at all — is dropped unread.
             let listed = self.contacts.get(&sender.user_id).and_then(|c| c.unvouched.get(&sender.device_id));
-            if !own && listed == Some(&opened.identity_key) && !self.blocked.contains(&sender.user_id) {
+            if !own && listed == Some(&opened.identity_key) && !self.blocked.contains(&sender.user_id) && !self.key_rejected(&sender.user_id, &opened.identity_key) {
                 if let Ok(plaintext) = self.store.sealed_peek(local, &opened) {
                     if Content::decode(&plaintext).is_some() {
                         // Remembered by hash: this envelope is never read again, by this path
@@ -3198,6 +3423,15 @@ impl Engine {
                 // on: the new session is with the pinned key, so it is theirs.
                 if m.session_replaced {
                     self.forget_holder(&m.sender);
+                }
+                // The session with them works: the next repair's backoff starts over — but no
+                // sooner than the floor after the last one (traffic that is half readable must
+                // not repair on every unreadable envelope).
+                if !self.pacing.repairs.is_empty() {
+                    if let Some(b) = m.sender.name().ok().and_then(|n| self.pacing.repairs.get_mut(&n)) {
+                        b.strikes = 0;
+                        b.until_ms = b.until_ms.min(now as i64 + pacing::REPAIR_MIN_MS);
+                    }
                 }
                 self.handle_content(local, m.sender, &m.plaintext, received_at).await;
                 None
@@ -3264,13 +3498,24 @@ impl Engine {
 
     /// A message from `peer` failed to decrypt on our session with them (lost or diverged state —
     /// e.g. they restored from a backup). Archive the session and start a fresh one, like Signal's
-    /// automatic session reset. Throttled per peer.
+    /// automatic session reset.
+    ///
+    /// Backed off per device (0.54): ten minutes after a repair, doubling with each further one
+    /// that did not help (up to `pacing::REPAIR_MAX_MS`); a message from it that decrypts starts
+    /// it over. Never for a device this one does not send to (held, blocked, unvouched), and
+    /// never while its account's bundles are on hold: every check comes BEFORE the session is
+    /// archived, so a session is not thrown away that could not be rebuilt.
     async fn repair_session(&mut self, peer: &DeviceAddress) {
         let Ok(name) = peer.name() else { return };
-        if self.repaired.get(&name).is_some_and(|t| t.elapsed() < REPAIR_INTERVAL) {
+        if !self.repairable(peer) {
             return;
         }
-        self.repaired.insert(name, Instant::now());
+        let now = now_ms() as i64;
+        if self.pacing.repair_held(&name, now) || self.pacing.bundle_hold(&peer.user_id, now).is_some() {
+            return;
+        }
+        self.pacing.repairs.entry(name).or_default().strike(now, pacing::REPAIR_MIN_MS, pacing::REPAIR_MAX_MS, None);
+        self.pacing.bound();
         if !self.contacts.contains_key(&peer.user_id) {
             let _ = self.fetch_devices(&peer.user_id).await;
         }
@@ -3404,7 +3649,8 @@ impl Engine {
                 // Listed but not vouched for: keep it until the user decides (a notice was
                 // raised). Not listed at all (a removed device still holding a certificate, or
                 // a made-up one): dropped.
-                if self.contacts.get(&sender.user_id).is_some_and(|c| c.unvouched.contains_key(&sender.device_id)) {
+                let key = self.contacts.get(&sender.user_id).and_then(|c| c.unvouched.get(&sender.device_id)).cloned();
+                if key.is_some_and(|k| !self.key_rejected(&sender.user_id, &k)) {
                     self.hold_inbound(sender, plaintext, received_at);
                 }
                 return;
@@ -3544,6 +3790,14 @@ impl Engine {
             Content::SiblingStateRequest => {
                 if from_own_device && sender.device_id != local.device_id {
                     self.on_sibling_request(&sender);
+                }
+            }
+            Content::KeyDecision { user, fingerprint, keys, accept, at } => {
+                if from_own_device && sender.device_id != local.device_id {
+                    // What was held is delivered after this inbox pass (`release_sibling_accepts`).
+                    if let Some(user) = self.on_key_decision(&sender, user, fingerprint, keys, accept, at) {
+                        self.releasable.insert(user);
+                    }
                 }
             }
             Content::OwnerPins { pins } => {
@@ -4274,11 +4528,21 @@ impl Engine {
                         && !mid.is_empty()
                         && !self.blocked.contains(author)
                         && !matches!(&e, EngineError::Protocol(why) if *why == V2_AFTER_V3)
-                        && !matches!(&e, EngineError::Crypto(why) if why == "duplicate message")
-                        && self.should_ask_again(&scope, author, m["created_at"].as_i64().unwrap_or_default()) =>
+                        && !matches!(&e, EngineError::Crypto(why) if why == "duplicate message") =>
                 {
-                    page.messages.push(Self::channel_placeholder(&mid, author, m["created_at"].as_i64().unwrap_or_default()));
-                    missing.entry(peer).or_default().push(mid);
+                    let created_at = m["created_at"].as_i64().unwrap_or_default();
+                    if self.should_ask_again(&scope, &peer, created_at) {
+                        page.messages.push(Self::channel_placeholder(&mid, author, created_at));
+                        missing.entry(peer).or_default().push(mid);
+                    } else if self.holds_channel_row_from(&peer) {
+                        // Written by a device this one does not accept (yet): a contact's new key
+                        // nobody accepted here, a device nobody vouched for. Not "couldn't
+                        // decrypt": its sender key is held with whatever else it sent, and
+                        // nothing can be asked of it. The row is held for a re-read once the
+                        // device is accepted (`channel_rewind`). A row from a key the user
+                        // BLOCKED is not held: it is dropped quietly, like all that key sends.
+                        self.hold_channel_row(channel_id, &mid, &peer, created_at);
+                    }
                     continue;
                 }
                 Err(_) => continue,

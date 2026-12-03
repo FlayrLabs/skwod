@@ -6,7 +6,7 @@
 # (cargo-deny reads advisories for crates.io sources only, and so not for this one.)
 set -euo pipefail
 cd "$(dirname "$0")"
-CRATE=n0-mainline VERSION=0.7.2 REVIEWED_UPSTREAM=0.8.0   # 0.8.0: the same receive loop, not fixed
+CRATE=n0-mainline VERSION=0.7.2 REVIEWED_UPSTREAM=0.8.1   # 0.8.0, 0.8.1: the same receive loop, not fixed
 CRATE_SHA=b46bd27a3729d0e94ca0ce610f72d0d71e5955d66e4f3d37241c56693fe41587
 PATCH_SHA=bc5bc0041e307b4ce800bcc1db8ccec3b7338a2346d7dcff45b65acc85704870
 TREE_SHA=49628e9460552a5e9e3ee4bc4d0eee34752bb7eec4dec5306b8412ae95d9f773

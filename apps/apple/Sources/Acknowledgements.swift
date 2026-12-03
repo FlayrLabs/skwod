@@ -44,26 +44,26 @@ struct AcknowledgementsSheet: View {
             SkwodBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Licences").font(.title2.bold()).foregroundStyle(.white)
+                    Text("Licences").font(.skTitle.bold()).foregroundStyle(.white)
                     Text("Skwod is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License, version 3 only. It comes with NO WARRANTY. The complete corresponding source code for this app and the server is available at:")
-                        .font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                        .font(.skSubhead).foregroundStyle(.white.opacity(0.7))
                     Text(Self.sourceURL)
                         .font(.system(.footnote, design: .monospaced)).foregroundStyle(.skAccent)
                         .textSelection(.enabled)
                     Text("Skwod is not affiliated with or endorsed by Signal Messenger, LLC. “Signal” is their trademark; Skwod uses their open-source protocol library.")
-                        .font(.caption).foregroundStyle(.white.opacity(0.5))
+                        .font(.skCaption).foregroundStyle(.white.opacity(0.5))
                     Divider().overlay(.white.opacity(0.1))
-                    Text("Third-party software").font(.headline).foregroundStyle(.white)
+                    Text("Third-party software").font(.skHeadline).foregroundStyle(.white)
                     ForEach(entries) { e in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(e.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                            Text(e.license).font(.caption).foregroundStyle(.skAccent)
-                            Text(e.note).font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text(e.name).font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
+                            Text(e.license).font(.skCaption).foregroundStyle(.skAccent)
+                            Text(e.note).font(.skCaption).foregroundStyle(.white.opacity(0.55))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Text("Full licence texts ship with the source (LICENSE, THIRD-PARTY-NOTICES.md).")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                     Button("Done") { dismiss() }
                         .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
                         .frame(maxWidth: .infinity)

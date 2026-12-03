@@ -407,17 +407,30 @@ object AppLockPolicy {
     fun mayPrompt(s: State, nowMs: Long): Boolean = !s.prompting(nowMs)
 }
 
-/** "Block screenshots and screen recording": on for NEW installs only. */
+/**
+ * The screen-privacy defaults, in one place. Only an explicit choice is stored ([AppSettings]);
+ * with none, these apply — so changing one here reaches every install that never set the switch.
+ */
 object ScreenSecurityDefault {
-    /**
-     * [stored] is the saved preference (null = never set). An install with a preference keeps
-     * it. One with no preference is new when it has no workspace yet (→ on); an existing
-     * install that never touched the switch keeps what it had (off).
-     */
     // Android maintainer's choice: off unless the user turns it on (Profile → Privacy). With it on,
     // screenshots are blocked and the app is a blank card in recent apps that vanishes on touch.
-    @Suppress("UNUSED_PARAMETER")
-    fun value(stored: Boolean?, hasWorkspace: Boolean): Boolean = stored ?: false
+    /** "Block screenshots and screen recording" when the user never chose. */
+    const val SCREENSHOTS_BLOCKED = false
+    /** "Hide in recent apps" when the user never chose. */
+    const val RECENTS_HIDDEN = false
+
+    /** [stored] is the user's saved choice (null = never chose): it wins, else the default. Pure. */
+    fun value(stored: Boolean?): Boolean = stored ?: SCREENSHOTS_BLOCKED
+
+    /** The same for the recent-apps preview. Pure. */
+    fun recents(stored: Boolean?): Boolean = stored ?: RECENTS_HIDDEN
+
+    /**
+     * What a value stored by a build before 0.54 (which wrote the default as if it were chosen)
+     * becomes: "on" stays a choice — never weaken it — and "off" is forgotten (null), so the
+     * current default applies. Pure.
+     */
+    fun migratedChoice(legacy: Boolean?): Boolean? = if (legacy == true) true else null
 }
 
 /** One row of Profile → Encryption → Security activity. */

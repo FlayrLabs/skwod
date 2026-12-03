@@ -62,14 +62,48 @@ object LinkPolicy {
         data class Link(val label: String, val url: String, val shownTarget: String?) : Piece()
     }
 
+    /** A bare address in running text: `http(s)://…` or `www.…`, up to the next space. */
+    private val BARE = Regex("""(?i)(?<![\w@.])(?:https?://|www\.)[^\s<>"]+""")
+
+    /** Punctuation that ends a sentence rather than the address ("see https://a.b/c."). A `)`
+     *  stays only when the address opened one (`https://en.wikipedia.org/wiki/A_(b)`). */
+    private fun trimTrailing(raw: String): String {
+        var t = raw
+        while (t.isNotEmpty()) {
+            val c = t.last()
+            val unbalancedParen = c == ')' && t.count { it == ')' } > t.count { it == '(' }
+            if (c in ".,;:!?'\"" || unbalancedParen) t = t.dropLast(1) else break
+        }
+        return t
+    }
+
+    /** Split plain text into text and the bare addresses in it (made links, as Apple's
+     *  markdown does). `www.` addresses open over https. */
+    fun bareLinks(s: String): List<Piece> {
+        val out = ArrayList<Piece>()
+        var at = 0
+        for (m in BARE.findAll(s)) {
+            val shown = trimTrailing(m.value)
+            val target = if (shown.startsWith("www.", ignoreCase = true)) "https://$shown" else shown
+            val url = openable(target) ?: continue
+            if (shown.length <= 4) continue
+            if (m.range.first > at) out.add(Piece.Text(s.substring(at, m.range.first)))
+            out.add(Piece.Link(shown, url, if (labelMatches(shown, url)) null else url))
+            at = m.range.first + shown.length
+        }
+        if (at < s.length) out.add(Piece.Text(s.substring(at)))
+        return out
+    }
+
     /**
-     * Split `s` into text and `[label](target)` links. A target that is not [openable] leaves
-     * the label as plain text (the brackets are dropped, nothing is clickable).
+     * Split `s` into text and links: `[label](target)`, and bare addresses ([bareLinks]). A
+     * target that is not [openable] leaves the label as plain text (the brackets are dropped,
+     * nothing is clickable).
      */
     fun pieces(s: String): List<Piece> {
         val out = ArrayList<Piece>()
         val text = StringBuilder()
-        fun flush() { if (text.isNotEmpty()) { out.add(Piece.Text(text.toString())); text.setLength(0) } }
+        fun flush() { if (text.isNotEmpty()) { out.addAll(bareLinks(text.toString())); text.setLength(0) } }
         var i = 0
         while (i < s.length) {
             if (s[i] == '[') {

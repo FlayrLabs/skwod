@@ -50,12 +50,12 @@ struct CallView: View {
                 Spacer()
                 ProgressView().controlSize(.large)
                 Text(call.phase == .preparing ? "Setting up encryption…" : "Connecting…")
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                    .font(.skSubhead).foregroundStyle(.white.opacity(0.6))
                 Spacer()
             case .failed:
                 Spacer()
                 Image(systemName: "lock.trianglebadge.exclamationmark").font(.system(size: 50)).foregroundStyle(.orange)
-                Text(call.errorText).font(.subheadline).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.75))
+                Text(call.errorText).font(.skSubhead).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.75))
                     .padding(.horizontal, 20)
                 Button("Close") { dismiss() }.controlSize(.large).buttonStyle(.glass)
                 Spacer()
@@ -64,10 +64,10 @@ struct CallView: View {
                 if call.blockedUnencrypted {
                     Label("Someone in this call isn't encrypting. Their audio and video are blocked on this device.",
                           systemImage: "lock.slash.fill")
-                        .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center)
+                        .font(.skCaption).foregroundStyle(.orange).multilineTextAlignment(.center)
                 }
                 if let note = call.notice {
-                    Text(note).font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center)
+                    Text(note).font(.skCaption).foregroundStyle(.orange).multilineTextAlignment(.center)
                 }
                 ringRow
                 controls
@@ -77,11 +77,11 @@ struct CallView: View {
 
     private var header: some View {
         VStack(spacing: 5) {
-            Text("Call · General").font(.title3.bold()).foregroundStyle(.white)
-            Label("End-to-end encrypted", systemImage: "lock.fill").font(.caption).foregroundStyle(.green)
+            Text("Call · General").font(.skTitle3.bold()).foregroundStyle(.white)
+            Label("End-to-end encrypted", systemImage: "lock.fill").font(.skCaption).foregroundStyle(.green)
             if call.phase == .connected {
                 Text("In the call · \(call.room.remoteParticipants.count + 1) connected")
-                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.6))
             }
         }
     }
@@ -138,7 +138,7 @@ struct CallView: View {
                        active: call.speakerOn, id: "call.speaker") { call.toggleSpeaker() }
             #endif
             Button { call.end(); dismiss() } label: {
-                Image(systemName: "phone.down.fill").font(.title3).foregroundStyle(.white)
+                Image(systemName: "phone.down.fill").font(.skTitle3).foregroundStyle(.white)
                     .frame(width: 54, height: 54).background(Circle().fill(Color.red))
             }
             .buttonStyle(.plain).help("Leave").accessibilityLabel("Leave").accessibilityIdentifier("call.leave")
@@ -155,7 +155,7 @@ private struct CallButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon).font(.title3).foregroundStyle(.white)
+            Image(systemName: icon).font(.skTitle3).foregroundStyle(.white)
                 .frame(width: 54, height: 54)
                 .background(Circle().fill(active ? Color.white.opacity(0.14) : Color.red.opacity(0.85)))
         }
@@ -201,8 +201,8 @@ private struct ParticipantTile: View {
             VStack {
                 Spacer()
                 HStack(spacing: 5) {
-                    if micMuted { Image(systemName: "mic.slash.fill").font(.caption2) }
-                    Text(label).font(.caption).lineLimit(1)
+                    if micMuted { Image(systemName: "mic.slash.fill").font(.skMicro) }
+                    Text(label).font(.skCaption).lineLimit(1)
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(.white)

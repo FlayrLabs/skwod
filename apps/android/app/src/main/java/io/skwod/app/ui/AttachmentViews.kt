@@ -44,6 +44,8 @@ fun MessageBody(body: String) {
         if (parsed.text.isNotBlank() || (parsed.attachment == null && parsed.music == null)) {
             MarkdownOrEmoji(parsed.text, parsed.mentions.mentions)
         }
+        // Build 54: the sender's preview of a link in it (drawn from the message alone).
+        parsed.linkPreview?.let { Spacer(Modifier.height(4.dp)); LinkPreviewCard(it) }
     }
 }
 
@@ -103,9 +105,15 @@ private fun ImageAttachment(a: ChatAttachment) {
             decodeThumb(b64)
         }
     }
-    // Pictures load in full right away (up to MediaPreview.AUTO_LOAD_BYTES), so the chat shows
-    // a sharp photo instead of the sender's small preview, which stays up until then.
-    LaunchedEffect(a.blobId) { if (MediaPreview.autoLoads(a.size)) fetch(ctx, a, loader) }
+    // Build 54 (privacy): the full picture is fetched without a tap only when its message was
+    // synced ([AttachmentPrefetch]: up to 15 MB, never on a metered or Data Saver connection) —
+    // never because the row came into view, which would tell the host when it was looked at.
+    // Here only what is already on this device is used; otherwise a tap fetches it. Once it is
+    // here it replaces the sender's small preview, sharp ([MediaPreview]).
+    LaunchedEffect(a.blobId) {
+        if (loader.localFile == null)
+            loader.localFile = withContext(Dispatchers.IO) { AttachmentService.cachedFile(ctx, a) }
+    }
     // Decoded off the main thread: a chat full of photos must not stutter while scrolling.
     val sharp by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, loader.localFile) {
         val f = loader.localFile
@@ -170,7 +178,12 @@ private fun VideoAttachment(a: ChatAttachment) {
     }
     val cover = frame ?: poster
     val aspect = cover?.let { MediaPreview.aspect(it.width, it.height) } ?: (16f / 9f)
-    LaunchedEffect(a.blobId) { if (MediaPreview.videoAutoLoads(a.size)) fetch(ctx, a, loader) }
+    // Build 54 (privacy): a video is never fetched because its row came into view (that would tell
+    // the host when it was looked at); one already on this device is used, else Play fetches it.
+    LaunchedEffect(a.blobId) {
+        if (loader.localFile == null)
+            loader.localFile = withContext(Dispatchers.IO) { AttachmentService.cachedFile(ctx, a) }
+    }
     Box(Modifier.widthIn(max = MediaPreview.VIDEO_MAX_WIDTH).heightIn(max = MediaPreview.VIDEO_MAX_HEIGHT).aspectRatio(aspect)
         .clip(RoundedCornerShape(2.dp)).background(Color.Black),
         contentAlignment = Alignment.Center) {
@@ -284,7 +297,7 @@ private fun FileAttachment(a: ChatAttachment) {
 }
 
 @Composable
-internal fun MusicContent(t: MusicTrack) {
+internal fun MusicContent(t: MusicTrack, playable: Boolean = false, clip: MusicClip? = null) {
     val ctx = LocalContext.current
     val openUrl = t.safeUrl
     Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)
@@ -300,6 +313,8 @@ internal fun MusicContent(t: MusicTrack) {
                 Text(t.artist.ifBlank { "Apple Music" }, color = Color.White.copy(alpha = 0.5f),
                     style = MaterialTheme.typography.labelSmall)
             }
+            // A post's song plays here (build 55), the part its author chose.
+            if (playable) { Spacer(Modifier.width(12.dp)); PostSongButton(t, clip) }
         }
     }
 }
@@ -309,7 +324,7 @@ private suspend fun fetch(ctx: android.content.Context, a: ChatAttachment, loade
     val store = AppModel.get(ctx).blobStore()
     if (store == null) { loader.error = "Not signed in."; return }
     loader.busy = true
-    try { loader.localFile = withContext(Dispatchers.IO) { AttachmentService.localFile(ctx, a, store) } }
+    try { loader.localFile = withContext(Dispatchers.IO) { AttachmentService.localFile(ctx, a, store, generation = AttachmentService.cacheGeneration()) } }
     catch (e: Exception) { loader.error = (e as? AttachmentException)?.message ?: "Couldn't fetch the file." }
     finally { loader.busy = false }
 }

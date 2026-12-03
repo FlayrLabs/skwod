@@ -16,6 +16,10 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -57,6 +61,20 @@ fun PreferencesDialog(onClose: () -> Unit) {
                     checked = settings.crtLook,
                     onChange = { settings.crtLook = it },
                 )
+                // Only on a phone that can use it (an FCM build, a gateway, Google Play services).
+                if (FcmPush.available(ctx)) {
+                    HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color.White.copy(alpha = 0.08f))
+                    var push by remember { mutableStateOf(settings.fcmPush) }
+                    PreferenceSwitch(
+                        title = "Push through Google (FCM)",
+                        detail = "Google sees when your phone is woken, never the content or the sender. Off: Skwod stays connected itself, with its notification.",
+                        checked = push,
+                        onChange = { v ->
+                            push = v; settings.fcmPush = v
+                            AppModel.get(ctx).launchIO { if (v) FcmPush.ensure(ctx) else FcmPush.disable(ctx) }
+                        },
+                    )
+                }
                 HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color.White.copy(alpha = 0.08f))
                 Text("\"Skwod connected\" notification", color = Color.White, style = MaterialTheme.typography.bodyLarge)
                 Text("Android makes Skwod show it to stay connected in the background (that's how messages and calls reach you). You can hide it: turn off this one category, and Skwod keeps working.",

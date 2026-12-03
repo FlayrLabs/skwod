@@ -4,6 +4,14 @@
 
 use super::*;
 
+/// Build 55: key changes are held (in a file of their own; uses the helpers below).
+#[path = "tests_keyhold.rs"]
+mod keyhold_tests;
+
+/// 0.54: bundle fetches and session repairs are paced (in a file of their own; uses the helpers below).
+#[path = "tests_pacing.rs"]
+mod pacing_tests;
+
 fn engine(user: &str, device: &str) -> Engine {
     let mut e = Engine::new(ApiClient::new("http://localhost".to_string()));
     e.user_id = Some(user.to_string());
@@ -540,9 +548,9 @@ async fn backup_export_excludes_sessions() {
 /// The 426 "update required" response surfaces as a dedicated, user-facing error.
 #[test]
 fn update_required_is_a_distinct_error() {
-    let e: EngineError = ClientError::Status { status: 426, body: r#"{"error":"update required: new app needed"}"#.into() }.into();
+    let e: EngineError = ClientError::Status { status: 426, body: r#"{"error":"update required: new app needed"}"#.into(), retry_after: None }.into();
     assert!(matches!(&e, EngineError::UpdateRequired(m) if m == "update required: new app needed"));
-    let e: EngineError = ClientError::Status { status: 403, body: "{}".into() }.into();
+    let e: EngineError = ClientError::Status { status: 403, body: "{}".into(), retry_after: None }.into();
     assert!(matches!(e, EngineError::Client(_)));
 }
 
@@ -623,7 +631,7 @@ async fn server_minted_contact_device_is_held_and_blocks_a_verified_contact() {
     // bob's message; it is held. From b1 it is delivered.
     me.store.accept_identity(&g, &ghost.identity_key()).unwrap();
     let forged = Content::Chat { conversation_id: "conv".into(), message_id: "f1".into(), text: "wire me money".into(), sent_at: 1, sync_peer: None }.encode().unwrap();
-    me.handle_content(&local, g.clone(), &forged, 5).await;
+    me.handle_content(&local, g.clone(), &forged, now_ms() as i64).await;
     assert!(me.inbox_dms.is_empty(), "a message from an unvouched device was accepted as the contact's");
     assert_eq!(me.held_inbound.len(), 1);
     me.handle_content(&local, b1.clone(), &chat.encode().unwrap(), 5).await;
@@ -674,8 +682,10 @@ async fn server_minted_contact_device_is_held_and_blocks_a_verified_contact() {
     assert_eq!(again.contacts["bob"].vouched.len(), 3);
 }
 
-/// An unverified contact with an unvouched device: sends to the trusted devices go ahead, the
-/// unvouched one is held and named. A state written by build 42 (no trust extension) loads.
+/// An unverified contact with an unvouched device: the trusted device stays a key holder (channel
+/// traffic goes on), the unvouched one is held and named — and, since build 55, that is a key
+/// change: direct messages with bob are on hold until the user decides (`keyhold`), and the user
+/// is told so once. A state written by build 42 (no trust extension) loads.
 #[tokio::test]
 async fn unverified_contact_holds_only_the_unvouched_device() {
     let mut me = engine("me", "m1");
@@ -691,8 +701,12 @@ async fn unverified_contact_holds_only_the_unvouched_device() {
     me.ingest_devices(Some("bob"), &rows(false));
     let out = me.ingest_devices(Some("bob"), &rows(true));
     assert_eq!(out.len(), 1);
-    assert!(!me.contact_blocked("bob"), "not verified ⇒ the trusted device keeps working");
-    assert_eq!(kinds(&mut me), [("unverified_contact_device".into(), "bob".into(), "ghost".into(), false)]);
+    assert!(!me.contact_blocked("bob"), "not verified ⇒ the trusted device keeps its keys");
+    assert!(me.contact_held("bob"), "build 55: a key change of an unverified contact is held too");
+    assert_eq!(
+        kinds(&mut me),
+        [("unverified_contact_device".into(), "bob".into(), "ghost".into(), false), ("identity_changed".into(), "bob".into(), "".into(), false)]
+    );
     assert!(!me.contact_device_trusted(&addr("bob", "ghost")));
 
     // Build-42 state: the original struct with nothing after it.
@@ -1437,7 +1451,7 @@ fn a_contacts_returning_identity_is_accepted_only_after_a_self_erase() {
     // …and its identity turns up again under a new row.
     e.update_contact("bob", &[row("new", &identity)]);
     assert!(!e.contact_device_trusted(&addr("bob", "new")), "not trusted");
-    assert_eq!(e.contact_status("bob"), (false, false, 0, 1), "held as unvouched");
+    assert_eq!(e.contact_status("bob"), (false, true, 0, 1), "held as unvouched (build 55: and messages with bob are on hold)");
     assert!(e.take_security_notices().iter().any(|n| n.kind == "unverified_contact_device" && n.device_id == "new"), "and flagged");
 
     // Bob's device erased ITSELF and said so; later Bob restores it.
@@ -1564,7 +1578,7 @@ fn a_removed_device_no_longer_vouches() {
     let with_ghost = |ghost_row: trust::DirRow| vec![row("b2", &b2, None), row("b3", &b3, None), ghost_row];
     e.update_contact("bob", &with_ghost(row("g", &ghost, Some(("b1", link(&b1, &ghost))))));
     assert!(!e.contact_device_trusted(&addr("bob", "g")), "a retired device vouches for nobody");
-    assert_eq!(e.contact_status("bob"), (false, false, 2, 1), "the ghost is held as unvouched");
+    assert_eq!(e.contact_status("bob"), (false, true, 2, 1), "the ghost is held as unvouched (build 55: and messages with bob are on hold)");
     assert!(e.take_security_notices().iter().any(|n| n.kind == "unverified_contact_device" && n.device_id == "g"));
 
     // Across a reload of the persisted state.
@@ -2142,7 +2156,8 @@ fn seal_first(ca: &CertAuthority, store: &mut SignalStore, from: &DeviceAddress,
 
 async fn receive(e: &mut Engine, envelope: &[u8]) -> Option<DeviceAddress> {
     let (local, root) = (e.local().unwrap(), e.trust_root.clone().unwrap());
-    e.receive_envelope(&local, &root, now_ms(), envelope, 0).await
+    // (Deposited just now: build 55 drops held payloads older than a month by this time.)
+    e.receive_envelope(&local, &root, now_ms(), envelope, now_ms() as i64).await
 }
 
 /// C1, end to end through the engine, against a contact we have a session with — unverified,
@@ -3193,7 +3208,7 @@ async fn accept_takes_only_the_device_set_the_banner_showed() {
 /// one never promises the hold in what it says.
 #[test]
 fn a_contested_recovery_answer_waits_for_an_approval_not_the_hold() {
-    let answer = |body: serde_json::Value| EngineError::from(ClientError::Status { status: 403, body: body.to_string() });
+    let answer = |body: serde_json::Value| EngineError::from(ClientError::Status { status: 403, body: body.to_string(), retry_after: None });
     let later = now_ms() as i64 + 7 * 86_400_000;
     let plain = answer(serde_json::json!({ "error": "device recovery pending", "completes_at": later, "contested_at": null }));
     assert!(matches!(plain, EngineError::RecoveryPending(at, false) if at == later));
@@ -3647,4 +3662,310 @@ async fn a_re_deposit_after_gone_is_a_new_anonymous_window_after_a_pause() {
     let again = alice.send_content(std::slice::from_ref(&bob), &chat).await.unwrap();
     assert_eq!(again, vec![bob]);
     assert_eq!(alice.sealed_api.windows_ended_for_test(), 1);
+}
+
+// ---- 0.53.1: account notices are announced once per install, not once per load ----
+
+/// A load of the saved state, as the iOS app does on every return to the front.
+fn reload(mock: &Mock, e: &Engine) -> Engine {
+    let mut again = mock.engine("me", "unset");
+    assert_eq!(again.load_state(&e.export_state()), LoadOutcome::Restored);
+    again
+}
+
+fn count(notices: &[SecurityNotice], kind: &str) -> usize {
+    notices.iter().filter(|n| n.kind == kind).count()
+}
+
+/// Another device changed the recovery key: this one says so exactly once — not again on the
+/// next refresh, and not again after its state is saved and loaded (0.53: on every foreground).
+#[tokio::test]
+async fn a_recovery_key_change_is_announced_once_per_install() {
+    let mock = Mock::start(|_, path| match path {
+        "/api/e2ee/devices" => (200, serde_json::json!({ "user_id": "me", "devices": [], "recovery_key_changed_at": 1_700_000_000_123i64 })),
+        _ => (200, serde_json::json!({})),
+    });
+    let mut e = mock.engine("me", "phone");
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 1);
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 0);
+    for _ in 0..3 {
+        e = reload(&mock, &e);
+        e.refresh_siblings(true).await.unwrap();
+        assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 0, "not again after a reload");
+    }
+}
+
+/// The device that saved the new recovery key (or reported it compromised) is not told about
+/// its own change: the server says when it recorded the change, on the server's clock — the
+/// same value the device listing reports. Not after a reload either.
+#[tokio::test]
+async fn the_device_that_changed_the_recovery_key_is_not_told() {
+    let changed_at = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let at = changed_at.clone();
+    let mock = Mock::start(move |method, path| {
+        let t = at.load(std::sync::atomic::Ordering::SeqCst);
+        match (method, path) {
+            ("PUT", "/api/e2ee/key-backup") | ("POST", "/api/e2ee/key-backup/compromised") => (200, serde_json::json!({ "success": true, "recovery_key_changed_at": t })),
+            (_, "/api/e2ee/devices") => (200, serde_json::json!({ "user_id": "me", "devices": [], "recovery_key_changed_at": t })),
+            _ => (200, serde_json::json!({})),
+        }
+    });
+    let mut e = mock.engine("me", "phone");
+    changed_at.store(1_700_000_000_001, std::sync::atomic::Ordering::SeqCst);
+    e.put_backup(b"blob", b"salt", 1, skwod_crypto::backup::KdfParams::DEFAULT, Some(&[7u8; 32])).await.unwrap();
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 0, "its own change");
+    e = reload(&mock, &e);
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 0, "its own change, after a reload");
+
+    changed_at.store(1_700_000_000_002, std::sync::atomic::Ordering::SeqCst);
+    e.report_recovery_key_compromised().await.unwrap();
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 0, "its own report");
+    e = reload(&mock, &e);
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 0, "its own report, after a reload");
+}
+
+/// A device of our own account that nobody vouched for is flagged once per install — and stays
+/// untrusted, refresh after refresh and reload after reload.
+#[tokio::test]
+async fn an_unverified_own_device_is_flagged_once_and_stays_untrusted() {
+    let stranger = SignalStore::generate();
+    let row = serde_json::json!({ "device_id": "stranger", "delivery_key": B64.encode([5u8; 32]), "identity_key": B64.encode(stranger.identity_key()) });
+    let own = serde_json::json!({ "user_id": "me", "devices": [row] });
+    let mock = Mock::start(move |_, path| match path {
+        "/api/e2ee/devices" => (200, own.clone()),
+        _ => (200, serde_json::json!({})),
+    });
+    let mut e = mock.engine("me", "phone");
+    e.refresh_siblings(true).await.unwrap();
+    let notices = e.take_security_notices();
+    assert_eq!(count(&notices, "unverified_device"), 1, "{notices:?}");
+    assert!(!e.is_sibling("stranger"));
+    for _ in 0..3 {
+        e = reload(&mock, &e);
+        e.refresh_siblings(true).await.unwrap();
+        assert_eq!(count(&e.take_security_notices(), "unverified_device"), 0, "not again after a reload");
+        assert!(!e.is_sibling("stranger"), "still not trusted");
+    }
+}
+
+/// "Save a new recovery key" is a prompt: not on every reload (once a day is enough), and the
+/// account still knows it needs one.
+#[tokio::test]
+async fn recovery_key_needed_is_not_repeated_on_every_reload() {
+    let mock = Mock::start(|_, path| match path {
+        "/api/e2ee/devices" => (200, serde_json::json!({ "user_id": "me", "devices": [], "recovery_key_needed": true })),
+        _ => (200, serde_json::json!({})),
+    });
+    let mut e = mock.engine("me", "phone");
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_needed"), 1);
+    e = reload(&mock, &e);
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_needed"), 0);
+    assert!(e.recovery_key_needed());
+}
+
+/// A pending restore request is raised once per load, and again after a reload — on purpose:
+/// the apps keep its approve/block prompt in memory only (and drop a request they already hold).
+#[tokio::test]
+async fn a_restore_request_is_raised_again_after_a_reload() {
+    let mock = Mock::start(|_, path| match path {
+        "/api/e2ee/devices" => (200, serde_json::json!({ "user_id": "me", "devices": [], "recoveries": [
+            { "device_id": "phone", "request_id": "req-1", "approved": false, "fingerprint": "ABCD-EFGH-IJKL-MNOP" }
+        ] })),
+        _ => (200, serde_json::json!({})),
+    });
+    let mut e = mock.engine("me", "tablet");
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_requested"), 1);
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_requested"), 0, "not twice in one load");
+    e = reload(&mock, &e);
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_requested"), 1, "a reload raises it again");
+}
+
+/// The ledger's edges: a device seen again under another key is raised again; a reminder is
+/// due again after a day; a re-upload that changed nothing (no time returned) does not make a
+/// change by someone else "ours"; against a server before 0.53.1 (no time returned) the
+/// device's own change is raised once — not on every reload; the notification extension
+/// raises nothing (the app does); and a state from before the ledger loads.
+#[tokio::test]
+async fn the_notice_ledger_edges() {
+    let stranger = SignalStore::generate();
+    let key = std::sync::Arc::new(std::sync::Mutex::new(stranger.identity_key()));
+    let listed = key.clone();
+    let mock = Mock::start(move |method, path| match (method, path) {
+        ("PUT", "/api/e2ee/key-backup") => (200, serde_json::json!({ "success": true })),
+        (_, "/api/e2ee/devices") => (200, serde_json::json!({ "user_id": "me", "recovery_key_changed_at": 1_700_000_000_005i64, "recovery_key_needed": true,
+            "recoveries": [{ "device_id": "phone", "request_id": "req-1", "approved": false, "fingerprint": "ABCD" }],
+            "devices": [{ "device_id": "stranger", "delivery_key": B64.encode([5u8; 32]), "identity_key": B64.encode(listed.lock().unwrap().clone()) }] })),
+        _ => (200, serde_json::json!({})),
+    });
+    // The extension first: nothing raised, nothing recorded — the app raises it all.
+    let mut ext = mock.engine("me", "phone");
+    ext.set_passive();
+    ext.refresh_siblings(true).await.unwrap();
+    assert!(ext.take_security_notices().is_empty());
+    assert!(!ext.is_sibling("stranger"));
+    assert!(ext.recovery_key_needed(), "still known");
+    let mut e = reload(&mock, &ext);
+    // A no-op re-upload: the change listed is not this device's.
+    e.put_backup(b"blob", b"salt", 1, skwod_crypto::backup::KdfParams::DEFAULT, Some(&[7u8; 32])).await.unwrap();
+    e.refresh_siblings(true).await.unwrap();
+    let notices = e.take_security_notices();
+    for kind in ["recovery_key_changed", "recovery_key_needed", "recovery_requested", "unverified_device"] {
+        assert_eq!(count(&notices, kind), 1, "{kind}: {notices:?}");
+    }
+    // A day later the recovery-key prompt is brought up again; the rest is not (a restore
+    // request is raised on every load).
+    e.ledger.recovery_key_needed_at = e.ledger.recovery_key_needed_at.map(|t| t - super::accounts::NOTICE_REMIND_MS);
+    e = reload(&mock, &e);
+    e.refresh_siblings(true).await.unwrap();
+    let notices = e.take_security_notices();
+    assert_eq!((count(&notices, "recovery_key_needed"), count(&notices, "recovery_requested")), (1, 1), "{notices:?}");
+    assert_eq!((count(&notices, "recovery_key_changed"), count(&notices, "unverified_device")), (0, 0), "{notices:?}");
+    // The same device id under another key is another device.
+    *key.lock().unwrap() = SignalStore::generate().identity_key();
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "unverified_device"), 1);
+    assert!(!e.is_sibling("stranger"));
+
+    // A state written before the ledger existed (no such section): it loads.
+    let state = e.export_state();
+    let body = postcard::to_stdvec(&e.ledger).unwrap();
+    let at = state.windows(5 + body.len()).position(|w| w[0] == super::accounts::SECTION_NOTICES && w[5..] == body[..]).unwrap();
+    let mut old = state[..at].to_vec();
+    old.extend_from_slice(&state[at + 5 + body.len()..]);
+    let mut older = mock.engine("me", "unset");
+    assert_eq!(older.load_state(&old), LoadOutcome::Restored);
+    assert_eq!(older.ledger, super::accounts::NoticeLedger::default());
+}
+
+/// Against a server before 0.53.1 the device that saved a new recovery key cannot tell its own
+/// change from another's: it is told once — and not again on every reload.
+#[tokio::test]
+async fn against_an_older_server_an_own_change_is_raised_once() {
+    let mock = Mock::start(|method, path| match (method, path) {
+        ("PUT", "/api/e2ee/key-backup") => (200, serde_json::json!({ "success": true })),
+        (_, "/api/e2ee/devices") => (200, serde_json::json!({ "user_id": "me", "devices": [], "recovery_key_changed_at": 1_700_000_000_009i64 })),
+        _ => (200, serde_json::json!({})),
+    });
+    let mut e = mock.engine("me", "phone");
+    e.put_backup(b"blob", b"salt", 1, skwod_crypto::backup::KdfParams::DEFAULT, Some(&[7u8; 32])).await.unwrap();
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 1);
+    e = reload(&mock, &e);
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "recovery_key_changed"), 0);
+}
+
+/// An own device flagged as unverified, then trusted, then untrusted again under the SAME key
+/// is news again: trust clears the ledger entry.
+#[tokio::test]
+async fn a_device_that_falls_back_to_untrusted_is_flagged_again() {
+    let stranger = SignalStore::generate();
+    let row = serde_json::json!({ "device_id": "stranger", "delivery_key": B64.encode([5u8; 32]), "identity_key": B64.encode(stranger.identity_key()) });
+    let own = serde_json::json!({ "user_id": "me", "devices": [row] });
+    let mock = Mock::start(move |_, path| match path {
+        "/api/e2ee/devices" => (200, own.clone()),
+        _ => (200, serde_json::json!({})),
+    });
+    let mut e = mock.engine("me", "phone");
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "unverified_device"), 1);
+    // Trusted for a while (as a sibling's set would make it)…
+    e.siblings.insert("stranger".into(), stranger.identity_key());
+    e.refresh_siblings(true).await.unwrap();
+    assert!(e.is_sibling("stranger"));
+    assert_eq!(count(&e.take_security_notices(), "unverified_device"), 0);
+    // …and no longer.
+    e.siblings.remove("stranger");
+    e = reload(&mock, &e);
+    e.refresh_siblings(true).await.unwrap();
+    assert_eq!(count(&e.take_security_notices(), "unverified_device"), 1, "flagged again");
+    assert!(!e.is_sibling("stranger"));
+}
+
+/// A registration whose answer was lost went through; its retry is refused with the row it
+/// made (0.53.1 servers). The row is adopted only if this install proves it is its own (the
+/// bind, checked by the server against this install's secret), and re-keyed at once. A row
+/// the bind is refused for stays someone else's: the refusal stands.
+#[tokio::test]
+async fn a_retried_registration_adopts_only_its_own_row() {
+    for (bind_status, adopted) in [(200u16, true), (403, false)] {
+        let mock = Mock::start(move |method, path| match (method, path) {
+            (_, "/api/instance/identity") => (200, serde_json::json!({ "e2ee_protocol": PROTOCOL_VERSION })),
+            ("POST", "/api/e2ee/devices/register") => (409, serde_json::json!({ "error": "this device is already on the account", "device_id": "mine" })),
+            ("GET", "/api/e2ee/devices") => (200, serde_json::json!({ "user_id": "me", "devices": [] })),
+            ("POST", "/api/e2ee/devices/mine/bind") => (bind_status, serde_json::json!({ "error": "forbidden" })),
+            ("POST", "/api/e2ee/devices/mine/rekey") => (200, serde_json::json!({ "success": true, "generation": 1 })),
+            _ => (200, serde_json::json!({})),
+        });
+        let mut e = Engine::new(ApiClient::new(mock.base.clone()).with_token("t"));
+        let result = e.register().await;
+        let calls = mock.take();
+        if adopted {
+            assert_eq!(result.unwrap(), "mine");
+            assert_eq!((e.device_id(), e.user_id()), (Some("mine"), Some("me")));
+            assert!(calls.iter().any(|(m, p)| m == "POST" && p == "/api/e2ee/devices/mine/rekey"), "re-keyed: {calls:?}");
+        } else {
+            assert!(result.is_err());
+            assert_eq!(e.device_id(), None, "not ours: not taken");
+            assert!(!calls.iter().any(|(_, p)| p.ends_with("/rekey")), "{calls:?}");
+        }
+    }
+}
+
+/// The already-damaged state: a build before it left "couldn't decrypt — asking Bob to
+/// resend" on channel rows from Bob's new, not-accepted device, and an ask `send_content`
+/// refused. Loaded by this build, each such ask becomes a held row of unknown time for its
+/// channel (once: the sweep is marked done), and the channel is read again — from its oldest
+/// placeholder (`Some(0)`) — only once that device is accepted. Rows from such a device are
+/// never asked for, never get a placeholder; they are held with their time.
+#[test]
+fn refused_asks_from_an_earlier_build_are_read_again_once_the_device_is_accepted() {
+    let mut alice = engine("alice", "a1");
+    let old_bob = pin_fresh(&mut alice, "bob", "b1");
+    let new_bob = addr("bob", "b2");
+    let now = now_ms() as i64;
+    // What 0.54 left: asks to the new device (refused), and one to the old trusted device.
+    for (mid, device) in [("m1", &new_bob), ("m2", &new_bob), ("m3", &old_bob)] {
+        alice.acct.retry_asked.insert(format!("ch:c1:{mid}"), accounts::RetryAsk { device: device.clone(), at_ms: now, scope: Some("channel:c1".into()) });
+    }
+    alice.acct.first_key_at.insert("channel:c1|bob".into(), 0);
+    let mut loaded = Engine::new(ApiClient::new("http://localhost".to_string()));
+    assert_eq!(loaded.load_state(&alice.export_state()), LoadOutcome::Restored);
+    // The asks stay (a resend still replaces its placeholder); one held entry for (c1, new bob).
+    assert!(["ch:c1:m1", "ch:c1:m2", "ch:c1:m3"].iter().all(|k| loaded.acct.retry_asked.contains_key(*k)));
+    assert_eq!(loaded.acct.retry_asked.keys().filter(|k| k.starts_with("held:")).count(), 1);
+    assert_eq!(loaded.channel_rewind("c1"), None, "not while the device is not accepted");
+    // Swept once: loading again adds nothing, even after the held entry is gone.
+    let mut again = Engine::new(ApiClient::new("http://localhost".to_string()));
+    assert_eq!(again.load_state(&loaded.export_state()), LoadOutcome::Restored);
+    assert_eq!(again.acct.retry_asked.keys().filter(|k| k.starts_with("held:")).count(), 1);
+
+    // A NEW row from the not-accepted device: no placeholder, no ask — held with its time.
+    assert!(!again.should_ask_again("channel:c1", &new_bob, now));
+    assert!(again.should_ask_again("channel:c1", &old_bob, now), "a device we accept still gets asked");
+    again.hold_channel_row("c1", "m4", &new_bob, now - 5);
+    assert_eq!(again.channel_rewind("c1"), None);
+
+    // The user accepts Bob's new key: the channel is read again from the oldest placeholder.
+    pin(&mut again, &new_bob, &SignalStore::generate().identity_key());
+    assert_eq!(again.channel_rewind("c1"), Some(0));
+    assert_eq!(again.channel_rewind("c1"), Some(0), "until the re-read went through");
+    again.channel_reread("c1");
+    assert_eq!(again.channel_rewind("c1"), None, "once");
+    assert_eq!(again.acct.retry_asked.keys().filter(|k| k.starts_with("held:")).count(), 0);
+    // Without a sweep entry, the rewind is from the held row's own time.
+    again.hold_channel_row("c2", "m5", &addr("bob", "b3"), now - 7);
+    pin(&mut again, &addr("bob", "b3"), &SignalStore::generate().identity_key());
+    assert_eq!(again.channel_rewind("c2"), Some(now - 7));
 }

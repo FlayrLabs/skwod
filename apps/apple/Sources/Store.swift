@@ -36,6 +36,8 @@ struct ChatMessage: Identifiable, Hashable {
     var sendState: SendState? = nil
     /// Who this message mentions (`MentionCodec`, from inside the decrypted text).
     var mentions: MentionPayload = MentionPayload()
+    /// Build 54: the link preview the SENDER made and sent inside the message (never fetched here).
+    var linkPreview: LinkPreview? = nil
 
     /// Convenience for demo/preview rows that only need emoji reactions.
     var reactions: [String] {

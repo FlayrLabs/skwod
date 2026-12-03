@@ -31,4 +31,15 @@ object VideoShape {
             else Bitmap.createBitmap(frame, 0, 0, frame.width, frame.height, Matrix().apply { postRotate(rot.toFloat()) }, true)
         } catch (_: Exception) { frame }
     }
+
+    /** A video file's displayed width and height, or 0×0 when it can't be read. */
+    fun of(file: java.io.File): Pair<Int, Int> {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(file.path)
+            fun n(key: Int) = r.extractMetadata(key)?.toIntOrNull() ?: 0
+            displayed(n(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH), n(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT),
+                n(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION))
+        } catch (_: Exception) { 0 to 0 } finally { try { r.release() } catch (_: Exception) {} }
+    }
 }

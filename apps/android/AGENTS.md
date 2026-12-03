@@ -57,6 +57,8 @@ Unless the Android maintainer asks for it in the task you were given:
   - The in-chat video player with controls: tap to show/hide, play/pause, seek bar, mute and
     full screen (`VideoWithControls`, `FullscreenVideo` in `ui/VideoPlayer.kt`). In a narrow
     (portrait) video the bar shrinks (`VideoRules.barLayout`) so full screen always fits.
+    Full screen turns a sideways-filmed video itself (`VideoRules.turnsInFullscreen`, `TextureVideo`),
+    whatever the phone's orientation lock says; don't swap it back to VideoView, which can't be turned.
 
   - The '90s look (`Theme.kt`): near-black indigo background with faint scanlines, the logo's
     cyan/blue as accents (`SkAccent`, `SkAccentBlue`, `AccentHairline`), near-square corners,

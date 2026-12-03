@@ -65,8 +65,8 @@ android {
         applicationId = "com.skwod.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 55   // bump on every new build; mirrors iOS CURRENT_PROJECT_VERSION
-        versionName = "0.54"
+        versionCode = 56   // bump on every new build; mirrors iOS CURRENT_PROJECT_VERSION
+        versionName = "0.54.1"
         if (own("versionCode").isNotEmpty()) versionCode = own("versionCode").toInt()
         if (own("versionName").isNotEmpty()) versionName = own("versionName")
         buildConfigField("String", "OWN_UPDATE_REPO", quoted(ownRepo))

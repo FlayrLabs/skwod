@@ -688,3 +688,114 @@ async fn the_session_check_follows_the_proxy_and_the_host() {
     assert!(started.elapsed() < Duration::from_secs(4), "bounded: {:?}", started.elapsed());
     assert_eq!(proxy.challenge(Duration::from_secs(2)).await, skwod_net::proxy::Challenge::Ours, "the proxy itself is still ours");
 }
+
+/// GET `path` on the proxy with extra raw header lines (each ending in `\r\n`).
+async fn http_get_with(port: u16, path: &str, headers: &str) -> String {
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.write_all(format!("GET {path} HTTP/1.1\r\nhost: x\r\n{headers}connection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut out = String::new();
+    tokio::time::timeout(Duration::from_secs(10), tcp.read_to_string(&mut out)).await.expect("answered").unwrap();
+    out
+}
+
+/// The head of the request the fake LiveKit received for `marker` (lowercased), if any.
+fn livekit_saw_request(marker: &str) -> Option<String> {
+    let saw = String::from_utf8_lossy(&LIVEKIT_SAW.lock().unwrap()).to_string();
+    let at = saw.find(&format!("marker={marker}&")).or_else(|| saw.find(&format!("marker={marker} ")))?;
+    let start = saw[..at].rfind("GET ").unwrap_or(at);
+    let end = saw[at..].find("\r\n\r\n").map_or(saw.len(), |e| at + e);
+    Some(saw[start..end].to_ascii_lowercase())
+}
+
+/// The LiveKit SDKs (Android 2.27, Swift 2.19) send the room token ONLY as
+/// `Authorization: Bearer <jwt>`. Through the front, that header reaches the host — which wants
+/// exactly one token, from the query or the header — and LiveKit sees the same token. The query
+/// form keeps working, and when a request carries both, the query's wins and the header is
+/// dropped (the host still sees exactly one). Skwod's own credentials never reach LiveKit.
+#[tokio::test]
+async fn the_livekit_room_token_rides_the_front_as_a_bearer_header() {
+    let (signal, media) = fake_livekit().await;
+    let advertised = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let (host, member, _) = world(Some(LiveKitTarget { signal, udp: media, advertised_udp_port: advertised })).await;
+    const SESSION: &str = "lkauth-session-token-never-on-lk";
+    let cred = format!("front-{}", "c".repeat(32));
+    let c = cred.clone();
+    let tokens: skwod_net::proxy::TokenSource = Arc::new(move |_: &str, got: &str| (got == c).then(|| SESSION.to_string()));
+    let proxy = LocalProxy::start_with_tokens(member.clone(), tokens).await.unwrap();
+    member.voice_start("good-token").await.unwrap();
+    let secret = proxy.base_url().rsplit('/').next().unwrap().to_string();
+    let jwt = lk_token("room-1", "me");
+    let lk = |marker: &str, query: &str| format!("/{secret}/lk/rtc?marker={marker}{query}");
+
+    // Header form: forwarded; LiveKit sees exactly this one bearer and no query token.
+    let res = http_get_with(proxy.port(), &lk("lkhdr", ""), &format!("Authorization: Bearer {jwt}\r\n")).await;
+    assert!(res.contains("livekit saw: GET /rtc?marker=lkhdr HTTP/1.1"), "{res}");
+    let seen = livekit_saw_request("lkhdr").expect("reached livekit");
+    assert_eq!(seen.matches("authorization:").count(), 1, "{seen}");
+    assert!(seen.contains(&format!("authorization: bearer {}", jwt.to_ascii_lowercase())), "{seen}");
+    assert!(!seen.contains("access_token"), "{seen}");
+
+    // A lower-case scheme is accepted (and normalized).
+    let res = http_get_with(proxy.port(), &lk("lkhdrlc", ""), &format!("authorization: bearer {jwt}\r\n")).await;
+    assert!(res.contains("livekit saw: GET /rtc?marker=lkhdrlc HTTP/1.1"), "{res}");
+
+    // Query form: unchanged.
+    let res = http_get_with(proxy.port(), &lk("lkq", &format!("&access_token={jwt}")), "").await;
+    assert!(res.contains(&format!("livekit saw: GET /rtc?marker=lkq&access_token={jwt} HTTP/1.1")), "{res}");
+    assert!(!livekit_saw_request("lkq").unwrap().contains("authorization:"));
+
+    // Both (e.g. an interceptor that copies the header into the query): the query's token is the
+    // one; the header is dropped, so the host sees one token and admits the request.
+    let other = lk_token("room-2", "me");
+    let res = http_get_with(proxy.port(), &lk("lkboth", &format!("&access_token={jwt}")), &format!("Authorization: Bearer {other}\r\n")).await;
+    assert!(res.contains(&format!("livekit saw: GET /rtc?marker=lkboth&access_token={jwt} HTTP/1.1")), "{res}");
+    let seen = livekit_saw_request("lkboth").unwrap();
+    assert!(!seen.contains("authorization:") && !seen.contains(&other.to_ascii_lowercase()), "{seen}");
+
+    // The front credential is never swapped for the session token on /lk, nor passed on.
+    let res = http_get_with(proxy.port(), &lk("lkfrontq", &format!("&access_token={jwt}")), &format!("Authorization: Bearer {cred}\r\n")).await;
+    assert!(res.contains("livekit saw: GET /rtc?marker=lkfrontq&"), "{res}");
+    assert!(!livekit_saw_request("lkfrontq").unwrap().contains("authorization:"));
+    let res = http_get_with(proxy.port(), &lk("lkfront", ""), &format!("Authorization: Bearer {cred}\r\n")).await;
+    assert!(!res.contains("livekit saw"), "no LiveKit token: refused by the host, {res}");
+    // Nor a session-shaped token, nor anything else that isn't a LiveKit JWT.
+    for (marker, auth) in [("lkhex", format!("Bearer {}", "ab".repeat(32))), ("lkbasic", "Basic Zm9vOmJhcg==".to_string()), ("lktwo", "Bearer abc.def".to_string())] {
+        let res = http_get_with(proxy.port(), &lk(marker, ""), &format!("Authorization: {auth}\r\n")).await;
+        assert!(!res.contains("livekit saw"), "{marker}: {res}");
+        assert!(livekit_saw_request(marker).is_none(), "{marker}");
+    }
+    // Two bearer headers: neither is passed on.
+    let res = http_get_with(proxy.port(), &lk("lkdouble", ""), &format!("Authorization: Bearer {jwt}\r\nAuthorization: Bearer {jwt}\r\n")).await;
+    assert!(!res.contains("livekit saw"), "{res}");
+
+    // The SDK's real request: the signaling WebSocket, token in the header only.
+    let accepted = proxy.livekit_accepted();
+    let mut tcp = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    tcp.write_all(format!("GET {} HTTP/1.1\r\nhost: x\r\nAuthorization: Bearer {jwt}\r\n{WS_HEADERS}", lk("lkws", "&ws=1")).as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf)).await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101"), "{}", String::from_utf8_lossy(&buf[..n]));
+    assert_eq!(proxy.livekit_accepted(), accepted + 1);
+
+    let saw = String::from_utf8_lossy(&LIVEKIT_SAW.lock().unwrap()).to_string();
+    assert!(!saw.contains(SESSION) && !saw.contains(&cred), "Skwod's credentials never reach LiveKit");
+
+    member.close().await;
+    host.shutdown().await;
+}
+
+/// The host side (what a 0.54 host already runs) takes the room token from the header alone.
+#[tokio::test]
+async fn the_host_accepts_the_room_token_as_a_bearer_header() {
+    let (signal, media) = fake_livekit().await;
+    let advertised = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let (host, member, _) = world(Some(LiveKitTarget { signal, udp: media, advertised_udp_port: advertised })).await;
+    member.voice_start("good-token").await.unwrap();
+    let mut s = member.open_livekit().await.unwrap();
+    s.write_all(format!("GET /rtc?ws=1&marker=hosthdr HTTP/1.1\r\nAuthorization: Bearer {}\r\n{WS_HEADERS}", lk_token("room-1", "me")).as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.expect("livekit answers").unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101"), "{}", String::from_utf8_lossy(&buf[..n]));
+    member.close().await;
+    host.shutdown().await;
+}

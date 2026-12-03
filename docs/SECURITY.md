@@ -725,7 +725,11 @@ re-arms a session a sign-out ended.
   re-joined. Voice media authorization uses the session's own token, read in the core — never one
   handed in by the app — and none after a sign-out. Not substituted in the
   front: the SDK's own token handling is not ours to rewrite, and could not be verified without
-  call tests.
+  call tests. On `/lk` the front passes one `Authorization: Bearer <jwt>` (how the SDKs send the
+  room token) only when it is the request's sole credential and has a JWT's shape (three base64url
+  segments, at most 8 KiB); with an `access_token` in the query, or anything else, every
+  `Authorization` is dropped. The token source is never asked on `/lk`, and no Skwod credential
+  (session token, `front-…`) has that shape, so none reaches LiveKit.
 
 **Retries never double a message.** A channel send that failed mid-swap and is retried by the
 outbox carries the same message id; the host answers `duplicate: true` for its own repeat

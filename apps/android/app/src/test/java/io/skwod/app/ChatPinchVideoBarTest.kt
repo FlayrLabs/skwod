@@ -14,6 +14,13 @@ class ChatPinchVideoBarTest {
         assertEquals(Bar.BUTTONS, VideoRules.barLayout(108f))   // tall screen recording
     }
 
+    @Test fun videosDoNotLoadThemselvesOnMobileData() {
+        assertTrue(MediaPreview.videoLoadsOnSight(1_000_000, cached = false, costly = false))
+        assertFalse(MediaPreview.videoLoadsOnSight(1_000_000, cached = false, costly = true))
+        assertTrue(MediaPreview.videoLoadsOnSight(1_000_000, cached = true, costly = true))
+        assertFalse(MediaPreview.videoLoadsOnSight(31L * 1024 * 1024, cached = false, costly = false))
+    }
+
     @Test fun aPinchCountsOnlyWhenItStartsOnTheConversation() {
         val a = floatArrayOf(0f, 100f, 1080f, 2000f)
         assertTrue(ChatPinch.inside(a, 500f, 1000f))

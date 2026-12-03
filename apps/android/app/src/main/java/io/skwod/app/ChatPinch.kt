@@ -29,6 +29,7 @@ object ChatPinch {
 
     private var detector: ScaleGestureDetector? = null
     private var tracking = false     // this gesture started on the conversation
+    private var cancel: (() -> Unit)? = null   // for the event being handled only, never kept
     private var pinching = false     // a pinch was recognised: the rest of the gesture is ours
 
     internal fun inside(a: FloatArray?, x: Float, y: Float): Boolean =
@@ -42,7 +43,7 @@ object ChatPinch {
         val d = detector ?: ScaleGestureDetector(ctx.applicationContext, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(det: ScaleGestureDetector): Boolean = tracking && scale != null
             override fun onScale(det: ScaleGestureDetector): Boolean {
-                if (!pinching) { pinching = true; cancelChildren() }
+                if (!pinching) { pinching = true; cancel?.invoke() }
                 scale?.invoke(det.scaleFactor)
                 return true
             }
@@ -50,7 +51,9 @@ object ChatPinch {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> { tracking = inside(area, ev.x, ev.y); pinching = false }
         }
-        if (tracking) d.onTouchEvent(ev)
+        // The detector outlives the activity: it is lent this event's cancel and gives it back.
+        cancel = cancelChildren
+        try { if (tracking) d.onTouchEvent(ev) } finally { cancel = null }
         val ours = pinching
         if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
             if (pinching) commit?.invoke()

@@ -237,7 +237,24 @@ object Notifications {
         try { NotificationManagerCompat.from(ctx).notify(ID_UPDATE, n) } catch (_: SecurityException) {}
     }
 
+    /**
+     * The app is in front and unlocked, with [topic]'s chat on screen (null: no chat). Takes away
+     * that chat's notification, and the ones that only say "open Skwod". Other chats' stay.
+     */
+    fun seen(ctx: Context, topic: String?) {
+        val mgr = NotificationManagerCompat.from(ctx)
+        for (t in SeenNotices.topics(topic)) try { mgr.cancel(t.hashCode()) } catch (_: Exception) {}
+    }
+
     fun cancelAll(ctx: Context) {
         try { NotificationManagerCompat.from(ctx).cancelAll() } catch (_: Exception) {}
     }
+}
+
+/** Which notifications are out of date once the app is in front (unit-tested in SeenNoticesTest). */
+object SeenNotices {
+    /** Name no chat, so opening the app answers them. */
+    private val GENERIC = listOf(NotifyPolicy.GENERIC_TOPIC, "push", "rings")
+    fun topics(chat: String?): List<String> = GENERIC + listOfNotNull(chat) +
+        listOfNotNull(chat?.takeIf { it.startsWith("dm:") }?.let { "group-invite:" + it.removePrefix("dm:") })
 }

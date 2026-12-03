@@ -114,6 +114,8 @@ Unless the Android maintainer asks for it in the task you were given:
     Ordinary screens use `SkInk` / `inkA` / `skTone` / `SkOnAccent` instead of fixed white, black and status
     colours; calls, the story viewer and the photo and story editors stay dark (`ClassicTheme`).
 
+  - Opening a chat, or coming back to it, clears its notification (`Notifications.seen`, `SeenNotices`); other chats' stay.
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

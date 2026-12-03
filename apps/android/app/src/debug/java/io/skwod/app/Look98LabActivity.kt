@@ -21,6 +21,13 @@ class Look98LabActivity : ComponentActivity() {
         enableEdgeToEdge()
         AppSettings.get(this).look98 = intent.getBooleanExtra("on", true)
         val screen = intent.getStringExtra("screen") ?: "chat"
+        // --ez notices true: three chats notify; the "lab" chat is then opened with --ez openchat true.
+        if (intent.getBooleanExtra("notices", false)) for (t in listOf("dm:lab", "dm:other", "messages"))
+            Notifications.message(this, t, t, "hello", NotifyPolicy.Text.FIXED)
+        if (intent.getBooleanExtra("openchat", false)) AppModel.get(this).chat.let { c ->
+            window.decorView.postDelayed({ c.selection = SidebarItem.Dm(DMConversation("lab", "lab", "lab", "lab")) }, 5000) }
+        if (intent.getBooleanExtra("later", false)) window.decorView.postDelayed({ for (t in listOf("dm:lab", "dm:other"))
+            Notifications.message(this, t, t, "hello", NotifyPolicy.Text.FIXED) }, 12000)
         val acts = MessageActions({}, {}, {}, null, {})
         setContent { SkwodTheme { GlassScreen {
             Surface(Modifier.fillMaxSize().analogScreen().windowInsetsPadding(WindowInsets.systemBars),

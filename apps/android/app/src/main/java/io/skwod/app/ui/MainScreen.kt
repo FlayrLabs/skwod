@@ -1,5 +1,6 @@
 package io.skwod.app
 
+import androidx.lifecycle.repeatOnLifecycle
 import io.skwod.app.AppSettings
 import io.skwod.app.UpdateBannerRule
 import androidx.compose.ui.semantics.customActions
@@ -63,6 +64,16 @@ fun MainScreen(onSignOut: () -> Unit) {
     // longer on screen, so its messages must notify again (selection stays for state, focus clears).
     LaunchedEffect(pager.settledPage) {
         chat.chatPageVisible = pager.settledPage == 1
+    }
+    // A chat that is being read has no notification left: cleared when it comes on screen and when
+    // the app comes back to it. (This screen exists only while the app is unlocked.)
+    val noticeCtx = LocalContext.current
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            snapshotFlow { if (pager.settledPage == 1) chat.topicOf(chat.selection) else null }
+                .collect { Notifications.seen(noticeCtx, it) }
+        }
     }
     // Leaving a chat (the back arrow, the back gesture or a swipe) closes the keyboard with it:
     // it must not stay up over the main screen.

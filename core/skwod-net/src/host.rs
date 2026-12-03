@@ -322,7 +322,7 @@ pub(crate) struct LiveKitRequest {
     pub forward: hyper::Request<http_body_util::Empty<bytes::Bytes>>,
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

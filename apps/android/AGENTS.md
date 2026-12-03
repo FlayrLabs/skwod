@@ -122,6 +122,8 @@ Unless the Android maintainer asks for it in the task you were given:
     use their oEmbed endpoints. While a card shows, the address itself is not repeated as text
     (`LinkPolicy.withoutPreviewedLink`). Settings → Link previews turns "Add preview" off.
 
+  - Calls: their window fits the screen (`CallWindow`, `callInsets`), so the buttons clear the navigation bar.
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

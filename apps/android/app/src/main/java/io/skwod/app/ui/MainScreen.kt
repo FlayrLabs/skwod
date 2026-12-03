@@ -124,7 +124,7 @@ fun MainScreen(onSignOut: () -> Unit) {
             onDecline = { Notifications.cancelIncomingCall(uiCtx); model.incomingCall = null })
     }
     callServer?.let { sid ->
-        Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CallWindow(onDismiss = {}) {
             VoiceCallScreen(serverId = sid, onClose = { callServer = null; model.callOpening = false })
         }
     }
@@ -688,7 +688,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
     if (showReports) ReportsDialog { showReports = false }
     if (showCreate) CreateServerDialog(onCancel = { showCreate = false }, onCreate = { chat.addSpace(it); showCreate = false })
     voiceCallServer?.let { sid ->
-        Dialog(onDismissRequest = { voiceCallServer = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CallWindow(onDismiss = { voiceCallServer = null }) {
             VoiceCallScreen(serverId = sid, onClose = { voiceCallServer = null })
         }
     }

@@ -15,5 +15,9 @@
             android:name="io.skwod.app.ScrollLabActivity"
             android:exported="true"
             android:theme="@style/Theme.Skwod" />
+        <activity
+            android:name="io.skwod.app.CallLabActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Skwod" />
     </application>
 </manifest>

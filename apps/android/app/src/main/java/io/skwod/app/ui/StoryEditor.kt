@@ -57,7 +57,7 @@ import kotlin.math.roundToInt
 
 // MARK: model
 
-/** One draggable/resizable/rotatable text layer (Instagram-style). Unit coords survive resizes. */
+/** One draggable/resizable/rotatable text layer (photo-app style). Unit coords survive resizes. */
 data class EditorText(
     val id: Long = System.nanoTime(),
     var text: String = "",
@@ -76,7 +76,7 @@ val editorPalette = listOf(
 )
 private val paletteNeedsDarkText = listOf(true, false, false, true, true, true, true, false, false, false)
 
-/** Instagram-ish text styles: label + Compose font + the Paint typeface used at flatten time. */
+/** Photo-app text styles: label + Compose font + the Paint typeface used at flatten time. */
 private data class EditorStyle(val label: String, val family: FontFamily, val typeface: Typeface)
 private val editorStyles = listOf(
     EditorStyle("Classic", FontFamily.SansSerif, Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)),
@@ -85,34 +85,17 @@ private val editorStyles = listOf(
     EditorStyle("Serif", FontFamily.Serif, Typeface.create(Typeface.SERIF, Typeface.BOLD)),
 )
 
-/** Photo filter presets as ColorMatrix transforms (applied live and at flatten time). */
+/** Photo filter presets as ColorMatrix transforms (applied live and at flatten time): the
+ *  shared build 55 presets ([PhotoEdit.Preset]), the same on Apple. */
 private data class EditorFilter(val name: String, val matrix: ColorMatrix?)
-private val editorFilters = listOf(
-    EditorFilter("Normal", null),
-    EditorFilter("Vivid", ColorMatrix().apply { setSaturation(1.35f) }),
-    EditorFilter("Warm", ColorMatrix(floatArrayOf(
-        1.12f, 0f, 0f, 0f, 12f, 0f, 1.02f, 0f, 0f, 4f, 0f, 0f, 0.88f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))),
-    EditorFilter("Cool", ColorMatrix(floatArrayOf(
-        0.9f, 0f, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 4f, 0f, 0f, 1.14f, 0f, 12f, 0f, 0f, 0f, 1f, 0f))),
-    EditorFilter("Fade", ColorMatrix().apply {
-        setSaturation(0.72f)
-        postConcat(ColorMatrix(floatArrayOf(
-            0.9f, 0f, 0f, 0f, 24f, 0f, 0.9f, 0f, 0f, 24f, 0f, 0f, 0.9f, 0f, 24f, 0f, 0f, 0f, 1f, 0f)))
-    }),
-    EditorFilter("Retro", ColorMatrix(floatArrayOf(
-        1.0f, 0.1f, 0f, 0f, 16f, 0.05f, 0.95f, 0f, 0f, 10f, 0f, 0.1f, 0.82f, 0f, 6f, 0f, 0f, 0f, 1f, 0f))),
-    EditorFilter("Mono", ColorMatrix().apply { setSaturation(0f) }),
-    EditorFilter("Noir", ColorMatrix().apply {
-        setSaturation(0f)
-        postConcat(ColorMatrix(floatArrayOf(
-            1.3f, 0f, 0f, 0f, -24f, 0f, 1.3f, 0f, 0f, -24f, 0f, 0f, 1.3f, 0f, -24f, 0f, 0f, 0f, 1f, 0f)))
-    }),
-)
+private val editorFilters = PhotoEdit.Preset.entries.map {
+    EditorFilter(it.label, if (it.isIdentity) null else ColorMatrix(PhotoEdit.androidMatrix(it.params)))
+}
 
 // MARK: editor
 
 /**
- * The Instagram-style full-screen story/post editor: pick a photo, tap-through filters, add text
+ * The photo-app style full-screen story/post editor: pick a photo, tap-through filters, add text
  * layers you can drag / pinch-resize / rotate / recolor (pill background, font styles), attach a
  * song hook — then everything is flattened into ONE bitmap and handed back, so every existing
  * viewer renders it as a plain photo. `square` = post (1:1); otherwise story (9:16).
@@ -144,12 +127,14 @@ fun StoryEditorScreen(
     /// id of the layer being dragged (shows the trash can) + whether it's hovering the can.
     var draggingId by remember { mutableStateOf<Long?>(null) }
     var hoverTrash by remember { mutableStateOf(false) }
+    /** Build 55: crop, turn and straighten the photo (the photo editor, on its Crop tab). */
+    var cropping by remember { mutableStateOf(false) }
 
     // Decode + filter off the main thread — a 12MP decode/filter in composition froze the UI.
     val baseBitmap by produceState<Bitmap?>(null, imageBytes) {
         val bytes = imageBytes
         value = if (bytes == null) null else withContext(Dispatchers.Default) {
-            SafeImage.decode(bytes)
+            SafeImage.decodeUpright(bytes, SafeImage.DISPLAY_EDGE)
         }
     }
     // (bitmap, filterIndex-it-was-rendered-with): keeps the previous frame while a new filter
@@ -164,6 +149,7 @@ fun StoryEditorScreen(
     }
     val filtered = filteredState?.first
 
+    val takePhoto = rememberCameraCapture { bytes -> imageBytes = bytes; filterIndex = 0 }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) scope.launch {
             imageBytes = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
@@ -188,6 +174,7 @@ fun StoryEditorScreen(
                         androidx.compose.ui.graphics.Brush.linearGradient(
                             listOf(Color(0xFF292B52), Color(0xFF573370)))),
                         contentAlignment = Alignment.Center) {
+                      Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.clip(RoundedCornerShape(18.dp))
                                 .background(Color.White.copy(alpha = 0.12f))
@@ -195,6 +182,16 @@ fun StoryEditorScreen(
                             Icon(Icons.Filled.AddPhotoAlternate, null, tint = Color.White, modifier = Modifier.size(44.dp))
                             Text("Add a photo", color = Color.White.copy(alpha = 0.85f), fontWeight = FontWeight.SemiBold)
                         }
+                        Spacer(Modifier.height(12.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .clickable { takePhoto() }.padding(horizontal = 18.dp, vertical = 10.dp)) {
+                            Icon(Icons.Filled.PhotoCamera, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Take a photo", color = Color.White.copy(alpha = 0.85f), fontWeight = FontWeight.SemiBold)
+                        }
+                      }
                     }
                 }
                 overlays.forEach { layer ->
@@ -210,7 +207,7 @@ fun StoryEditorScreen(
                             onDragState = { dragging ->
                                 if (dragging) { draggingId = layer.id }
                                 else {
-                                    // Drop: on the trash can → delete (Instagram's drag-to-delete).
+                                    // Drop: on the trash can → delete (the familiar drag-to-delete).
                                     val current = overlays.firstOrNull { it.id == layer.id }
                                     if (hoverTrash && current != null) overlays = overlays.filter { it.id != layer.id }
                                     draggingId = null; hoverTrash = false
@@ -220,7 +217,7 @@ fun StoryEditorScreen(
                         )
                     }
                 }
-                // Instagram's drag-to-delete target: trash can at the bottom while dragging.
+                // the familiar drag-to-delete target: trash can at the bottom while dragging.
                 if (draggingId != null) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
                         Box(Modifier.padding(bottom = 16.dp)
@@ -244,7 +241,11 @@ fun StoryEditorScreen(
             if (imageBytes != null) {
                 ChromeIcon(Icons.Filled.Image, "Change photo") { picker.launch("image/*") }
                 Spacer(Modifier.width(12.dp))
+                ChromeIcon(Icons.Filled.PhotoCamera, "Take a photo") { takePhoto() }
+                Spacer(Modifier.width(12.dp))
                 ChromeIcon(Icons.Filled.AutoFixHigh, "Filters") { showFilters = !showFilters }
+                Spacer(Modifier.width(12.dp))
+                ChromeIcon(Icons.Filled.Crop, "Crop and rotate") { cropping = true }
                 Spacer(Modifier.width(12.dp))
             }
             Box(Modifier.size(38.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.45f))
@@ -284,7 +285,7 @@ fun StoryEditorScreen(
                     }
                 }
             }
-            // Instagram's "pick the part": the strip, a length, and it plays as you choose.
+            // the familiar "pick the part": the strip, a length, and it plays as you choose.
             song?.takeIf { !square && !sharing }?.let { s ->
                 key(s.id, s.previewUrl) {
                     MusicClipTrimmer(s, clip, onClip = { clip = it }, onRemove = { song = null },
@@ -309,7 +310,7 @@ fun StoryEditorScreen(
                                 // Never publish without the chosen photo: if the async preview
                                 // hasn't landed yet (or is stale), decode + filter right here.
                                 val photo = ready ?: bytes?.let {
-                                    SafeImage.decode(it)?.let { b -> applyFilter(b, editorFilters[fi].matrix) }
+                                    SafeImage.decodeUpright(it, SafeImage.DISPLAY_EDGE)?.let { b -> applyFilter(b, editorFilters[fi].matrix) }
                                 }
                                 flatten(photo, overlays, square, textPxOnCanvas, canvasW, dpPx)
                             }
@@ -324,6 +325,12 @@ fun StoryEditorScreen(
                     Icon(Icons.Filled.ArrowForward, null, Modifier.size(16.dp))
                 }
             }
+        }
+
+        val bytes = imageBytes
+        if (cropping && bytes != null) {
+            PhotoEditorScreen(bytes, startOnCrop = true, onCancel = { cropping = false },
+                onDone = { edited -> imageBytes = edited; cropping = false })
         }
 
         editing?.let { layer ->

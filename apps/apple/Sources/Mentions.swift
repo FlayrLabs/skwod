@@ -229,7 +229,24 @@ enum MentionCodec {
     private static func isBool(_ n: NSNumber) -> Bool { CFGetTypeID(n) == CFBooleanGetTypeID() }
 
     /// The visible text only (for display, copy, previews, editing).
-    static func visible(_ text: String) -> String { decode(text).visible }
+    /// (Build 54: without a link preview's trailer either — `LinkPreviewWire`.)
+    static func visible(_ text: String) -> String { decode(LinkPreviewWire.separate(text).rest).visible }
+}
+
+/// What a notification or banner says about a decrypted body (build 54 review, L5): what the
+/// message shows, never its wire form — no mention trailer, no link-preview trailer
+/// (`MentionCodec.visible`). Shared by the app and the notification extension, so no path can
+/// forget the step; passing text that is already visible changes nothing.
+enum NotificationPreview {
+    static func text(_ body: String) -> String {
+        if body.hasPrefix("\u{2}skwod/attach|") { return "Sent an attachment" }
+        if body.hasPrefix("\u{2}skwod/music|") { return "Shared a song" }
+        if body.hasPrefix("\u{2}skwod/feed|") { return "Posted to the feed" }
+        if body.hasPrefix("\u{2}skwod/story|") { return "Added to their story" }
+        if body.hasPrefix("\u{2}skwod/") { return "New activity" }
+        let oneLine = MentionCodec.visible(body).replacingOccurrences(of: "\n", with: " ")
+        return oneLine.count > 180 ? String(oneLine.prefix(180)) + "…" : oneLine
+    }
 }
 
 /// Who a message is about, for highlighting and notifying.
@@ -460,7 +477,8 @@ enum MessageMentions {
     static let musicTag = "\u{2}skwod/music|"
 
     static func payload(_ raw: String) -> MentionPayload {
-        let decoded = MentionCodec.decode(raw)
+        // Build 54: read with a link preview's trailer taken out (`LinkPreviewWire`).
+        let decoded = MentionCodec.decode(LinkPreviewWire.separate(raw).rest)
         let body = decoded.visible
         if body.hasPrefix(attachTag) {
             guard let data = String(body.dropFirst(attachTag.count)).data(using: .utf8),

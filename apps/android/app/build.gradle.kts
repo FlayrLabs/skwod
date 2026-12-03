@@ -15,9 +15,35 @@ val keystoreProps = Properties().apply {
 }
 
 val paywall = (project.findProperty("skwod.paywall") as String?) == "true"
+
+// The built-in updater (download + install the official release apk). OPT-IN since 0.54: on only
+// with `-Pskwod.selfUpdate=true` (package-release.sh passes it for official builds) or
+// `selfUpdate=true` in keystore.properties. Off, the build has no REQUEST_INSTALL_PACKAGES and
+// never asks GitHub for updates. A build signed with another key can't take the official
+// releases anyway (Android refuses an update with a different signature).
+val selfUpdate = (project.findProperty("skwod.selfUpdate") as String?) == "true" ||
+    keystoreProps.getProperty("selfUpdate")?.trim() == "true"
 if (paywall) require(file("src/paywall/java").isDirectory) {
     "-Pskwod.paywall=true needs app/src/paywall, which is not part of this source tree"
 }
+
+// Push through Google (FCM), Firebase Messaging only, initialised by hand (no google-services
+// plugin, no google-services.json). The four values are public Firebase configuration but are not
+// committed: they come from -Pskwod.fcm.* or from the properties file named by -Pskwod.fcm.file
+// (package-release.sh passes ~/.skwod/fcm.properties), else apps/android/fcm.properties
+// (gitignored). Without all four (the maintainer's and F-Droid builds) the build has no Firebase
+// code at all and keeps the persistent connection exactly as before. The gateway URL is
+// -Pskwod.pushGateway (https only; empty = no push).
+val fcmFile = (project.findProperty("skwod.fcm.file") as String?)?.let { file(it) } ?: rootProject.file("fcm.properties")
+val fcmProps = Properties().apply { if (fcmFile.isFile) fcmFile.inputStream().use { load(it) } }
+fun fcmValue(key: String): String = ((project.findProperty("skwod.fcm.$key") as String?) ?: fcmProps.getProperty("skwod.fcm.$key") ?: "").trim()
+val fcmProjectId = fcmValue("projectId")
+val fcmSenderId = fcmValue("gcmSenderId")
+val fcmAppId = fcmValue("applicationId")
+val fcmApiKey = fcmValue("apiKey")
+val fcm = listOf(fcmProjectId, fcmSenderId, fcmAppId, fcmApiKey).all { it.isNotEmpty() }
+val pushGateway = ((project.findProperty("skwod.pushGateway") as String?) ?: fcmProps.getProperty("skwod.pushGateway") ?: "").trim()
+fun quoted(v: String) = "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
     namespace = "io.skwod.app"
@@ -28,26 +54,44 @@ android {
         minSdk = 26
         targetSdk = 35
         // Android app releases (apps/android/RELEASING.md): versionCode = server build × 100 +
-        // Android release number, so 5301 = the first Android release on top of build 53. Always
+        // Android release number, so 5501 = the first Android release on top of build 55. Always
         // bump it for a release; Android refuses an update whose versionCode isn't higher.
-        versionCode = 5308
-        versionName = "0.53.8"
+        versionCode = 5501
+        versionName = "0.54.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Paywall: OFF by default — nothing checks billing and nothing gates the app (same as the
         // Apple build's SKWOD_PAYWALL flag). `./gradlew assembleRelease -Pskwod.paywall=true` turns
         // the Play-subscription gate on. The pricing model is not settled; leave it off.
         buildConfigField("boolean", "SKWOD_PAYWALL", paywall.toString())
-        // The built-in updater installs the official releases. A build signed with someone else's
-        // key can't take those (Android refuses an update with a different signature), so such a
-        // build turns it off with `selfUpdate=false` in keystore.properties. Default: on.
-        buildConfigField("boolean", "SKWOD_SELF_UPDATE", (keystoreProps.getProperty("selfUpdate") ?: "true").toBoolean().toString())
+        // The built-in updater: see `selfUpdate` above. Default: off.
+        buildConfigField("boolean", "SKWOD_SELF_UPDATE", selfUpdate.toString())
+        // FCM (see `fcm` above): all four values, or none and SKWOD_FCM = false.
+        buildConfigField("boolean", "SKWOD_FCM", fcm.toString())
+        buildConfigField("String", "FCM_PROJECT_ID", quoted(if (fcm) fcmProjectId else ""))
+        buildConfigField("String", "FCM_SENDER_ID", quoted(if (fcm) fcmSenderId else ""))
+        buildConfigField("String", "FCM_APP_ID", quoted(if (fcm) fcmAppId else ""))
+        buildConfigField("String", "FCM_API_KEY", quoted(if (fcm) fcmApiKey else ""))
+        buildConfigField("String", "SKWOD_PUSH_GATEWAY", quoted(if (fcm) pushGateway else ""))
     }
 
     // The paywall code is its own source set, so the app compiles with that directory absent:
     // src/paywall (Play subscription gate) with -Pskwod.paywall=true, src/nopaywall (a gate that
     // never gates) otherwise. Both define `PaywallGate`, the only name the rest of the app uses.
     sourceSets.getByName("main").java.srcDir(if (paywall) "src/paywall/java" else "src/nopaywall/java")
+    // FCM glue (Firebase classes) only in an FCM build; src/nofcm has the same names, doing nothing.
+    sourceSets.getByName("main").java.srcDir(if (fcm) "src/fcm/java" else "src/nofcm/java")
+    // The build types' manifest is an overlay over src/main, chosen by the two switches:
+    //  - without the updater, REQUEST_INSTALL_PACKAGES is taken out (tools:node="remove");
+    //  - with FCM, the Firebase entries (wake service, quiet meta-data, no start-up provider)
+    //    come in. A build without FCM has no trace of Firebase in its manifest.
+    val overlay = when {
+        fcm && !selfUpdate -> "src/fcm-noselfupdate/AndroidManifest.xml"
+        fcm -> "src/fcm/AndroidManifest.xml"
+        !selfUpdate -> "src/noselfupdate/AndroidManifest.xml"
+        else -> null
+    }
+    if (overlay != null) for (type in listOf("debug", "release")) sourceSets.getByName(type).manifest.srcFile(overlay)
 
     signingConfigs {
         create("release") {
@@ -130,6 +174,16 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.3.4")
     implementation("androidx.camera:camera-view:1.3.4")
     implementation("com.google.zxing:core:3.5.4")
+
+    // Push through Google: Firebase Messaging ONLY, and only in an FCM build. Never Analytics,
+    // Crashlytics, Performance, Remote Config or any measurement library (a unit test checks).
+    if (fcm) {
+        implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
+        implementation("com.google.firebase:firebase-messaging")
+        // GoogleApiAvailability (is Play services usable?): already in the tree through
+        // firebase-messaging, at this version; named so the app may call it.
+        implementation("com.google.android.gms:play-services-base:18.9.0")
+    }
 
     testImplementation("junit:junit:4.13.2")
     // The real org.json for JVM unit tests (android.jar only has throwing stubs): the updater's

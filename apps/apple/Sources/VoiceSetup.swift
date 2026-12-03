@@ -31,7 +31,7 @@ struct VoiceSetupSheet: View {
                     formCard
                     if !error.isEmpty {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption).foregroundStyle(.red.opacity(0.9))
+                            .font(.skCaption).foregroundStyle(.red.opacity(0.9))
                     }
                     Button { Task { await save() } } label: {
                         HStack(spacing: 8) {
@@ -51,16 +51,16 @@ struct VoiceSetupSheet: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             Image(systemName: "waveform.badge.mic").font(.system(size: 40)).foregroundStyle(.green)
-            Text("Turn on voice & video").font(.title2.bold()).foregroundStyle(.white)
+            Text("Turn on voice & video").font(.skTitle.bold()).foregroundStyle(.white)
             Text("Calls run on LiveKit. As the host, you connect your own LiveKit project once — then everyone on your Skwod gets voice and video. It stays off until you do this.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.6))
         }
     }
 
     private var privacyCard: some View {
         GlassCard {
             VStack(alignment: .leading, spacing: 12) {
-                Text("How it stays private").font(.callout.weight(.semibold)).foregroundStyle(.white)
+                Text("How it stays private").font(.skBody.weight(.semibold)).foregroundStyle(.white)
                 privacyRow("lock.fill", "End-to-end encrypted",
                            "Calls are encrypted on-device. The relay only ever forwards ciphertext — no one, not even LiveKit, can hear or see your calls.")
                 privacyRow("eye.trianglebadge.exclamationmark",
@@ -77,8 +77,8 @@ struct VoiceSetupSheet: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon).font(.system(size: 14)).foregroundStyle(.green).frame(width: 20)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.9))
-                Text(body).font(.caption).foregroundStyle(.white.opacity(0.55))
+                Text(title).font(.skSubhead.weight(.medium)).foregroundStyle(.white.opacity(0.9))
+                Text(body).font(.skCaption).foregroundStyle(.white.opacity(0.55))
             }
         }
     }
@@ -86,10 +86,10 @@ struct VoiceSetupSheet: View {
     private var stepsCard: some View {
         GlassCard {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Get your LiveKit keys").font(.callout.weight(.semibold)).foregroundStyle(.white)
-                step(1, "Create a free project at ") { Link("cloud.livekit.io", destination: URL(string: "https://cloud.livekit.io")!).font(.caption.weight(.medium)) }
-                step(2) { Text("Open the project's settings and copy its URL, API Key, and API Secret.").font(.caption).foregroundStyle(.white.opacity(0.55)) }
-                step(3) { Text("Paste them below and save.").font(.caption).foregroundStyle(.white.opacity(0.55)) }
+                Text("Get your LiveKit keys").font(.skBody.weight(.semibold)).foregroundStyle(.white)
+                step(1, "Create a free project at ") { Link("cloud.livekit.io", destination: URL(string: "https://cloud.livekit.io")!).font(.skCaption.weight(.medium)) }
+                step(2) { Text("Open the project's settings and copy its URL, API Key, and API Secret.").font(.skCaption).foregroundStyle(.white.opacity(0.55)) }
+                step(3) { Text("Paste them below and save.").font(.skCaption).foregroundStyle(.white.opacity(0.55)) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -97,10 +97,10 @@ struct VoiceSetupSheet: View {
 
     @ViewBuilder private func step(_ n: Int, _ prefix: String = "", @ViewBuilder trailing: () -> some View) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("\(n)").font(.caption2.weight(.bold)).foregroundStyle(.black)
+            Text("\(n)").font(.skMicro.weight(.bold)).foregroundStyle(.black)
                 .frame(width: 16, height: 16).background(Circle().fill(.white.opacity(0.85)))
             HStack(spacing: 0) {
-                if !prefix.isEmpty { Text(prefix).font(.caption).foregroundStyle(.white.opacity(0.55)) }
+                if !prefix.isEmpty { Text(prefix).font(.skCaption).foregroundStyle(.white.opacity(0.55)) }
                 trailing()
             }
         }
@@ -119,7 +119,7 @@ struct VoiceSetupSheet: View {
 
     private func field(_ label: String, _ placeholder: String, text: Binding<String>, secure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.caption).foregroundStyle(.white.opacity(0.5))
+            Text(label).font(.skCaption).foregroundStyle(.white.opacity(0.5))
             Group {
                 if secure { SecureField(placeholder, text: text) } else { TextField(placeholder, text: text) }
             }
@@ -182,8 +182,8 @@ struct VoiceServerCard<Below: View>: View {
             if config?.external == true {
                 GlassCard {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Voice & video").font(.callout.weight(.semibold)).foregroundStyle(.white)
-                        Text("Calls use a call server saved here: \(host).").font(.caption).foregroundStyle(.white.opacity(0.55))
+                        Text("Voice & video").font(.skBody.weight(.semibold)).foregroundStyle(.white)
+                        Text("Calls use a call server saved here: \(host).").font(.skCaption).foregroundStyle(.white.opacity(0.55))
                         Button(role: .destructive) { confirm = true } label: {
                             HStack(spacing: 6) {
                                 if busy { ProgressView().controlSize(.small) }
@@ -195,7 +195,7 @@ struct VoiceServerCard<Below: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if !note.isEmpty { Text(note).font(.caption).foregroundStyle(.white.opacity(0.6)) }
+            if !note.isEmpty { Text(note).font(.skCaption).foregroundStyle(.white.opacity(0.6)) }
             below
         }
         .task { await load() }

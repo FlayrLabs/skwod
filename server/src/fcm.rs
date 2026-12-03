@@ -133,7 +133,7 @@ impl Fcm {
         // app syncs everything on wake, so the scope and message id never leave this server.
         let _ = (scope, message_id);
         let body = wake_body(device_token);
-        let url = format!("https://fcm.googleapis.com/v1/projects/{}/messages", self.project_id);
+        let url = send_url(&self.project_id);
         match self.http.post(&url).bearer_auth(access).json(&body).send().await {
             Ok(r) if r.status().is_success() => {}
             Ok(r) => {
@@ -144,6 +144,12 @@ impl Fcm {
             Err(e) => tracing::debug!(error = %e, "FCM push transport error"),
         }
     }
+}
+
+/// FCM HTTP v1's send method. (Through build 54 this was `…/messages`, which is not a send endpoint:
+/// direct-mode Android wakes could not have been sent.)
+pub(crate) fn send_url(project_id: &str) -> String {
+    format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send")
 }
 
 /// The complete FCM request for a direct wake: data-only (no `notification` block, so the app's
@@ -165,6 +171,11 @@ mod wake_tests {
         let body = super::wake_body("tok");
         assert_eq!(body["message"]["data"], serde_json::json!({ "wake": "1" }));
         assert!(body["message"].get("notification").is_none());
+    }
+
+    #[test]
+    fn direct_wake_goes_to_the_v1_send_method() {
+        assert_eq!(super::send_url("my-project"), "https://fcm.googleapis.com/v1/projects/my-project/messages:send");
     }
 }
 

@@ -406,11 +406,10 @@ class Build44AccountTest {
         assertEquals("1 hour", AppLockPolicy.label(60))
     }
 
-    @Test fun screenshotsAreBlockedByDefaultOnNewInstallsOnly() {
-        assertFalse(ScreenSecurityDefault.value(stored = null, hasWorkspace = false))     // new install: off (Android maintainer)
-        assertFalse(ScreenSecurityDefault.value(stored = null, hasWorkspace = true))      // existing install keeps "off"
-        assertTrue(ScreenSecurityDefault.value(stored = true, hasWorkspace = true))       // a choice is a choice
-        assertFalse(ScreenSecurityDefault.value(stored = false, hasWorkspace = false))
+    @Test fun screenshotsFollowTheDefaultUntilTheUserChooses() {
+        assertFalse(ScreenSecurityDefault.value(stored = null))     // never chose: the default (off, Android maintainer)
+        assertTrue(ScreenSecurityDefault.value(stored = true))      // a choice is a choice
+        assertFalse(ScreenSecurityDefault.value(stored = false))
         assertNotNull(EraseCopy.UNSAFE)
     }
 }

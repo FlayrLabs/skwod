@@ -80,6 +80,19 @@ enum ContactTrust {
         }
     }
 
+    /// Build 55: where the verified mark is shown. People read a mark beside every name as
+    /// "online", so it appears only where it helps: a person's card, the safety number screen,
+    /// and beside the name of a direct conversation (its header and its row). Everywhere else a
+    /// verified name is shown plain. Only the verified mark: every warning stays everywhere.
+    enum VerifiedSurface: CaseIterable { case profile, safetyNumber, dmHeader, dmRow, messageAuthor, memberList, mention, other }
+
+    static func verifiedShown(on surface: VerifiedSurface) -> Bool {
+        switch surface {
+        case .profile, .safetyNumber, .dmHeader, .dmRow: return true
+        case .messageAuthor, .memberList, .mention, .other: return false
+        }
+    }
+
     /// What a mark means, in a sentence or two (nil: nothing to explain).
     static func explanation(_ badge: Badge) -> String? {
         switch badge {
@@ -413,42 +426,3 @@ enum CallLabel {
     }
 }
 
-/// Where a direct conversation stands with the contact's KEYS, as the banner above the composer
-/// shows it (build 45: the core never accepts a changed key by itself). Decided from the core's
-/// `contact_status` and from sends that failed because of it — never from an `identity_changed`
-/// notice alone: that notice is also raised for a refused impersonation, after which nothing is
-/// held and there is nothing to accept.
-enum IdentityHold: Equatable {
-    /// Nothing waits on a decision.
-    case none
-    /// Sends to them are on hold: their devices changed since they were verified, the only
-    /// devices left are ones nobody of theirs vouched for (a replaced phone), or a send just
-    /// failed because of that.
-    case onHold
-    /// They have a device nobody of theirs vouched for, next to ones that still get messages:
-    /// nothing goes to the new one, and what it sends is held, until the user decides.
-    case unacceptedDevice
-
-    /// - `sendsHeld`, `devices`, `unvouchedDevices`: `ContactStatus`.
-    /// - `failedOnIdentity`: a queued send of this conversation failed on the contact's keys.
-    static func decide(sendsHeld: Bool, devices: UInt32, unvouchedDevices: UInt32, failedOnIdentity: Bool) -> IdentityHold {
-        if sendsHeld || failedOnIdentity || (unvouchedDevices > 0 && devices == 0) { return .onHold }
-        if unvouchedDevices > 0 { return .unacceptedDevice }
-        return .none
-    }
-
-    /// The outbox's reason for a send the core refused because of the contact's keys
-    /// (`skwod-core` outbox: `IdentityChanged`). The only part of the sentence relied on.
-    static func isIdentityFailure(_ reason: String) -> Bool {
-        reason.localizedCaseInsensitiveContains("safety number")
-    }
-
-    /// The banner's headline.
-    func headline(name: String) -> String? {
-        switch self {
-        case .none: return nil
-        case .onHold: return "\(name)'s security key changed. Messages to them are on hold until you accept or verify."
-        case .unacceptedDevice: return "\(name) has a new device you haven't accepted. Nothing is sent to it until you accept or verify."
-        }
-    }
-}

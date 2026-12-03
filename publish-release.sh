@@ -32,6 +32,10 @@ DIR="$HERE/releases/$BUILD"
 BASE="https://github.com/$REPO/releases"
 MAC_ZIP="Skwod-$BUILD-macos.zip"; MAC_DMG="Skwod-$BUILD.dmg"; APK="skwod-$BUILD.apk"
 FILES=("$MAC_ZIP" "$MAC_DMG" "$APK" appcast.xml manifest.json)
+# Fixed-name copies of the DMG and apk, so skwod.io can link to
+# releases/latest/download/Skwod.dmg and …/skwod.apk and never go stale.
+STABLE_DMG="Skwod.dmg"; STABLE_APK="skwod.apk"
+IMAGE="flayrlabs/skwod-server"
 
 die() { echo "✗ $*" >&2; exit 1; }
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/skwod-publish.XXXXXX")"
@@ -69,19 +73,39 @@ PINNED_UPDATE_PUB=$(grep -oE 'UPDATE_PUBLIC_KEY_B64 = "[^"]+"' "$HERE/apps/andro
 VERSION=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["android"]["version"])' "$DIR/manifest.json")
 NOTES_FILE="$DIR/release-notes.md"
 [ -s "$NOTES_FILE" ] || { NOTES_FILE="$WORK/notes.md"; echo "skwod $VERSION ($BUILD)" > "$NOTES_FILE"; }
+# The SHA-256 of what people download by hand, appended to the notes (on a copy: the notes in
+# $DIR are left as written).
+cp "$NOTES_FILE" "$WORK/notes-with-sums.md"
+{
+  printf '\n### SHA-256\n\n```\n'
+  ( cd "$DIR" && shasum -a 256 "$MAC_DMG" "$APK" )
+  printf '```\n'
+} >> "$WORK/notes-with-sums.md"
+NOTES_FILE="$WORK/notes-with-sums.md"
 
 # ---- GitHub ----
 command -v gh >/dev/null || die "gh (GitHub CLI) not found"
 gh auth status >/dev/null 2>&1 || die "gh is not signed in (gh auth login)"
 [ "$(gh repo view "$REPO" --json visibility -q .visibility 2>/dev/null)" = "PUBLIC" ] \
   || die "$REPO does not exist, is not public, or this account can't see it — create it (public, empty) first"
+# The apps and the server ship together: the server image for this build must already be published
+# (tag the public repo skwod-v<build> and approve the image first). SKWOD_SKIP_IMAGE_CHECK=1 skips
+# this check only when the build changes nothing the server needs, and says so.
+if [ "${SKWOD_SKIP_IMAGE_CHECK:-0}" = "1" ]; then
+  echo "⚠️  not checking for ghcr.io/$IMAGE:$BUILD (SKWOD_SKIP_IMAGE_CHECK=1)" >&2
+else
+  gh api "/orgs/${IMAGE%%/*}/packages/container/${IMAGE#*/}/versions?per_page=30" \
+      -q '.[].metadata.container.tags[]' 2>/dev/null | grep -qx "$BUILD" \
+    || die "ghcr.io/$IMAGE:$BUILD is not published — publish the server image for this build first, so hosts and apps stay in step"
+fi
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   die "release $TAG already exists in $REPO — a published build is never replaced; bump the build (./bump-build.sh) and package again"
 fi
 
+cp "$DIR/$MAC_DMG" "$WORK/$STABLE_DMG"; cp "$DIR/$APK" "$WORK/$STABLE_APK"
 echo "▸ publishing skwod $VERSION ($BUILD) to $REPO as $TAG"
 ( cd "$DIR" && gh release create "$TAG" --repo "$REPO" --latest \
-    --title "skwod $VERSION ($BUILD)" --notes-file "$NOTES_FILE" "${FILES[@]}" )
+    --title "skwod $VERSION ($BUILD)" --notes-file "$NOTES_FILE" "${FILES[@]}" "$WORK/$STABLE_DMG" "$WORK/$STABLE_APK" )
 
 # ---- prove the feeds now serve this release ----
 # The apps ask for .../releases/latest/download/<feed>; GitHub redirects to the tag and then to its
@@ -111,9 +135,12 @@ check "latest/download/appcast.xml" "$DIR/appcast.xml" || fail=1
 check "latest/download/manifest.json" "$DIR/manifest.json" || fail=1
 check "download/$TAG/$APK" "$DIR/$APK" || fail=1
 check "download/$TAG/$MAC_ZIP" "$DIR/$MAC_ZIP" || fail=1
+# What skwod.io's download buttons link to.
+check "latest/download/$STABLE_DMG" "$DIR/$MAC_DMG" || fail=1
+check "latest/download/$STABLE_APK" "$DIR/$APK" || fail=1
 [ "$fail" = "0" ] || die "the release is published but the feeds don't check out — look at $BASE/tag/$TAG now"
 
 echo "✓ skwod $VERSION ($BUILD) is live: $BASE/tag/$TAG"
 echo "  Mac and Android installs with automatic checks on will pick it up within a day."
-echo "  Download page for new people: $BASE/latest  (the DMG and apk file names carry the build number)."
+echo "  skwod.io's download buttons ($BASE/latest/download/$STABLE_DMG and …/$STABLE_APK) now give build $BUILD."
 echo "  iOS: apps/apple/upload-ios.sh (TestFlight)."

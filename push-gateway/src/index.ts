@@ -1,4 +1,5 @@
 import { type Outcome, hasApnsConfig, sendChallenge, sendWake } from "./apns";
+import { fcmRetryAfterS, hasFcmConfig, sendFcmChallenge, sendFcmWake } from "./fcm";
 import type { Env } from "./env";
 import {
   CHALLENGE_TTL_MS,
@@ -31,7 +32,7 @@ import {
   sourceOf,
   spentKeyInput,
 } from "./ratelimit";
-import { type Parsed, type Proof, type Wake, parseAllowedTopics, parseRegister, parseRevoke, parseToken, parseWake } from "./validate";
+import { type Parsed, type Platform, type Proof, type Wake, parseAllowedTopics, parseRegister, parseRevoke, parseToken, parseWake } from "./validate";
 
 export { RateLimiter } from "./ratelimit";
 
@@ -56,6 +57,26 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
 const fail = (status: number, error: string, headers?: Record<string, string>) =>
   json(status, { ok: false, error }, headers);
 
+/**
+ * What every stored row and every challenge for a device is keyed by: the APNs token itself (as
+ * before Android, so existing rows and credentials keep their keys), or `fcm\0` + the FCM token.
+ * An APNs token is hex and never contains NUL, so the two can never name the same row.
+ */
+const deviceIdentity = (platform: Platform, token: string) => (platform === "fcm" ? `fcm\0${token}` : token);
+
+/** May this gateway push for `topic` on `platform`? iOS bundle ids and Android packages are separate lists. */
+const allowed = (env: Env, platform: Platform, topic: string) =>
+  parseAllowedTopics(platform === "fcm" ? env.ALLOWED_FCM_PACKAGES : env.ALLOWED_TOPICS).has(topic);
+
+/** Is the provider for `platform` configured? Each is checked alone: one missing never stops the other. */
+const providerReady = (env: Env, platform: Platform) => (platform === "fcm" ? hasFcmConfig(env) : hasApnsConfig(env));
+
+/** 503 for a provider failure; with FCM backing off, says for how long. */
+function upstreamFailure(platform: Platform): Response {
+  const wait = platform === "fcm" ? fcmRetryAfterS() : 0;
+  return fail(503, "upstream", wait > 0 ? { "retry-after": String(wait) } : undefined);
+}
+
 const limiterOf = (env: Env) => env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName("global"));
 
 /**
@@ -66,22 +87,26 @@ const limiterOf = (env: Env) => env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName
 async function challenge(request: Request, env: Env): Promise<Response> {
   const parsed = await parseToken(request, false);
   if (!parsed.ok) return fail(parsed.status, parsed.error);
-  if (!parseAllowedTopics(env.ALLOWED_TOPICS).has(parsed.topic)) return fail(403, "forbidden");
-  if (!hasCredentialSecret(env.WAKE_CRED_SECRET) || !hasApnsConfig(env)) return fail(503, "unavailable");
+  if (!allowed(env, parsed.platform, parsed.topic)) return fail(403, "forbidden");
+  if (!hasCredentialSecret(env.WAKE_CRED_SECRET) || !providerReady(env, parsed.platform)) return fail(503, "unavailable");
+  // FCM is backing off: answer before the limiter, so the device's challenge allowance is not
+  // spent on a push that would not be sent.
+  if (parsed.platform === "fcm" && fcmRetryAfterS() > 0) return upstreamFailure("fcm");
+  const device = deviceIdentity(parsed.platform, parsed.apns);
 
   // One decision in the limiter: if a challenge is already on the device and still good, say
   // yes, send nothing, count nothing — a flood of requests for someone's token costs that
   // device one silent push per ten minutes and none of its budget. Otherwise the allowance is
   // checked and this push is counted and marked outstanding before it is sent.
-  const pendingKey = await limiterKey(pendingKeyInput(parsed.apns), env.RATE_KEY_SALT);
-  // The same mark a wake to a dead token leaves: a made-up token costs Apple one look, not one
-  // per request.
-  const deadKey = await limiterKey(parsed.apns, env.RATE_KEY_SALT);
+  const pendingKey = await limiterKey(pendingKeyInput(device), env.RATE_KEY_SALT);
+  // The same mark a wake to a dead token leaves: a made-up token costs Apple (or Google) one
+  // look, not one per request.
+  const deadKey = await limiterKey(device, env.RATE_KEY_SALT);
   const issuedAt = Date.now();
   const untilMs = issuedAt + CHALLENGE_TTL_MS;
   const decision = await limiterOf(env).challengeBegin(
     pendingKey,
-    await limiterKey(challengeKeyInput(parsed.apns), env.RATE_KEY_SALT),
+    await limiterKey(challengeKeyInput(device), env.RATE_KEY_SALT),
     limitsFromEnv(env),
     untilMs,
     deadKey,
@@ -94,7 +119,11 @@ async function challenge(request: Request, env: Env): Promise<Response> {
 
   let outcome: Outcome = "upstream";
   try {
-    outcome = await sendChallenge(parsed.apns, parsed.topic, await mintChallenge(env.WAKE_CRED_SECRET, parsed.apns, issuedAt), env);
+    // Bound to the device identity, so a challenge pushed to an APNs token is no proof for an
+    // FCM one (or the reverse).
+    const value = await mintChallenge(env.WAKE_CRED_SECRET, device, issuedAt);
+    outcome =
+      parsed.platform === "fcm" ? await sendFcmChallenge(parsed.apns, parsed.topic, value, env) : await sendChallenge(parsed.apns, parsed.topic, value, env);
   } finally {
     // Not delivered: it is not outstanding, and the next request pushes again.
     if (outcome !== "accepted") await limiterOf(env).challengeFailed(pendingKey, untilMs, outcome === "gone" ? deadKey : undefined);
@@ -105,12 +134,12 @@ async function challenge(request: Request, env: Env): Promise<Response> {
     case "gone":
       return fail(410, "gone");
     case "upstream":
-      return fail(503, "upstream");
+      return upstreamFailure(parsed.platform);
   }
 }
 
 /**
- * The proof a caller presents that `apns` is its own token, reduced to what the limiter checks
+ * The proof a caller presents that `device` (a `deviceIdentity`) is its own token, reduced to what the limiter checks
  * (and, for a challenge, uses up) in the same step as the thing it authorises. Null: it is not
  * even well formed for this token — forged, or for another one.
  *
@@ -120,13 +149,13 @@ async function challenge(request: Request, env: Env): Promise<Response> {
  *   one (its challenge allowance was used up by someone else). It is not consumed.
  * A wake credential is never proof: the skwod holds it.
  */
-async function proofKeys(env: Env, secret: string, proof: Proof, apns: string): Promise<ProofKeys | null> {
+async function proofKeys(env: Env, secret: string, proof: Proof, device: string): Promise<ProofKeys | null> {
   if ("challenge" in proof) {
-    const opened = await openChallenge(secret, proof.challenge, apns);
+    const opened = await openChallenge(secret, proof.challenge, device);
     if (opened === null) return null;
     return {
       spentKey: await limiterKey(spentKeyInput(opened.nonce), env.RATE_KEY_SALT),
-      pendingKey: await limiterKey(pendingKeyInput(apns), env.RATE_KEY_SALT),
+      pendingKey: await limiterKey(pendingKeyInput(device), env.RATE_KEY_SALT),
       expMs: opened.expMs,
     };
   }
@@ -151,10 +180,11 @@ async function register(request: Request, env: Env): Promise<Response> {
   const parsed = await parseRegister(request);
   if (!parsed.ok) return fail(parsed.status, parsed.error);
   const reg = parsed.registering;
-  if (!parseAllowedTopics(env.ALLOWED_TOPICS).has(reg.topic)) return fail(403, "forbidden");
+  if (!allowed(env, reg.platform, reg.topic)) return fail(403, "forbidden");
   if (!hasCredentialSecret(env.WAKE_CRED_SECRET)) return fail(503, "unavailable");
   const secret = env.WAKE_CRED_SECRET;
-  const proof = await proofKeys(env, secret, reg.proof, reg.apns);
+  const device = deviceIdentity(reg.platform, reg.apns);
+  const proof = await proofKeys(env, secret, reg.proof, device);
   if (proof === null) return fail(403, "forbidden");
 
   // The id first, so that proof, caps, admission and eviction are one step in the limiter;
@@ -163,10 +193,10 @@ async function register(request: Request, env: Env): Promise<Response> {
   const ttlS = ttlSeconds(env.CRED_TTL_DAYS);
   const admitted = await limiterOf(env).register({
     proof,
-    liveKey: await limiterKey(liveKeyInput(reg.apns), env.RATE_KEY_SALT),
-    cutoffKey: await limiterKey(cutoffKeyInput(reg.apns), env.RATE_KEY_SALT),
+    liveKey: await limiterKey(liveKeyInput(device), env.RATE_KEY_SALT),
+    cutoffKey: await limiterKey(cutoffKeyInput(device), env.RATE_KEY_SALT),
     credentialKey: await limiterKey(credentialKeyInput(id), env.RATE_KEY_SALT),
-    mintKey: await limiterKey(mintKeyInput(reg.apns), env.RATE_KEY_SALT),
+    mintKey: await limiterKey(mintKeyInput(device), env.RATE_KEY_SALT),
     ttlS,
     limits: limitsFromEnv(env),
   });
@@ -187,15 +217,16 @@ async function register(request: Request, env: Env): Promise<Response> {
 async function revokeAll(request: Request, env: Env): Promise<Response> {
   const parsed = await parseToken(request, true);
   if (!parsed.ok) return fail(parsed.status, parsed.error);
-  if (!parseAllowedTopics(env.ALLOWED_TOPICS).has(parsed.topic)) return fail(403, "forbidden");
+  if (!allowed(env, parsed.platform, parsed.topic)) return fail(403, "forbidden");
   if (!hasCredentialSecret(env.WAKE_CRED_SECRET)) return fail(503, "unavailable");
-  const proof = await proofKeys(env, env.WAKE_CRED_SECRET, parsed.proof!, parsed.apns);
+  const device = deviceIdentity(parsed.platform, parsed.apns);
+  const proof = await proofKeys(env, env.WAKE_CRED_SECRET, parsed.proof!, device);
   if (proof === null) return fail(403, "forbidden");
   // Kept as long as any credential minted before now could still be alive.
   const done = await limiterOf(env).revokeAll(
     proof,
-    await limiterKey(liveKeyInput(parsed.apns), env.RATE_KEY_SALT),
-    await limiterKey(cutoffKeyInput(parsed.apns), env.RATE_KEY_SALT),
+    await limiterKey(liveKeyInput(device), env.RATE_KEY_SALT),
+    await limiterKey(cutoffKeyInput(device), env.RATE_KEY_SALT),
     MAX_TTL_SECONDS * 1000,
   );
   return done ? json(200, { ok: true }) : fail(403, "forbidden");
@@ -239,7 +270,26 @@ async function resolve(parsed: Extract<Parsed, { ok: true }>, env: Env): Promise
   if (reg === null) return fail(403, "forbidden");
   if (reg.exp * 1000 <= Date.now()) return fail(410, "gone");
   // An empty allowlist yields an empty set, which refuses everything.
-  if (!parseAllowedTopics(env.ALLOWED_TOPICS).has(reg.topic)) return fail(403, "forbidden");
+  if (!allowed(env, reg.platform, reg.topic)) return fail(403, "forbidden");
+  if (reg.platform === "fcm") {
+    // One FCM token takes both kinds: a call is a call (high priority, short TTL), never
+    // downgraded. Rows: the credential's own budget, the device's ceiling per kind, and the
+    // dead mark and cut-off of its FCM token — exactly the APNs rules, under its own identity.
+    const device = deviceIdentity("fcm", reg.apns);
+    const wake: Wake = { token: reg.apns, kind, topic: reg.topic, cred: publicId(reg.id), platform: "fcm" };
+    if (reg.tag !== undefined) wake.tag = reg.tag;
+    return {
+      wake,
+      budgetKey: await limiterKey(credentialKeyInput(reg.id), env.RATE_KEY_SALT),
+      options: {
+        deadKey: await limiterKey(device, env.RATE_KEY_SALT),
+        destKey: await limiterKey(deviceKeyInput(device), env.RATE_KEY_SALT),
+        revocable: true,
+        cutoffKey: await limiterKey(cutoffKeyInput(device), env.RATE_KEY_SALT),
+        issuedMs: reg.issued,
+      },
+    };
+  }
   // The skwod cannot see whether a VoIP token was sealed in, so it asks for the kind it means.
   // A call for a registration made before PushKit delivered a token is sent as a message wake
   // — an alert to the APNs token, counted as a message — rather than dropped: the phone still
@@ -274,7 +324,10 @@ async function wakeRoute(request: Request, env: Env): Promise<Response> {
   const target = await resolve(parsed, env);
   if (target instanceof Response) return target;
   const { wake, budgetKey, options } = target;
-  if (!hasApnsConfig(env)) return fail(503, "unavailable");
+  const platform: Platform = wake.platform ?? "apns";
+  if (!providerReady(env, platform)) return fail(503, "unavailable");
+  // Backing off: refused before the limiter, so no budget is spent on a wake not sent.
+  if (platform === "fcm" && fcmRetryAfterS() > 0) return upstreamFailure("fcm");
 
   const limiter = limiterOf(env);
   const decision = await limiter.take(budgetKey, wake.kind, limitsFromEnv(env), Date.now(), options);
@@ -284,7 +337,7 @@ async function wakeRoute(request: Request, env: Env): Promise<Response> {
     return fail(429, "rate_limited", { "retry-after": String(decision.retryAfterS) });
   }
 
-  switch (await sendWake(wake, env)) {
+  switch (await (platform === "fcm" ? sendFcmWake(wake, env) : sendWake(wake, env))) {
     case "accepted":
       return json(202, { ok: true });
     case "gone":
@@ -292,7 +345,7 @@ async function wakeRoute(request: Request, env: Env): Promise<Response> {
       await limiter.markDead(budgetKey, wake.kind, decision.ts, Date.now(), options.deadKey, options.destKey);
       return fail(410, "gone");
     case "upstream":
-      return fail(503, "upstream");
+      return upstreamFailure(platform);
   }
 }
 

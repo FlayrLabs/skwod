@@ -165,7 +165,9 @@ fun NotificationSettings() {
     }
 
     SettingRow("Stay connected for notifications",
-        "Skwod uses no Google push service. To notify you about new messages and calls it keeps a connection to your Skwod open, shown as a small silent notification.",
+        // With push through Google in use the first sentence would be false ([FcmPush]).
+        if (FcmPush.active(ctx)) "Skwod wakes your phone through Google's push service. Google sees when your phone is woken — never what was said, by whom, or which Skwod. Without it, Skwod keeps a connection to your Skwod open, shown as a small silent notification."
+        else "Skwod uses no Google push service. To notify you about new messages and calls it keeps a connection to your Skwod open, shown as a small silent notification.",
         settings.keepConnected) { v ->
         settings.keepConnected = v
         if (v && Build.VERSION.SDK_INT >= 33 &&

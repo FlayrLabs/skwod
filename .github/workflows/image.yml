@@ -97,6 +97,8 @@ jobs:
           sbom: true
           build-args: |
             SKWOD_DEFAULT_PUSH_GATEWAY=${{ vars.SKWOD_DEFAULT_PUSH_GATEWAY }}
+            SKWOD_VERSION=${{ steps.build.outputs.number }}
+            SKWOD_REVISION=${{ github.sha }}
           labels: |
             org.opencontainers.image.title=skwod-server
             org.opencontainers.image.description=Skwod server: end-to-end encrypted, self-hosted group chat (with LiveKit for calls)

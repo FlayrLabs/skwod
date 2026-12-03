@@ -809,6 +809,32 @@ mod tests {
         assert_eq!(sqlx::query_scalar::<_, Option<String>>("SELECT wake_credential FROM push_registrations").fetch_one(&state.db).await.unwrap(), None);
     }
 
+    /// Android: the gateway seals an FCM token instead of APNs tokens (docs/PUSH.md "Android").
+    /// The credential is longer — the gateway allows up to 1600 characters after `w1.` — and
+    /// otherwise the same to this server: same registration, same two-field wake, no platform.
+    #[tokio::test]
+    async fn an_android_credential_registers_and_wakes_like_any_other() {
+        let (url, seen) = fake_gateway(StatusCode::ACCEPTED).await;
+        let mut state = test_state().await;
+        state.waker = Waker::new(Policy { allowed_hosts: None, insecure_loopback: true }, fast());
+        let app = crate::api::router(state.clone());
+        let (user, token) = signup(&app, "android").await;
+        let credential = format!("w1.{}", "Zz9-_".repeat(320));
+        assert_eq!(credential.len(), 1603);
+        let body = json!({ "provider": "gateway", "gateway": url, "wake_credential": credential, "device_id": "android-install-1" });
+        let (status, res) = send(&app, "POST", "/api/push/register", Some(&token), Some(body)).await;
+        assert_eq!((status, res["wake_credentials"].as_bool()), (StatusCode::OK, Some(true)), "{res}");
+        for kind in [Kind::Message, Kind::Call] {
+            wake_users(&state, std::slice::from_ref(&user), kind).await;
+        }
+        settle().await;
+        let got = seen.0.lock().unwrap().clone();
+        let bodies: Vec<&Value> = got.iter().map(|(_, _, b)| b).collect();
+        assert!(bodies.contains(&&json!({ "credential": credential, "kind": "message" })), "{bodies:?}");
+        assert!(bodies.contains(&&json!({ "credential": credential, "kind": "call" })), "{bodies:?}");
+        assert!(bodies.iter().all(|b| b.as_object().unwrap().len() == 2), "no platform, nothing else: {bodies:?}");
+    }
+
     #[tokio::test]
     async fn a_credential_the_gateway_calls_gone_ends_the_registration() {
         let (url, _seen) = fake_gateway(StatusCode::GONE).await;

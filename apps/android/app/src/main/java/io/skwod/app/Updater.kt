@@ -188,6 +188,8 @@ object Updater {
      * limit, so the banner is there when the notification is tapped after the process was killed.
      */
     suspend fun autoCheck(ctx: Context, foreground: Boolean = false) {
+        // No updater in this build: no daily request to GitHub at all.
+        if (!BuildConfig.SKWOD_SELF_UPDATE) return
         val settings = AppSettings.get(ctx)
         if (!settings.autoUpdateCheck) return
         val now = System.currentTimeMillis()
@@ -215,6 +217,7 @@ object Updater {
 
     /** Start the daily ticker once per process. Cheap: it wakes hourly and usually does nothing. */
     fun startAutomaticChecks(ctx: Context) {
+        if (!BuildConfig.SKWOD_SELF_UPDATE) return
         val app = ctx.applicationContext
         synchronized(this) {
             if (ticker != null) return

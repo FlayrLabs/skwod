@@ -21,7 +21,7 @@ private struct AccountSheet<Content: View>: View {
         ScrollView {
             VStack(spacing: 16) {
                 Image(systemName: icon).font(.system(size: 40)).foregroundStyle(tint)
-                Text(title).font(.title2.bold()).foregroundStyle(.white).multilineTextAlignment(.center)
+                Text(title).font(.skTitle.bold()).foregroundStyle(.white).multilineTextAlignment(.center)
                     .accessibilityAddTraits(.isHeader)
                 content
             }
@@ -35,13 +35,13 @@ private struct AccountSheet<Content: View>: View {
 }
 
 private func bodyText(_ text: String) -> some View {
-    Text(text).font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+    Text(text).font(.skSubhead).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
 }
 
 private func warningBox(_ text: String) -> some View {
     Label(text, systemImage: "exclamationmark.triangle.fill")
-        .font(.caption).foregroundStyle(.orange)
+        .font(.skCaption).foregroundStyle(.orange)
         .fixedSize(horizontal: false, vertical: true)
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -49,7 +49,7 @@ private func warningBox(_ text: String) -> some View {
 
 private func statusLine(_ text: String, ok: Bool) -> some View {
     Label(text, systemImage: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-        .font(.caption).foregroundStyle(ok ? .green : .orange).multilineTextAlignment(.center)
+        .font(.skCaption).foregroundStyle(ok ? .green : .orange).multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
 }
 
@@ -173,7 +173,7 @@ struct DevicesView: View {
         AccountSheet(icon: "laptopcomputer.and.iphone", title: "Devices") {
             if let list {
                 Text("\(list.devices.count) of \(list.maxDevices) devices")
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                    .font(.skSubhead).foregroundStyle(.white.opacity(0.7))
                     .accessibilityIdentifier("devices.count")
             } else if loading {
                 ProgressView().tint(.skAccent)
@@ -184,15 +184,15 @@ struct DevicesView: View {
             // A restore the user said "Decide later" to: still theirs to answer, from here.
             ForEach(putOff) { request in
                 HStack(spacing: 12) {
-                    Image(systemName: "person.crop.circle.badge.questionmark.fill").font(.title3).foregroundStyle(.orange)
+                    Image(systemName: "person.crop.circle.badge.questionmark.fill").font(.skTitle3).foregroundStyle(.orange)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("A restore is waiting for your answer").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                        Text("Code \(request.fingerprint)").font(.caption).foregroundStyle(.white.opacity(0.55))
+                        Text("A restore is waiting for your answer").font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
+                        Text("Code \(request.fingerprint)").font(.skCaption).foregroundStyle(.white.opacity(0.55))
                     }
                     Spacer()
                     Button("Review") { reviewing = request }
-                        .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                        .buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(.orange)
                         .accessibilityIdentifier("devices.reviewRestore")
                 }
                 .padding(14).glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
@@ -208,9 +208,9 @@ struct DevicesView: View {
                             Text("Erased \(AccountDates.day(e.erasedAt))").foregroundStyle(.white)
                             Spacer()
                             Button("It was lost or stolen…") { markingLost = e }
-                                .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                                .buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(.orange)
                         }
-                        .font(.subheadline)
+                        .font(.skSubhead)
                     }
                 }
                 .padding(14).glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
@@ -266,28 +266,28 @@ struct DevicesView: View {
     private func row(_ d: DeviceInfo) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: d.verified ? "desktopcomputer.and.arrow.down" : "exclamationmark.shield.fill")
-                .font(.title3).foregroundStyle(d.verified ? Color.skAccent : .orange).frame(width: 28)
+                .font(.skTitle3).foregroundStyle(d.verified ? Color.skAccent : .orange).frame(width: 28)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(name(of: d)).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    Text(name(of: d)).font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
                     if d.isThisDevice {
-                        Text("This device").font(.caption2.weight(.semibold)).foregroundStyle(.black)
+                        Text("This device").font(.skMicro.weight(.semibold)).foregroundStyle(.black)
                             .padding(.horizontal, 7).padding(.vertical, 2).background(.skAccent, in: Capsule())
                     }
                 }
                 Text("Added \(AccountDates.day(d.createdAt)) · \(AccountDates.active(d.lastActiveAt))")
-                    .font(.caption).foregroundStyle(.white.opacity(0.55))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.55))
                 if unconfirmed.contains(d.deviceId) {
                     // Restored from a backup that may be older than the account (audit M2):
                     // it gets nothing until the user, or a device they confirmed, says so.
                     Text("From your backup. Is this still your device? Until you say so, nothing is synced to it.")
-                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        .font(.skCaption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     Button("Yes, it's mine") { Task { await confirmRestored(d.deviceId) } }
-                        .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.orange).disabled(busy)
+                        .buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(.orange).disabled(busy)
                         .accessibilityIdentifier("devices.confirmRestored")
                 } else if !d.verified {
-                    Text("Not approved by any of your devices").font(.caption).foregroundStyle(.orange)
+                    Text("Not approved by any of your devices").font(.skCaption).foregroundStyle(.orange)
                 }
             }
             Spacer(minLength: 8)
@@ -421,24 +421,24 @@ struct EraseDeviceSheet: View {
                 }
                 .controlSize(.large).buttonStyle(.glass).tint(.skAccent)
                 Button("Erase anyway…", role: .destructive) { confirmUnsafe = true }
-                    .buttonStyle(.plain).font(.caption).foregroundStyle(.red.opacity(0.9))
+                    .buttonStyle(.plain).font(.skCaption).foregroundStyle(.red.opacity(0.9))
             }
             if mayErase {
                 Toggle(isOn: $asLost) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("This device is lost, stolen or being given away").foregroundStyle(.white)
                         Text("Erases it as lost: it can never be restored, and your recovery key is retired at once. You'll make a new one on another device.")
-                            .font(.caption2).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
+                            .font(.skMicro).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .tint(.red).font(.subheadline)
+                .tint(.red).font(.skSubhead)
                 if !message.isEmpty { statusLine(message, ok: false) }
                 PrimaryButton(title: "Erase this device", busy: busy, destructive: true) { Task { await erase(offline: false) } }
                     .disabled(busy)
                     .accessibilityIdentifier("erase.confirm")
                 if offerOffline {
                     Button("Erase anyway (offline)", role: .destructive) { Task { await erase(offline: true) } }
-                        .buttonStyle(.plain).font(.caption).foregroundStyle(.red.opacity(0.9)).disabled(busy)
+                        .buttonStyle(.plain).font(.skCaption).foregroundStyle(.red.opacity(0.9)).disabled(busy)
                 }
             }
             Button("Cancel") { dismiss() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
@@ -522,10 +522,10 @@ struct RecoveryKeySheet: View {
             .buttonStyle(.glass).controlSize(.small).tint(.skAccent)
             if showQR { QRCodeView(text: key, size: 170) }
             Text("Write it down or keep it in a password manager. It is shown only once.")
-                .font(.caption).foregroundStyle(.orange.opacity(0.9)).multilineTextAlignment(.center)
+                .font(.skCaption).foregroundStyle(.orange.opacity(0.9)).multilineTextAlignment(.center)
             PrimaryButton(title: "I've saved it") { step = 2 }
             Button("Use my own passphrase instead") { ownPassphrase = true }
-                .buttonStyle(.plain).font(.caption).foregroundStyle(.skAccent)
+                .buttonStyle(.plain).font(.skCaption).foregroundStyle(.skAccent)
             if reason == .firstRun {
                 Button("Not now") {
                     Task { await app.snoozeRecoveryKeyPrompt() }
@@ -668,14 +668,14 @@ struct DeviceSetupSheet: View {
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 14) {
-                Image(systemName: icon).font(.title2).foregroundStyle(tint).frame(width: 34)
+                Image(systemName: icon).font(.skTitle).foregroundStyle(tint).frame(width: 34)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(tint == .red ? .red : .white)
-                    Text(caption).font(.caption).foregroundStyle(.white.opacity(0.55))
+                    Text(title).font(.skSubhead.weight(.semibold)).foregroundStyle(tint == .red ? .red : .white)
+                    Text(caption).font(.skCaption).foregroundStyle(.white.opacity(0.55))
                         .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
                 }
                 Spacer(minLength: 4)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.35))
+                Image(systemName: "chevron.right").font(.skCaption).foregroundStyle(.white.opacity(0.35))
             }
             .padding(14).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }
@@ -823,7 +823,7 @@ struct RecoveryWaitingSheet: View {
             BigCode(code: code)
             if let line = RestoreWaitLine.text(completesAt: completesAt, contested: contested, now: now) {
                 Text(line)
-                    .font(.caption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                     .accessibilityIdentifier("restore.countdown")
             }
             Divider().overlay(.white.opacity(0.1))
@@ -985,7 +985,7 @@ struct PinEntrySheet: View {
             PrimaryButton(title: "Continue", busy: busy) { Task { await submit() } }
                 .disabled(busy || pin.count < 6 || locked)
             Button("Forgot PIN?") { confirmForgot = true }
-                .buttonStyle(.plain).font(.caption).foregroundStyle(.skAccent).disabled(busy)
+                .buttonStyle(.plain).font(.skCaption).foregroundStyle(.skAccent).disabled(busy)
             Button("Close") { app.pinPrompt = nil }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
         }
         .interactiveDismissDisabled()
@@ -1070,13 +1070,13 @@ struct DeviceStoppedView: View {
                 Image(systemName: state == .removed ? "xmark.shield.fill" : "arrow.triangle.2.circlepath.circle.fill")
                     .font(.system(size: 54)).foregroundStyle(.orange)
                 Text(state == .removed ? "This device was removed" : "Your account was restored on another device")
-                    .font(.title2.bold()).foregroundStyle(.white).multilineTextAlignment(.center)
+                    .font(.skTitle.bold()).foregroundStyle(.white).multilineTextAlignment(.center)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("stopped.title")
                 Text(state == .removed
                      ? "Another of your devices removed this one from your account. Nothing here can be read by it any more."
                      : "This copy has stopped. If that wasn't you, restore here with your recovery key and change your password.")
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                    .font(.skSubhead).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 PrimaryButton(title: "Set up this device again", busy: busy) {
                     Task { busy = true; await app.setUpAgain(); busy = false }
@@ -1084,7 +1084,7 @@ struct DeviceStoppedView: View {
                 .disabled(busy)
                 if app.session == nil {
                     Text("You've also been signed out here. Log in to set this device up again.")
-                        .font(.caption).foregroundStyle(.white.opacity(0.55)).multilineTextAlignment(.center)
+                        .font(.skCaption).foregroundStyle(.white.opacity(0.55)).multilineTextAlignment(.center)
                 } else {
                     Button("Sign out") { app.leaveCurrent() }
                         .buttonStyle(.glass).controlSize(.large).tint(.white.opacity(0.7))
@@ -1092,7 +1092,7 @@ struct DeviceStoppedView: View {
                 if app.workspaces.contains(where: { !$0.isSignedOut && $0.id != app.current?.id }) {
                     ForEach(app.workspaces.filter { !$0.isSignedOut && $0.id != app.current?.id }) { other in
                         Button("Open \(other.displayName) instead") { Task { await app.activate(other) } }
-                            .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.skAccent)
+                            .buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(.skAccent)
                     }
                 }
             }
@@ -1118,11 +1118,11 @@ struct SecurityActivityView: View {
                 ForEach(app.securityActivity) { e in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
-                            Text(e.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            Text(e.title).font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
                             Spacer(minLength: 8)
-                            Text(AccountDates.relative(e.atMs)).font(.caption2).foregroundStyle(.white.opacity(0.45))
+                            Text(AccountDates.relative(e.atMs)).font(.skMicro).foregroundStyle(.white.opacity(0.45))
                         }
-                        Text(e.message).font(.caption).foregroundStyle(.white.opacity(0.65))
+                        Text(e.message).font(.skCaption).foregroundStyle(.white.opacity(0.65))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(12).frame(maxWidth: .infinity, alignment: .leading)

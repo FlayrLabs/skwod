@@ -143,12 +143,17 @@ fun ReportDialog(model: AppModel, target: SafetyTarget, onClose: () -> Unit) {
 
 /** "Sending…" / "Not delivered — reason · Retry · Discard" under a message of mine (a failed send never reads as sent). */
 @Composable
-fun SendStateLine(state: SendState, onRetry: (String) -> Unit, onDiscard: (String) -> Unit) {
+fun SendStateLine(state: SendState, onRetry: (String) -> Unit, onDiscard: (String) -> Unit, heldName: (String) -> String = { "this contact" }) {
     when (state) {
         SendState.Sending -> Text("Sending…", color = Color.White.copy(alpha = 0.4f), fontSize = 10.sp, modifier = Modifier.testTag("send-state-sending"))
         is SendState.Failed -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("send-state-failed")) {
             Text("Not delivered — ${state.reason}", color = Color(0xFFFFA726), fontSize = 11.sp, modifier = Modifier.weight(1f, fill = false))
             Text("Retry", color = SkAccent, fontSize = 11.sp, modifier = Modifier.clickable { onRetry(state.localId) }.padding(horizontal = 8.dp, vertical = 6.dp))
+            Text("Discard", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, modifier = Modifier.clickable { onDiscard(state.localId) }.padding(horizontal = 4.dp, vertical = 6.dp))
+        }
+        // Build 55: waits for the user's decision on the contact's new key (goes out by itself).
+        is SendState.Held -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("send-state-held")) {
+            Text(io.skwod.app.IdentityHold.heldOutgoing(heldName(state.heldFor)), color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp, modifier = Modifier.weight(1f, fill = false))
             Text("Discard", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, modifier = Modifier.clickable { onDiscard(state.localId) }.padding(horizontal = 4.dp, vertical = 6.dp))
         }
     }

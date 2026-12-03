@@ -2,48 +2,68 @@
 <Container version="2">
   <Name>skwod</Name>
   <!-- The published image, signed by the source repository's image workflow
-       (.github/workflows/image.yml) and built for amd64 and arm64. `latest` lets Unraid's
-       "check for updates" offer new builds; the workflow moves it only after the new image
-       passed its smoke test on both architectures and was signed.
-       Cautious? Pin it instead: replace `:latest` with `@sha256:<digest>` from the release notes
-       (check it with deploy/verify-image.sh). A digest never changes under you, so Unraid then
-       shows no updates; you change the digest on purpose to update (docs/UNRAID.md, "Updating"). -->
+       (.github/workflows/image.yml), for amd64 and arm64. `latest` moves only after a new build
+       passed its smoke test on both architectures and was signed, and Unraid's "Check for
+       Updates" offers it. Careful? Use a build number instead, for example
+       ghcr.io/flayrlabs/skwod-server:54 (also multi-arch and signed): it never changes, and you
+       update by typing the next number (docs/UNRAID.md, "Updating"). Never the -amd64/-arm64
+       tags: those are single-architecture build steps. -->
   <Repository>ghcr.io/flayrlabs/skwod-server:latest</Repository>
-  <Registry>https://github.com/FlayrLabs/skwod/pkgs/container/skwod-server</Registry>
+  <Registry>https://github.com/orgs/FlayrLabs/packages/container/package/skwod-server</Registry>
   <Network>bridge</Network>
   <MyIP/>
   <Shell>bash</Shell>
   <Privileged>false</Privileged>
+  <!-- SUPPORT: replace with the "[Support] Skwod" forum thread URL once it is posted.
+       Until then, the guide. -->
   <Support>https://github.com/FlayrLabs/skwod/blob/main/docs/UNRAID.md</Support>
   <Project>https://github.com/FlayrLabs/skwod</Project>
-  <Overview>Skwod is a private group chat with voice and video calls for you and your friends, and this container is the server for it. Everything is end-to-end encrypted: the server stores only scrambled messages it cannot read. Friends reach it by its key, so you need no domain, no port forwarding and no account anywhere.[br][br]After you press Apply: open this container's Logs and copy the one-time admin token. The admin page is only open on the Unraid box itself, for safety, so from your computer run "ssh -L 3477:127.0.0.1:3477 root@YOUR-UNRAID-ADDRESS", then open http://127.0.0.1:3477 (or click WebUI). Type the token, press Start server, and open the invite on your own phone first: the first person in becomes the owner.[br][br]Step-by-step guide for first-timers: https://github.com/FlayrLabs/skwod/blob/main/docs/UNRAID.md</Overview>
+  <ReadMe>https://github.com/FlayrLabs/skwod/blob/main/docs/UNRAID.md</ReadMe>
+  <Overview>Skwod is a private group chat with voice and video calls for you and your friends; this container is its server. Everything is end-to-end encrypted, so the server stores only messages it cannot read. Friends reach it by its key: no domain, no port forwarding, no account anywhere.[br][br]Keep Network Type on Bridge. After Apply, open the admin page, press Start server, and open the owner link on your own phone first: the first person in becomes the owner. Step-by-step guide: https://github.com/FlayrLabs/skwod/blob/main/docs/UNRAID.md</Overview>
   <Category>Network:Messenger Network:Voip</Category>
-  <!-- The admin page is published on the Unraid box's 127.0.0.1 only, so this link works from
-       your computer while the SSH tunnel from the Overview is open (docs/UNRAID.md, step 6). -->
-  <WebUI>http://127.0.0.1:3477/</WebUI>
+  <!-- Works when "Admin page access" is lan (and the admin port's host side is 3477). With the
+       default, local, open http://127.0.0.1:3477 through an SSH tunnel instead (docs/UNRAID.md). -->
+  <WebUI>http://[IP]:[PORT:3477]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/FlayrLabs/skwod/main/deploy/unraid/skwod.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/FlayrLabs/skwod/main/web/public/skwod-icon.png</Icon>
-  <!-- Hardened: read-only root, no capabilities for the server, no privilege escalation.
-       The container STARTS as root with exactly three capabilities so it can give the appdata
-       folder (which Unraid/Docker create root-owned) to the unprivileged user, and then
-       switches to SKWOD_RUN_AS before it opens any socket; after that switch the kernel has
-       cleared every capability and no-new-privileges keeps it that way. -->
-  <!-- "-p 127.0.0.1:3477:3477": the admin page is published on the box's loopback only (an
-       Unraid "Port" setting would publish it to the whole LAN). -->
-  <ExtraParams>-p 127.0.0.1:3477:3477 --user 0:0 --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --security-opt no-new-privileges:true --read-only --tmpfs /tmp:noexec,nosuid,size=64m --memory=768m --restart unless-stopped</ExtraParams>
+  <!-- Extra Parameters: hardening and limits. Do not edit, except the number in memory=768m.
+       - The container STARTS as root with exactly CHOWN, SETUID and SETGID so it can give the
+         appdata folder to the unprivileged user (Run as), then switches to it before it opens any
+         socket; the kernel then clears every capability and no-new-privileges keeps it that way.
+       - Read-only root, /tmp a small tmpfs; at most 256 processes; logs rotated at 3 x 10 MB.
+       - memory=768m: the cap for the server plus its call server. Raise it for big groups. (It is
+         here because Unraid 7.2 templates have no memory field.)
+       - No restart policy: Unraid's own Autostart (with its order and wait) starts it.
+       - No -p: Unraid adds Extra Parameters in every network mode, and Docker refuses "-p" on
+         another container's network. Ports are the Port entries below (bridge only). -->
+  <ExtraParams>--user 0:0 --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --security-opt no-new-privileges:true --read-only --tmpfs /tmp:noexec,nosuid,size=64m --pids-limit 256 --log-opt max-size=10m --log-opt max-file=3 --memory=768m</ExtraParams>
   <PostArgs/>
   <CPUset/>
   <DateInstalled/>
   <DonateText/>
   <DonateLink/>
-  <Requires>Unraid 6.12 or newer with Docker enabled. Outbound internet access over UDP (allowed by default on home networks). Nothing needs forwarding on your router.</Requires>
+  <Beta>true</Beta>
+  <License>AGPL-3.0-only</License>
+  <ExtraSearchTerms>chat messenger voice video e2ee encrypted private self-hosted p2p</ExtraSearchTerms>
+  <Changes>
+### 2026-12-02
+- First run from the form: an optional admin password, and "Admin page access" (local, or lan with the password) so the WebUI button opens the admin page.
+- The admin page is a Port entry, not "-p" in Extra Parameters: the container can be created and updated on another container's network.
+- No restart policy any more: Unraid's Autostart (order and wait) is in charge. Process limit and log rotation added.
+- Public relays, finding on the local network and adding a device by QR are drop-downs.
+</Changes>
+  <Date>2026-12-02</Date>
+  <Requires>Tested on Unraid 7.2.3 (the minimum tested). Unraid 6.12 to 7.2.2 use the same Docker manager code for everything this template does, but have not been tried. Docker enabled; outbound internet over UDP. Nothing needs forwarding on your router.</Requires>
   <Config Name="Data" Target="/data" Default="/mnt/user/appdata/skwod" Mode="rw" Description="Where the server keeps everything: the encrypted messages and attachments, and the keys that ARE your server's address. Leave the default. Back this folder up (the appdata backup plugin covers it); if it is lost, your skwod is gone and every invite stops working." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/skwod</Config>
-  <Config Name="Connection port (UDP)" Target="47474" Default="47474" Mode="udp" Description="UDP port your friends' apps (chat AND voice/video calls) use to reach this server. Leave 47474. Port forwarding is NOT needed; forwarding this one UDP port on your router is optional and makes faster, direct connections more likely. If you change this number, put the same number in 'P2P port' (Show more settings)." Type="Port" Display="always" Required="true" Mask="false">47474</Config>
-  <Config Name="Admin page address" Target="SKWOD_ADMIN_LISTEN" Default="0.0.0.0:3477" Mode="" Description="Leave as is. This is the admin page's address INSIDE the container. On the Unraid box it is published on 127.0.0.1 only (see Extra Parameters: -p 127.0.0.1:3477:3477), so nobody else on your network can open it; you reach it through an SSH tunnel. It also needs the one-time token from the container's log." Type="Variable" Display="advanced" Required="true" Mask="false">0.0.0.0:3477</Config>
+  <Config Name="Connection port (UDP)" Target="47474" Default="47474" Mode="udp" Description="UDP port your friends' apps (chat AND voice/video calls) use to reach this server. Leave 47474. Port forwarding is NOT needed; forwarding this one UDP port on your router is optional and makes faster, direct connections more likely. To use another number, its Host Port, its Container Port and 'P2P port' (Show more settings) must all be that same number." Type="Port" Display="always" Required="true" Mask="false">47474</Config>
+  <Config Name="Admin page access" Target="SKWOD_ADMIN_ACCESS" Default="local|lan" Mode="" Description="local (default): the admin page answers only on the Unraid box itself; open it through an SSH tunnel (see the guide). lan: anyone on your network can open it with the WebUI button, and it asks for the Admin password below (required for lan; without one it stays local). For lan, also change 'Admin page port' to 3477. NEVER forward the admin port on your router." Type="Variable" Display="always" Required="false" Mask="false">local</Config>
+  <Config Name="Admin password" Target="SKWOD_ADMIN_PASSWORD" Default="" Mode="" Description="Optional with local access, required for lan: at least 12 characters, not a common password (a weak one is refused, and the log says why). Signs you in to the admin page instead of the one-time token from the log. Only a hash of it is kept; change it here and Apply to replace it, clear it to turn it off." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Admin page port" Target="3477" Default="127.0.0.1:3477" Mode="tcp" Description="Leave 127.0.0.1:3477 with local access: the admin page is then published on the Unraid box itself only. Only with lan access (and an admin password) change it to 3477, which publishes it on your network so the WebUI button works. Never forward it on your router. Used only with Network Type Bridge." Type="Port" Display="always" Required="false" Mask="false">127.0.0.1:3477</Config>
+  <Config Name="Use public relays as a fallback" Target="SKWOD_PUBLIC_FALLBACK" Default="true|false" Mode="" Description="true (recommended): when a friend's app cannot connect directly (common behind home routers), traffic goes through a public relay. It stays end-to-end encrypted; the relay only sees IP addresses and timing. false = direct connections only: more private, but some friends may not be able to connect at all." Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="Find on local network" Target="SKWOD_LOCAL_DISCOVERY" Default="false|true" Mode="" Description="false (recommended): phones on your home Wi-Fi still connect, through the internet path. true announces the server on your local network so they connect a little faster, but the announcement only leaves the container with Network Type Host, which shares the Unraid box's network with this container. The admin page still stays on the Unraid box itself with local access. Can also be switched on the admin page." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Add a device by QR" Target="SKWOD_QR_PAIRING" Default="false|true" Mode="" Description="false = off. true lets members add a phone or computer by scanning a QR code shown on a device they are already signed in on, with no password typed. The signed-in device must pick the matching emoji before anything is added. Apply to change it." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Admin page address" Target="SKWOD_ADMIN_LISTEN" Default="0.0.0.0:3477" Mode="" Description="Leave as is. The admin page's address INSIDE the container; who may open it is decided by 'Admin page access', not by this." Type="Variable" Display="advanced" Required="true" Mask="false">0.0.0.0:3477</Config>
   <Config Name="Wait for Start button" Target="SKWOD_WAIT_FOR_START" Default="true" Mode="" Description="Leave true. The server serves nobody until you press Start server on the admin page, so nobody can claim it before you. After that it starts by itself on every restart." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
-  <Config Name="P2P port" Target="SKWOD_P2P_PORT" Default="47474" Mode="" Description="Leave 47474. Must be the same number as 'Connection port (UDP)'." Type="Variable" Display="advanced" Required="true" Mask="false">47474</Config>
+  <Config Name="P2P port" Target="SKWOD_P2P_PORT" Default="47474" Mode="" Description="Leave 47474. Must be the same number as both sides of 'Connection port (UDP)'." Type="Variable" Display="advanced" Required="true" Mask="false">47474</Config>
   <Config Name="Run as (uid:gid)" Target="SKWOD_RUN_AS" Default="99:100" Mode="" Description="Leave 99:100 (Unraid's usual nobody:users). The container starts as root only long enough to give the appdata folder to this user, then drops every privilege before it talks to the network." Type="Variable" Display="advanced" Required="true" Mask="false">99:100</Config>
-  <Config Name="Use public relays as a fallback" Target="SKWOD_PUBLIC_FALLBACK" Default="true" Mode="" Description="Leave true. When a friend's app cannot connect directly (common behind home routers), traffic goes through a public relay instead. It stays end-to-end encrypted; the relay only sees IP addresses and timing. false = direct connections only: more private, but some friends may not be able to connect at all." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
-  <Config Name="Find on local network" Target="SKWOD_LOCAL_DISCOVERY" Default="" Mode="" Description="Leave empty (off). Lets phones on your home Wi-Fi find the server faster, but only works with Network Type set to Host. Can also be switched on the admin page." Type="Variable" Display="advanced" Required="false" Mask="false"/>
-  <Config Name="Add a device by QR" Target="SKWOD_QR_PAIRING" Default="" Mode="" Description="Empty = off. Set to 1 to let members add a phone or computer by scanning a QR code shown on a device they are already signed in on, with no password typed. The signed-in device must pick the matching emoji before anything is added. Restart (Apply) to change it." Type="Variable" Display="advanced" Required="false" Mask="false"/>
 </Container>

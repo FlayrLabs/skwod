@@ -224,16 +224,16 @@ struct ReportsInboxView: View {
         ScrollView {
             VStack(spacing: 14) {
                 Image(systemName: "flag.fill").font(.system(size: 36)).foregroundStyle(.skAccent)
-                Text("Reports").font(.title2.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
+                Text("Reports").font(.skTitle.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
                 Text("Sent to you because you run this skwod. Notes and quoted messages were encrypted to your devices; the server never saw them.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 if items.isEmpty {
-                    Text("No reports.").font(.subheadline).foregroundStyle(.white.opacity(0.6)).padding(.top, 8)
+                    Text("No reports.").font(.skSubhead).foregroundStyle(.white.opacity(0.6)).padding(.top, 8)
                         .accessibilityIdentifier("reports.empty")
                 }
                 if !message.isEmpty {
-                    Label(message, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                    Label(message, systemImage: "exclamationmark.triangle.fill").font(.skCaption).foregroundStyle(.orange)
                 }
                 ForEach(items.reversed()) { item in card(item) }
                 Button("Done") { dismiss() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
@@ -281,33 +281,33 @@ struct ReportsInboxView: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text("\(name(r.reporterUserId)) reported \(r.subjectUserId == nil ? "a message" : name(r.subjectUserId))")
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    .font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
                 Spacer(minLength: 8)
-                Text(AccountDates.relative(r.receivedAt)).font(.caption2).foregroundStyle(.white.opacity(0.45))
+                Text(AccountDates.relative(r.receivedAt)).font(.skMicro).foregroundStyle(.white.opacity(0.45))
             }
-            Text(r.category).font(.caption2.weight(.semibold)).foregroundStyle(.black)
+            Text(r.category).font(.skMicro.weight(.semibold)).foregroundStyle(.black)
                 .padding(.horizontal, 8).padding(.vertical, 3).background(.skAccent, in: Capsule())
             if let note = r.note, !note.isEmpty {
-                Text("Their note").font(.caption2).foregroundStyle(.white.opacity(0.5))
-                Text(note).font(.subheadline).foregroundStyle(.white).textSelection(.enabled)
+                Text("Their note").font(.skMicro).foregroundStyle(.white.opacity(0.5))
+                Text(note).font(.skSubhead).foregroundStyle(.white).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let target = res.target {
                 // What this device itself holds — the thing any action here is about.
-                Text("The message on this device").font(.caption2).foregroundStyle(.white.opacity(0.5))
+                Text("The message on this device").font(.skMicro).foregroundStyle(.white.opacity(0.5))
                 quoteBlock(target.content)
                 Text("Written by \(name(target.authorId)) in \(serverName(target.serverId))")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.6))
                     .accessibilityIdentifier("reports.resolved")
             }
             if let excerpt = r.excerpt, !excerpt.isEmpty {
-                Text("Quoted message").font(.caption2).foregroundStyle(.white.opacity(0.5))
+                Text("Quoted message").font(.skMicro).foregroundStyle(.white.opacity(0.5))
                 quoteBlock(excerpt)
-                Text(ReportResolution.quoteCaption(res.quote)).font(.caption2)
+                Text(ReportResolution.quoteCaption(res.quote)).font(.skMicro)
                     .foregroundStyle(res.quote == .matches ? Color.green : (res.quote == .differs ? .orange : .white.opacity(0.5)))
             }
             ForEach(res.warnings, id: \.self) { warning in
-                Label(warning, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                Label(warning, systemImage: "exclamationmark.triangle.fill").font(.skCaption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("reports.mismatch")
             }
@@ -335,7 +335,7 @@ struct ReportsInboxView: View {
     private func quoteBlock(_ body: String) -> some View {
         let text = ChatTags.parse(body).text
         return Text(text.isEmpty ? "(an attachment)" : text)
-            .font(.subheadline).foregroundStyle(.white.opacity(0.9)).textSelection(.enabled)
+            .font(.skSubhead).foregroundStyle(.white.opacity(0.9)).textSelection(.enabled)
             .padding(.leading, 10)
             .overlay(Rectangle().fill(.white.opacity(0.3)).frame(width: 3), alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
@@ -413,12 +413,12 @@ private struct ModerationChoiceSheet: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Text("Kick or ban someone").font(.title3.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
+            Text("Kick or ban someone").font(.skTitle3.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
             Text("This report doesn't point at a message this device can check, so choose the server and the person yourself.")
-                .font(.caption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             if let hint {
-                Text(hint).font(.caption).foregroundStyle(.orange.opacity(0.9)).multilineTextAlignment(.center)
+                Text(hint).font(.skCaption).foregroundStyle(.orange.opacity(0.9)).multilineTextAlignment(.center)
             }
             Picker("Server", selection: $serverId) {
                 Text("Choose a server").tag("")

@@ -4724,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "skwod-crypto"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "aes 0.8.4",
  "argon2",
@@ -4748,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "skwod-net"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4771,7 +4771,7 @@ dependencies = [
 
 [[package]]
 name = "skwod-server"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "argon2",
  "axum",

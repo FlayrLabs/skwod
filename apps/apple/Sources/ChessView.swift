@@ -202,7 +202,7 @@ struct ChessView: View {
                     Label(game.turn == .white ? "White to move" : "Black to move",
                           systemImage: "circle.fill")
                         .foregroundStyle(game.turn == .white ? .white : .black)
-                        .font(.headline)
+                        .font(.skHeadline)
                         .padding(.horizontal, 14).padding(.vertical, 8)
                         .glassEffect(.regular, in: .capsule)
                     Spacer()
@@ -226,11 +226,11 @@ struct ChessView: View {
             let mine = (seat == .white && game.turn == .white) || (seat == .black && game.turn == .black)
             Text(mine ? "Your move — you're \(seat == .white ? "White ♔" : "Black ♚")"
                       : "You're \(seat == .white ? "White ♔" : "Black ♚") — waiting for your opponent")
-                .font(.caption).foregroundStyle(mine ? .skAccent : .white.opacity(0.5))
+                .font(.skCaption).foregroundStyle(mine ? .skAccent : .white.opacity(0.5))
         } else {
             Text(channelId == nil ? "Tap a piece, then a highlighted square."
                                   : "Watching — both seats are taken.")
-                .font(.caption).foregroundStyle(.white.opacity(0.5))
+                .font(.skCaption).foregroundStyle(.white.opacity(0.5))
         }
     }
 

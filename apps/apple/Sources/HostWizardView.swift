@@ -82,7 +82,7 @@ struct HostWizardView: View {
             Image(systemName: "server.rack").font(.system(size: 46)).foregroundStyle(.skAccent)
             Text("Start a server").font(.largeTitle.bold()).foregroundStyle(.white)
             Text("Run your own Skwod on this Mac. Your friends join with an invite you send them. Messages and calls stay end-to-end encrypted — this Mac only ever stores ciphertext, and nobody else runs anything.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
         }
     }
 
@@ -101,7 +101,7 @@ struct HostWizardView: View {
         VStack(spacing: 16) {
             if needsOwnerName {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Your name in this Skwod").font(.caption).foregroundStyle(.white.opacity(0.5))
+                    Text("Your name in this Skwod").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                     TextField("e.g. sam", text: $ownerName)
                         .textFieldStyle(.plain).foregroundStyle(.white)
                         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -111,7 +111,7 @@ struct HostWizardView: View {
                             if lowered != v { ownerName = lowered }
                         }
                     if !ownerName.isEmpty && !ownerNameValid {
-                        Text("3–32 characters: a–z, 0–9, underscore.").font(.caption2).foregroundStyle(.orange.opacity(0.9))
+                        Text("3–32 characters: a–z, 0–9, underscore.").font(.skMicro).foregroundStyle(.orange.opacity(0.9))
                     }
                 }
             }
@@ -131,7 +131,7 @@ struct HostWizardView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Use a relay when a direct connection isn't possible").foregroundStyle(.white)
                             Text("On: friends can connect through almost any router. When no direct route exists, an independent relay passes the (still end-to-end encrypted) traffic along and sees that the two devices are talking. Off: direct connections only — more private, but friends behind some routers won't be able to reach you.")
-                                .font(.caption2).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
+                                .font(.skMicro).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     // The same setting as in Profile: applied the same way (an opt-out closes what
@@ -144,7 +144,7 @@ struct HostWizardView: View {
                 }
                 .padding(.top, 8)
             }
-            .font(.caption).foregroundStyle(.white.opacity(0.6))
+            .font(.skCaption).foregroundStyle(.white.opacity(0.6))
         }
         .padding(20).glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
     }
@@ -155,9 +155,9 @@ struct HostWizardView: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "shield.lefthalf.filled").foregroundStyle(.skAccent)
             VStack(alignment: .leading, spacing: 3) {
-                Text("macOS may ask one question").font(.caption.weight(.semibold)).foregroundStyle(.white)
+                Text("macOS may ask one question").font(.skCaption.weight(.semibold)).foregroundStyle(.white)
                 Text("When the server starts, macOS can ask whether “skwod-server” (and “livekit-server”) may accept incoming connections. Click **Allow** — that is what lets your friends connect straight to this Mac. If you click Deny, Skwod still works, but connections take the slower relay route. You can change it later in System Settings → Network → Firewall.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
@@ -167,7 +167,7 @@ struct HostWizardView: View {
     private var dataFolderRow: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Storage folder").font(.caption).foregroundStyle(.white.opacity(0.5))
+                Text("Storage folder").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                 Text(host.dataDir.path).font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.white).lineLimit(1).truncationMode(.middle)
             }
@@ -182,9 +182,9 @@ struct HostWizardView: View {
     private var startingCard: some View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large).tint(.skAccent)
-            Text("Starting your Skwod…").font(.subheadline).foregroundStyle(.white.opacity(0.7))
+            Text("Starting your Skwod…").font(.skSubhead).foregroundStyle(.white.opacity(0.7))
             Text("If macOS asks about incoming connections, click Allow.")
-                .font(.caption).foregroundStyle(.white.opacity(0.5))
+                .font(.skCaption).foregroundStyle(.white.opacity(0.5))
         }
         .padding(28).glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
     }
@@ -193,28 +193,28 @@ struct HostWizardView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Circle().fill(.green).frame(width: 10, height: 10)
-                Text("Your Skwod is running").font(.headline).foregroundStyle(.white)
+                Text("Your Skwod is running").font(.skHeadline).foregroundStyle(.white)
                 Spacer()
                 Button { host.stop() } label: { Label("Stop", systemImage: "stop.fill") }.buttonStyle(.glass).tint(.red)
             }
             if signingIn {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Signing you in as the owner…").font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                    Text("Signing you in as the owner…").font(.skSubhead).foregroundStyle(.white.opacity(0.7))
                 }
             } else if !retryNote.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(retryNote).font(.caption).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
+                    Text(retryNote).font(.skCaption).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
                 }
             } else if !errorText.isEmpty {
                 Label(errorText, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    .font(.skCaption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 Button("Try again") { Task { await finishSetup() } }.buttonStyle(.glass).tint(.skAccent)
             } else if ownerStep == .needsName {
                 // The one thing only the user can supply: what to be called in their own Skwod.
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("One thing left: your name in this Skwod").font(.caption).foregroundStyle(.white.opacity(0.6))
+                    Text("One thing left: your name in this Skwod").font(.skCaption).foregroundStyle(.white.opacity(0.6))
                     HStack {
                         TextField("e.g. sam", text: $ownerName)
                             .textFieldStyle(.plain).foregroundStyle(.white)
@@ -230,7 +230,7 @@ struct HostWizardView: View {
                             .disabled(!ownerNameValid)
                     }
                     if !ownerName.isEmpty && !ownerNameValid {
-                        Text("3–32 characters: a–z, 0–9, underscore.").font(.caption2).foregroundStyle(.orange.opacity(0.9))
+                        Text("3–32 characters: a–z, 0–9, underscore.").font(.skMicro).foregroundStyle(.orange.opacity(0.9))
                     }
                 }
             } else if app.workspace(at: .https(HostManager.localURL)) != nil {
@@ -244,11 +244,11 @@ struct HostWizardView: View {
             }
             if !host.voiceBundled {
                 Label("This build has no voice/video server bundled, so calls are off for this Skwod.", systemImage: "phone.down")
-                    .font(.caption).foregroundStyle(.white.opacity(0.5))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.5))
             }
             if host.nodeId == nil {
                 Label("Your Skwod's address for friends is still coming up. Skwod keeps trying by itself and this updates when it is ready — if it takes more than a minute, check this Mac's internet connection.", systemImage: "wifi.exclamationmark")
-                    .font(.caption).foregroundStyle(.orange.opacity(0.9)).fixedSize(horizontal: false, vertical: true)
+                    .font(.skCaption).foregroundStyle(.orange.opacity(0.9)).fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(20).glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
@@ -258,15 +258,15 @@ struct HostWizardView: View {
     private func restartingCard(_ reason: String) -> some View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large).tint(.skAccent)
-            Text("Restarting…").font(.headline).foregroundStyle(.white)
-            Text(reason).font(.caption).foregroundStyle(.white.opacity(0.7))
+            Text("Restarting…").font(.skHeadline).foregroundStyle(.white)
+            Text(reason).font(.skCaption).foregroundStyle(.white.opacity(0.7))
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             if let at = host.retryAt, at > Date() {
                 Text("Trying again in \(at, style: .relative). Members reconnect by themselves once it is back.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
             } else {
                 Text("Starting it again now. Members reconnect by themselves once it is back.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
             }
             Button { host.stop() } label: { Label("Stop", systemImage: "stop.fill") }.buttonStyle(.glass).tint(.red)
         }
@@ -282,7 +282,7 @@ struct HostWizardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Keep this Mac awake while hosting").foregroundStyle(.white)
                     Text(awakeCaption)
-                        .font(.caption2).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .tint(.skAccent)
@@ -290,28 +290,28 @@ struct HostWizardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Start Skwod when I log in").foregroundStyle(.white)
                     Text("After a restart of this Mac your Skwod comes back by itself, in the menu bar, without opening a window.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .tint(.skAccent)
             if loginItem.state == .needsApproval {
                 HStack(alignment: .top, spacing: 8) {
                     Label("macOS is waiting for you to allow it: open System Settings > General > Login Items and switch Skwod on.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Open Login Items") { loginItem.openSystemSettings() }.buttonStyle(.glass)
                 }
             }
             if !loginItem.errorText.isEmpty {
                 Label(loginItem.errorText, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    .font(.skMicro).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let version = sparkle.pendingUpdateVersion {
                 HStack(alignment: .top, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Skwod \(version) is ready to install").foregroundStyle(.white)
                         Text(HostReliability.updatePromptBody + " It also installs the next time you quit Skwod.")
-                            .font(.caption2).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
+                            .font(.skMicro).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Button("Install now") { sparkle.installPendingUpdate() }.buttonStyle(.glass).tint(.skAccent)
@@ -322,10 +322,10 @@ struct HostWizardView: View {
             }
             if host.isHosting {
                 Text("This Mac reaches its own server at 127.0.0.1:\(String(host.port)). Friends never use that — they connect with your invite.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.4)).fixedSize(horizontal: false, vertical: true)
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.4)).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .font(.caption)
+        .font(.skCaption)
         .padding(16).frame(maxWidth: .infinity, alignment: .leading)
         .glassEffect(.regular, in: .rect(cornerRadius: 18, style: .continuous))
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -342,7 +342,7 @@ struct HostWizardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Largest file a member can send").foregroundStyle(.white)
                     Text("Per file. Bigger files take more of this Mac's disk; each member's total storage is capped separately.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.5)).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Picker("Largest file a member can send", selection: Binding(get: { current }, set: { mb in
@@ -363,7 +363,7 @@ struct HostWizardView: View {
             }
             if !uploadLimitNote.isEmpty {
                 Label(uploadLimitNote, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    .font(.skMicro).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -378,9 +378,9 @@ struct HostWizardView: View {
 
     private func failedCard(_ msg: String) -> some View {
         VStack(spacing: 14) {
-            Image(systemName: "exclamationmark.triangle.fill").font(.title).foregroundStyle(.orange)
-            Text("Couldn't start the server").font(.headline).foregroundStyle(.white)
-            Text(msg).font(.caption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+            Image(systemName: "exclamationmark.triangle.fill").font(.skLargeTitle).foregroundStyle(.orange)
+            Text("Couldn't start the server").font(.skHeadline).foregroundStyle(.white)
+            Text(msg).font(.skCaption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
             Button("Try again") { startedHere = true; host.start() }.controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
         }
         .padding(24).glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
@@ -395,7 +395,7 @@ struct HostWizardView: View {
             }
             .frame(height: 140)
         } label: {
-            Text("Server log").font(.caption).foregroundStyle(.white.opacity(0.5))
+            Text("Server log").font(.skCaption).foregroundStyle(.white.opacity(0.5))
         }
         .padding(12).glassEffect(.regular, in: .rect(cornerRadius: 12, style: .continuous))
     }
@@ -500,9 +500,9 @@ struct HostInvitePanel: View {
             ScrollView {
                 VStack(spacing: 18) {
                     VStack(spacing: 6) {
-                        Text("Invite your friends").font(.title.bold()).foregroundStyle(.white)
+                        Text("Invite your friends").font(.skLargeTitle.bold()).foregroundStyle(.white)
                         Text("Send this to the people you want in. They tap it (or scan it), pick a name, and ask to join — you let them in below.")
-                            .font(.subheadline).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                            .font(.skSubhead).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                     }
                     if let invite {
                         ShareableCodeCard(
@@ -515,7 +515,7 @@ struct HostInvitePanel: View {
                     }
                     if !errorText.isEmpty {
                         Label(errorText, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            .font(.skCaption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                         Button("Try again") { Task { await prepare() } }.buttonStyle(.glass).tint(.skAccent)
                     }
                     if invite != nil {
@@ -546,7 +546,7 @@ struct HostInvitePanel: View {
         VStack(alignment: .leading, spacing: 10) {
             SectionHeader(title: "One-time link (joins instantly)", systemImage: "bolt.fill")
             Text("For one person you trust: whoever opens it first is in straight away, then it stops working.")
-                .font(.caption).foregroundStyle(.white.opacity(0.55))
+                .font(.skCaption).foregroundStyle(.white.opacity(0.55))
             if let instantInvite {
                 HStack {
                     Text(instantInvite).font(.system(.caption, design: .monospaced)).foregroundStyle(.white)
@@ -571,12 +571,12 @@ struct HostInvitePanel: View {
             SectionHeader(title: "Waiting to join", systemImage: "person.crop.circle.badge.questionmark")
             if pending.isEmpty {
                 Text("Nobody yet. Requests show up here as soon as a friend uses your invite.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.45))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.45))
             } else {
                 ForEach(pending, id: \.userId) { req in
                     HStack {
                         Circle().fill(Color.seeded(req.username).gradient).frame(width: 30, height: 30)
-                            .overlay(Text(req.username.prefix(1).uppercased()).font(.caption.bold()).foregroundStyle(.white))
+                            .overlay(Text(req.username.prefix(1).uppercased()).font(.skCaption.bold()).foregroundStyle(.white))
                         Text(req.username).foregroundStyle(.white)
                         Spacer()
                         Button("Let in") { Task { await decide(req, approve: true) } }
@@ -598,14 +598,14 @@ struct HostInvitePanel: View {
             VStack(alignment: .leading, spacing: 8) {
                 SectionHeader(title: "Your own login", systemImage: "person.badge.key")
                 Text("To use this account on your phone: open your invite there, choose Log in, and enter these. Then link the phone from Profile → Encryption.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    Text("Username").font(.caption).foregroundStyle(.white.opacity(0.5))
+                    Text("Username").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                     Spacer()
                     Text(login.username).font(.system(.callout, design: .monospaced)).foregroundStyle(.white)
                 }
                 HStack {
-                    Text("Password").font(.caption).foregroundStyle(.white.opacity(0.5))
+                    Text("Password").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                     Spacer()
                     Text(showPassword ? login.password : "••••••••••••")
                         .font(.system(.callout, design: .monospaced)).foregroundStyle(.white)

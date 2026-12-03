@@ -103,7 +103,9 @@ suspend/async-friendly APIs (login, register device, send/subscribe, key verific
 - Kotlin + Jetpack Compose; Material 3 restyled into the liquid-glass system (blur/translucency).
 - Keys in **StrongBox/TEE Keystore**; BiometricPrompt unlock.
 - Voice/video via **LiveKit Android SDK** + core key provider.
-- Push: FCM data-only messages, same decrypt-on-device rule.
+- Push: FCM data-only wakes through the blind push gateway (the gateway holds the Google key, the
+  Skwod never sees the token), same decrypt-on-device rule; without Google Play services, a
+  persistent connection instead. `docs/PUSH.md` "Android (FCM)".
 
 ## 6. Self-hostable server (`server`)
 
@@ -185,7 +187,7 @@ Permissions keep the original bigint bitmask (15 permissions). Link previews are
 | Roles / permissions (bitmask) | Ported to core + server enforcement of *metadata* only |
 | Invites / join codes | Server-issued codes; join flow gated by entitlement |
 | Search | **Client-side** over the local encrypted cache (server can't read content) |
-| Push notifications | APNs/FCM data-only wakeups; decrypt on device |
+| Push notifications | APNs / FCM wakes through the blind push gateway, no content; decrypt on device |
 | News bot | Runs as a server-side member that posts; content encrypted to the channel sender key |
 | Key backup / recovery / safety numbers | Core `KeyBackup` + `KeyTransparency`; native verification UI |
 

@@ -16,7 +16,8 @@ import androidx.core.app.Person
 
 /**
  * Every notification the app raises is LOCAL: built on this device from what this device
- * decrypted. There is no FCM, no push gateway and no Google dependency on Android.
+ * decrypted. A build with FCM configured may be woken through Google and the blind gateway
+ * ([FcmPush]); the notifications are built here all the same.
  */
 object Notifications {
     /**

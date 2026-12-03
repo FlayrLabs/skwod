@@ -36,6 +36,11 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
     var status by remember { mutableStateOf<String?>(null) }
     var pending by remember { mutableStateOf<List<JoinRequest>>(emptyList()) }
     var tick by remember { mutableStateOf(0) }
+    // May this account create invites here? Assumed so until the roles say otherwise; the host
+    // enforces it either way ([InviteRule]).
+    var mayInvite by remember { mutableStateOf(true) }
+    LaunchedEffect(space.serverId) { model.mayCreateInvites(space.serverId)?.let { mayInvite = it } }
+    val skwodLink = remember { model.skwodLink() }
 
     suspend fun refresh() {
         pending = try { model.client!!.listJoinRequests(space.serverId) } catch (_: Exception) { emptyList() }
@@ -54,16 +59,26 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
     }
 
     fun mint(kind: String) = scope.launch {
+        var failure: String? = null
         val code = withContext(Dispatchers.IO) {
             try {
                 model.client!!.inviteToSpace(space.serverId, kind,
                     if (kind == "username") reserveName.trim().lowercase() else null)
-            } catch (_: Exception) { null }
+            } catch (e: Exception) {
+                failure = (e as? uniffi.skwod_core.CoreException.Engine)?.detail ?: e.message ?: ""
+                null
+            }
         }
         if (code != null) {
             generated = kind to code
-            status = if (kind == "code") "Share this link. You'll approve each person below." else "Share this link — one paste, it includes the Skwod address."
-        } else status = "Couldn't create the invite."
+            // Copied at once (the system confirms on 13+, the row's Copy button stays too).
+            SecureClipboard.copy(ctx, inviteLink(code))
+            status = if (kind == "code") "Link copied. Share it — you'll approve each person below." else "Link copied. Share it — one paste, it includes the Skwod address."
+        } else {
+            status = InviteRule.message(failure)
+            // The host says this account can't: show what it CAN do instead.
+            if (InviteRule.failure(failure) == InviteRule.Failure.NO_PERMISSION) mayInvite = false
+        }
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
@@ -75,7 +90,13 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
 
         // Invite tools. Channel keys are provisioned automatically over E2EE on approve, so there's
         // no separate "space key" to hand out — an invite is a single link.
-        Card2 {
+        if (!mayInvite) Card2 {
+            // A member who can't create invites: why, and the Skwod link for their own devices.
+            Text("Invite people", color = Color.White, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(InviteRule.NO_PERMISSION, color = Color.White.copy(alpha = 0.65f), style = MaterialTheme.typography.bodySmall)
+            skwodLink?.let { Spacer(Modifier.height(8.dp)); SkwodLinkRow(it) }
+        } else Card2 {
             Text("Create an invite", color = Color.White, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             Button(onClick = { mint("token") }, modifier = Modifier.fillMaxWidth()) {
@@ -101,6 +122,13 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
                 CopyRow(inviteLink(code), ctx)
             }
             status?.let { Text(it, color = SkAccent, style = MaterialTheme.typography.labelSmall) }
+            // For this account's own devices: the Skwod link signs in without an invite.
+            skwodLink?.let {
+                Spacer(Modifier.height(10.dp))
+                Text("Signing in on another device of yours? Use the Skwod link — no invite needed.",
+                    color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall)
+                SkwodLinkRow(it)
+            }
         }
         Spacer(Modifier.height(14.dp))
 
@@ -167,9 +195,20 @@ private fun CopyRow(value: String, ctx: Context) {
             }
             ctx.startActivity(android.content.Intent.createChooser(send, "Share invite link"))
         }) { Icon(Icons.Filled.Share, "Share", tint = Color.White) }
-        IconButton(onClick = {
-            // An invite is a credential: flagged sensitive and cleared from the clipboard after 60 s.
-            SecureClipboard.copy(ctx, value)
-        }) { Icon(Icons.Filled.ContentCopy, "Copy", tint = Color.White) }
+        // An invite is a credential: flagged sensitive and cleared from the clipboard after 60 s.
+        CopyButton(value, compact = true)
+    }
+}
+
+/** The Skwod link (no invite code) with its Copy button. */
+@Composable
+private fun SkwodLinkRow(value: String) {
+    Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Filled.Link, null, tint = SkAccent, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(value, color = Color.White, fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodySmall, maxLines = 1, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(8.dp))
+        CopyButton(value)
     }
 }

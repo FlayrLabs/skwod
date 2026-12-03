@@ -183,11 +183,11 @@ struct GroupInviteSheet: View {
     var body: some View {
         VStack(spacing: 14) {
             Image(systemName: "person.3.fill").font(.system(size: 34)).foregroundStyle(.skAccent)
-            Text(invitation.needsReview == true ? "Review this group" : "Join this group?").font(.title2.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
+            Text(invitation.needsReview == true ? "Review this group" : "Join this group?").font(.skTitle.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
             Text(invitation.needsReview == true
                  ? "Skwod could not read part of what it had saved about your groups on this device, and this may be a group you had joined. These are the people the server lists in it NOW — they may not be the people you joined it with. If you join, your messages in it are sealed to exactly these people."
                  : "You were added to a group with the people below. If you join, your messages in it are sealed to exactly these people — nobody the server adds later.")
-                .font(.caption).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             VStack(spacing: 6) {
                 ForEach(invitation.memberUserIds, id: \.self) { id in
@@ -204,7 +204,7 @@ struct GroupInviteSheet: View {
             .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
             if changed {
                 Text("This invitation changed while you were looking at it. Nothing was joined — review who is in it again.")
-                    .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.orange).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("group.invitationChanged")
             }
@@ -219,7 +219,7 @@ struct GroupInviteSheet: View {
             .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
             .accessibilityIdentifier("group.accept")
             Button("Ignore this group", role: .destructive) { Task { await chat.decline(invitation); dismiss() } }
-                .buttonStyle(.plain).font(.caption).foregroundStyle(.red.opacity(0.9))
+                .buttonStyle(.plain).font(.skCaption).foregroundStyle(.red.opacity(0.9))
             Button("Not now") { dismiss() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
         }
         .padding(24).frame(minWidth: 360, maxWidth: 460)
@@ -236,8 +236,8 @@ struct GroupInviteRow: View {
                 .frame(width: 30, height: 30).background(Color.skAccent, in: Circle())
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Group invitation").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
-                Text("\(invitation.memberUserIds.count + 1) people · tap to see who").font(.caption2).foregroundStyle(.white.opacity(0.55))
+                Text("Group invitation").font(.skBody.weight(.semibold)).foregroundStyle(.white)
+                Text("\(invitation.memberUserIds.count + 1) people · tap to see who").font(.skMicro).foregroundStyle(.white.opacity(0.55))
             }
             Spacer(minLength: 0)
         }
@@ -285,8 +285,8 @@ struct ConversationNotices: View {
         if !chat.ignoredGroups.isEmpty {
             Button { showIgnored = true } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "eye.slash").font(.caption).foregroundStyle(.white.opacity(0.45)).accessibilityHidden(true)
-                    Text("Ignored groups (\(chat.ignoredGroups.count))").font(.caption).foregroundStyle(.white.opacity(0.55))
+                    Image(systemName: "eye.slash").font(.skCaption).foregroundStyle(.white.opacity(0.45)).accessibilityHidden(true)
+                    Text("Ignored groups (\(chat.ignoredGroups.count))").font(.skCaption).foregroundStyle(.white.opacity(0.55))
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 5).contentShape(Rectangle())
@@ -297,9 +297,9 @@ struct ConversationNotices: View {
 
     private func row(_ text: String, action: String, id: String, run: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label(text, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+            Label(text, systemImage: "exclamationmark.triangle.fill").font(.skCaption).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
-            Button(action, action: run).buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.skAccent)
+            Button(action, action: run).buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(.skAccent)
                 .accessibilityIdentifier(id)
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
@@ -314,9 +314,9 @@ struct IgnoredGroupsSheet: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(spacing: 14) {
-            Text("Ignored groups").font(.title2.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
+            Text("Ignored groups").font(.skTitle.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
             Text("Nothing of these groups is shown on this device, and their conversation ids cannot be used for anything else. If you stop ignoring one and the server still lists it, it comes back as an invitation.")
-                .font(.caption).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             VStack(spacing: 6) {
                 ForEach(chat.ignoredGroups, id: \.self) { id in
@@ -324,7 +324,7 @@ struct IgnoredGroupsSheet: View {
                         Text("Group \(id.prefix(8))").foregroundStyle(.white).lineLimit(1)
                         Spacer()
                         Button("Stop ignoring") { Task { await chat.unignore(id); if chat.ignoredGroups.isEmpty { dismiss() } } }
-                            .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.skAccent)
+                            .buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(.skAccent)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                 }
@@ -360,18 +360,18 @@ struct NewGroupSheet: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Text("New group").font(.title2.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
+            Text("New group").font(.skTitle.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
             Text(note ?? "Pick 2 to 9 people. Messages are sealed separately to every device of every member.")
-                .font(.caption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("\(chosen.count) of \(GroupDM.maxOthers)").font(.caption.weight(.semibold)).foregroundStyle(.skAccent)
+            Text("\(chosen.count) of \(GroupDM.maxOthers)").font(.skCaption.weight(.semibold)).foregroundStyle(.skAccent)
                 .accessibilityIdentifier("group.count")
             ScrollView {
                 LazyVStack(spacing: 6) {
                     if loading { ProgressView().tint(.skAccent).padding() }
                     if !loading && people.isEmpty {
                         Text("Nobody to add yet — people in your servers and your direct messages appear here.")
-                            .font(.caption).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center).padding()
+                            .font(.skCaption).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center).padding()
                     }
                     ForEach(people, id: \.userId) { p in
                         let shown = app.contacts.display(p.userId, claimedName: p.name)
@@ -397,7 +397,7 @@ struct NewGroupSheet: View {
             .frame(minHeight: 180, maxHeight: 320)
             .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
             if !message.isEmpty {
-                Label(message, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                Label(message, systemImage: "exclamationmark.triangle.fill").font(.skCaption).foregroundStyle(.orange)
             }
             Button { Task { await start() } } label: {
                 HStack(spacing: 8) {
@@ -462,6 +462,9 @@ struct GroupChatView: View {
     /// Build 51: the conversation `messages` were loaded for.
     @State private var loadedConversation: String?
     @State private var sendStates: [String: SendState] = [:]
+    /// Build 55: members whose new key is on hold for me, and the one whose note was tapped.
+    @State private var keyHeldMembers = IdentityHold.Shown()
+    @State private var keyNoteFor: String?
     @State private var reactionsByMessage: [String: [ReactionPill]] = [:]
     @State private var replyingTo: ChatMessage?
     @State private var editing: ChatMessage?
@@ -538,7 +541,10 @@ struct GroupChatView: View {
             everyoneAllowed: { _ in false },
             mentionable: group.memberUserIds.filter { !BlockList.shared.contains($0) }
                 .map { (userId: $0, name: name($0), username: group.claimedNames[$0] ?? "") },
-            typingFrom: Dictionary(group.memberUserIds.map { ($0, group.claimedNames[$0] ?? "") }, uniquingKeysWith: { first, _ in first })))
+            typingFrom: Dictionary(group.memberUserIds.map { ($0, group.claimedNames[$0] ?? "") }, uniquingKeysWith: { first, _ in first }),
+            keyHeld: { keyHeldMembers.contains($0) },
+            onKeyNote: { keyNoteFor = $0 }))
+        .keyHoldActions(userId: $keyNoteFor, name: { name($0) }, shown: keyHeldMembers, onDecided: { Task { await reloadFromCache() } })
         // Build 51: keyed on the client too (`ConversationLoadKey`).
         .task(id: ConversationLoadKey(id: group.conversationId, clientTurn: app.clientTurn)) { await load() }
         .onAppear {
@@ -587,9 +593,10 @@ struct GroupChatView: View {
         let members = Set(group.memberUserIds)
         let reactions = await client.dmReactions(conversationId: group.conversationId).filter { ContactTrust.reactionCounts(from: $0.userId, me: me, participants: members) }
         reactionsByMessage = SpaceChannelView.pills(reactions, me: me)
-        let queued = await Outbox.states(client, scope: scope)
+        let queued = await Outbox.states(client, scope: scope, nameOf: { name($0) })
         sendStates = queued.byMessage
         if let problem = queued.problem { sendError = problem }
+        keyHeldMembers = await KeyHoldMembers.held(client, among: group.memberUserIds, me: app.session?.userId)
         messages = map(allRows)
     }
 
@@ -631,7 +638,8 @@ struct GroupChatView: View {
                                createdAt: m.createdAt, attachment: parsed.attachment, music: parsed.music,
                                replyToId: m.replyToId, replyPreview: replyPreview,
                                isEdited: m.isEdited, isDeleted: m.isDeleted,
-                               sendState: isMine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(m.content ?? ""))
+                               sendState: isMine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(m.content ?? ""),
+                               linkPreview: ChatTags.linkPreview(m.content ?? ""))
         }
     }
 
@@ -737,13 +745,13 @@ struct GroupPeopleSheet: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Text("People").font(.title2.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
+            Text("People").font(.skTitle.bold()).foregroundStyle(.white).accessibilityAddTraits(.isHeader)
             Text("Messages are sealed separately to every device of every member.")
-                .font(.caption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
             if chat.group(for: group.conversationId)?.serverDisagrees == true {
                 Label("The server now lists different people for this group than the ones you joined it with. Skwod ignores that: your messages go only to the people shown here.",
                       systemImage: "exclamationmark.shield.fill")
-                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    .font(.skCaption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("group.serverDisagrees")
             }
             VStack(spacing: 6) {
@@ -769,7 +777,7 @@ struct GroupPeopleSheet: View {
             }
             .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
             if !message.isEmpty {
-                Label(message, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                Label(message, systemImage: "exclamationmark.triangle.fill").font(.skCaption).foregroundStyle(.orange)
             }
             if group.memberUserIds.count < GroupDM.maxOthers {
                 Button { adding = true } label: {
@@ -826,9 +834,9 @@ struct GroupRow: View {
                 .frame(width: 30, height: 30).background(Color.skAccent.opacity(0.25), in: Circle())
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text(chat.title(of: group)).font(.system(size: 14, weight: selected ? .semibold : .regular))
+                Text(chat.title(of: group)).font(.skBody.weight(selected ? .semibold : .regular))
                     .foregroundStyle(.white).lineLimit(1)
-                Text("\(group.memberUserIds.count + 1) people").font(.caption2).foregroundStyle(.white.opacity(0.45))
+                Text("\(group.memberUserIds.count + 1) people").font(.skMicro).foregroundStyle(.white.opacity(0.45))
             }
             Spacer(minLength: 0)
         }

@@ -84,7 +84,7 @@ struct QRScannerSheet: View {
                     VStack {
                         Spacer()
                         Text(prompt)
-                            .font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
+                            .font(.skSubhead).foregroundStyle(.white).multilineTextAlignment(.center)
                             .padding(14).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
                             .padding(24)
                     }
@@ -94,7 +94,7 @@ struct QRScannerSheet: View {
                         Text(denied
                              ? "Skwod doesn't have camera access. Allow it in Settings, or paste the link instead."
                              : "This device can't scan QR codes here. Paste the link instead.")
-                            .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                            .font(.skSubhead).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
                     }
                     .padding(32)
                 }
@@ -164,7 +164,7 @@ struct ShareableCodeCard: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Text(title).font(.caption).foregroundStyle(.white.opacity(0.55))
+            Text(title).font(.skCaption).foregroundStyle(.white.opacity(0.55))
             QRCodeView(text: value, size: qrSize)
             Text(value)
                 .font(.system(.caption, design: .monospaced)).foregroundStyle(.white.opacity(0.85))
@@ -178,7 +178,7 @@ struct ShareableCodeCard: View {
                 .buttonStyle(.glass)
             }
             if let caption {
-                Text(caption).font(.caption2).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
+                Text(caption).font(.skMicro).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
             }
         }
         .frame(maxWidth: .infinity)

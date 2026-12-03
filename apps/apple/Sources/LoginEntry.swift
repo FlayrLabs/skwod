@@ -120,3 +120,200 @@ enum OwnerSetupLink {
         return notAnInvite
     }
 }
+
+/// One way in (build 53.1): paste or open a link, type a username and password, "Continue".
+///
+/// Each skwod is its own server with its own accounts: an account on one skwod does not exist on
+/// another. What "Continue" sends first depends on where the link points (`firstRequest`):
+/// - a skwod this device already knows: sign in. A refused sign-in (401: the host answers the same
+///   for an unknown username and a wrong password, so nothing tells whether a username exists) on
+///   an invite OFFERS a new account, created only after the person says so and types the password
+///   again; without a code it explains that a new account needs an invite link.
+/// - a NEW skwod, with an invite code: create the account (the password twice). A password is never
+///   tried there as a sign-in unless the person taps "Sign in" (their username is taken there): a
+///   link to someone's own host must not collect the password a person uses elsewhere.
+/// - a NEW skwod, no code (a Skwod link): sign in, after a one-time "Sign in to …?" with the key.
+/// And no password goes anywhere whose pinned key failed its check (`maySendPassword`).
+/// Same rules and words as Android's `AccountFlow`.
+enum AccountFlow {
+    /// What "Continue" sends.
+    enum Request: Equatable {
+        case signIn
+        case signUp
+        /// Ask "Sign in to …?" first; nothing is sent until the person says yes.
+        case confirmHost
+    }
+
+    /// - `knownHost`: a workspace of this device, or a skwod it signed into before (by key).
+    /// - `hostConfirmed`: the person already said yes to "Sign in to …?" for this host.
+    /// - `chosenSignIn`: the person tapped "Sign in" after "already taken" on a new skwod.
+    static func firstRequest(knownHost: Bool, hasInviteCode: Bool, hostConfirmed: Bool, chosenSignIn: Bool) -> Request {
+        if knownHost { return .signIn }
+        if hasInviteCode { return chosenSignIn ? .signIn : .signUp }
+        return hostConfirmed ? .signIn : .confirmHost
+    }
+
+    /// What the host's key check said, before any request that carries a password.
+    enum PinCheck: Equatable {
+        /// A p2p host: the connection only succeeds if the other end holds the key in the link.
+        case keyProven
+        /// A classic https host this device has no pin for (nothing to compare yet).
+        case unpinned
+        /// It claims to be a skwod this device is in, but failed the pinned-key proof.
+        case mismatch
+    }
+
+    static func maySendPassword(_ pin: PinCheck) -> Bool { pin != .mismatch }
+
+    /// On a new skwod's invite, when to offer the explicit "Sign in" (the only way a password is
+    /// tried there as a sign-in): the username is taken there, or the invite can't make an account
+    /// any more (spent, expired, refused — 403) — a member who reinstalled still gets back in.
+    static func offersSignIn(afterSignUpError errorText: String?, inviteRefused: Bool) -> Bool {
+        if inviteRefused { return true }
+        guard let errorText else { return false }
+        if isTaken(errorText) { return true }
+        if let status = SessionRefusal.httpStatus(errorText) { return status == 403 }
+        return errorText.lowercased().contains("forbidden")
+    }
+
+    /// Under a refused invite on a new skwod, beside "Sign in".
+    static func inviteRefusedSignIn(_ known: String?) -> String {
+        "Already have an account on \(name(known))? Sign in instead."
+    }
+
+    /// A sign-up refused because the username is taken there (409).
+    static func isTaken(_ errorText: String) -> Bool {
+        if let status = SessionRefusal.httpStatus(errorText) { return status == 409 }
+        let d = errorText.lowercased()
+        return d.contains("409") || d.contains("conflict")
+    }
+
+    /// What the form shows after "Continue".
+    enum Outcome: Equatable {
+        /// Signed in: the usual device step follows (link approval, pairing).
+        case signedIn
+        /// Bad credentials, and the link carries an invite code: offer Create account / Try again.
+        case offerCreate
+        /// Bad credentials, no invite code: explain that a new account needs an invite link.
+        case needsInvite
+        /// Anything else: the usual sentence for that error.
+        case failed
+    }
+
+    static func afterSignIn(succeeded: Bool, errorText: String, hasInviteCode: Bool) -> Outcome {
+        if succeeded { return .signedIn }
+        guard isBadCredentials(errorText) else { return .failed }
+        return hasInviteCode ? .offerCreate : .needsInvite
+    }
+
+    /// The core's error for a refused sign-in: the host answers 401 for a wrong password and for
+    /// a username it doesn't have alike (`http status 401: …`). The status decides when there is one.
+    static func isBadCredentials(_ errorText: String) -> Bool {
+        if let status = SessionRefusal.httpStatus(errorText) { return status == 401 }
+        return errorText.lowercased().contains("unauthorized")
+    }
+
+    /// Why a confirmed create can't go ahead yet. `.ok` is the ONLY answer that may call sign-up.
+    enum CreateCheck: Equatable { case ok, notConfirmed, noInviteCode, badUsername, tooShort, mismatch }
+
+    static func createCheck(confirmed: Bool, inviteCode: String?, username: String,
+                            password: String, passwordAgain: String) -> CreateCheck {
+        guard confirmed else { return .notConfirmed }
+        guard let inviteCode, !inviteCode.isEmpty else { return .noInviteCode }
+        let validName = (3...32).contains(username.count)
+            && username.allSatisfy { ($0.isASCII && $0.isLowercase && $0.isLetter) || ($0.isASCII && $0.isNumber) || $0 == "_" }
+        guard validName else { return .badUsername }
+        guard password.count >= 8 else { return .tooShort }
+        guard password == passwordAgain else { return .mismatch }
+        return .ok
+    }
+
+    /// The skwod's name as these sentences use it: the name this device already knows for it (or
+    /// a classic server's domain), else "this skwod". Never a name taken from the link, and never
+    /// the placeholder "My Skwod" (it names nothing). The host tells its name to members only.
+    static func name(_ known: String?) -> String {
+        let n = (known ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if n.isEmpty || ["my skwod", "skwod"].contains(n.lowercased()) { return "this skwod" }
+        return n
+    }
+
+    // MARK: words
+
+    static let continueButton = "Continue"
+    static let signInButton = "Sign in"
+    static let cancelButton = "Cancel"
+
+    /// Above the fields, on a new skwod opened from an invite.
+    static func newHere(_ known: String?) -> String {
+        "New to \(name(known))? Choose a username and a new password for it — don't reuse a password from another skwod."
+    }
+
+    static func taken(_ known: String?, username: String) -> String {
+        "\(username) is already taken on \(name(known)). If that's your account here, sign in instead."
+    }
+
+    /// The one-time question before a password goes to a new skwod reached by a link without a code.
+    static func confirmHost(_ known: String?) -> String {
+        "Sign in to \(name(known))? Only continue if this link came from one of your own devices or someone you trust."
+    }
+    static let createButton = "Create account"
+    static let tryAgainButton = "Try again"
+    static let passwordAgain = "Password again"
+
+    static func offerCreate(_ known: String?, username: String) -> String {
+        "No account with that username and password on \(name(known)). Create a new account “\(username)” here? Accounts don't carry over between skwods."
+    }
+
+    static func needsInvite(_ known: String?) -> String {
+        "Wrong username or password for \(name(known)). To create an account here you need an invite link."
+    }
+
+    /// Under the "Password again" field, for each check that is not `.ok`.
+    static func problem(_ check: CreateCheck) -> String? {
+        switch check {
+        case .ok, .notConfirmed: return nil
+        case .noInviteCode: return "Creating an account needs an invite link from the host."
+        case .badUsername: return "Usernames are 3–32 characters: a–z, 0–9, underscore."
+        case .tooShort: return "Passwords need at least 8 characters. Go back and pick a longer one."
+        case .mismatch: return "The passwords don't match."
+        }
+    }
+}
+
+/// Hosts the person said yes to in "Sign in to …?" (`AccountFlow.confirmHost`), by their stored
+/// address (`skwod://join/<key>` names the key itself). Only addresses — nothing secret.
+enum HostConfirmStore {
+    private static let key = "confirmed-sign-in-hosts"
+
+    static func contains(_ address: String, defaults: UserDefaults = .standard) -> Bool {
+        (defaults.stringArray(forKey: key) ?? []).contains(address)
+    }
+
+    static func add(_ address: String, defaults: UserDefaults = .standard) {
+        var list = defaults.stringArray(forKey: key) ?? []
+        guard !list.contains(address) else { return }
+        list.append(address)
+        defaults.set(Array(list.suffix(50)), forKey: key)
+    }
+
+    /// The skwod at these addresses was erased, forgotten or signed out of: signing in to it
+    /// again asks again.
+    static func remove(_ addresses: [String], defaults: UserDefaults = .standard) {
+        let list = defaults.stringArray(forKey: key) ?? []
+        let kept = list.filter { !addresses.contains($0) }
+        if kept.count != list.count { defaults.set(kept, forKey: key) }
+    }
+
+    /// Full reset.
+    static func clearAll(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
+    }
+
+    /// The addresses a workspace may have been confirmed under: its stored address, and (p2p)
+    /// `skwod://join/<node id>`.
+    static func addresses(server: String, nodeId: String?) -> [String] {
+        var out = [server]
+        if let nodeId, !nodeId.isEmpty { out.append("skwod://join/\(nodeId)") }
+        return out
+    }
+}

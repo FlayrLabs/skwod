@@ -149,14 +149,14 @@ struct UpdateBanner: View {
     @ViewBuilder private func subtitle(_ info: Updater.Available) -> some View {
         switch updater.phase {
         case .downloading(let p):
-            Text("Downloading… \(Int(p * 100))%").font(.caption2).foregroundStyle(.white.opacity(0.6))
+            Text("Downloading… \(Int(p * 100))%").font(.skMicro).foregroundStyle(.white.opacity(0.6))
         case .installing:
-            Text("Installing — the app will relaunch…").font(.caption2).foregroundStyle(.white.opacity(0.6))
+            Text("Installing — the app will relaunch…").font(.skMicro).foregroundStyle(.white.opacity(0.6))
         case .failed(let msg):
-            Text(msg).font(.caption2).foregroundStyle(.red.opacity(0.9))
+            Text(msg).font(.skMicro).foregroundStyle(.red.opacity(0.9))
         default:
             if !info.notes.isEmpty {
-                Text(info.notes).font(.caption2).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                Text(info.notes).font(.skMicro).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
             }
         }
     }
@@ -196,7 +196,7 @@ struct HostNewerBanner: View {
                     Text(SessionRefusal.hostNewerTitle)
                         .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
                     Text("Your account, keys and messages are still here.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.6))
                 }
                 Spacer(minLength: 8)
                 Button {

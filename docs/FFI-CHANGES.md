@@ -878,3 +878,18 @@ throwaway member of their own instead of the session's member connection (`SECUR
 Metadata); over https each is made on a new connection. They may take a dial longer the first time
 in a batch, and fail (as unreachable) rather than use the member connection when no throwaway can
 be dialed. The apps need no change: they make no anonymous request themselves.
+
+## Build 55 — a contact's key change is held until this member decides
+
+`SECURITY.md` → "A contact's key change is held until each member decides".
+
+| Function | What changed |
+|---|---|
+| `ContactStatus` | `sends_held` is true for ANY contact with a held key change (not only a verified one). New: `held_incoming: u32` (messages from the new key held — show ONE row), `key_blocked: bool` (the user blocked a new key; nothing else held), `was_verified: bool`. `accept_fingerprint` covers the live devices and the held keys — never a blocked one. |
+| `accept_identity_change(user_id, device_id, shown)` | Takes on exactly the held keys `shown` covers (refused with `IdentityChanged` if that set changed); never lifts a Block. Delivers what was held, in order, sends the held DMs (it flushes the outbox) and tells the user's other devices. |
+| `reject_identity_change(user_id, shown)` *new* | "Block this key": discards what the held keys sent and drops what they send later; held DMs to the contact then fail ("Not sent: you blocked their new security key."). Told to the user's other devices. |
+| `unblock_identity_change(user_id)` *new* | Undo: the blocked keys are held (and asked about) again. Local to this device. |
+| `take_held_arrivals() -> Vec<String>` *new* | Contacts a held message arrived from since the last call — once per hold. A notification says at most "Message held: <Name>'s security key changed", and only with a name the app trusts. The NSE calls it after `process_notification_inbox`. |
+| `PendingSend` | New `held_for: String?`; `state` may be `"held"` (waits for the user's decision on `held_for`'s key — show "On hold — waiting for you to accept <Name>'s new key"; it is not a failure and needs no Retry). A send queued behind a held one in the same conversation is shown held too. |
+| `OutboxReport` | New `held: u32`. |
+| `take_security_notices` | `identity_changed` with an empty `device_id` now means "a hold started" for any contact; the per-device `unverified_contact_device` of the same key change is folded into it. |

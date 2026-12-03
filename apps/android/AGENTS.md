@@ -98,10 +98,10 @@ Unless the Android maintainer asks for it in the task you were given:
   - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the
     old `skwod.connection` channel is deleted on start).
 
-  - Link previews, made on this phone (`LinkPreview.kt`, `ui/LinkPreviewCard.kt`, Settings →
-    Link previews): https only, never local/private addresses, every redirect re-checked, size and
-    time limits, YouTube/Reddit through their oEmbed endpoints. The server never fetches links. While a card shows,
-    the address itself is not repeated as text (`LinkPolicy.withoutPreviewedLink`).
+  - Link previews are the sender's (0.54: "Add preview" in the composer, `LinkPreviewWire`), drawn as the
+    maintainer's card (`LinkPreviewCard`: cyan bar, pixel-font site, full-width picture). YouTube and Reddit
+    use their oEmbed endpoints. While a card shows, the address itself is not repeated as text
+    (`LinkPolicy.withoutPreviewedLink`). Settings → Link previews turns "Add preview" off.
 
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.

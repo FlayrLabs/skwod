@@ -47,6 +47,9 @@ enum SafeImage {
         return src
     }
 
+    /// Would `decode` read this at all (an allowed type, a plausible size)? Header only.
+    static func decodable(_ data: Data) -> Bool { source(data) != nil }
+
     /// Decode `data` to at most `maxEdge` px on its long edge (orientation applied), or nil if it
     /// is not an image or fails the bounds above.
     static func decode(_ data: Data, maxEdge: Int = displayEdge) -> CGImage? {
@@ -58,6 +61,13 @@ enum SafeImage {
             kCGImageSourceShouldCacheImmediately: true,
         ]
         return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+
+    /// The image type of a file, from its own bytes (nil: not an image ImageIO recognises).
+    static func contentType(of url: URL) -> UTType? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let id = CGImageSourceGetType(src) as String?, let t = UTType(id), t.conforms(to: .image) else { return nil }
+        return t
     }
 
     /// The uniform type of encoded image data, from its own header.
@@ -72,11 +82,12 @@ enum SafeImage {
     /// transparency survives); everything else — JPEG, HEIC, TIFF, RAW — becomes JPEG.
     ///
     /// Returns nil when the data is not a still image this can re-encode. Animated images (GIF,
-    /// APNG, animated WebP) are returned as nil too: re-encoding would freeze them, and callers
-    /// send those as ordinary files. They carry no camera metadata.
+    /// APNG, animated WebP) are returned as nil too: re-encoding would freeze them. A file
+    /// caller then cleans a GIF or WebP frame by frame and refuses anything else
+    /// (`OutboundImage`).
     static func stripped(_ data: Data, maxEdge: Int = outboundEdge, quality: CGFloat = 0.85) -> (data: Data, type: UTType)? {
         guard let src = source(data), CGImageSourceGetCount(src) == 1,
-              let cg = decode(data, maxEdge: maxEdge) else { return nil }
+              let decoded = decode(data, maxEdge: maxEdge), let cg = neutralColor(decoded) else { return nil }
         let isPNG = (CGImageSourceGetType(src) as String?) == UTType.png.identifier
         let outType: UTType = isPNG ? .png : .jpeg
         let out = NSMutableData()
@@ -88,8 +99,26 @@ enum SafeImage {
         return (out as Data, outType)
     }
 
+    /// The same pixels drawn into a generic colour space — sRGB, or Display P3 for a wide-gamut
+    /// source — so the encoder embeds that standard profile and never the source's own (build
+    /// 54 review, M5). A screenshot or an edited photo carries the ICC profile of the display
+    /// or device it came from: its description names the display model, and its header the
+    /// date the profile was made. Only those generic profiles ever leave this device.
+    static func neutralColor(_ cg: CGImage) -> CGImage? {
+        let wide = cg.colorSpace?.isWideGamutRGB ?? false
+        guard let space = CGColorSpace(name: wide ? CGColorSpace.displayP3 : CGColorSpace.sRGB) else { return nil }
+        let opaque = [.none, .noneSkipFirst, .noneSkipLast].contains(cg.alphaInfo)
+        let info = opaque ? CGImageAlphaInfo.noneSkipLast.rawValue : CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(data: nil, width: cg.width, height: cg.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: space, bitmapInfo: info) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+        return ctx.makeImage()
+    }
+
     /// True when encoded image data still carries location or camera metadata. Used by tests and
-    /// the DEBUG self-check; the send path never relies on it (it always re-encodes).
+    /// the DEBUG self-check; the send path never relies on it (it re-encodes, cleans or refuses:
+    /// `OutboundImage`). Five keys are not every place a file can carry such details.
     static func hasPrivateMetadata(_ data: Data) -> Bool {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else { return false }
@@ -118,6 +147,34 @@ enum SafeImage {
         cache.setObject(cg, forKey: key, cost: cg.bytesPerRow * cg.height)
         return cg
     }
+}
+
+/// How a picture sent as a FILE leaves this device (build 54 review, M6). By what it is, never by
+/// whether a handful of metadata keys happen to be absent: a picture is re-encoded from its
+/// pixels (`SafeImage.stripped`), or — a GIF or WebP — rewritten with its frames only
+/// (`AnimatedImageRules`), or refused. There is no "send it as it is": an APNG, an animated
+/// HEIC, a PSD or anything else that can't be cleaned may carry text chunks, XMP, an ICC
+/// profile or a thumbnail no five-key check knows about. Whatever leaves goes under a neutral
+/// name (`photo-<send time>.<ext>`), never the camera's or the user's file name.
+enum OutboundImage: Equatable {
+    case stripped(Data, UTType)
+    case animated(Data, ext: String, mime: String)
+    case refused
+
+    static let refusedSentence = "This picture can't be cleaned of its hidden details (like where and when it was taken), so it wasn't sent. Save it as a JPEG or PNG and send that."
+
+    static func decide(_ data: Data) -> OutboundImage {
+        if let clean = SafeImage.stripped(data) { return .stripped(clean.data, clean.type) }
+        if AnimatedImageRules.isGIF(data) || AnimatedImageRules.isWebP(data) {
+            guard let frames = AnimatedImageRules.clean(data) else { return .refused }
+            return AnimatedImageRules.isGIF(data) ? .animated(frames, ext: "gif", mime: "image/gif")
+                                                  : .animated(frames, ext: "webp", mime: "image/webp")
+        }
+        return .refused
+    }
+
+    /// The name a picture is sent under: when it was sent, nothing of where it came from.
+    static func neutralName(ext: String, now: Date = Date()) -> String { "photo-\(Int(now.timeIntervalSince1970)).\(ext)" }
 }
 
 extension Image {

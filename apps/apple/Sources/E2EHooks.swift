@@ -462,9 +462,8 @@ enum E2E {
             guard let found = await user(arg), let convo = try? await client.openDm(peerUserId: found.userId) else { note(command, "error: no such user"); return true }
             let status = await client.contactStatus(userId: found.userId)
             let pending = await client.pendingSends(scope: "dm:\(convo)").filter { $0.kind == "send" }
-            let failedOnIdentity = pending.contains { $0.state == "failed" && IdentityHold.isIdentityFailure($0.error ?? "") }
-            let hold = IdentityHold.decide(sendsHeld: status.sendsHeld, devices: status.devices, unvouchedDevices: status.unvouchedDevices, failedOnIdentity: failedOnIdentity)
-            note(command, "hold=\(hold) held=\(status.sendsHeld) devices=\(status.devices) unvouched=\(status.unvouchedDevices) verified=\(status.verified) sends=[\(pending.map { $0.state == "failed" ? "failed: \($0.error ?? "")" : $0.state }.joined(separator: " | "))]")
+            let hold = IdentityHold.decide(sendsHeld: status.sendsHeld, keyBlocked: status.keyBlocked, heldSends: pending.contains { $0.state == "held" })
+            note(command, "hold=\(hold) held=\(status.sendsHeld) devices=\(status.devices) unvouched=\(status.unvouchedDevices) heldIncoming=\(status.heldIncoming) verified=\(status.verified) sends=[\(pending.map { $0.state == "failed" ? "failed: \($0.error ?? "")" : $0.state }.joined(separator: " | "))]")
         case "retryheld":
             // retryheld:<user> — what Accept on the banner does after `accept_identity_change`.
             guard let found = await user(arg), let convo = try? await client.openDm(peerUserId: found.userId) else { note(command, "error: no such user"); return true }

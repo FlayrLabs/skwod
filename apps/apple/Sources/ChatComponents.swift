@@ -78,6 +78,9 @@ struct ChatSurface: View {
     @Environment(\.messageExtras) private var surfaceExtras
     /// Who the draft mentions so far (ranges into the draft).
     @State private var mentionPayload = MentionPayload()
+    /// Build 54: the preview for a link in the draft (fetched here, on the sender's device, only
+    /// when the person taps "Add preview").
+    @StateObject private var linkPreview = ComposerLinkPreview()
     @State private var mentionHighlight = 0
     /// The reader is at the newest message (new ones are followed; read markers advance).
     @State private var atBottom = true
@@ -147,6 +150,16 @@ struct ChatSurface: View {
         }
         // Drop files or images (a Finder drag, the screenshot thumbnail, a picture from another
         // app, iPad drag and drop) anywhere on the chat: they wait in the composer like "Attach".
+        .onChange(of: draft) { _, d in linkPreview.draftChanged(d) }
+        .onChange(of: conversationId) { _, _ in linkPreview.reset() }
+        // The first "Add preview" ever: what it does, before anything is fetched.
+        .alert("Add a link preview?", isPresented: Binding(get: { linkPreview.explaining },
+                                                          set: { if !$0 && linkPreview.explaining { linkPreview.explanationAnswered(add: false) } })) {
+            Button("Add preview") { linkPreview.explanationAnswered(add: true) }
+            Button("Not now", role: .cancel) { linkPreview.explanationAnswered(add: false) }
+        } message: {
+            Text(LinkPreviewSetting.explanation)
+        }
         .onDrop(of: ComposerIntake.dropTypes, isTargeted: $dropTargeted) { providers in
             guard acceptsAttachments else { return false }
             // Tagged with the conversation it was dropped on: a load that finishes after a
@@ -159,7 +172,7 @@ struct ChatSurface: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(Color.skAccent, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
                     .background(Color.skAccent.opacity(0.06))
-                    .overlay(Label("Drop to attach", systemImage: "paperclip").font(.headline).foregroundStyle(.white))
+                    .overlay(Label("Drop to attach", systemImage: "paperclip").font(.skHeadline).foregroundStyle(.white))
                     .padding(8)
                     .allowsHitTesting(false)
             }
@@ -178,6 +191,32 @@ struct ChatSurface: View {
             if let typing { TypingIndicatorBar(center: typing) }
             if let banner = composingBanner {
                 ComposeBanner(text: banner.text, isEdit: banner.isEdit, onCancel: { onCancelCompose?() })
+            }
+            if composingBanner?.isEdit != true {
+                if let p = linkPreview.preview {
+                    LinkPreviewCard(preview: p, onRemove: { linkPreview.dismiss() })
+                        .padding(.horizontal, 12).padding(.top, 6)
+                } else if linkPreview.loadingURL != nil {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Adding preview…").font(.skCaption).foregroundStyle(.white.opacity(0.5))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.top, 6)
+                } else if linkPreview.offeredURL != nil {
+                    // Nothing is fetched until this is tapped (the page would see this device's IP).
+                    Button { linkPreview.addTapped() } label: {
+                        Label("Add preview", systemImage: "link")
+                            .font(.skCaption.weight(.semibold)).foregroundStyle(.white.opacity(0.75))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(.white.opacity(0.06), in: Capsule())
+                            .overlay(Capsule().strokeBorder(.skAccent.opacity(0.25), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.top, 6)
+                    .accessibilityIdentifier("composer.addPreview")
+                }
             }
             ChatComposer(draft: $draft, sending: sending, sendError: intakeError ?? sendError,
                          placeholder: placeholder, onSend: sendWithMentions, canSend: canSend,
@@ -224,8 +263,12 @@ struct ChatSurface: View {
         let names = Dictionary(surfaceExtras.mentionable.map { ($0.userId, MentionAutocomplete.tokenSource(name: $0.name, username: $0.username)) }, uniquingKeysWith: { a, _ in a })
         let payload = MentionAutocomplete.reconcile(mentionPayload, draft: draft, names: names)
         // (Nothing is taken from the composer unless it goes out.)
-        guard onSend(payload.isEmpty ? draft : MentionCodec.encode(draft, payload)) else { return }
+        // The link preview (if any) sits before the mentions trailer (`LinkPreviewWire`); an
+        // edit carries none.
+        let text = composingBanner?.isEdit == true ? draft : linkPreview.text(for: draft)
+        guard onSend(payload.isEmpty ? text : MentionCodec.encode(text, payload)) else { return }
         mentionPayload = MentionPayload()
+        linkPreview.reset()
         // Sending always goes to the bottom (now, and again when the message shows up).
         justSent = true
         scrollToBottomRequest &+= 1
@@ -284,6 +327,8 @@ struct ChatSurface: View {
             .confirmingLinks()
             #if os(iOS)
             .modifier(PullToRefresh(action: onPullToRefresh))
+            // Two fingers make the conversation's text bigger or smaller (kept across launches).
+            .modifier(ChatTextPinch())
             #endif
             #if os(iOS)
             // The keyboard goes away the usual ways: drag the list down, or tap the list. The tap
@@ -499,13 +544,13 @@ struct ChatSurface: View {
         HStack {
             Spacer()
             if reachedStart {
-                Text("This is the start of \(title)").font(.caption).foregroundStyle(.white.opacity(0.35))
+                Text("This is the start of \(title)").font(.skCaption).foregroundStyle(.white.opacity(0.35))
             } else if loadingOlder {
                 ProgressView().controlSize(.small)
             } else {
                 Button(action: load) {
                     Label("Load older messages", systemImage: "arrow.up.circle")
-                        .font(.caption.weight(.semibold)).foregroundStyle(.skAccent)
+                        .font(.skCaption.weight(.semibold)).foregroundStyle(.skAccent)
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(.white.opacity(0.06), in: Capsule())
                 }
@@ -527,9 +572,9 @@ struct ChatSurface: View {
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 8) {
             Image(systemName: "lock.circle.fill").font(.system(size: 40)).foregroundStyle(.skAccent.opacity(0.6))
-            Text("This is the beginning of \(title)").font(.title3.weight(.bold)).foregroundStyle(.white)
+            Text("This is the beginning of \(title)").font(.skTitle3.weight(.bold)).foregroundStyle(.white)
             Text("Messages here are end-to-end encrypted — only members can read them.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.5))
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.5))
         }
         .padding(.horizontal, 20).padding(.top, 24)
     }
@@ -550,7 +595,7 @@ struct SystemRowView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: row.icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(tint)
             VStack(alignment: .leading, spacing: 4) {
-                Text(text).font(.system(size: 12.5)).foregroundStyle(.white.opacity(row.warning ? 0.9 : 0.6))
+                Text(text).font(.skFootnote).foregroundStyle(.white.opacity(row.warning ? 0.9 : 0.6))
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 10) {
                     if createdAt > 0 {
@@ -601,6 +646,9 @@ private struct MessageRow: View {
     @State private var actionSheet = false
     /// The emoji picker from the reaction row's "+" (iOS).
     @State private var reactionPicker = false
+    /// The row is being held (iOS): a pressed highlight until the sheet opens or the finger lifts.
+    @State private var pressed = false
+    @State private var holding = false
     #endif
 
     var body: some View {
@@ -621,7 +669,16 @@ private struct MessageRow: View {
             #if os(iOS)
             // iPhone / iPad: a long press opens the message's action sheet (reactions first, then
             // what can be done with it) — one thumb-sized place for everything.
-            .onLongPressGesture(minimumDuration: 0.4) { if !message.isDeleted && hasActions { actionSheet = true } }
+            .background(pressed ? Color.white.opacity(0.07) : .clear)
+            .onLongPressGesture(minimumDuration: 0.4, perform: {
+                if !message.isDeleted && hasActions { actionSheet = true }
+            }, onPressingChanged: { down in
+                // A finger resting on the row lights it (not a finger passing by in a scroll).
+                holding = down
+                guard down, !message.isDeleted, hasActions else { pressed = false; return }
+                Task { try? await Task.sleep(for: .milliseconds(110)); if holding { pressed = true } }
+            })
+            .onChange(of: actionSheet) { _, open in if !open { pressed = false } }
             .sensoryFeedback(.impact(weight: .medium), trigger: actionSheet) { _, now in now }
             .emojiPickerSheet(isPresented: $reactionPicker) { e in onReact?(message, e) }
             .sheet(isPresented: $actionSheet) {
@@ -650,7 +707,8 @@ private struct MessageRow: View {
                 // Reserve the avatar gutter (the time shows there on hover: `HoverRow`).
                 Color.clear.frame(width: 40, height: 1)
             } else {
-                AvatarImage(key: message.authorId.map(AvatarStore.userKey), name: message.author, size: 40)
+                // A tap shows the picture large (as on Android).
+                TappableAvatar(key: message.authorId.map(AvatarStore.userKey), name: message.author, size: 40)
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -658,23 +716,27 @@ private struct MessageRow: View {
                     // The quoted-reply line above the message.
                     HStack(spacing: 4) {
                         Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 9)).foregroundStyle(.white.opacity(0.35))
-                        Text(preview).font(.system(size: 12)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+                        Text(preview).font(.skFootnote).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
                     }
                 }
                 if !grouped {
                     HStack(spacing: 8) {
                         Text(message.mine ? "You" : message.author)
-                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                            .font(.skName).foregroundStyle(.white)
                         // The plain name above; its trust as a small badge (build 49).
                         if !message.mine, let id = message.authorId, let badge = extras.authorBadge?(id), badge != .none {
                             TrustBadgeButton(userId: id, name: message.author, badge: badge)
                         }
-                        Text(fullTime).font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
+                        Text(fullTime).font(.skCaption).foregroundStyle(.white.opacity(0.4))
+                    }
+                    // Build 55: this member's new key is on hold for me (channels and groups).
+                    if !message.mine, let id = message.authorId, extras.keyHeld?(id) == true {
+                        KeyHoldNote(name: message.author) { extras.onKeyNote?(id) }
                     }
                 }
                 messageBody
                 if message.isEdited && !message.isDeleted {
-                    Text("(edited)").font(.system(size: 10)).foregroundStyle(.white.opacity(0.3))
+                    Text("(edited)").font(.skMicro).foregroundStyle(.white.opacity(0.3))
                 }
                 if let state = message.sendState, !message.isDeleted {
                     SendStateLine(state: state, onRetry: extras.onRetry, onDiscard: extras.onDiscard)
@@ -684,8 +746,8 @@ private struct MessageRow: View {
                         ForEach(message.reactionPills) { r in
                             Button { onReact?(message, r.emoji) } label: {
                                 HStack(spacing: 3) {
-                                    Text(r.emoji).font(.caption)
-                                    if r.count > 1 { Text("\(r.count)").font(.caption2).foregroundStyle(.white.opacity(0.7)) }
+                                    Text(r.emoji).font(.skCaption)
+                                    if r.count > 1 { Text("\(r.count)").font(.skMicro).foregroundStyle(.white.opacity(0.7)) }
                                 }
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background((r.mine ? Color.skAccent.opacity(0.28) : .white.opacity(0.08)), in: Capsule())
@@ -697,7 +759,7 @@ private struct MessageRow: View {
                         // Add another reaction: the full picker (iPhone/iPad).
                         if onReact != nil {
                             Button { reactionPicker = true } label: {
-                                Image(systemName: "face.smiling").font(.caption)
+                                Image(systemName: "face.smiling").font(.skCaption)
                                     .padding(.horizontal, 8).padding(.vertical, 3)
                                     .background(.white.opacity(0.08), in: Capsule())
                                     .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
@@ -765,7 +827,7 @@ private struct MessageRow: View {
     /// else renders with inline markdown (bold/italic/`code`/links), links tinted with the accent.
     @ViewBuilder private var messageBody: some View {
         if message.isDeleted {
-            Text("message deleted").font(.system(size: 14)).italic().foregroundStyle(.white.opacity(0.35))
+            Text("message deleted").font(.skBody).italic().foregroundStyle(.white.opacity(0.35))
         } else if let attachment = message.attachment {
             // Still uploading (the descriptor names a placeholder, not a blob): progress, not a
             // download button.
@@ -775,8 +837,8 @@ private struct MessageRow: View {
                 AttachmentView(attachment: attachment)
             }
             if !message.body.isEmpty {
-                Text(MessageText.attributed(message.body)).font(.system(size: 15)).foregroundStyle(.white.opacity(0.92))
-                    .tint(.skAccent)
+                Text(MessageText.attributed(message.body)).font(.skBody).foregroundStyle(.white.opacity(0.92))
+                    .tint(LinkSafety.linkColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else if let track = message.music {
@@ -789,14 +851,16 @@ private struct MessageRow: View {
             // own whose click-tracking hit-tests the whole text on the main thread (the build-44
             // hang: 1.4 s in NSTextSelectionNavigation), and on iOS it takes the long press the
             // message menu needs. "Copy Text" and "Select Text…" are in that menu instead.
-            Text(renderedBody).font(.system(size: 15)).foregroundStyle(.white.opacity(0.92))
-                .tint(.skAccent)
+            Text(renderedBody).font(.skBody).foregroundStyle(.white.opacity(0.92))
+                .tint(LinkSafety.linkColor)
                 .fixedSize(horizontal: false, vertical: true)
                 .environment(\.openURL, OpenURLAction { url in
                     if let uid = MentionRender.userId(from: url) { profileFor = uid; return .handled }
                     confirmedOpenURL(url)   // every other link still goes through its confirmation
                     return .handled
                 })
+            // Build 54: the sender's preview of a link in it (drawn from the message alone).
+            if let p = message.linkPreview { LinkPreviewCard(preview: p).padding(.top, 4) }
         }
     }
 
@@ -807,9 +871,8 @@ private struct MessageRow: View {
     }
 
     private var renderedBody: AttributedString {
-        let base = MessageText.attributed(message.body)
-        guard !message.mentions.isEmpty, let label = extras.mentionLabel else { return base }
-        return MentionRender.apply(base, visible: message.body, payload: message.mentions, label: label,
+        guard !message.mentions.isEmpty, let label = extras.mentionLabel else { return MessageText.attributed(message.body) }
+        return MentionRender.apply(visible: message.body, payload: message.mentions, text: MessageText.attributed, label: label,
                                    everyoneAllowed: extras.everyoneAllowed?(message.authorId) ?? false,
                                    trust: { extras.mentionBadge?($0) })
     }
@@ -856,22 +919,22 @@ private struct ChatHeader<Actions: View>: View {
             // Channels render as a muted `#` glyph beside the bold name.
             if title.hasPrefix("#") {
                 Image(systemName: "number")
-                    .font(.system(size: 17, weight: .medium)).foregroundStyle(.white.opacity(0.45))
-                Text(title.dropFirst()).font(.system(size: 16, weight: .bold)).foregroundStyle(.white)
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.45))
+                Text(title.dropFirst()).font(.skHeadline).foregroundStyle(.white)
                     .lineLimit(1).layoutPriority(2)
             } else {
-                Text(title).font(.system(size: 16, weight: .bold)).foregroundStyle(.white)
+                Text(title).font(.skHeadline).foregroundStyle(.white)
                     .lineLimit(1).layoutPriority(2)
             }
             if let subtitle {
                 Text("·").foregroundStyle(.white.opacity(0.3))
-                Text(subtitle).font(.system(size: 12)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+                Text(subtitle).font(.skFootnote).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
             }
             if let onlineCount {
                 // Kept whole: the server name truncates first.
                 HStack(spacing: 4) {
                     Circle().fill(Color.green).frame(width: 7, height: 7)
-                    Text("\(onlineCount) online").font(.system(size: 12)).foregroundStyle(.white.opacity(0.55))
+                    Text("\(onlineCount) online").font(.skFootnote).foregroundStyle(.white.opacity(0.55))
                 }
                 .fixedSize()
                 .layoutPriority(1)
@@ -910,21 +973,26 @@ private struct ChatComposer: View {
     @State private var showFilePicker = false
     @State private var showMusicPicker = false
     @State private var showCamera = false
+    /// A photo from the camera or library, in the editor before it is sent (iOS).
+    @State private var pendingPhoto: PendingPhoto?
     @State private var showLibrary = false
+    /// What went wrong reading a picked photo or video (the send itself reports in `sendError`).
+    @State private var pickError: String?
+    @State private var preparingPick = false
 
     var body: some View {
         VStack(spacing: 4) {
-            if let sendError {
+            if let sendError = sendError ?? pickError {
                 Text(sendError)
-                    .font(.caption).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
+                    .font(.skCaption).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 4)
                     .accessibilityIdentifier("chat.sendError")
             }
-            if uploading {
+            if uploading || preparingPick {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Text("Encrypting and uploading…").font(.caption).foregroundStyle(.white.opacity(0.55))
+                    Text(preparingPick && !uploading ? "Preparing…" : "Encrypting and uploading…").font(.skCaption).foregroundStyle(.white.opacity(0.55))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
             }
@@ -983,11 +1051,18 @@ private struct ChatComposer: View {
             MusicSearchSheet { onSendMusic?($0) }
         }
         #if os(iOS)
-        .fullScreenCover(isPresented: $showCamera) {
-            CameraPicker { data in onSendImage?(data) }.ignoresSafeArea()
-        }
-        .sheet(isPresented: $showLibrary) {
-            LibraryPicker { data in onSendImage?(data) }
+        // A photo taken or picked opens in the editor first (filters, crop, rotate — build 55);
+        // Send there sends it, through the same strip as before.
+        .cameraCapture(isPresented: $showCamera) { data in pendingPhoto = PendingPhoto(data: data) }
+        // The system picker itself, at once: photos, and videos wherever files can be sent.
+        .libraryPicker(isPresented: $showLibrary, preparing: $preparingPick, onImage: { data in pickError = nil; pendingPhoto = PendingPhoto(data: data) },
+                       onMovie: onSendFile.map { send in { url in pickError = nil; send(url) } },
+                       onFailure: { pickError = $0 })
+        .photoEditorCover(item: $pendingPhoto) { photo in
+            PhotoEditorView(original: photo.data, doneTitle: "Send", onDone: { edited in
+                pendingPhoto = nil
+                onSendImage?(edited)
+            }, onCancel: { pendingPhoto = nil })
         }
         #endif
     }
@@ -997,10 +1072,12 @@ private struct ChatComposer: View {
             Menu {
                 #if os(iOS)
                 if onSendImage != nil {
-                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    if CameraAccess.available {
                         Button { showCamera = true } label: { Label("Take Photo", systemImage: "camera") }
                     }
-                    Button { showLibrary = true } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
+                    Button { showLibrary = true } label: {
+                        Label(onSendFile != nil ? "Photos & Videos" : "Photo Library", systemImage: "photo.on.rectangle")
+                    }
                     // The text field ignores pasted images; this takes them. (Reading the
                     // clipboard asks the user's permission the first time.)
                     if UIPasteboard.general.hasImages {
@@ -1092,7 +1169,7 @@ private struct ComposeBanner: View {
             Image(systemName: isEdit ? "pencil" : "arrowshape.turn.up.left.fill")
                 .font(.system(size: 12)).foregroundStyle(.skAccent)
             Text(isEdit ? "Editing message" : text)
-                .font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
             Spacer(minLength: 0)
             Button(action: onCancel) {
                 Image(systemName: "xmark.circle.fill").font(.system(size: 15)).foregroundStyle(.white.opacity(0.5))
@@ -1222,10 +1299,12 @@ private struct MessageActionsPopover<Items: View>: View {
     @ViewBuilder let items: Items
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) { items }
-            .buttonStyle(.borderless)
+        VStack(alignment: .leading, spacing: 1) { items }
+            // Each item highlights under the pointer and while clicked (build 55).
+            .buttonStyle(.skMenuItem)
             .labelStyle(.titleAndIcon)
-            .padding(10)
+            .font(.skBody)
+            .padding(6)
             .frame(minWidth: 200, alignment: .leading)
             .simultaneousGesture(TapGesture().onEnded { dismiss() })
     }
@@ -1236,7 +1315,7 @@ private struct SelectableTextSheet: View {
     let text: String
     var body: some View {
         ScrollView {
-            Text(text).font(.system(size: 15)).foregroundStyle(.white)
+            Text(text).font(.skBody).foregroundStyle(.white)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
@@ -1282,7 +1361,7 @@ private struct SyncStatusChip: View {
                 }
             }
         }
-        .font(.caption)
+        .font(.skCaption)
         .foregroundStyle(.white.opacity(0.85))
         .padding(.horizontal, 12).padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
@@ -1328,7 +1407,7 @@ private struct NewMessagesBar: View {
             Button(action: onJump) {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
-                    Text(text).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(text).font(.skSubhead.weight(.semibold)).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -1356,7 +1435,7 @@ private struct JumpToNewPill: View {
         Button(action: onTap) {
             HStack(spacing: 5) {
                 Image(systemName: "arrow.down").font(.system(size: 12, weight: .bold))
-                Text("\(count) new").font(.system(size: 13, weight: .semibold))
+                Text("\(count) new").font(.skSubhead.weight(.semibold))
             }
             .foregroundStyle(.black)
             .padding(.horizontal, 12).padding(.vertical, 8)
@@ -1409,7 +1488,7 @@ private struct MessageActionSheet: View {
                                 .frame(maxWidth: .infinity, minHeight: 48)
                                 .background(isMine(e) ? Color.skAccent.opacity(0.28) : .white.opacity(0.07), in: Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SkRowButtonStyle(cornerRadius: 24))
                         .accessibilityLabel("React \(e)")
                         .padding(.horizontal, 3)
                     }
@@ -1419,7 +1498,7 @@ private struct MessageActionSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 48)
                             .background(.white.opacity(0.07), in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SkRowButtonStyle(cornerRadius: 24))
                     .accessibilityLabel("More reactions")
                     .accessibilityIdentifier("messageActions.moreReactions")
                     .padding(.horizontal, 3)
@@ -1487,12 +1566,13 @@ private struct MessageActionSheet: View {
                 Text(title)
                 Spacer()
             }
-            .font(.system(size: 16))
+            .font(.skBody)
             .foregroundStyle(destructive ? Color.red : .white)
             .padding(.horizontal, 14).frame(minHeight: 48)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        // A clear pressed state on every row (build 55).
+        .buttonStyle(SkRowButtonStyle(cornerRadius: 12, destructive: destructive))
         .accessibilityIdentifier("messageActions.\(title)")
     }
 }

@@ -35,9 +35,13 @@ class SecurityRowsTest {
         assertFalse(added.warning)
         val changed = row("""{"kind":"identity_changed","user_id":"u-sam","device_id":"","by_user_id":null,"was_verified":true}""")!!
         assertTrue(changed.warning); assertEquals("View safety number", changed.actionLabel)
-        assertTrue(changed.text.contains("different security key"))
+        // Build 55: no device named — a hold started, for any contact (verified or not).
+        assertTrue(changed.text.startsWith("sam's security key changed. Messages to and from them were put on hold"))
         val unverifiedChange = row("""{"kind":"identity_changed","user_id":"u-sam","device_id":"","by_user_id":null,"was_verified":false}""")!!
-        assertFalse(unverifiedChange.warning)
+        assertTrue(unverifiedChange.warning)
+        // A device named: a different key was presented for it and refused.
+        val refused = row("""{"kind":"identity_changed","user_id":"u-sam","device_id":"ffff0000aaaa","by_user_id":null,"was_verified":false}""")!!
+        assertFalse(refused.warning); assertTrue(refused.text.contains("different security key") && refused.text.contains("refused"))
         val unvouched = row("""{"kind":"unverified_contact_device","user_id":"u-sam","device_id":"ffff0000aaaa","by_user_id":null,"was_verified":false}""")!!
         assertTrue(unvouched.warning); assertEquals("View safety number", unvouched.actionLabel)
     }

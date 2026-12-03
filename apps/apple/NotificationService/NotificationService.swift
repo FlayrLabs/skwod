@@ -442,7 +442,7 @@ enum NotificationDecryptor {
         // announced one of these in the seconds since. Then it is not said again. An id is
         // claimed only for a banner that is about to be made.
         let claimed = Set(NotificationState.markAnnounced(shown.map { candidates[$0].message.messageId }, workspaceId: w.id))
-        let results: [(result: Result, at: Int64)] = shown.compactMap { i in
+        var results: [(result: Result, at: Int64)] = shown.compactMap { i in
             let (scope, message) = candidates[i]
             guard claimed.contains(message.messageId) else { return nil }
             let name = names[scope] ?? "New message"
@@ -456,6 +456,16 @@ enum NotificationDecryptor {
             return (Result(title: title, body: preview(MentionCodec.visible(message.content ?? "")), thread: scope),
                     AnnounceWindow.rank(createdAt: message.createdAt, now: nowMs))
         }
+        // Build 55: a message held because its sender's security key changed is never shown —
+        // at most "Message held: <Name>'s security key changed", once per key change, and only
+        // with a name the app holds for that person (none: no banner of its own). Not for
+        // someone blocked, nor in a muted skwod.
+        if !skwodMuted {
+            for uid in await client.takeHeldArrivals() where !blocked.contains(uid) {
+                guard let line = IdentityHold.notification(name: MentionNotice.senderName(authorId: uid, names: names)) else { continue }
+                results.append((Result(title: line.title, body: line.body, thread: "held:\(uid)"), AnnounceWindow.rank(createdAt: nowMs, now: nowMs)))
+            }
+        }
         // The quiet line only when everything was read and none of it needs the user;
         // anything unread, unreadable or unchecked keeps the visible "New message".
         guard !results.isEmpty else {
@@ -467,13 +477,5 @@ enum NotificationDecryptor {
         return .messages(results)
     }
 
-    private static func preview(_ body: String) -> String {
-        if body.hasPrefix("\u{2}skwod/attach|") { return "Sent an attachment" }
-        if body.hasPrefix("\u{2}skwod/music|") { return "Shared a song" }
-        if body.hasPrefix("\u{2}skwod/feed|") { return "Posted to the feed" }
-        if body.hasPrefix("\u{2}skwod/story|") { return "Added to their story" }
-        if body.hasPrefix("\u{2}skwod/") { return "New activity" }
-        let oneLine = body.replacingOccurrences(of: "\n", with: " ")
-        return oneLine.count > 180 ? String(oneLine.prefix(180)) + "…" : oneLine
-    }
+    private static func preview(_ body: String) -> String { NotificationPreview.text(body) }
 }

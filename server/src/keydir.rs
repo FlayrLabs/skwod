@@ -297,13 +297,21 @@ pub(crate) async fn device_proof_signer(
     if timestamp < 0 || (now - timestamp).abs() > DEVICE_OP_WINDOW_MS {
         return Ok(None);
     }
-    let identities: Vec<(String, Vec<u8>)> =
-        sqlx::query_as("SELECT device_id, identity_key FROM user_devices WHERE user_id = $1").bind(user_id).fetch_all(&state.db).await?;
-    let Some(signer) = identities
+    // In a stable order: a server before 0.53.1 could seat two rows for one identity key
+    // (DUPLICATE-DEVICE-ROWS.md), and then which row signed must not depend on the scan order.
+    let identities: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT device_id, identity_key FROM user_devices WHERE user_id = $1 ORDER BY created_at, device_id")
+        .bind(user_id)
+        .fetch_all(&state.db)
+        .await?;
+    let verified: Vec<String> = identities
         .into_iter()
-        .find(|(_, ik)| skwod_crypto::link::verify_device_op(ik, op, user_id, target, timestamp as u64, payload, &signature))
+        .filter(|(_, ik)| skwod_crypto::link::verify_device_op(ik, op, user_id, target, timestamp as u64, payload, &signature))
         .map(|(device, _)| device)
-    else {
+        .collect();
+    // Several rows verified only when they share the identity key: any of them is the signer.
+    // The one the operation is about, if it is among them (the 409 of a registration names the
+    // newest such row and the install re-keys THAT one), else the oldest.
+    let Some(signer) = verified.iter().find(|d| d.as_str() == target).or(verified.first()).cloned() else {
         return Ok(None);
     };
     // Single use. The record is keyed on WHAT WAS SIGNED (op, account, target, timestamp, payload
@@ -842,6 +850,20 @@ async fn register_device(
     let mut recovery_key_consumed = false;
     // The QR pair request this registration rides on (build 48), claimed again atomically below.
     let mut pair_request: Option<String> = None;
+    // 0.53.1: an identity that already is a device of the account is never seated again
+    // beside itself (two rows of one identity, and removing either tombstones both), and a
+    // registration never MOVES that row either: a registration proves neither the identity key
+    // (its prekey signatures are public, replayable from the bundle) nor the install. The
+    // install that holds the identity re-keys the device instead (`rekey_device`: a fresh
+    // identity-key proof over the keys and install hash, and the install secret), with the
+    // recovery key when it has one; the 409 names the row so it can. Looked at before anything
+    // is spent (a recovery-key proof, a link approval), and again under the account lock.
+    // A reset removes every row first, so it is not refused here.
+    if !req.force {
+        if let Some(existing) = row_of_identity(&state.db, &auth.user_id, &identity_key).await? {
+            return Err(ApiError::AlreadyADevice(existing));
+        }
+    }
     let admission = match (&account, req.link.as_ref()) {
         (None, _) if count == 0 => Admission::First,
         // A link from a device CURRENTLY on the account.
@@ -1021,6 +1043,12 @@ async fn register_device(
         // sign-in stays (with a rotation of it whose answer is outstanding: `end_other_sessions`).
         crate::auth::end_other_sessions(&mut tx, &auth.user_id, &auth.session_hash, crate::auth::presented_rotation_key(&headers).as_deref()).await?;
     }
+    // Under the lock: a registration of the same identity that committed meanwhile.
+    if !matches!(admission, Admission::ResetByPin | Admission::ResetAfterHold(..)) {
+        if let Some(existing) = row_of_identity(&mut *tx, &auth.user_id, &identity_key).await? {
+            return Err(ApiError::AlreadyADevice(existing));
+        }
+    }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM user_devices WHERE user_id = $1")
         .bind(&auth.user_id)
         .fetch_one(&mut *tx)
@@ -1184,6 +1212,87 @@ pub struct RekeyRequest {
     pub recovery_auth: Option<String>,
 }
 
+/// The keys an install uploads when it takes a device on (a re-key), all verified by the caller.
+struct InstallKeys<'a> {
+    registration_id: u32,
+    signed: &'a SignedKey,
+    last_resort: &'a SignedKey,
+    one_time: &'a OneTimeKeys,
+    delivery_key: &'a [u8],
+    install_hash: &'a [u8],
+}
+
+/// Move `device_id` to the calling install, inside the caller's transaction (which has taken
+/// the account lock): new keys, new install hash, and the generation goes up, so the install it
+/// was restored FROM — if it is still around, holding the same identity key — is refused from
+/// here on (`require_device_session`) instead of running as a clone. Binds the calling session
+/// at the new generation and returns it.
+async fn move_device_here(tx: &mut sqlx::Transaction<'_, sqlx::Any>, auth: &AuthUser, device_id: &str, keys: &InstallKeys<'_>, device_name: Option<Vec<u8>>, now: i64) -> Result<i64, ApiError> {
+    sqlx::query(
+        "UPDATE user_devices SET registration_id = $1, signed_prekey_id = $2, signed_prekey = $3, signed_prekey_sig = $4,
+             kyber_last_resort_id = $5, kyber_last_resort = $6, kyber_last_resort_sig = $7, delivery_key = $8,
+             spk_timestamp = $9, last_active_at = $10, generation = generation + 1,
+             device_name_ciphertext = COALESCE($13, device_name_ciphertext), install_hash = $14, legacy_unbound = 0
+         WHERE user_id = $11 AND device_id = $12",
+    )
+    .bind(keys.registration_id as i64)
+    .bind(keys.signed.id as i64)
+    .bind(&keys.signed.public)
+    .bind(&keys.signed.signature)
+    .bind(keys.last_resort.id as i64)
+    .bind(&keys.last_resort.public)
+    .bind(&keys.last_resort.signature)
+    .bind(keys.delivery_key)
+    .bind(now)
+    .bind(now)
+    .bind(&auth.user_id)
+    .bind(device_id)
+    .bind(device_name)
+    .bind(keys.install_hash)
+    .execute(&mut **tx)
+    .await?;
+    // Old prekeys and queued envelopes were for key material that no longer exists.
+    for table in ["one_time_prekeys", "sealed_envelopes"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1 AND device_id = $2"))
+            .bind(&auth.user_id)
+            .bind(device_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    insert_one_time_keys(tx, &auth.user_id, device_id, keys.one_time, now).await?;
+    sqlx::query("DELETE FROM device_recoveries WHERE user_id = $1 AND device_id = $2").bind(&auth.user_id).bind(device_id).execute(&mut **tx).await?;
+    let generation: i64 = sqlx::query_scalar("SELECT generation FROM user_devices WHERE user_id = $1 AND device_id = $2")
+        .bind(&auth.user_id)
+        .bind(device_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    // The restoring session speaks for the device at the NEW generation. Every session bound
+    // at an older one — the install this was restored from — now fails `require_device_session`
+    // with 409; it stays signed in, so that install can be told why it stopped.
+    bind_session_to(&mut **tx, auth, device_id, generation).await?;
+    // The install this was restored from is not woken any more: a push wake says "something
+    // happened in your account now" to whoever holds that phone. Its registrations go (and
+    // ones that never said which device they belong to — those installs register again).
+    sqlx::query("DELETE FROM push_registrations WHERE user_id = $1 AND session_hash <> $2 AND (device_id = $3 OR device_id IS NULL)")
+        .bind(&auth.user_id)
+        .bind(&auth.session_hash)
+        .bind(device_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(generation)
+}
+
+/// The account's device row holding `identity_key`, if any. There should be at most one; a
+/// server before 0.53.1 could seat a duplicate (`register_device`), and then the row most
+/// recently moved or used is the device.
+async fn row_of_identity<'e>(db: impl sqlx::Executor<'e, Database = sqlx::Any>, user_id: &str, identity_key: &[u8]) -> Result<Option<String>, ApiError> {
+    Ok(sqlx::query_scalar("SELECT device_id FROM user_devices WHERE user_id = $1 AND identity_key = $2 ORDER BY generation DESC, last_active_at DESC, created_at DESC LIMIT 1")
+        .bind(user_id)
+        .bind(identity_key)
+        .fetch_optional(db)
+        .await?)
+}
+
 /// Replace ALL prekeys of an existing device while keeping its identity key and device id — used
 /// after a key-backup restore, where the identity survives but every prekey private half is gone.
 /// The new prekey signatures must verify under the device's STORED identity key, which proves the
@@ -1275,60 +1384,8 @@ async fn rekey_device(
     if !crate::auth::lock_account(&mut tx, &auth.user_id).await? {
         return Err(ApiError::Unauthorized);
     }
-    // A re-key means the device moved to another install (a key-backup restore). The generation
-    // goes up, so the install it was restored FROM — if it is still around, holding the same
-    // identity key — is refused from here on (`require_device_session`) instead of running as a clone.
-    sqlx::query(
-        "UPDATE user_devices SET registration_id = $1, signed_prekey_id = $2, signed_prekey = $3, signed_prekey_sig = $4,
-             kyber_last_resort_id = $5, kyber_last_resort = $6, kyber_last_resort_sig = $7, delivery_key = $8,
-             spk_timestamp = $9, last_active_at = $10, generation = generation + 1,
-             device_name_ciphertext = COALESCE($13, device_name_ciphertext), install_hash = $14, legacy_unbound = 0
-         WHERE user_id = $11 AND device_id = $12",
-    )
-    .bind(req.registration_id as i64)
-    .bind(signed.id as i64)
-    .bind(&signed.public)
-    .bind(&signed.signature)
-    .bind(last_resort.id as i64)
-    .bind(&last_resort.public)
-    .bind(&last_resort.signature)
-    .bind(&delivery_key)
-    .bind(now)
-    .bind(now)
-    .bind(&auth.user_id)
-    .bind(&device_id)
-    .bind(device_name)
-    .bind(&install_hash)
-    .execute(&mut *tx)
-    .await?;
-    // Old prekeys and queued envelopes were for key material that no longer exists.
-    for table in ["one_time_prekeys", "sealed_envelopes"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1 AND device_id = $2"))
-            .bind(&auth.user_id)
-            .bind(&device_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    insert_one_time_keys(&mut tx, &auth.user_id, &device_id, &one_time, now).await?;
-    sqlx::query("DELETE FROM device_recoveries WHERE user_id = $1 AND device_id = $2").bind(&auth.user_id).bind(&device_id).execute(&mut *tx).await?;
-    let generation: i64 = sqlx::query_scalar("SELECT generation FROM user_devices WHERE user_id = $1 AND device_id = $2")
-        .bind(&auth.user_id)
-        .bind(&device_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    // The restoring session speaks for the device at the NEW generation. Every session bound
-    // at an older one — the install this was restored from — now fails `require_device_session`
-    // with 409; it stays signed in, so that install can be told why it stopped.
-    bind_session_to(&mut *tx, &auth, &device_id, generation).await?;
-    // The install this was restored from is not woken any more: a push wake says "something
-    // happened in your account now" to whoever holds that phone. Its registrations go (and
-    // ones that never said which device they belong to — those installs register again).
-    sqlx::query("DELETE FROM push_registrations WHERE user_id = $1 AND session_hash <> $2 AND (device_id = $3 OR device_id IS NULL)")
-        .bind(&auth.user_id)
-        .bind(&auth.session_hash)
-        .bind(&device_id)
-        .execute(&mut *tx)
-        .await?;
+    let keys = InstallKeys { registration_id: req.registration_id, signed: &signed, last_resort: &last_resort, one_time: &one_time, delivery_key: &delivery_key, install_hash: &install_hash };
+    let generation = move_device_here(&mut tx, &auth, &device_id, &keys, device_name, now).await?;
     tx.commit().await?;
     state.limiter.hit(&rekey_budget, crate::limiter::HOUR);
     // To the account's own devices — every open socket of the account re-checks its session
@@ -1531,6 +1588,37 @@ async fn replace_verifier(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &s
     }
 }
 
+/// When the recovery key was last changed or removed, for as long as that matters (one hold) —
+/// what `GET /devices` reports as `recovery_key_changed_at`.
+async fn recovery_key_changed_at<'e>(db: impl sqlx::Executor<'e, Database = sqlx::Any>, user_id: &str, now: i64) -> Result<Option<i64>, ApiError> {
+    Ok(sqlx::query_scalar("SELECT max(replaced_at) FROM backup_keys WHERE user_id = $1 AND replaced_at > $2").bind(user_id).bind(now - RESET_DELAY_MS).fetch_one(db).await?)
+}
+
+/// The change time THIS call recorded (0.53.1), returned to the device that made the change so
+/// it can tell its own change from another's in the listing, on the server's clock. `None`
+/// when the call recorded none (no change, or one whose listed time is an earlier change's: a
+/// key saved after a removal, a compromise report while only an overlap key was left), or when
+/// any OTHER change lies within the hold window. Adopting the time then would hide that other
+/// change from this device.
+async fn recorded_change(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, changed: bool, now: i64) -> Result<Option<i64>, ApiError> {
+    if !changed {
+        return Ok(None);
+    }
+    // Another change within the hold window would be collapsed into this one: the listing
+    // reports only the latest, so a device that took this time as "mine" would never be told
+    // of the other. Then return none — this device is told once, like anyone.
+    let others: i64 = sqlx::query_scalar("SELECT count(*) FROM backup_keys WHERE user_id = $1 AND replaced_at > $2 AND replaced_at <> $3")
+        .bind(user_id)
+        .bind(now - RESET_DELAY_MS)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+    if others > 0 {
+        return Ok(None);
+    }
+    Ok(recovery_key_changed_at(&mut **tx, user_id, now).await?.filter(|t| *t == now))
+}
+
 /// "My recovery key is compromised" — from a current device of the account. The key in force
 /// is retired at once (no overlap: the point is that someone else may hold it) and the backup
 /// sealed under it is no longer served. The devices are told to save a new one.
@@ -1539,11 +1627,12 @@ async fn recovery_key_compromised(State(state): State<AppState>, auth: AuthUser,
     let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
     let retired = replace_verifier(&mut tx, &auth.user_id, None, now, Retire::Compromised).await?;
+    let changed_at = recorded_change(&mut tx, &auth.user_id, retired, now).await?;
     tx.commit().await?;
     if retired {
         announce_recovery_key_change(&state, &auth.user_id, now).await;
     }
-    Ok(Json(json!({ "success": true, "retired": retired })))
+    Ok(Json(json!({ "success": true, "retired": retired, "recovery_key_changed_at": changed_at })))
 }
 
 #[derive(Deserialize)]
@@ -1575,11 +1664,12 @@ async fn remove_tombstoned_device(
         return Err(ApiError::NotFound);
     }
     let retired = replace_verifier(&mut tx, &auth.user_id, None, now, Retire::Compromised).await?;
+    let changed_at = recorded_change(&mut tx, &auth.user_id, retired, now).await?;
     tx.commit().await?;
     if retired {
         announce_recovery_key_change(&state, &auth.user_id, now).await;
     }
-    Ok(Json(json!({ "success": true, "recovery_key_retired": retired })))
+    Ok(Json(json!({ "success": true, "recovery_key_retired": retired, "recovery_key_changed_at": changed_at })))
 }
 
 /// Tell every device of the account that its recovery key was changed or removed.
@@ -2036,11 +2126,7 @@ async fn list_devices(State(state): State<AppState>, auth: AuthUser) -> Result<J
     let erased: Vec<(String, Vec<u8>, i64)> =
         sqlx::query_as("SELECT device_id, identity_key, created_at FROM device_tombstones WHERE user_id = $1 AND reason = 'self_erased' ORDER BY created_at").bind(&auth.user_id).fetch_all(&state.db).await?;
     let erased: Vec<Value> = erased.into_iter().map(|(device_id, identity_key, at)| json!({ "device_id": device_id, "identity_key": B64.encode(identity_key), "erased_at": at })).collect();
-    let changed_at: Option<i64> = sqlx::query_scalar("SELECT max(replaced_at) FROM backup_keys WHERE user_id = $1 AND replaced_at > $2")
-        .bind(&auth.user_id)
-        .bind(now - RESET_DELAY_MS)
-        .fetch_one(&state.db)
-        .await?;
+    let changed_at = recovery_key_changed_at(&state.db, &auth.user_id, now).await?;
     Ok(Json(json!({
         "user_id": auth.user_id,
         // When a restore with the recovery key IN FORCE becomes instant (null: none on record),
@@ -2325,12 +2411,13 @@ async fn delete_device(
     // identity with it). The key in force is retired AT ONCE as compromised — no overlap, never
     // served or accepted again — and every remaining device is told to save a new one.
     let key_retired = removed_by_sibling && replace_verifier(&mut tx, &auth.user_id, None, now, Retire::Compromised).await?;
+    let changed_at = recorded_change(&mut tx, &auth.user_id, key_retired, now).await?;
     tx.commit().await?;
     announce_device_removed(&state, &auth.user_id, &device_id).await;
     if key_retired {
         announce_recovery_key_change(&state, &auth.user_id, now).await;
     }
-    Ok(Json(json!({ "success": true, "recovery_key_retired": key_retired })))
+    Ok(Json(json!({ "success": true, "recovery_key_retired": key_retired, "recovery_key_changed_at": changed_at })))
 }
 
 /// Tell the account's devices, the members of every server it is in and its DM partners that
@@ -3082,6 +3169,7 @@ async fn put_backup(
         // A changed key voids every outstanding challenge.
         sqlx::query("DELETE FROM backup_auth_nonces WHERE user_id = $1").bind(&auth.user_id).execute(&mut *tx).await?;
     }
+    let changed_at = recorded_change(&mut tx, &auth.user_id, changed, now).await?;
     tx.commit().await?;
     if changed {
         announce_recovery_key_change(&state, &auth.user_id, now).await;
@@ -3091,7 +3179,7 @@ async fn put_backup(
         // stay restorable for the hold period.
         state.rt.publish(&crate::rt::user_topic(&auth.user_id), "backup_updated", json!({ "at": now }));
     }
-    Ok(Json(json!({ "success": true, "recovery_key_instant_from": instant_from })))
+    Ok(Json(json!({ "success": true, "recovery_key_instant_from": instant_from, "recovery_key_changed_at": changed_at })))
 }
 
 /// One backup as `get_backup` serves it.
@@ -3289,11 +3377,12 @@ async fn delete_backup(State(state): State<AppState>, auth: AuthUser, headers: a
     sqlx::query("DELETE FROM e2ee_key_backups WHERE user_id = $1").bind(&auth.user_id).execute(&mut *tx).await?;
     let changed = replace_verifier(&mut tx, &auth.user_id, None, now, Retire::Replaced).await?;
     sqlx::query("DELETE FROM backup_auth_nonces WHERE user_id = $1").bind(&auth.user_id).execute(&mut *tx).await?;
+    let changed_at = recorded_change(&mut tx, &auth.user_id, changed, now).await?;
     tx.commit().await?;
     if changed {
         announce_recovery_key_change(&state, &auth.user_id, now).await;
     }
-    Ok(Json(json!({ "success": true })))
+    Ok(Json(json!({ "success": true, "recovery_key_changed_at": changed_at })))
 }
 
 // ---- registration PIN ----

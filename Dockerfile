@@ -63,6 +63,16 @@ RUN apt-get update \
 COPY --from=builder /build/server/target/release/skwod /usr/local/bin/skwod
 # Found by the server next to its own binary; bound to 127.0.0.1 only, never published.
 COPY --from=livekit /out/livekit-server /usr/local/bin/livekit-server
+# OCI labels. The release workflow passes the build number and commit (and sets the same labels
+# itself); a local build says "dev". The image workflow's publish guard reads the version label.
+ARG SKWOD_VERSION=dev
+ARG SKWOD_REVISION=""
+LABEL org.opencontainers.image.title="skwod-server" \
+      org.opencontainers.image.description="Skwod server: end-to-end encrypted, self-hosted group chat (with LiveKit for calls)" \
+      org.opencontainers.image.source="https://github.com/FlayrLabs/skwod" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.version="${SKWOD_VERSION}" \
+      org.opencontainers.image.revision="${SKWOD_REVISION}"
 # Who the server runs as when a platform has to start the container as root (see below).
 ENV SKWOD_RUN_AS=1000:1000 \
     SKWOD_DATA=/data \

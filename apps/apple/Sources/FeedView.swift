@@ -32,6 +32,10 @@ struct FeedView: View {
                             }
                         }
                         .padding()
+                        #if os(macOS)
+                        .frame(maxWidth: 640)
+                        .frame(maxWidth: .infinity)
+                        #endif
                     }
                     .refreshable { await feed.refresh() }
                 }
@@ -43,8 +47,8 @@ struct FeedView: View {
                 }
             }
             .sheet(isPresented: $showCompose) {
-                PostComposer(sources: feed.sources, preferred: chat.currentServer?.serverId) { text, music, photo, serverId in
-                    Task { await feed.post(text: text, music: music, photo: photo, serverId: serverId) }
+                PostComposer(sources: feed.sources, preferred: chat.currentServer?.serverId) { text, music, clip, photo, serverId in
+                    Task { await feed.post(text: text, music: music, clip: clip, photo: photo, serverId: serverId) }
                 }
             }
             .storyEditorCover(isPresented: $showStoryComposer) {
@@ -108,7 +112,7 @@ struct FeedView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(feed.sendPhase?.label(what) ?? "Posting your \(what)…").font(.caption).foregroundStyle(.white.opacity(0.6))
+                    Text(feed.sendPhase?.label(what) ?? "Posting your \(what)…").font(.skCaption).foregroundStyle(.white.opacity(0.6))
                 }
                 if case .uploading(let fraction)? = feed.sendPhase {
                     ProgressView(value: min(max(fraction, 0), 1)).tint(.skAccent)
@@ -120,18 +124,18 @@ struct FeedView: View {
         if let error = feed.error {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text(error).font(.caption).foregroundStyle(.white.opacity(0.9)).fixedSize(horizontal: false, vertical: true)
+                Text(error).font(.skCaption).foregroundStyle(.white.opacity(0.9)).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if feed.failedDraft != nil {
                     // Nothing was lost: the same story or post can go out again.
                     Button("Try again") { Task { await feed.retryFailed() } }
-                        .font(.caption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
+                        .font(.skCaption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
                         .disabled(feed.posting)
                         .accessibilityIdentifier("feed.retry")
                     Button("Discard") { feed.discardFailed() }
-                        .font(.caption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.white.opacity(0.6))
+                        .font(.skCaption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.white.opacity(0.6))
                 } else {
-                    Button("OK") { feed.error = nil }.font(.caption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
+                    Button("OK") { feed.error = nil }.font(.skCaption.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.skAccent)
                 }
             }
             .padding(12)
@@ -184,18 +188,18 @@ struct FeedView: View {
                     .overlay {
                         if uploading {
                             if case .uploading(let f)? = feed.sendPhase {
-                                Text("\(Int((min(max(f, 0), 1) * 100).rounded()))%").font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(.white)
+                                Text("\(Int((min(max(f, 0), 1) * 100).rounded()))%").font(.skCaption.weight(.bold).monospacedDigit()).foregroundStyle(.white)
                             } else {
                                 ProgressView().controlSize(.small).tint(.white)
                             }
                         } else if failed {
-                            Image(systemName: "arrow.clockwise").foregroundStyle(.orange).font(.title3.bold())
+                            Image(systemName: "arrow.clockwise").foregroundStyle(.orange).font(.skTitle3.bold())
                         } else {
-                            Image(systemName: "plus").foregroundStyle(.skAccent).font(.title3.bold())
+                            Image(systemName: "plus").foregroundStyle(.skAccent).font(.skTitle3.bold())
                         }
                     }
             }
-            Text(uploading ? "Sending…" : failed ? "Try again" : "Your story").font(.caption).foregroundStyle(.white.opacity(0.7))
+            Text(uploading ? "Sending…" : failed ? "Try again" : "Your story").font(.skCaption).foregroundStyle(.white.opacity(0.7))
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(uploading ? (feed.sendPhase?.label("story") ?? "Sending your story") : failed ? "Your story wasn't sent. Try again" : "Your story")
@@ -216,7 +220,7 @@ struct FeedView: View {
                         .offset(x: 22, y: 22)
                 }
             }
-            Text(s.author).font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(1).frame(maxWidth: 62)
+            Text(s.author).font(.skCaption).foregroundStyle(.white.opacity(0.7)).lineLimit(1).frame(maxWidth: 62)
         }
     }
 
@@ -225,23 +229,23 @@ struct FeedView: View {
             img.resizable().scaledToFill().frame(width: 56, height: 56).clipShape(Circle())
         } else {
             Circle().fill(Color.seeded(s.author).gradient).frame(width: 56, height: 56)
-                .overlay(Text(s.author.prefix(1).uppercased()).font(.headline).foregroundStyle(.white))
+                .overlay(Text(s.author.prefix(1).uppercased()).font(.skHeadline).foregroundStyle(.white))
         }
     }
 
     private var noSpaceState: some View {
         VStack(spacing: 14) {
             Image(systemName: "square.stack.3d.up.slash").font(.system(size: 54)).foregroundStyle(.white.opacity(0.25))
-            Text("No server yet").font(.title3.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
+            Text("No server yet").font(.skTitle3.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
             Text("Create or join a server to share end-to-end encrypted posts and stories with your crew.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center).padding(.horizontal, 40)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center).padding(.horizontal, 40)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var emptyPosts: some View {
         Text("No posts yet — share something with the crew.")
-            .font(.subheadline).foregroundStyle(.white.opacity(0.45)).padding(.vertical, 30).frame(maxWidth: .infinity)
+            .font(.skSubhead).foregroundStyle(.white.opacity(0.45)).padding(.vertical, 30).frame(maxWidth: .infinity)
     }
 
 }
@@ -251,16 +255,19 @@ struct PostComposer: View {
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var music: MusicTrack?
+    /// Which part of the song the post plays (build 55: the same picker as a story's).
+    @State private var clip = MusicClip.fallback
     @State private var pickerItem: PhotosPickerItem?
     @State private var imageData: Data?
     @State private var showMusic = false
     @State private var showEditor = false
+    @State private var showCamera = false
     /// The servers whose feed this can go to. With more than one, the composer asks which.
     var sources: [FeedSource] = []
     var preferred: String? = nil
     @State private var target: String?
-    /// (text, song, photo, server id — nil when there was nothing to choose).
-    var onPost: (String, MusicTrack?, Data?, String?) -> Void
+    /// (text, song, the song's part, photo, server id — nil when there was nothing to choose).
+    var onPost: (String, MusicTrack?, MusicClip?, Data?, String?) -> Void
 
     private var chosen: String? { target ?? sources.first(where: { $0.serverId == preferred })?.serverId ?? sources.first?.serverId }
 
@@ -273,7 +280,7 @@ struct PostComposer: View {
                         if sources.count > 1 {
                             // A post goes to ONE server's feed: say which.
                             HStack {
-                                Text("Post to").font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                                Text("Post to").font(.skSubhead).foregroundStyle(.white.opacity(0.6))
                                 Picker("Post to", selection: Binding(get: { chosen ?? "" }, set: { target = $0 })) {
                                     ForEach(sources) { src in Text(src.name).tag(src.serverId) }
                                 }
@@ -283,7 +290,7 @@ struct PostComposer: View {
                             }
                         }
                         TextField("Share something…", text: $text, axis: .vertical)
-                            .textFieldStyle(.plain).foregroundStyle(.white).font(.title3)
+                            .textFieldStyle(.plain).foregroundStyle(.white).font(.skTitle3)
                             .lineLimit(3...8)
                             .padding(14)
                             .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -300,14 +307,22 @@ struct PostComposer: View {
                             }
                         }
                         if let m = music {
-                            MusicCard(track: m)
-                            Button(role: .destructive) { music = nil } label: { Label("Remove song", systemImage: "xmark") }
-                                .buttonStyle(.glass).controlSize(.small)
+                            // Pick the part that plays — the same strip a story has (build 55).
+                            MusicClipTrimmer(track: m, clip: $clip, onRemove: { music = nil }, what: "post")
+                                .id(m.id)
                         }
                         HStack {
                             PhotosPicker(selection: $pickerItem, matching: .images) {
                                 Label("Photo", systemImage: "photo").frame(maxWidth: .infinity).padding(.vertical, 2)
                             }.buttonStyle(.glass).tint(.skAccent)
+                            #if os(iOS)
+                            if CameraAccess.available {
+                                Button { showCamera = true } label: {
+                                    Label("Camera", systemImage: "camera").frame(maxWidth: .infinity).padding(.vertical, 2)
+                                }.buttonStyle(.glass).tint(.skAccent)
+                                .accessibilityIdentifier("feed.post.camera")
+                            }
+                            #endif
                             if music == nil {
                                 Button { showMusic = true } label: {
                                     Label("Music", systemImage: "music.note").frame(maxWidth: .infinity).padding(.vertical, 2)
@@ -326,17 +341,20 @@ struct PostComposer: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Post") { onPost(text.trimmingCharacters(in: .whitespacesAndNewlines), music, imageData, chosen); dismiss() }
+                    Button("Post") { onPost(text.trimmingCharacters(in: .whitespacesAndNewlines), music, music == nil ? nil : clip, imageData, chosen); dismiss() }
                         .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty && music == nil && imageData == nil)
                 }
             }
-            .sheet(isPresented: $showMusic) { MusicSearchSheet { music = $0 } }
+            .sheet(isPresented: $showMusic) { MusicSearchSheet { music = $0; clip = .fallback } }
+            #if os(iOS)
+            .cameraCapture(isPresented: $showCamera) { data in imageData = data; pickerItem = nil }
+            #endif
             .storyEditorCover(isPresented: $showEditor) {
                 // Instagram-style editor pass over the post photo: filters + draggable text,
                 // flattened back into the photo (1:1 canvas).
                 StoryEditorView(mode: .post, initialImage: imageData) { edited, song, _ in
                     if let edited { imageData = edited }
-                    if let song { music = song }
+                    if let song, song.id != music?.id { music = song; clip = .fallback }
                 }
             }
             .task(id: pickerItem) {
@@ -409,7 +427,7 @@ struct StoryComposer: View {
                 } else {
                     VStack(spacing: 8) {
                         Image(systemName: "photo.badge.plus").font(.system(size: 40)).foregroundStyle(.skAccent)
-                        Text("Add a photo").font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                        Text("Add a photo").font(.skSubhead).foregroundStyle(.white.opacity(0.6))
                     }
                 }
             }
@@ -460,17 +478,17 @@ struct StoryViewer: View {
                 VStack {
                     HStack(spacing: 10) {
                         Circle().fill(Color.seeded(item.author).gradient).frame(width: 34, height: 34)
-                            .overlay(Text(item.author.prefix(1).uppercased()).font(.subheadline.bold()).foregroundStyle(.white))
-                        Text(item.author).font(.headline).foregroundStyle(.white)
+                            .overlay(Text(item.author.prefix(1).uppercased()).font(.skSubhead.bold()).foregroundStyle(.white))
+                        Text(item.author).font(.skHeadline).foregroundStyle(.white)
                         Spacer()
                         if item.mine, let onDelete {
-                            Button { onDelete(); dismiss() } label: { Image(systemName: "trash").font(.headline).foregroundStyle(.white) }
+                            Button { onDelete(); dismiss() } label: { Image(systemName: "trash").font(.skHeadline).foregroundStyle(.white) }
                                 .buttonStyle(.plain).padding(.trailing, 14)
                                 .help("Delete this story for everyone")
                                 .accessibilityLabel("Delete story")
                                 .accessibilityIdentifier("story.delete")
                         }
-                        Button { dismiss() } label: { Image(systemName: "xmark").font(.headline).foregroundStyle(.white) }
+                        Button { dismiss() } label: { Image(systemName: "xmark").font(.skHeadline).foregroundStyle(.white) }
                             .buttonStyle(.plain)
                             .keyboardShortcut(.cancelAction)
                     }
@@ -486,7 +504,9 @@ struct StoryViewer: View {
         #else
         .ignoresSafeArea()
         #endif
-        .onDisappear { MusicPreviewPlayer.shared.stop(); StoryClipPlayer.shared.stop() }
+        // The song strip stops its own song when it goes (`StoryClipPlayer.stop(owner:)`). An
+        // unconditional stop here ran late — after the NEXT story had started its song — and
+        // silenced it (build 55).
     }
 }
 
@@ -511,7 +531,7 @@ struct PostDetailSheet: View {
                                  onDelete: { Task { await feed.delete(messageId: post.id, channelId: post.channelId); dismiss() } })
                         if comments.isEmpty {
                             Text("No comments yet — say something.")
-                                .font(.subheadline).foregroundStyle(.white.opacity(0.45))
+                                .font(.skSubhead).foregroundStyle(.white.opacity(0.45))
                                 .frame(maxWidth: .infinity).padding(.top, 8)
                         } else {
                             ForEach(comments) { c in commentRow(c) }
@@ -536,10 +556,10 @@ struct PostDetailSheet: View {
     private func commentRow(_ c: FeedComment) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Circle().fill(Color.seeded(c.author).gradient).frame(width: 28, height: 28)
-                .overlay(Text(c.author.prefix(1).uppercased()).font(.caption2.bold()).foregroundStyle(.white))
+                .overlay(Text(c.author.prefix(1).uppercased()).font(.skMicro.bold()).foregroundStyle(.white))
             VStack(alignment: .leading, spacing: 2) {
-                Text(c.mine ? "You" : c.author).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                Text(c.text).font(.system(size: 14)).foregroundStyle(.white.opacity(0.9))
+                Text(c.mine ? "You" : c.author).font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
+                Text(c.text).font(.skBody).foregroundStyle(.white.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -592,15 +612,15 @@ struct FeedCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Circle().fill(Color.seeded(item.author).gradient).frame(width: 36, height: 36)
-                    .overlay(Text(item.author.prefix(1).uppercased()).font(.subheadline.bold()).foregroundStyle(.white))
+                    .overlay(Text(item.author.prefix(1).uppercased()).font(.skSubhead.bold()).foregroundStyle(.white))
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(item.author).font(.headline).foregroundStyle(.white)
+                    Text(item.author).font(.skHeadline).foregroundStyle(.white)
                     if showServer, !item.serverName.isEmpty {
-                        Text(item.serverName).font(.caption2).foregroundStyle(.white.opacity(0.45))
+                        Text(item.serverName).font(.skMicro).foregroundStyle(.white.opacity(0.45))
                     }
                 }
                 Spacer()
-                Text(relativeTime).font(.caption).foregroundStyle(.white.opacity(0.4))
+                Text(relativeTime).font(.skCaption).foregroundStyle(.white.opacity(0.4))
                 if item.mine, let onDelete {
                     Menu {
                         Button(role: .destructive, action: onDelete) { Label("Delete post", systemImage: "trash") }
@@ -622,7 +642,7 @@ struct FeedCard: View {
             if !item.text.isEmpty {
                 Text(item.text).foregroundStyle(.white.opacity(0.92))
             }
-            if let m = item.music { MusicCard(track: m) }
+            if let m = item.music { MusicCard(track: m, clip: item.clip) }
             HStack(spacing: 18) {
                 Button(action: onLike) {
                     Label("\(item.likes)", systemImage: item.liked ? "heart.fill" : "heart")
@@ -635,9 +655,9 @@ struct FeedCard: View {
                     }.buttonStyle(.plain)
                 }
                 Spacer()
-                Image(systemName: "lock.fill").font(.caption).foregroundStyle(.skAccent.opacity(0.6))
+                Image(systemName: "lock.fill").font(.skCaption).foregroundStyle(.skAccent.opacity(0.6))
             }
-            .font(.subheadline)
+            .font(.skSubhead)
         }
         .padding(16)
         .glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))

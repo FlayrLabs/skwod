@@ -305,11 +305,11 @@ struct AppLockScreen: View {
             SkwodBackground()
             VStack(spacing: 18) {
                 SkwodLogoTile(size: 96)
-                Text("Skwod is locked").font(.title2.bold()).foregroundStyle(.white)
+                Text("Skwod is locked").font(.skTitle.bold()).foregroundStyle(.white)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("applock.title")
                 if !lock.lastError.isEmpty {
-                    Text(lock.lastError).font(.caption).foregroundStyle(.orange)
+                    Text(lock.lastError).font(.skCaption).foregroundStyle(.orange)
                 }
                 Button { Task { await ask() } } label: {
                     Label("Unlock", systemImage: "lock.open.fill").frame(maxWidth: 220).padding(.vertical, 6)
@@ -345,9 +345,9 @@ struct AppLockSettings: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("App lock").foregroundStyle(.white)
                 Text("Ask for \(AppLock.methodName == "your device passcode" ? "your device passcode" : "\(AppLock.methodName) or your device passcode") to open Skwod.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 if !AppLock.available {
-                    Text("Set a device passcode first.").font(.caption2).foregroundStyle(.orange.opacity(0.9))
+                    Text("Set a device passcode first.").font(.skMicro).foregroundStyle(.orange.opacity(0.9))
                 }
             }
         }
@@ -361,7 +361,7 @@ struct AppLockSettings: View {
             }
         }
         if !lock.lastError.isEmpty, !lock.isLocked {
-            Text(lock.lastError).font(.caption2).foregroundStyle(.orange.opacity(0.9))
+            Text(lock.lastError).font(.skMicro).foregroundStyle(.orange.opacity(0.9))
         }
     }
 }

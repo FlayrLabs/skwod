@@ -54,7 +54,7 @@ fun AppSettingsScreen(onClose: () -> Unit) {
                     Text("Settings", color = Color.White, style = MaterialTheme.typography.titleLarge)
                 }
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 8.dp)) {
-                    Section("Notifications") { NotificationSettings() }
+                    Section("Notifications") { PushSetting(); NotificationSettings() }
                     Section("Appearance") { AppearanceSettings() }
                     Section("Privacy") { PrivacySettings() }
                     Section("Connection") { ConnectionSettings() }
@@ -75,6 +75,20 @@ private fun Section(title: String, content: @Composable () -> Unit) {
     content()
 }
 
+/** Push through Google: only on a build and phone that can use it (an FCM build, a gateway, Play services). */
+@Composable
+private fun PushSetting() {
+    val ctx = LocalContext.current
+    if (!FcmPush.available(ctx)) return
+    val settings = AppSettings.get(ctx)
+    SettingRow("Push through Google (FCM)",
+        "Google sees when your phone is woken, never the content or the sender. Off: Skwod stays connected itself, with its notification.",
+        settings.fcmPush) { v ->
+        settings.fcmPush = v
+        AppModel.get(ctx).launchIO { if (v) FcmPush.ensure(ctx) else FcmPush.disable(ctx) }
+    }
+}
+
 /** Emoji style, the CRT effect and link previews. */
 @Composable
 private fun AppearanceSettings() {
@@ -92,7 +106,7 @@ private fun AppearanceSettings() {
         "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
         settings.crtLook) { settings.crtLook = it }
     SettingRow("Link previews",
-        "Show a card with the title and picture for web links in chats. Your phone loads the page itself, so that website sees your phone's internet address, as if you'd opened the link. Nothing goes through your Skwod server.",
+        "When your message has a link, you can tap “Add preview”: only then does this phone load the page's title and picture, and send them inside your encrypted message, so the people you send it to never contact that site. The site sees this phone's internet address. Off: no “Add preview”, and nothing is loaded.",
         settings.linkPreviews) { settings.linkPreviews = it }
 }
 

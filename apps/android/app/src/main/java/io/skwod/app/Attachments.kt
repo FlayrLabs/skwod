@@ -36,9 +36,13 @@ object ChatTags {
 
     /** [text] never carries the invisible mention trailer ([Mentions]); [mentions] has what it said. */
     data class Parsed(val text: String, val attachment: ChatAttachment?, val music: MusicTrack?,
-                      val mentions: Mentions.Decoded = Mentions.Decoded(text))
+                      val mentions: Mentions.Decoded = Mentions.Decoded(text),
+                      /** Build 54: the sender's link preview ([LinkPreviewWire]); never fetched here. */
+                      val linkPreview: LinkPreview? = null)
 
-    fun parse(body: String): Parsed {
+    fun parse(raw: String): Parsed {
+        // A link preview's trailer never shows; what it carried rides along for a plain text.
+        val (body, preview) = LinkPreviewWire.separate(raw)
         if (body.startsWith(ATTACH)) {
             val a = ChatAttachment.fromJson(body.substring(ATTACH.length))
             // A caption carries its own trailer: its mentions are read against the caption itself.
@@ -49,7 +53,7 @@ object ChatTags {
             if (t != null) return Parsed("", null, t)
         }
         val decoded = Mentions.decode(body)
-        return Parsed(decoded.text, null, null, decoded)
+        return Parsed(decoded.text, null, null, decoded, preview)
     }
 }
 
@@ -184,6 +188,27 @@ class BlobStore(
 
 
     private fun conn(path: String, method: String): HttpURLConnection = open(path, method)
+
+    /**
+     * Hand a gateway wake credential to this skwod — the request the iPhone sends, nothing
+     * Android-specific: `{ provider: "gateway", gateway, wake_credential }`. The HTTP status, 0 if
+     * there was none. Through the same sink as every other request of this store.
+     */
+    fun pushRegister(gateway: String, credential: String): Int = pushPost("api/push/register",
+        org.json.JSONObject().put("provider", "gateway").put("gateway", gateway).put("wake_credential", credential).toString())
+
+    /** This session's push registration goes (the user turned push off, or the skwod can't take it). */
+    fun pushUnregister(): Int = pushPost("api/push/unregister", "{}")
+
+    private fun pushPost(path: String, json: String): Int = try {
+        val c = open(path, "POST")
+        try {
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(json.toByteArray()) }
+            c.responseCode
+        } finally { c.disconnect() }
+    } catch (_: Exception) { 0 }
 
     /** What the server said when it refused a request, as a sentence for the user. */
     private fun refusal(c: HttpURLConnection): AttachmentException {
@@ -397,7 +422,7 @@ object AttachmentService {
         val clean = SafeImage.stripped(picked) ?: throw AttachmentException("Couldn't prepare that photo for sending.")
         val data = clean.data
         val thumb = SafeImage.jpeg(data, thumbMaxDimension, 40)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
-        sealAndUpload(data, "photo-${System.currentTimeMillis()}.${clean.extension}", clean.mime, "image", thumb, store, forDm, onProgress)
+        sealAndUpload(data, MediaSniff.neutralName("image", clean.extension), clean.mime, "image", thumb, store, forDm, onProgress)
     }
 
     /** The most a legacy (in-memory) attachment may be. */
@@ -407,7 +432,22 @@ object AttachmentService {
     private fun cacheDir(ctx: Context): File = File(ctx.cacheDir, "skwod-attachments")
 
     /** Download + decrypt into a cached temp file (idempotent per blob), for players/openers. */
-    suspend fun localFile(ctx: Context, a: ChatAttachment, store: BlobStore, maxBytes: Long = UploadLimit.downloadCap()): File = withContext(Dispatchers.IO) {
+    /**
+     * Bumped on every wipe of the decrypted cache ([purgeCache]). A download that started under
+     * another generation ([localFile]'s `generation`) is never moved into place.
+     */
+    private val generation = java.util.concurrent.atomic.AtomicLong(0)
+    fun cacheGeneration(): Long = generation.get()
+
+    /**
+     * May a download started under [startedAt] be put in place now? Pure. Every download names
+     * the generation it started under — a tapped one too (0.54 review L8) — so one that lands
+     * after a wipe is deleted, never kept.
+     */
+    fun generationHolds(startedAt: Long, now: Long): Boolean = startedAt == now
+
+    suspend fun localFile(ctx: Context, a: ChatAttachment, store: BlobStore, maxBytes: Long = UploadLimit.downloadCap(),
+                          generation: Long): File = withContext(Dispatchers.IO) {
         // The declared size is the sender's claim: an oversized (or negative) one is refused
         // before anything is fetched. [maxBytes] is lower for downloads nobody asked for.
         if (!AttachmentLimits.acceptable(a.size, maxBytes)) {
@@ -428,8 +468,11 @@ object AttachmentService {
         // Ciphertext goes to a file and is decrypted file-to-file by the core: a 100 MB video
         // is never held in memory. Nothing is written to [dest] unless the whole blob verifies
         // against the digest and key in the (end-to-end encrypted) descriptor.
-        val blob = File(dir, "${a.blobId}.part")
-        val out = File(dir, "${a.blobId}.plain")
+        // Per fetch: a picture fetched on its own as it appears may be tapped (or shown twice)
+        // while that fetch runs, and two fetches must not write into each other's files.
+        val attempt = java.util.UUID.randomUUID().toString()
+        val blob = File(dir, "${a.blobId}-$attempt.part")
+        val out = File(dir, "${a.blobId}-$attempt.plain")
         try {
             store.downloadTo(a.blobId, blob, a.token, cap)
             // Checked again before any decryption work is spent on it.
@@ -446,18 +489,39 @@ object AttachmentService {
                 out.writeBytes(AttachmentCrypto.open(blob.readBytes(), a))
             }
             if (out.length() > maxBytes) throw AttachmentException("That file is too large to open here.")
-            if (!out.renameTo(dest)) throw AttachmentException("Couldn't fetch the file.")
+            // The cache was wiped while this ran (sign-out, erase…): nothing goes back into it.
+            if (!generationHolds(generation, cacheGeneration())) throw AttachmentException("Couldn't fetch the file.")
+            // (Another fetch of the same descriptor may have finished first: same verified bytes.)
+            if (!out.renameTo(dest) && !dest.exists()) throw AttachmentException("Couldn't fetch the file.")
+            if (!generationHolds(generation, cacheGeneration())) { dest.delete(); throw AttachmentException("Couldn't fetch the file.") }
         } finally { blob.delete(); out.delete() }      // no ciphertext and no partial plaintext left behind
         dest
     }
 
     /**
+     * The sync-time download of a BLOCKED account's picture ([AttachmentPrefetch]): the same
+     * request, under the same limits, as [localFile] — so the host can't tell it apart — and the
+     * ciphertext is then deleted. Nothing is decrypted, cached or shown.
+     */
+    suspend fun fetchAndDiscard(a: ChatAttachment, store: BlobStore, maxBytes: Long) = withContext(Dispatchers.IO) {
+        if (!AttachmentLimits.acceptable(a.size, maxBytes)) return@withContext
+        val tmp = java.io.File.createTempFile("discard-", ".part")
+        try { store.downloadTo(a.blobId, tmp, a.token, AttachmentLimits.maxCiphertext(a.size)) }
+        finally { tmp.delete() }
+    }
+
+    /**
      * Wipe every decrypted attachment left on disk. Called when local data is torn down (sign-out /
      * leaving a workspace) so E2EE attachments don't linger in cleartext in the cache after the user's
-     * session ends. Best-effort and safe to call when the dir doesn't exist.
+     * session ends. Best-effort and safe to call when the dir doesn't exist. Prefetches are
+     * cancelled and the cache generation bumped BEFORE anything is deleted.
      */
     fun purgeCache(ctx: Context) {
+        // Every sync-time download stops first, and anything still in flight can't land after.
+        AttachmentPrefetch.cancelAll()
+        generation.incrementAndGet()
         runCatching { cacheDir(ctx).deleteRecursively() }
+        MusicPreviewCache.wipe(ctx)
     }
 
     /** Decrypted copies only exist while they are being viewed: nothing older than this stays. */
@@ -470,12 +534,24 @@ object AttachmentService {
     fun expireCache(ctx: Context) {
         val cutoff = System.currentTimeMillis() - MAX_AGE_MS
         runCatching { cacheDir(ctx).listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() } }
+        MusicPreviewCache.expire(ctx)
     }
 
-    /** Whether the active connection is metered (cellular, a metered hotspot): be frugal on it. */
-    fun isMetered(ctx: Context): Boolean = try {
-        (ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager)?.isActiveNetworkMetered ?: true
+    /**
+     * Whether the active connection is costly — metered (cellular, a metered hotspot) or under
+     * Data Saver — or unknown: nothing is downloaded unasked then.
+     */
+    fun isCostly(ctx: Context): Boolean = try {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        cm == null || cm.isActiveNetworkMetered ||
+            cm.restrictBackgroundStatus == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
     } catch (_: Exception) { true }
+
+    /** The decrypted copy, if this device already has it — never fetches. */
+    fun cachedFile(ctx: Context, a: ChatAttachment): File? {
+        val name = AttachmentCache.fileName(a.blobId, a.name, a.digestB64, a.keyB64) ?: return null
+        return File(cacheDir(ctx), name).takeIf { it.isFile }
+    }
 
     fun formattedSize(bytes: Long): String = when {
         bytes >= 1_000_000_000 -> "%.1f GB".format(bytes / 1e9)

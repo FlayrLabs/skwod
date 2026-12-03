@@ -35,11 +35,11 @@ struct HubTile: View {
     var tint: Color
     var body: some View {
         HStack(spacing: 16) {
-            Image(systemName: icon).font(.title).foregroundStyle(tint).frame(width: 52, height: 52)
+            Image(systemName: icon).font(.skLargeTitle).foregroundStyle(tint).frame(width: 52, height: 52)
                 .glassEffect(.regular.tint(tint.opacity(0.2)), in: .rect(cornerRadius: 14, style: .continuous))
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline).foregroundStyle(.white)
-                Text(subtitle).font(.subheadline).foregroundStyle(.white.opacity(0.55))
+                Text(title).font(.skHeadline).foregroundStyle(.white)
+                Text(subtitle).font(.skSubhead).foregroundStyle(.white.opacity(0.55))
             }
             Spacer()
             Image(systemName: "chevron.right").foregroundStyle(.white.opacity(0.3))

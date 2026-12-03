@@ -16,8 +16,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 
 /**
- * The persistent connection. Android has no way to wake a sleeping app without Google's FCM, and
- * skwod uses neither FCM nor a push gateway on Android — so while the user is signed in, this
+ * The persistent connection. Android has no way to wake a sleeping app without Google's FCM. Where
+ * push through Google is not in use ([FcmPush]: no Play services, no configuration, turned off,
+ * or not registered) — so while the user is signed in, this
  * foreground service keeps the process (and with it the p2p session, the WebSocket and the E2EE
  * inbox sync that [AppModel] owns) alive. Incoming messages are decrypted on the device and shown
  * as local notifications; an incoming call rings with a full-screen notification.
@@ -59,7 +60,10 @@ class ConnectionService : Service() {
         /** Start (or keep) the connection service if the user is signed in and wants it. */
         fun sync(ctx: Context) {
             val app = ctx.applicationContext
-            val wanted = AppSettings.get(app).keepConnected && AppModel.get(app).workspaces.isNotEmpty()
+            // With push through Google carrying the wakes ([FcmPush.active]) the connection isn't
+            // needed in the background; without it (no Play services, no configuration, turned
+            // off, not registered) it runs exactly as before.
+            val wanted = PushRules.keepConnection(AppSettings.get(app).keepConnected, AppModel.get(app).workspaces.isNotEmpty(), FcmPush.active(app))
             if (!wanted) { stop(app); return }
             try { ContextCompat.startForegroundService(app, Intent(app, ConnectionService::class.java)) } catch (_: Exception) {}
         }
@@ -68,6 +72,8 @@ class ConnectionService : Service() {
         fun startUnconditionally(ctx: Context) {
             val app = ctx.applicationContext
             if (!AppSettings.get(app).keepConnected) return
+            // Push carries the wakes ([FcmPush]): nothing to keep open.
+            if (FcmPush.active(app)) return
             try { ContextCompat.startForegroundService(app, Intent(app, ConnectionService::class.java)) } catch (_: Exception) {}
         }
 

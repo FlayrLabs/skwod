@@ -32,6 +32,8 @@ private val SurfaceGlass = Color(0xFF100E1C)
 val SkAccent = Color(0xFF52D6E8)
 /** Logo blue: the far end of the accent hairline, and quiet depth in the backdrop. */
 val SkAccentBlue = Color(0xFF2F62E8)
+/** Links in messages: the accent, so a link never reads as the white text around it. */
+val SkLink = SkAccent
 val SkAccentWash = Color(0.72f, 0.72f, 0.72f)
 
 // Frosted-glass surface tones (translucent — the backdrop's glow shows through, like iOS material).

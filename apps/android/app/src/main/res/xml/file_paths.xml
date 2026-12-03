@@ -4,6 +4,8 @@
     <cache-path name="attachments" path="skwod-attachments/" />
     <!-- Downloaded app-update apks, handed to the system package installer via FileProvider. -->
     <cache-path name="updates" path="skwod-updates/" />
+    <!-- A photo the system camera is taking for a post or story; deleted once read. -->
+    <cache-path name="capture" path="skwod-capture/" />
     <!-- A photo the camera app writes for us, deleted as soon as it has been encrypted. -->
     <cache-path name="camera" path="skwod-camera/" />
 </paths>

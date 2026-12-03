@@ -41,9 +41,9 @@ fun MessageBody(body: String) {
     Column {
         parsed.attachment?.let { AttachmentContent(it); if (parsed.text.isNotBlank()) Spacer(Modifier.height(6.dp)) }
         parsed.music?.let { MusicContent(it); if (parsed.text.isNotBlank()) Spacer(Modifier.height(6.dp)) }
-        // A card for the first web link, made on this phone (Settings → Appearance → Link previews).
+        // Build 54: the sender's preview of a link in it (drawn from the message alone).
         // While it shows, the address itself isn't repeated as text (Android maintainer's choice).
-        val preview = if (parsed.attachment == null && parsed.music == null) rememberLinkPreview(parsed.text) else null
+        val preview = if (parsed.attachment == null && parsed.music == null) parsed.linkPreview else null
         val text = if (preview != null) remember(parsed.text, preview.url) { LinkPolicy.withoutPreviewedLink(parsed.text, preview.url) } else parsed.text
         if (text.isNotBlank()) {
             MarkdownOrEmoji(text, parsed.mentions.mentions)
@@ -51,7 +51,7 @@ fun MessageBody(body: String) {
         } else if (preview == null && parsed.attachment == null && parsed.music == null) {
             MarkdownOrEmoji(parsed.text, parsed.mentions.mentions)
         }
-        preview?.let { LinkPreviewFor(it) }
+        preview?.let { Spacer(Modifier.height(4.dp)); LinkPreviewCard(it) }
     }
 }
 
@@ -293,7 +293,7 @@ private fun FileAttachment(a: ChatAttachment) {
 }
 
 @Composable
-internal fun MusicContent(t: MusicTrack) {
+internal fun MusicContent(t: MusicTrack, playable: Boolean = false, clip: MusicClip? = null) {
     val ctx = LocalContext.current
     val openUrl = t.safeUrl
     Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)
@@ -309,6 +309,8 @@ internal fun MusicContent(t: MusicTrack) {
                 Text(t.artist.ifBlank { "Apple Music" }, color = Color.White.copy(alpha = 0.5f),
                     style = MaterialTheme.typography.labelSmall)
             }
+            // A post's song plays here (build 55), the part its author chose.
+            if (playable) { Spacer(Modifier.width(12.dp)); PostSongButton(t, clip) }
         }
     }
 }
@@ -318,7 +320,7 @@ private suspend fun fetch(ctx: android.content.Context, a: ChatAttachment, loade
     val store = AppModel.get(ctx).blobStore()
     if (store == null) { loader.error = "Not signed in."; return }
     loader.busy = true
-    try { loader.localFile = withContext(Dispatchers.IO) { AttachmentService.localFile(ctx, a, store) } }
+    try { loader.localFile = withContext(Dispatchers.IO) { AttachmentService.localFile(ctx, a, store, generation = AttachmentService.cacheGeneration()) } }
     catch (e: Exception) { loader.error = (e as? AttachmentException)?.message ?: "Couldn't fetch the file." }
     finally { loader.busy = false }
 }

@@ -97,7 +97,7 @@ object Mentions {
     }
 
     /** What may be shown / copied / edited / put in a notification: the text without its trailer. */
-    fun visible(body: String): String = decode(body).text
+    fun visible(body: String): String = decode(LinkPreviewWire.separate(body).rest).text   // (build 54: no preview trailer)
 
     /** The longest mention token, in UTF-16 units ('@' included). */
     const val MAX_RANGE = 64

@@ -6,10 +6,15 @@ data class SecurityAlert(val title: String, val message: String, val action: Not
 sealed class NoticeAction {
     abstract val label: String
 
-    /** Accept the devices the directory lists for a contact as theirs (clears "verified"). */
-    /** [shown]: the contact's `acceptFingerprint` when the notice was raised (audit L2). */
-    data class AcceptDevices(val userId: String, val shown: String = "") : NoticeAction() {
-        override val label = "Accept"
+    /**
+     * Open the conversation with a contact whose unvouched device the notice names. The notice
+     * no longer offers "Accept" (0.54 review L2): the core accepts a contact's held keys only as
+     * a whole set, so an Accept here would take on every held key, not just the device this
+     * notice describes. The conversation's banner shows that whole set, and its Accept / Verify
+     * / Block are bound to it.
+     */
+    data class OpenConversation(val userId: String) : NoticeAction() {
+        override val label = "Open conversation"
     }
 
     /** Open the recovery-key flow: the account has no key in force any more. */
@@ -69,14 +74,12 @@ object SecurityNotices {
                 "The server lists ${device(deviceId)} for ${nameOf(userId)}, but none of their devices vouched for it. Skwod sends it nothing and is holding anything it sends." +
                     (if (wasVerified) " You had verified ${nameOf(userId)}: nothing at all is sent to them until you decide." else "") +
                     " Only accept it if ${nameOf(userId)} confirms — outside Skwod — that the device is theirs.",
-                NoticeAction.AcceptDevices(userId))
+                NoticeAction.OpenConversation(userId))
             // Since build 45 this is ALSO "someone presented another key for this device and it
             // was refused" (sends not held, safety number unchanged) — the notice cannot tell the
             // two apart, so the wording fits both; the conversation's banner is decided by
             // `contactStatus` ([IdentityHold]).
-            "identity_changed" -> SecurityAlert("A different key for ${nameOf(userId)}",
-                "Someone presented a different security key for ${nameOf(userId)}'s ${device(deviceId)}. If they replaced or reinstalled a phone, your chat with them says what to do; otherwise Skwod refused the key and nothing changed. Compare safety numbers to be sure nobody is in the middle." +
-                    (if (wasVerified) " You had verified ${nameOf(userId)}." else ""))
+            "identity_changed" -> IdentityHold.alert(nameOf(userId), deviceId.isNotEmpty(), wasVerified).let { (t, m) -> SecurityAlert(t, m) }
             // Raised by the app from the realtime `backup_fetched` event (the server's word only).
             "backup_fetched" -> SecurityAlert(BACKUP_FETCHED_TITLE, BACKUP_FETCHED_MESSAGE)
             // Raised by the app from the realtime `device_recovery_multiple` event (server L1).
@@ -124,10 +127,12 @@ object SecurityNotices {
             "unverified_contact_device" -> SystemRowInfo(kind, userId,
                 "The server lists $dev for $user, but none of their devices vouched for it. Nothing is sent to it and what it sends is held.",
                 SystemRowIcon.ALERT, warning = true, actionLabel = "View safety number")
-            "identity_changed" -> SystemRowInfo(kind, userId,
-                "Someone presented a different security key for $user's $dev." +
-                    (if (wasVerified) " You had verified them — check the safety number." else ""),
-                if (wasVerified) SystemRowIcon.ALERT else SystemRowIcon.SHIELD, warning = wasVerified, actionLabel = "View safety number")
+            "identity_changed" -> if (o.optString("device_id").isEmpty()) SystemRowInfo(kind, userId,
+                    "${IdentityHold.title(user)}. Messages to and from them were put on hold until you accept or verify the new key.",
+                    SystemRowIcon.ALERT, warning = true, actionLabel = "View safety number")
+                else SystemRowInfo(kind, userId,
+                    "Someone presented a different security key for $user's $dev. Skwod refused it.",
+                    SystemRowIcon.ALERT, warning = wasVerified, actionLabel = "View safety number")
             else -> null
         }
     }
@@ -167,49 +172,95 @@ object BackupFetched {
 }
 
 /**
- * Whether a direct conversation shows the "messages are on hold" banner, and what it says (pure,
- * unit-tested). Decided from `contactStatus` and from what the outbox reports — never from a
- * notice alone: since build 45 an `identity_changed` notice may be a REFUSED impersonation,
- * after which nothing is held and the safety number is the one already shown.
+ * Build 55: where a conversation stands with a contact's KEYS, and every sentence the app says
+ * about it (pure, unit-tested). When any contact's security key changes (a new phone, a
+ * reinstall, a reset — or someone posing as them), the core holds messages to and from the new
+ * key until THIS user accepts or verifies it (`ContactStatus.sendsHeld`). Decided from
+ * `contactStatus` and the outbox — never from an `identity_changed` notice alone: that notice is
+ * also raised for a refused impersonation, after which nothing is held.
  */
 object IdentityHold {
     enum class Banner {
         NONE,
-        /** Sends to the contact fail: their keys changed (verified contact), their only device is unvouched, or a send just failed for that reason. */
+        /** Messages with them are on hold: the banner, with Verify / Accept new key / Block this key. */
         HELD,
-        /** Sends still reach the devices already trusted; a further device nobody vouched for gets nothing. */
-        UNVOUCHED_DEVICE,
+        /** The user blocked their new key and nothing else is held: a quiet line with Undo. */
+        KEY_BLOCKED,
     }
 
-    /** The core outbox's sentence for a send refused because the contact's keys changed (`IdentityChanged`). */
-    fun isHeldFailure(reason: String): Boolean = reason.contains("safety number", ignoreCase = true)
-
-    /**
-     * [sendFailedHeld]: a queued send of this conversation failed with `IdentityChanged` (or a
-     * direct send threw it) — a send that reached nobody.
-     */
-    fun banner(sendsHeld: Boolean, devices: Int, unvouchedDevices: Int, sendFailedHeld: Boolean): Banner = when {
-        sendsHeld || sendFailedHeld -> Banner.HELD
-        unvouchedDevices > 0 && devices == 0 -> Banner.HELD
-        unvouchedDevices > 0 -> Banner.UNVOUCHED_DEVICE
+    /** [heldSends]: a queued send of this conversation is `held` (waits for the decision). */
+    fun banner(sendsHeld: Boolean, keyBlocked: Boolean, heldSends: Boolean): Banner = when {
+        sendsHeld || heldSends -> Banner.HELD
+        keyBlocked -> Banner.KEY_BLOCKED
         else -> Banner.NONE
     }
 
-    fun title(banner: Banner, name: String): String = when (banner) {
-        Banner.HELD -> "$name's security key changed. Messages to them are on hold until you accept or verify"
-        Banner.UNVOUCHED_DEVICE -> "$name has a device none of their devices vouched for"
-        Banner.NONE -> ""
+    /**
+     * What a channel / group note decides for: the fingerprint captured when the note was DRAWN
+     * ([drawn]: user id → `acceptFingerprint` read with the held members), never one read at the
+     * tap. Null: no note was drawn for them — nothing to decide.
+     */
+    fun shownFor(userId: String, drawn: Map<String, String>): String? = drawn[userId]
+
+    /**
+     * The fingerprint a conversation banner decides for: captured when the hold is first drawn
+     * and KEPT while it stays up ([current] non-empty) — a later read ([read]) does not replace
+     * it. The core refuses a stale one; the screen then clears [current] to draw again.
+     */
+    fun frozenShown(current: String, read: String, held: Boolean): String =
+        if (!held) "" else current.ifEmpty { read }
+
+    fun title(name: String): String = "$name's security key changed"
+
+    fun body(name: String): String =
+        "Messages to and from $name are on hold. This happens when they get a new phone, reinstall Skwod or reset their account — or if someone is trying to pose as them. Only accept if you've confirmed it with $name another way (in person or a call)."
+
+    const val VERIFY = "Verify"
+    const val ACCEPT = "Accept new key"
+    const val BLOCK = "Block this key"
+    const val UNBLOCK = "Undo"
+
+    /** Accept asks once. */
+    fun acceptConfirmTitle(name: String): String = "Accept $name's new key?"
+    fun acceptConfirmMessage(name: String): String =
+        "Only accept if you've confirmed it with $name another way. Messages on hold will then be delivered."
+
+    fun blockedNote(name: String): String = "You blocked $name's new key. Messages from it are discarded."
+
+    /** Under a message of mine that waits ([SendState.Held]). */
+    fun heldOutgoing(name: String): String = "On hold — waiting for you to accept $name's new key"
+
+    /** ONE row for everything the new key sent (`ContactStatus.heldIncoming`); null when nothing. */
+    fun heldIncoming(count: Int, name: String): String? = when {
+        count <= 0 -> null
+        count == 1 -> "1 message from $name's new key — held until you accept"
+        else -> "$count messages from $name's new key — held until you accept"
     }
 
-    fun body(banner: Banner, name: String, wasVerified: Boolean): String = when (banner) {
-        Banner.HELD -> (if (wasVerified) "You verified $name, and since then their devices changed. " else "$name's devices changed — ") +
-            "usually a new phone or a reinstall, but it is also what someone intercepting the conversation would look like. Messages you send are marked not delivered and wait until you decide. Verify compares safety numbers; Accept trusts the devices listed now (and $name is no longer verified)."
-        Banner.UNVOUCHED_DEVICE -> "Your messages still reach the devices of theirs you already trust; the new one gets nothing and what it sends is held. Accept it only if $name confirms — outside Skwod — that the device is theirs."
-        Banner.NONE -> ""
+    /** In a channel or group, by that member's name. Everyone else chats as usual. */
+    fun channelNote(name: String): String = "$name's new key is on hold for you"
+
+    /**
+     * A held message makes at most this — never its content — and only with a name the app
+     * trusts for that user (null: no notification at all).
+     */
+    fun notification(name: String?): Pair<String, String>? =
+        name?.takeIf { it.isNotBlank() }?.let { "Message held" to "$it's security key changed" }
+
+    /** The `identity_changed` alert: with no device named a hold started; with one, a key was refused. */
+    fun alert(name: String, deviceNamed: Boolean, wasVerified: Boolean): Pair<String, String> {
+        val tail = if (wasVerified) " You had verified $name." else ""
+        return if (!deviceNamed) title(name) to body(name) + tail
+        else title(name) to "Someone presented a different security key for one of $name's devices. Skwod refused it and nothing changed. If messages with $name are on hold, your conversation lets you decide — check with $name another way first.$tail"
     }
 
-    /** The queued sends to try again once the hold is lifted: every failed send of the conversation. */
-    fun toRetry(states: Map<String, SendState>): List<String> = states.values.filterIsInstance<SendState.Failed>().map { it.localId }.distinct()
+    /** A sentence for a send refused on a contact's keys that is NOT on hold (or a build ≤ 54 one). */
+    fun isHeldFailure(reason: String): Boolean =
+        reason.contains("safety number", ignoreCase = true) || reason.contains("security key", ignoreCase = true)
+
+    /** Failed sends of a conversation to try again once it is decided (builds ≤ 54 failed them). */
+    fun toRetry(states: Map<String, SendState>): List<String> =
+        states.values.filterIsInstance<SendState.Failed>().filter { isHeldFailure(it.reason) }.map { it.localId }.distinct()
 }
 
 /** Each recovery-key change is announced once per device, ever — not once per app start. */

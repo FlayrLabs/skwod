@@ -106,6 +106,10 @@ struct MessageExtras {
     /// Who may show as typing here (`TypingAudience`): the DM's peer, the group's held members,
     /// the channel's server members — with the name claimed for each. Empty = nobody.
     var typingFrom: [String: String] = [:]
+    /// Build 55: is this author's new security key on hold for this user (a note by their
+    /// name), and what tapping the note does.
+    var keyHeld: ((String) -> Bool)? = nil
+    var onKeyNote: ((String) -> Void)? = nil
 }
 
 private struct MessageExtrasKey: EnvironmentKey {
@@ -152,9 +156,9 @@ struct ReportSheet: View {
     }
 
     @ViewBuilder private var form: some View {
-        Text("Report \(target.name)").font(.title3.bold()).foregroundStyle(.white)
+        Text("Report \(target.name)").font(.skTitle3.bold()).foregroundStyle(.white)
         Text("The report goes to the person who runs this skwod. Your chats stay end-to-end encrypted: they see only what you choose to include here.")
-            .font(.footnote).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+            .font(.skFootnote).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
         Picker("Reason", selection: $category) {
             ForEach(Self.categories, id: \.0) { Text($0.1).tag($0.0) }
         }
@@ -166,15 +170,15 @@ struct ReportSheet: View {
             Toggle(isOn: $includeMessage) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Include this message").foregroundStyle(.white)
-                    Text("“\(text.prefix(200))”").font(.footnote).foregroundStyle(.white.opacity(0.55)).lineLimit(3)
+                    Text("“\(text.prefix(200))”").font(.skFootnote).foregroundStyle(.white.opacity(0.55)).lineLimit(3)
                     Text("It is sent encrypted to the skwod's owner only. Without it they see who you reported and why, not what was said.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.45)).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45)).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .accessibilityIdentifier("report-include-message")
         }
         Toggle("Also block \(target.name)", isOn: $alsoBlock).foregroundStyle(.white)
-        if let error { Text(error).font(.footnote).foregroundStyle(.orange) }
+        if let error { Text(error).font(.skFootnote).foregroundStyle(.orange) }
         HStack {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
             Spacer()
@@ -185,15 +189,15 @@ struct ReportSheet: View {
     }
 
     @ViewBuilder private func confirmation(_ receipt: ReportReceipt) -> some View {
-        Label("Report sent", systemImage: "checkmark.circle.fill").font(.title3.bold()).foregroundStyle(.green)
+        Label("Report sent", systemImage: "checkmark.circle.fill").font(.skTitle3.bold()).foregroundStyle(.green)
             .accessibilityIdentifier("report-sent")
         Text(receipt.sealedToOwner
              ? "The skwod's owner will see it the next time they open Skwod. \(target.name) is not told."
              : "It is in this skwod's report list. \(target.name) is not told.")
-            .font(.footnote).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
+            .font(.skFootnote).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
         if !receipt.sealedToOwner, includeMessage {
             Text("The message itself was not included: this skwod has no verified owner to encrypt it to.")
-                .font(.footnote).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                .font(.skFootnote).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         }
         HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
     }

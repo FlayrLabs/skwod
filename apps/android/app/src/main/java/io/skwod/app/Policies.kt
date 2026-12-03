@@ -384,8 +384,11 @@ object AttachmentLimits {
      * still the floor of what is downloaded, and the limit of a host that does not say.
      */
     const val MAX_BYTES = 100L * 1024 * 1024
-    /** The most that is ever fetched WITHOUT the user asking for it. */
-    const val AUTO_MAX_BYTES = 10L * 1024 * 1024
+    /**
+     * The most that is ever fetched WITHOUT the user asking for it: 15 MB, the Android
+     * maintainer's in-chat picture size (`MediaPreview.AUTO_LOAD_BYTES`; owner decision, 0.54).
+     */
+    const val AUTO_MAX_BYTES = 15L * 1024 * 1024
 
     class TooLarge(val limit: Long) : java.io.IOException("larger than $limit bytes")
 
@@ -403,19 +406,21 @@ object AttachmentLimits {
     fun contentLengthOk(contentLength: Long, cap: Long): Boolean = contentLength < 0 || contentLength <= cap
 
     /**
-     * May this attachment be downloaded without the user tapping it?
+     * May this attachment be downloaded without the user tapping it? (The same rule as the
+     * Apple app's `AttachmentLimits.mayAutoDownload`.)
      *
      * In the FEED: never, whatever its size. A download is made with the viewer's session, so
      * fetching as posts scroll into view would tell the host who looked at which post and when;
-     * the feed shows the inline thumbnail and fetches on tap, like chat. Elsewhere only pictures,
-     * and only small ones on a metered connection.
+     * the feed shows the inline thumbnail and fetches on tap, like chat. In chat only pictures,
+     * only up to [AUTO_MAX_BYTES], and never on a [costly] (metered, or Data Saver) connection.
+     * Such a download happens when the message is SYNCED ([AttachmentPrefetch]) — never because
+     * it scrolled into view, which would tell the host when it was looked at.
      */
-    fun mayAutoDownload(kind: String, declaredSize: Long, inFeed: Boolean, metered: Boolean): Boolean {
-        if (inFeed) return false
+    fun mayAutoDownload(kind: String, declaredSize: Long, inFeed: Boolean, costly: Boolean): Boolean {
+        if (inFeed || costly) return false
         // The fixed bound, not the host's upload limit: nothing a server says about its
         // limit makes this app fetch more than this without being asked.
-        if (kind != "image" || !acceptable(declaredSize, MAX_BYTES)) return false
-        return if (metered) declaredSize <= AUTO_MAX_BYTES else true
+        return kind == "image" && declaredSize in 0..AUTO_MAX_BYTES
     }
 
     /**

@@ -91,6 +91,10 @@ data class MessageActions(
     /** A message of mine that has not gone out: try again / give up. */
     val onRetry: ((String) -> Unit)? = null,
     val onDiscard: ((String) -> Unit)? = null,
+    /** Build 55: what a held send names ("… accept <Name>'s new key"), from the contact's user id. */
+    val heldName: ((String) -> String)? = null,
+    /** Build 55: this author's new key is on hold for me (channels, groups): the note and its tap. */
+    val onKeyNote: (() -> Unit)? = null,
 )
 
 /**
@@ -194,6 +198,8 @@ fun MessageRow(
                 Spacer(Modifier.width(8.dp))
                 Text(shortTime(createdAt), color = Color.White.copy(alpha = 0.42f), fontSize = 11.sp, fontFamily = PixelFont)
             }
+            // Build 55: this member's new key is on hold for me.
+            if (!mine) actions?.onKeyNote?.let { tap -> KeyHoldNote(author, tap) }
         }
         // Body runs nearly the full width under the header line, a little in from the picture.
         Column(Modifier.padding(start = ChatComfort.BODY_INDENT, top = if (grouped) 0.dp else 4.dp)) {
@@ -202,7 +208,8 @@ fun MessageRow(
             } else {
                 androidx.compose.runtime.CompositionLocalProvider(LocalMentionName provides (mentionName ?: LocalMentionName.current)) { MessageBody(body) }
                 if (isEdited) Text("(edited)", color = Color.White.copy(alpha = 0.3f), fontSize = 10.sp)
-                if (sendState != null) SendStateLine(sendState, onRetry = { actions?.onRetry?.invoke(it) }, onDiscard = { actions?.onDiscard?.invoke(it) })
+                if (sendState != null) SendStateLine(sendState, onRetry = { actions?.onRetry?.invoke(it) }, onDiscard = { actions?.onDiscard?.invoke(it) },
+                    heldName = actions?.heldName ?: { "this contact" })
             }
             if (reactions.isNotEmpty() && actions != null) {
                 Row(Modifier.padding(top = 3.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -380,14 +387,17 @@ fun MentionCard(userId: String, label: String, onClose: () -> Unit) {
 
 /** The message body as text with clickable, honest links. `onLink` gets the address to confirm. */
 fun messageText(s: String, squid: Boolean = false, onLink: (String) -> Unit): AnnotatedString = buildAnnotatedString {
-    val linkStyle = TextLinkStyles(SpanStyle(color = SkAccent, textDecoration = TextDecoration.Underline))
+    val linkStyle = TextLinkStyles(SpanStyle(color = SkLink, textDecoration = TextDecoration.Underline))
     val targetStyle = TextLinkStyles(SpanStyle(color = Color.White.copy(alpha = 0.55f)))
     for (piece in LinkPolicy.pieces(s)) {
         when (piece) {
             // Squid faces (Settings → Appearance → Emoji) go in as inline pictures; links stay plain text.
             is LinkPolicy.Piece.Text -> if (squid) with(SquidEmojiViews) { appendSquid(inlineMarkdown(piece.text)) } else append(inlineMarkdown(piece.text))
             is LinkPolicy.Piece.Link -> {
-                withLink(LinkAnnotation.Clickable(piece.url, linkStyle) { onLink(piece.url) }) { append(inlineMarkdown(piece.label)) }
+                // A label that IS its address (a bare link) shows exactly as written: markdown
+                // would eat the underscores of `…/a_b_c` and it would no longer read as where it goes.
+                val label = if (LinkPolicy.labelMatches(piece.label, piece.url)) AnnotatedString(piece.label) else inlineMarkdown(piece.label)
+                withLink(LinkAnnotation.Clickable(piece.url, linkStyle) { onLink(piece.url) }) { append(label) }
                 piece.shownTarget?.let { target ->
                     withLink(LinkAnnotation.Clickable(piece.url, targetStyle) { onLink(piece.url) }) { append(" ($target)") }
                 }

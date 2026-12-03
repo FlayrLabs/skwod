@@ -351,9 +351,28 @@ rm -rf "$WORK/feed"
 
 # ---- 4. Android: release apk → publisher signature → manifest.json ----
 echo "▸ building Android (Release, release-keystore signed)…"
-( cd "$HERE/apps/android" && ./gradlew --quiet assembleRelease >"$WORK/gradle.log" 2>&1 ) \
+# The built-in updater is opt-in (apps/android/app/build.gradle.kts): official builds turn it on.
+# Push through Google (FCM): the four Firebase values are read by gradle from a local file that is
+# never in the repository (push-gateway/FCM-SETUP-internal.md); only its PATH is passed here, so
+# no value reaches a command line or a log. SKWOD_NO_FCM=1 ships without FCM on purpose.
+FCM_PROPS="${SKWOD_FCM_PROPERTIES:-$HOME/.skwod/fcm.properties}"
+ANDROID_PUSH_GATEWAY="${SKWOD_PUSH_GATEWAY:-${SKWOD_DEFAULT_PUSH_GATEWAY:+https://$SKWOD_DEFAULT_PUSH_GATEWAY}}"
+FCM_ARGS=()
+if [ "${SKWOD_NO_FCM:-0}" != 1 ]; then
+  [ -f "$FCM_PROPS" ] || die "missing $FCM_PROPS (FCM for Android: push-gateway/FCM-SETUP-internal.md), or set SKWOD_NO_FCM=1"
+  [ -n "$ANDROID_PUSH_GATEWAY" ] || die "no push gateway for Android FCM (SKWOD_PUSH_GATEWAY), or set SKWOD_NO_FCM=1"
+  FCM_ARGS=(-Pskwod.fcm.file="$FCM_PROPS" -Pskwod.pushGateway="$ANDROID_PUSH_GATEWAY")
+fi
+( cd "$HERE/apps/android" && ./gradlew --quiet assembleRelease -Pskwod.selfUpdate=true ${FCM_ARGS[@]+"${FCM_ARGS[@]}"} >"$WORK/gradle.log" 2>&1 ) \
   || { tail -40 "$WORK/gradle.log" >&2; die "gradle assembleRelease failed"; }
 APK_SRC="$HERE/apps/android/app/build/outputs/apk/release/app-release.apk"
+# …and make sure it really is on: an official apk without it could never update itself.
+grep -q 'SKWOD_SELF_UPDATE = true' "$HERE/apps/android/app/build/generated/source/buildConfig/release/io/skwod/app/BuildConfig.java" 2>/dev/null \
+  || die "the release apk was built without the updater (SKWOD_SELF_UPDATE is not true)"
+if [ "${SKWOD_NO_FCM:-0}" != 1 ]; then
+  grep -q 'SKWOD_FCM = true' "$HERE/apps/android/app/build/generated/source/buildConfig/release/io/skwod/app/BuildConfig.java" 2>/dev/null \
+    || die "the release apk was built without FCM: $FCM_PROPS needs skwod.fcm.projectId, gcmSenderId, applicationId and apiKey"
+fi
 [ -f "$APK_SRC" ] || die "no signed release apk at $APK_SRC (an -unsigned.apk means the keystore wasn't used)"
 APK_LIST="$(unzip -l "$APK_SRC")"   # captured first: `unzip | grep -q` trips pipefail when grep exits early
 for abi in arm64-v8a armeabi-v7a; do
@@ -364,6 +383,8 @@ if [ -n "$AAPT" ]; then
   BADGING="$("$AAPT" dump badging "$APK_SRC")"
   grep -q "versionCode='$BUILD'" <<<"$BADGING" || die "the apk's versionCode is not $BUILD"
   grep -q "package: name='com.skwod.app'" <<<"$BADGING" || die "unexpected apk package name"
+  grep -q "uses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'" <<<"$BADGING" \
+    || die "the apk can't install its own updates (no REQUEST_INSTALL_PACKAGES)"
 fi
 cp "$APK_SRC" "$OUT/$APK"
 APK_SHA=$(sha256 "$OUT/$APK")
@@ -433,7 +454,7 @@ echo "  ✓ appcast.xml: the feed itself is EdDSA-signed ($APPCAST_LEN bytes cov
 echo "  ✓ manifest.json: the statement (build, apk, iOS link, expiry) verifies against the pinned publisher key"
 # …and through the Android updater's own code:
 # manifest: through the Android verifier itself (UpdaterTest.packagedReleaseVerifiesWithThePinnedKey).
-( cd "$HERE/apps/android" && SKWOD_RELEASE_DIR="$OUT" ./gradlew --quiet :app:testReleaseUnitTest \
+( cd "$HERE/apps/android" && SKWOD_RELEASE_DIR="$OUT" ./gradlew --quiet :app:testReleaseUnitTest -Pskwod.selfUpdate=true ${FCM_ARGS[@]+"${FCM_ARGS[@]}"} \
     --tests 'io.skwod.app.UpdaterTest' >"$WORK/gradle-test.log" 2>&1 ) \
   || { tail -40 "$WORK/gradle-test.log" >&2; die "the Android updater rejects this release (UpdaterTest)"; }
 TEST_XML="$HERE/apps/android/app/build/test-results/testReleaseUnitTest/TEST-io.skwod.app.UpdaterTest.xml"

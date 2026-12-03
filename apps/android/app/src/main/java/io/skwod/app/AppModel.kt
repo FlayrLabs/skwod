@@ -533,17 +533,20 @@ class AppModel private constructor(private val ctx: Context) {
         noticeAction = next?.action
     }
 
-    /** The user chose the notice's action ("Accept devices"). */
+    /** The user chose the notice's action (open a conversation, save a recovery key). */
     fun performNoticeAction() {
         val action = noticeAction
         dismissNotice()
+        // Their conversation, where the banner offers Accept / Verify / Block for exactly what it shows.
+        if (action is NoticeAction.OpenConversation) {
+            chat.dms.firstOrNull { it.peerUserId == action.userId }?.let { chat.selection = SidebarItem.Dm(it) }
+            return
+        }
         launchIO {
             val c = client ?: return@launchIO
             try {
                 when (action) {
-                    // Only the set the notice was raised for (audit L2): if more is listed
-                    // since, nothing is accepted and the conversation's banner shows it.
-                    is NoticeAction.AcceptDevices -> c.acceptIdentityChange(action.userId, "", action.shown)
+                    is NoticeAction.OpenConversation -> {}
                     is NoticeAction.RecoveryKey -> account.recoveryKeyPrompt = action.reason
                     null -> {}
                 }
@@ -916,6 +919,9 @@ class AppModel private constructor(private val ctx: Context) {
         }
     }
 
+    /** user id → how many `identity_changed` notices arrived for them (this process). */
+    val keyChangeRevision = androidx.compose.runtime.mutableStateMapOf<String, Int>()
+
     private val RECOVERY_CHANGE_SEEN = "security.recoveryKeyChangeShownAt"
 
     suspend fun surfaceSecurityNotices() {
@@ -942,6 +948,9 @@ class AppModel private constructor(private val ctx: Context) {
             // The core says "once per change" but only remembers that for as long as the app is
             // running, so every restart (each app update, or Android closing the app) announced the
             // same recovery-key change again. The change's time is kept here, across restarts.
+            // The core raises it again when a held key is quietly replaced: an open banner or
+            // key-hold note drops the fingerprint it froze and is drawn again ([keyChangeRevision]).
+            if (n.kind == "identity_changed" && n.userId.isNotEmpty()) keyChangeRevision[n.userId] = (keyChangeRevision[n.userId] ?: 0) + 1
             if (n.kind == "recovery_key_changed") {
                 val seen = try { c.kvGet(RECOVERY_CHANGE_SEEN) } catch (_: Exception) { null }
                 if (!RecoveryNoticeRule.isNew(seen, n.atMs.toLong())) continue
@@ -949,11 +958,9 @@ class AppModel private constructor(private val ctx: Context) {
             }
             var alert = SecurityNotices.alert(n.kind, n.userId, n.deviceId, n.wasVerified, n.serverId, ::nameOf,
                 n.fingerprint, account::deviceLabel) ?: continue
-            // "Accept" on this notice accepts the device set as it is NOW, when the notice is
-            // raised — not whatever is listed by the time the button is tapped (audit L2).
-            (alert.action as? NoticeAction.AcceptDevices)?.let { a ->
-                val shown = try { c.contactStatus(a.userId).acceptFingerprint } catch (_: Exception) { "" }
-                alert = alert.copy(action = a.copy(shown = shown))
+            // "Open conversation" only when there is one to open; otherwise a plain OK.
+            (alert.action as? NoticeAction.OpenConversation)?.let { a ->
+                if (chat.dms.none { it.peerUserId == a.userId }) alert = alert.copy(action = null)
             }
             enqueueNotice(alert)
             // …and kept: Profile → Encryption → Security activity.
@@ -1023,8 +1030,6 @@ class AppModel private constructor(private val ctx: Context) {
             prefs.getString("current", null)?.let { cur -> merged.replacedBy[cur]?.let { prefs.edit().putString("current", it).apply() } }
             records.edit { it }
         }
-        // "Block screenshots" is on for a NEW install (no preference, no skwod yet) only.
-        settings.decideScreenSecurity(hasWorkspace = workspaces.isNotEmpty())
         AppLock.start(settings)
         // A skwod the user signed out of stays on this device, locked: it is not opened here.
         val open = workspaces.filter { !it.signedOutByUser }
@@ -1542,6 +1547,8 @@ class AppModel private constructor(private val ctx: Context) {
         ConnectionService.sync(ctx)
         launchIO { AttachmentService.expireCache(ctx) }
         launchIO { Updater.autoCheck(ctx, foreground = true) }
+        // Push through Google, where available and allowed: a live credential for this skwod.
+        launchIO { FcmPush.ensure(ctx) }
         // Opened (perhaps from a call or message notification): what is waiting, what is ringing.
         launchIO { syncDmsNow(); checkPendingRings() }
     }
@@ -1631,6 +1638,7 @@ class AppModel private constructor(private val ctx: Context) {
                             try {
                                 chat.ticket().let { t -> handleDmEvents(c.syncDms(), t) }
                                 c.processControlInbox(me)
+                                announceHeld(c)
                                 failures = 0; syncFailures.intValue = 0
                                 rebindPacer.succeeded(workspace.id)
                                 hostNewer = null
@@ -1735,6 +1743,13 @@ class AppModel private constructor(private val ctx: Context) {
         val ticket = chat.ticket()
         val events = try { c.syncDms() } catch (_: Exception) { return }
         handleDmEvents(events, ticket)
+        announceHeld(c)
+    }
+
+    /** Build 55: what the core held for a changed key, announced without content ([MessageNotifier.heldArrivals]). */
+    private suspend fun announceHeld(c: SkwodClient) {
+        val held = try { c.takeHeldArrivals() } catch (_: Exception) { return }
+        if (held.isNotEmpty() && client === c) notifier.heldArrivals(held)
     }
 
     /**
@@ -1746,6 +1761,7 @@ class AppModel private constructor(private val ctx: Context) {
         val ticket = chat.ticket()
         val events = try { c.takeDmEvents() } catch (_: Exception) { return }
         handleDmEvents(events, ticket)
+        announceHeld(c)
     }
 
     /**
@@ -1769,6 +1785,11 @@ class AppModel private constructor(private val ctx: Context) {
         // already leaves them out of what it reads back; an event is checked HERE, before
         // anything is shown, so a blocked person cannot reach the notification shade.
         val events = NotifyPolicy.withoutBlocked(all, { it.peerUserId }, ::isBlockedUser)
+        // …but a blocked person's picture is still fetched as it syncs, like anyone's, and thrown
+        // away unread ([AttachmentPrefetch]): the host must not see who is blocked.
+        val blocked = all.filter { it.kind == "message" && !it.fromSelf && it !in events }
+        if (blocked.isNotEmpty() && ticket != null && chat.holds(ticket))
+            AttachmentPrefetch.synced(ctx, this@AppModel, ticket.bound, blocked.map { AttachmentPrefetch.Synced(it.text, it.peerUserId) })
         if (events.isEmpty()) return
         if (ticket == null || !chat.holds(ticket)) return
         // Where each event belongs — and whether anything of it may be shown or announced — is
@@ -1789,6 +1810,11 @@ class AppModel private constructor(private val ctx: Context) {
             // ignored group, an outsider, or a sender the conversation is not held with.
             val shown = sorted.grouped + sorted.direct
             notifier.dmEvents(shown.filter { it.kind == "message" })
+            // Small pictures of what just arrived are fetched NOW, as it syncs — never later, when
+            // the conversation is opened (that would tell the host when it was read).
+            // (Only after the store's and the block list's checks: [eligible] checks blocks again.)
+            AttachmentPrefetch.synced(ctx, this@AppModel, ticket.bound,
+                shown.filter { it.kind == "message" }.map { AttachmentPrefetch.Synced(it.text, it.peerUserId, fromSelf = it.fromSelf) })
             // Open conversations re-read only for something that is actually shown.
             if (shown.isNotEmpty()) dmRevision.intValue = dmRevision.intValue + 1
         }
@@ -2113,6 +2139,17 @@ class AppModel private constructor(private val ctx: Context) {
 
     /** The workspace for a skwod we are already signed in to at `address`, if any. */
     /** Address match only (node id, or exact https URL) — the caller also checks the account. */
+    /**
+     * The open skwod's link with NO invite code (the same share form invites use, without
+     * `.<code>`): it lets nobody in by itself, and signs a member in on another of their devices —
+     * where it goes straight to sign-in ([AccountFlow]). A classic server: its https address.
+     */
+    fun skwodLink(): String? {
+        val w = current ?: return null
+        w.nodeId?.let { node -> return InviteLink.shareLink(node, null, w.fallbackUrl) }
+        return w.server.takeIf { it.startsWith("https://") }
+    }
+
     fun workspaceFor(address: SkwodAddress): Workspace? = when (address) {
         is SkwodAddress.P2p -> workspaces.firstOrNull { it.nodeId == address.nodeId }
         is SkwodAddress.Https -> workspaces.firstOrNull { !it.isP2P && it.server == address.url }
@@ -2244,6 +2281,15 @@ class AppModel private constructor(private val ctx: Context) {
 
     /** True if `address` presents the instanceId of a skwod you're in but FAILS its pinned-key
      *  proof — an impostor. Used to refuse sending credentials to a spoofed address. */
+    /**
+     * For a classic https skwod this device has a workspace for (matched by address): does it still
+     * prove the key pinned for it? null when there is no such pinned workspace.
+     */
+    suspend fun provesPinnedKey(address: SkwodAddress.Https): Boolean? {
+        val pinned = workspaces.firstOrNull { !it.isP2P && it.server == address.url }?.pinnedKey ?: return null
+        return try { uniffi.skwod_core.verifyServerIdentity(address.url, pinned) } catch (_: Exception) { false }
+    }
+
     suspend fun impersonatesKnownSkwod(address: String): Boolean {
         if (!address.startsWith("https://")) return false
         val identity = try { uniffi.skwod_core.fetchServerIdentity(address) } catch (_: Exception) { return false }
@@ -2525,6 +2571,21 @@ class AppModel private constructor(private val ctx: Context) {
         return try { withContext(Dispatchers.IO) { c.spaceOwner(serverId) } } catch (_: Exception) { null }
     }
 
+    /**
+     * May this account create invites in [serverId] (the pinned owner, Manage Invites,
+     * Administrator)? From the roles the host lists — the default role's bits count, as on the
+     * host. null when it couldn't be told; the host enforces it either way ([InviteRule]).
+     */
+    suspend fun mayCreateInvites(serverId: String): Boolean? {
+        val c = client ?: return null
+        val me = session?.userId ?: return null
+        if (pinnedServerOwner(serverId) == me) return true
+        val mine = listPresenceMembers(serverId).firstOrNull { it.userId == me } ?: return null
+        val roles = try { withContext(Dispatchers.IO) { c.listRoles(serverId) } } catch (_: Exception) { return null }
+        val perms = roles.filter { it.isDefault || it.roleId in mine.roleIds }.fold(0L) { acc, r -> acc or r.permissions }
+        return InviteRule.mayCreateInvites(isOwner = false, permissions = perms)
+    }
+
     /** server id → whose @everyone counts there ([Mentions.everyoneSenders]), for the open skwod. */
     val everyoneSenders = androidx.compose.runtime.mutableStateMapOf<String, Set<String>>()
     private val everyoneAskedAt = HashMap<String, Long>()
@@ -2694,6 +2755,9 @@ class AppModel private constructor(private val ctx: Context) {
         }
         records.edit { all -> all.map { if (it.localId in ids) LocalData.signedOut(it).copy(rotationKey = null) else it } }
         for (w in targets) secretPut(LocalData.routesName(w.id), null)
+        for (w in targets) FcmPush.release(ctx, w.id)
+        // Signed out of (left): signing in to it again asks "Sign in to …?" again, as on Apple.
+        for (w in targets) ConfirmedHosts.forgot(ctx, w.server, workspaces.filter { it.localId !in ids }.map { it.server })
         AttachmentService.purgeCache(ctx)   // decrypted copies never outlive the session that made them
         if (liveId != null && liveId in ids) { teardownLive(); current = null }
     }
@@ -2749,6 +2813,7 @@ class AppModel private constructor(private val ctx: Context) {
         val parts = LocalData.removedBy(why)
         val live = current?.localId == w.localId
         val ended = if (LocalData.Part.SESSION_TOKEN in parts) endSession(w, if (live) baseUrl else null) else null
+        FcmPush.release(ctx, w.id)
         if (live) { teardownLive(keepsCache = LocalData.Part.CACHE_FILE !in parts); current = null }
         if (LocalData.Part.CACHE_FILE in parts) { chat.forgetParked(w.id); deleteCache(w); Uploads.purgeWork(ctx, w.id) }
         if (LocalData.Part.CACHE_KEY in parts) {
@@ -2769,6 +2834,8 @@ class AppModel private constructor(private val ctx: Context) {
         if (LocalData.Part.WORKSPACE_RECORD in parts) {
             contacts.forget(w.id); joins.forgetWorkspace(w.id); notifier.forget(w.id)
             records.edit { all -> all.filter { it.localId != w.localId } }
+            // "Sign in to …?" was answered for this skwod's address: that answer goes with it.
+            ConfirmedHosts.forgot(ctx, w.server, workspaces.filter { it.localId != w.localId }.map { it.server })
         }
         AttachmentService.purgeCache(ctx)
         if (ended == null && w.nodeId != null) P2PManager.disconnect(w.id)

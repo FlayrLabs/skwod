@@ -22,8 +22,10 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!--
-      Notifications without Google: there is no FCM and no push gateway on Android. A foreground
-      service keeps the connection to the user's own skwod open and raises LOCAL notifications.
+      Notifications: a build with FCM configured (app/build.gradle.kts) is woken through Google's
+      push service and the blind gateway when the user allows it ("Push through Google (FCM)" in
+      Preferences). Otherwise, and as the fallback, a foreground service keeps the connection to
+      the user's own skwod open. Either way notifications are raised LOCALLY.
       - remoteMessaging: the always-on connection (no daily time limit, may start at boot).
       - phoneCall + microphone + camera: only while a call is in progress.
     -->

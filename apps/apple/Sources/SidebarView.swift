@@ -210,7 +210,7 @@ struct SidebarView: View {
             VStack(alignment: .leading, spacing: 1) {
                 if let group = chat.currentServer {
                     HStack {
-                        Text("Channels").font(.system(size: 11, weight: .semibold)).textCase(.uppercase)
+                        Text("Channels").font(.skCaption.weight(.semibold)).textCase(.uppercase)
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button { newChannelTarget = ServerRef(serverId: group.serverId, name: group.name) } label: {
@@ -231,7 +231,7 @@ struct SidebarView: View {
 
                     // Voice Channels — one E2EE room for the skwod. The host wires up LiveKit once
                     // (setup panel) and it turns on for everyone; until then it's gated.
-                    Text("Voice Channels").font(.system(size: 11, weight: .semibold)).textCase(.uppercase)
+                    Text("Voice Channels").font(.skCaption.weight(.semibold)).textCase(.uppercase)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8).padding(.top, 12).padding(.bottom, 4)
                     let inVoice = app.voiceRoster.participants(serverId: group.serverId, hidden: BlockList.shared.ids)
@@ -241,7 +241,7 @@ struct SidebarView: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "speaker.wave.2.fill").font(.system(size: 13))
                                     .foregroundStyle(Color(white: inVoice.isEmpty ? 0.6 : 0.85)).frame(width: 20)
-                                Text("General").font(.system(size: 14)).foregroundStyle(Color(white: 0.78))
+                                Text("General").font(.skBody).foregroundStyle(Color(white: 0.78))
                                 Spacer()
                                 if voiceChecking { ProgressView().controlSize(.small) }
                             }
@@ -258,7 +258,7 @@ struct SidebarView: View {
                                 HStack(spacing: 3) {
                                     if folded {
                                         Image(systemName: "person.2.fill").font(.system(size: 10))
-                                        Text("\(inVoice.count)").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                                        Text("\(inVoice.count)").font(.skCaption.weight(.semibold)).monospacedDigit()
                                     }
                                     Image(systemName: folded ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .bold))
                                 }
@@ -290,7 +290,7 @@ struct SidebarView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 1) {
                 HStack {
-                    Text("Servers in this Skwod").font(.system(size: 11, weight: .semibold)).textCase(.uppercase)
+                    Text("Servers in this Skwod").font(.skCaption.weight(.semibold)).textCase(.uppercase)
                         .foregroundStyle(.secondary)
                     Spacer()
                     createJoinMenu
@@ -301,12 +301,12 @@ struct SidebarView: View {
                     if chat.provisioning {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text("Setting up your channels…").font(.caption).foregroundStyle(.secondary)
+                            Text("Setting up your channels…").font(.skCaption).foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         // Waiting on another member to come online — a passphrase backup skips that.
                         Button { showRestoreBackup = true } label: {
-                            Label("Restore from key backup", systemImage: "key.horizontal.fill").font(.caption)
+                            Label("Restore from key backup", systemImage: "key.horizontal.fill").font(.skCaption)
                         }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                         .padding(.horizontal, 12).padding(.vertical, 2)
@@ -368,7 +368,7 @@ struct SidebarView: View {
             let _ = presenceTick   // read the tick so live presence events re-evaluate the rows
             VStack(alignment: .leading, spacing: 1) {
                 HStack {
-                    Text("Direct Messages").font(.system(size: 11, weight: .semibold)).textCase(.uppercase)
+                    Text("Direct Messages").font(.skCaption.weight(.semibold)).textCase(.uppercase)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button { showNewGroup = true } label: {
@@ -391,7 +391,7 @@ struct SidebarView: View {
                         .muteMenu(scope: "dm:\(g.conversationId)")
                 }
                 if chat.dms.isEmpty && chat.groups.isEmpty {
-                    Text("No conversations yet").font(.caption).foregroundStyle(.secondary)
+                    Text("No conversations yet").font(.skCaption).foregroundStyle(.secondary)
                         .padding(.horizontal, 12).padding(.vertical, 6)
                 } else {
                     ForEach(chat.dms) { d in
@@ -445,7 +445,7 @@ private struct CategoryHeader<Trailing: View>: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8, weight: .bold))
                         .rotationEffect(.degrees(collapsed ? -90 : 0))
-                    Text(title).font(.system(size: 11, weight: .semibold)).textCase(.uppercase)
+                    Text(title).font(.skCaption.weight(.semibold)).textCase(.uppercase)
                         .lineLimit(1)
                 }
                 .foregroundStyle(hovering ? Color(white: 0.87) : Color(white: 0.58))
@@ -484,7 +484,7 @@ struct ChannelRow: View {
                 .foregroundStyle(selected ? .white : .secondary)
                 .frame(width: 20)
             Text(name)
-                .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                .font(.skBody.weight(selected ? .semibold : .regular))
                 .foregroundStyle(selected ? .white : (hovering ? .white.opacity(0.9) : .white.opacity(0.65)))
                 .lineLimit(1)
             Spacer()
@@ -541,7 +541,7 @@ struct VoiceParticipantRow: View {
             HStack(spacing: 7) {
                 AvatarImage(key: AvatarStore.userKey(participant.userId), name: label, size: 20)
                     .overlay(Circle().strokeBorder(talking ? Color.green : .clear, lineWidth: 2))
-                Text(label).font(.system(size: 13)).foregroundStyle(Color(white: talking ? 0.95 : 0.72)).lineLimit(1)
+                Text(label).font(.skSubhead).foregroundStyle(Color(white: talking ? 0.95 : 0.72)).lineLimit(1)
                 Spacer(minLength: 0)
                 if participant.screen { Image(systemName: "rectangle.on.rectangle").font(.system(size: 10)).foregroundStyle(Color(white: 0.6)) }
                 if participant.video { Image(systemName: "video.fill").font(.system(size: 10)).foregroundStyle(Color(white: 0.6)) }
@@ -572,20 +572,20 @@ private struct ServerListRow: View {
                     .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
                     .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             } else {
-                Text(name.prefix(1).uppercased()).font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
+                Text(name.prefix(1).uppercased()).font(.skSubhead.weight(.bold)).foregroundStyle(.white)
                     .frame(width: 30, height: 30)
                     .background(Color.seeded(name).gradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text(name).font(.system(size: 14, weight: .medium))
+                Text(name).font(.skBody.weight(.medium))
                     .foregroundStyle(Color(white: selected ? 0.98 : 0.82)).lineLimit(1)
-                Text("\(channels) channel\(channels == 1 ? "" : "s")").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("\(channels) channel\(channels == 1 ? "" : "s")").font(.skCaption).foregroundStyle(.secondary)
             }
             Spacer()
             if inVoice > 0 {
                 HStack(spacing: 3) {
                     Image(systemName: "speaker.wave.2.fill").font(.system(size: 10))
-                    Text("\(inVoice)").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                    Text("\(inVoice)").font(.skCaption.weight(.semibold)).monospacedDigit()
                 }
                 .foregroundStyle(Color.green.opacity(0.85))
                 .accessibilityLabel(VoiceRoster.countLabel(inVoice) ?? "")
@@ -619,18 +619,18 @@ struct ChannelSettingsSheet: View {
             SkwodBackground()
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 10) {
-                    Image(systemName: "number").font(.title2.weight(.semibold)).foregroundStyle(.white.opacity(0.5))
+                    Image(systemName: "number").font(.skTitle.weight(.semibold)).foregroundStyle(.white.opacity(0.5))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(space.channelName).font(.title2.bold()).foregroundStyle(.white)
-                        Text(space.name).font(.subheadline).foregroundStyle(.white.opacity(0.5))
+                        Text(space.channelName).font(.skTitle.bold()).foregroundStyle(.white)
+                        Text(space.name).font(.skSubhead).foregroundStyle(.white.opacity(0.5))
                     }
                 }
                 GlassCard {
                     VStack(alignment: .leading, spacing: 10) {
                         Label("End-to-end encrypted", systemImage: "lock.fill")
-                            .font(.callout).foregroundStyle(.white.opacity(0.85))
+                            .font(.skBody).foregroundStyle(.white.opacity(0.85))
                         Text("The server only ever sees ciphertext for this channel.")
-                            .font(.caption).foregroundStyle(.white.opacity(0.5))
+                            .font(.skCaption).foregroundStyle(.white.opacity(0.5))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -648,7 +648,7 @@ struct ChannelSettingsSheet: View {
                 }
                 .buttonStyle(.glass).disabled(clearing)
                 if !clearError.isEmpty {
-                    Text(clearError).font(.caption).foregroundStyle(.red.opacity(0.9))
+                    Text(clearError).font(.skCaption).foregroundStyle(.red.opacity(0.9))
                 }
                 Button(role: .destructive) { confirmRemove = true } label: {
                     Label("Remove from sidebar", systemImage: "trash")
@@ -715,10 +715,10 @@ struct ServerSettingsSheet: View {
                         AvatarTile(key: (app.current?.instanceId).map(AvatarStore.skwodKey),
                                    name: app.current?.displayName ?? "Skwod", size: 60, cornerRadius: 18)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(app.current?.displayName ?? "Server").font(.title2.bold()).foregroundStyle(.white)
+                            Text(app.current?.displayName ?? "Server").font(.skTitle.bold()).foregroundStyle(.white)
                             if isOwner {
                                 Button("Change Skwod icon") { showIconPicker = true }
-                                    .font(.caption).buttonStyle(.plain).foregroundStyle(.skAccent)
+                                    .font(.skCaption).buttonStyle(.plain).foregroundStyle(.skAccent)
                             }
                         }
                         Spacer()
@@ -733,7 +733,7 @@ struct ServerSettingsSheet: View {
                             }
                             Divider().overlay(.white.opacity(0.08))
                             HStack {
-                                Text("Connection").font(.caption).foregroundStyle(.white.opacity(0.5))
+                                Text("Connection").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                                 Spacer()
                                 ConnectionPill()
                             }
@@ -831,15 +831,15 @@ struct ServerSettingsSheet: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(title: "Accounts on this Skwod", systemImage: "person.text.rectangle")
                 Text("Everyone who has signed up here — including accounts that never joined a server. Deleting frees the username.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.5))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.5))
                 ForEach(accounts) { a in
                     HStack(spacing: 10) {
                         Circle().fill(Color.seeded(a.username).gradient).frame(width: 26, height: 26)
-                            .overlay(Text(a.username.prefix(1).uppercased()).font(.caption2.bold()).foregroundStyle(.white))
+                            .overlay(Text(a.username.prefix(1).uppercased()).font(.skMicro.bold()).foregroundStyle(.white))
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(a.username).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                            Text(a.username).font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
                             Text(a.userId == app.session?.userId ? "you · owner" : (a.isMember ? "member" : "never joined a server"))
-                                .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                                .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                         }
                         Spacer()
                         if a.userId != app.session?.userId {
@@ -847,7 +847,7 @@ struct ServerSettingsSheet: View {
                             let granted = creators.contains(a.userId)
                             Button { Task { await toggleCreator(a, grant: !granted) } } label: {
                                 Text(granted ? "Can create ✓" : "Grant create")
-                                    .font(.caption2)
+                                    .font(.skMicro)
                                     .foregroundStyle(granted ? Color.green : .skAccent)
                             }
                             .buttonStyle(.plain).help(granted ? "Revoke server creation" : "Allow this member to create servers")
@@ -859,7 +859,7 @@ struct ServerSettingsSheet: View {
                     }
                     .padding(.vertical, 2)
                 }
-                if !status.isEmpty { Text(status).font(.caption2).foregroundStyle(.orange) }
+                if !status.isEmpty { Text(status).font(.skMicro).foregroundStyle(.orange) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -871,7 +871,7 @@ struct ServerSettingsSheet: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(title: "Data on this device", systemImage: "internaldrive")
                 Text("Skwod stores your encrypted message caches, your logins and keys (in the Keychain), and — if you host — the server database.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.5))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.5))
                 #if os(macOS)
                 // Host-only: the folder is meaningful mainly on the machine running the server (a
                 // member's Mac holds only their opaque encrypted cache). `isOwner` = this account
@@ -978,7 +978,7 @@ struct ServerSettingsSheet: View {
 
     private func row(_ label: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.white.opacity(0.45))
+            Text(label).font(.skCaption).foregroundStyle(.white.opacity(0.45))
             Text(value.isEmpty ? "—" : value).font(.system(size: 13, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.85)).lineLimit(1).truncationMode(.middle)
         }
@@ -1019,10 +1019,10 @@ struct DMRow: View {
                     .offset(x: 1, y: 1)
             }
             Text(name)
-                .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                .font(.skBody.weight(selected ? .semibold : .regular))
                 .foregroundStyle(selected ? .white : (hovering ? .white.opacity(0.9) : .white.opacity(0.7)))
                 .lineLimit(1)
-            if badge != .none { TrustBadge(badge: badge, compact: true) }
+            if badge != .none { TrustBadge(badge: badge, compact: true, surface: .dmRow) }
             Spacer()
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
@@ -1075,16 +1075,16 @@ struct RolesSheet: View {
             SkwodBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Permissions — \(server.name)").font(.title2.bold()).foregroundStyle(.white)
+                    Text("Permissions — \(server.name)").font(.skTitle.bold()).foregroundStyle(.white)
                     Text("Roles gate what members can do (create channels, invite, moderate…). Assign them by right-clicking a member in the members panel.")
-                        .font(.caption).foregroundStyle(.white.opacity(0.55))
+                        .font(.skCaption).foregroundStyle(.white.opacity(0.55))
                     ForEach(roles, id: \.roleId) { r in
                         HStack {
                             Image(systemName: r.isDefault ? "person.3.fill" : "checkmark.shield.fill")
                                 .foregroundStyle(.skAccent.opacity(0.8))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(r.name ?? "everyone").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
-                                Text(Perm.summary(r.permissions)).font(.caption2).foregroundStyle(.white.opacity(0.5))
+                                Text(r.name ?? "everyone").font(.skBody.weight(.semibold)).foregroundStyle(.white)
+                                Text(Perm.summary(r.permissions)).font(.skMicro).foregroundStyle(.white.opacity(0.5))
                             }
                             Spacer()
                             if !r.isDefault {
@@ -1100,7 +1100,7 @@ struct RolesSheet: View {
                         Label("New role", systemImage: "plus").frame(maxWidth: .infinity).padding(.vertical, 2)
                     }
                     .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
-                    if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.orange) }
+                    if !status.isEmpty { Text(status).font(.skCaption).foregroundStyle(.orange) }
                 }
                 .padding(24).frame(maxWidth: 480)
             }
@@ -1137,7 +1137,7 @@ struct NewRoleSheet: View {
             SkwodBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("New role in \(server.name)").font(.title3.bold()).foregroundStyle(.white)
+                    Text("New role in \(server.name)").font(.skTitle3.bold()).foregroundStyle(.white)
                     HStack {
                         Image(systemName: "checkmark.shield").foregroundStyle(.skAccent).frame(width: 22)
                         TextField("role name", text: $name).textFieldStyle(.plain).foregroundStyle(.white)
@@ -1148,11 +1148,11 @@ struct NewRoleSheet: View {
                             get: { mask & entry.bit != 0 },
                             set: { on in if on { mask |= entry.bit } else { mask &= ~entry.bit } }
                         )) {
-                            Text(entry.name).font(.system(size: 13)).foregroundStyle(.white.opacity(0.85))
+                            Text(entry.name).font(.skSubhead).foregroundStyle(.white.opacity(0.85))
                         }
                         .toggleStyle(.switch).controlSize(.small).tint(.skAccent)
                     }
-                    if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
+                    if !error.isEmpty { Text(error).font(.skCaption).foregroundStyle(.red) }
                     Button { Task { await create() } } label: {
                         HStack { if busy { ProgressView().controlSize(.small) }; Text("Create role") }
                             .frame(maxWidth: .infinity).padding(.vertical, 4)

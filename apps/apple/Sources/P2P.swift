@@ -443,7 +443,7 @@ struct ConnectionPill: View {
             HStack(spacing: 6) {
                 Circle().fill(q.color).frame(width: 8, height: 8)
                 if !compact {
-                    Text(app.cannotReachDirectly ? DirectOnlyRule.short : q.title).font(.caption2.weight(.medium)).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
+                    Text(app.cannotReachDirectly ? DirectOnlyRule.short : q.title).font(.skMicro.weight(.medium)).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
                 }
             }
             .padding(.horizontal, compact ? 6 : 10).padding(.vertical, 5)
@@ -453,11 +453,11 @@ struct ConnectionPill: View {
         .accessibilityLabel(q.title)
         .popover(isPresented: $showDetail) {
             VStack(alignment: .leading, spacing: 10) {
-                Label(q.title, systemImage: q.symbol).font(.headline).foregroundStyle(q.color)
+                Label(q.title, systemImage: q.symbol).font(.skHeadline).foregroundStyle(q.color)
                 if app.cannotReachDirectly { DirectOnlyNotice() }
-                Text(q.detail).font(.subheadline).fixedSize(horizontal: false, vertical: true)
-                if case .direct(let rtt) = q, rtt > 0 { Text("Response time: \(rtt) ms").font(.caption).foregroundStyle(.secondary) }
-                if case .relayed(let rtt) = q, rtt > 0 { Text("Response time: \(rtt) ms").font(.caption).foregroundStyle(.secondary) }
+                Text(q.detail).font(.skSubhead).fixedSize(horizontal: false, vertical: true)
+                if case .direct(let rtt) = q, rtt > 0 { Text("Response time: \(rtt) ms").font(.skCaption).foregroundStyle(.secondary) }
+                if case .relayed(let rtt) = q, rtt > 0 { Text("Response time: \(rtt) ms").font(.skCaption).foregroundStyle(.secondary) }
             }
             .padding(16).frame(width: 300)
             .presentationCompactAdaptation(.popover)
@@ -524,7 +524,7 @@ struct ConnectionBanner: View {
                     Text(q.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
                     if q == .offline {
                         Text("Their computer may be off or asleep. Skwod keeps trying.")
-                            .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                            .font(.skMicro).foregroundStyle(.white.opacity(0.6))
                     }
                 }
                 Spacer(minLength: 0)

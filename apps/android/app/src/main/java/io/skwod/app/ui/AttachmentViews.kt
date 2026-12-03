@@ -111,9 +111,14 @@ private fun ImageAttachment(a: ChatAttachment) {
             decodeThumb(b64)
         }
     }
-    // Pictures load in full right away (up to MediaPreview.AUTO_LOAD_BYTES), so the chat shows
-    // a sharp photo instead of the sender's small preview, which stays up until then.
-    LaunchedEffect(a.blobId) { if (MediaPreview.autoLoads(a.size)) fetch(ctx, a, loader) }
+    // 0.54 (privacy): the full picture is fetched without a tap only when its message was synced
+    // ([AttachmentPrefetch]: up to 15 MB, never on a metered or Data Saver connection), never because
+    // the row came into view, which would tell the host when it was looked at. Here only what is
+    // already on this device is used; otherwise a tap fetches it. Then it shows sharp ([MediaPreview]).
+    LaunchedEffect(a.blobId) {
+        if (loader.localFile == null)
+            loader.localFile = withContext(Dispatchers.IO) { AttachmentService.cachedFile(ctx, a) }
+    }
     // Decoded off the main thread: a chat full of photos must not stutter while scrolling.
     val sharp by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, loader.localFile) {
         val f = loader.localFile

@@ -1,89 +1,66 @@
 package io.skwod.app
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
 
 /**
- * Preferences (Android maintainer's menu): how the app looks on this phone.
- * Opened from the you-bar menu → "Preferences".
+ * App settings: the cog at the bottom left of the main sidebar. Everything about THIS APP on this
+ * phone lives here (notifications, look, privacy, connection, app updates). Profile keeps what is
+ * about you and your Skwods (photo, Skwods, encryption and devices, sign out); a Skwod's own
+ * settings stay in its menu. Android maintainer's layout (apps/android/AGENTS.md).
  */
 @Composable
-fun PreferencesDialog(onClose: () -> Unit) {
-    val ctx = LocalContext.current
-    val settings = AppSettings.get(ctx)
-    Dialog(onDismissRequest = onClose) {
-        Surface(color = GlassDialogTone, shape = RoundedCornerShape(6.dp)) {
-            Column(Modifier.padding(20.dp)) {
-                Text("Preferences", color = Color.White, style = MaterialTheme.typography.titleLarge)
-                AccentHairline(Modifier.padding(top = 8.dp, bottom = 12.dp))
-
-                PreferenceSwitch(
-                    title = "Blob emoji",
-                    detail = "Show emoji as Google's classic blobs. Only on this phone — everyone else sees their own emoji. Emoji newer than 2022 stay in the phone's style.",
-                    checked = settings.blobEmoji,
-                    onChange = { settings.blobEmoji = it },
-                )
-                if (EmojiRestartRule.needed(EmojiStyle.applied, settings.blobEmoji)) {
-                    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Restart Skwod to switch emoji.", color = Color.White.copy(alpha = 0.6f),
-                            style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { EmojiStyle.restartApp(ctx) }) { Text("Restart now", color = SkAccent) }
-                    }
+fun AppSettingsScreen(onClose: () -> Unit) {
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(color = GlassDialogTone, modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+                Row(Modifier.fillMaxWidth().titleBar(), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
+                    Text("Settings", color = Color.White, style = MaterialTheme.typography.titleLarge)
                 }
-                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color.White.copy(alpha = 0.08f))
-                PreferenceSwitch(
-                    title = "CRT screen effect",
-                    detail = "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
-                    checked = settings.crtLook,
-                    onChange = { settings.crtLook = it },
-                )
-                // Only on a phone that can use it (an FCM build, a gateway, Google Play services).
-                if (FcmPush.available(ctx)) {
-                    HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color.White.copy(alpha = 0.08f))
-                    var push by remember { mutableStateOf(settings.fcmPush) }
-                    PreferenceSwitch(
-                        title = "Push through Google (FCM)",
-                        detail = "Google sees when your phone is woken, never the content or the sender. Off: Skwod stays connected itself, with its notification.",
-                        checked = push,
-                        onChange = { v ->
-                            push = v; settings.fcmPush = v
-                            AppModel.get(ctx).launchIO { if (v) FcmPush.ensure(ctx) else FcmPush.disable(ctx) }
-                        },
-                    )
-                }
-                HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color.White.copy(alpha = 0.08f))
-                Text("\"Skwod connected\" notification", color = Color.White, style = MaterialTheme.typography.bodyLarge)
-                Text("Android makes Skwod show it to stay connected in the background (that's how messages and calls reach you). You can hide it: turn off this one category, and Skwod keeps working.",
-                    color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { openChannelSettings(ctx, Notifications.CHANNEL_CONNECTION) }) { Text("Hide it…", color = SkAccent) }
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth()) {
-                    Spacer(Modifier.weight(1f))
-                    TextButton(onClick = onClose) { Text("Done", color = SkAccent) }
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 8.dp)) {
+                    Section("Notifications") { PushSetting(); NotificationSettings() }
+                    Section("Appearance") { AppearanceSettings() }
+                    Section("Privacy") { PrivacySettings() }
+                    Section("Connection") { ConnectionSettings() }
+                    Section("App updates") { AppUpdateSettings() }
+                    Section("About") { AboutSettings() }
+                    Spacer(Modifier.height(24.dp))
                 }
             }
         }
@@ -91,26 +68,121 @@ fun PreferencesDialog(onClose: () -> Unit) {
 }
 
 @Composable
-private fun PreferenceSwitch(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, color = Color.White, style = MaterialTheme.typography.bodyLarge)
-            Text(detail, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.bodySmall)
-        }
-        Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(checkedTrackColor = SkAccentBlue, checkedThumbColor = SkAccent))
+private fun Section(title: String, content: @Composable () -> Unit) {
+    Text(title.uppercase(), color = SkAccent, fontFamily = PixelFont, style = MaterialTheme.typography.labelLarge,
+        modifier = Modifier.padding(top = 18.dp))
+    AccentHairline(Modifier.padding(top = 4.dp, bottom = 6.dp))
+    content()
+}
+
+/** Push through Google: only on a build and phone that can use it (an FCM build, a gateway, Play services). */
+@Composable
+private fun PushSetting() {
+    val ctx = LocalContext.current
+    if (!FcmPush.available(ctx)) return
+    val settings = AppSettings.get(ctx)
+    SettingRow("Push through Google (FCM)",
+        "Google sees when your phone is woken, never the content or the sender. Off: Skwod stays connected itself, with its notification.",
+        settings.fcmPush) { v ->
+        settings.fcmPush = v
+        AppModel.get(ctx).launchIO { if (v) FcmPush.ensure(ctx) else FcmPush.disable(ctx) }
     }
 }
 
-/** Android's settings page for one of Skwod's notification categories. */
-private fun openChannelSettings(ctx: android.content.Context, channel: String) {
-    val i = android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
-        .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, channel)
-        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-    try { ctx.startActivity(i) } catch (_: Exception) {
-        try { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
+/** Emoji style, the CRT effect and link previews. */
+@Composable
+private fun AppearanceSettings() {
+    val ctx = LocalContext.current
+    val settings = AppSettings.get(ctx)
+    EmojiStyleRow(settings)
+    if (EmojiRestartRule.needed(EmojiStyle.applied, settings.blobEmoji)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Restart Skwod to switch emoji.", color = Color.White.copy(alpha = 0.6f),
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+            TextButton(onClick = { EmojiStyle.restartApp(ctx) }) { Text("Restart now", color = SkAccent) }
+        }
     }
+    SettingRow("CRT screen effect",
+        "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
+        settings.crtLook) { settings.crtLook = it }
+    SettingRow("Link previews",
+        "When your message has a link, you can tap “Add preview”: only then does this phone load the page's title and picture, and send them inside your encrypted message, so the people you send it to never contact that site. The site sees this phone's internet address. Off: no “Add preview”, and nothing is loaded.",
+        settings.linkPreviews) { settings.linkPreviews = it }
+}
+
+/**
+ * Settings → Appearance → Emoji: Squid (outline) faces with blobs for everything else, Blob, or the
+ * phone's own. Only on this phone; everyone else sees their own emoji.
+ */
+@Composable
+private fun EmojiStyleRow(settings: AppSettings) {
+    var open by remember { mutableStateOf(false) }
+    val choice = settings.emojiChoice
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Emoji", color = Color.White)
+            Text(when (choice) {
+                EmojiChoice.SQUID -> "Faces are drawn as the Skwod squid; every other emoji is a classic blob."
+                EmojiChoice.BLOB -> "Google's classic blobs. Emoji newer than 2022 stay in the phone's style."
+                EmojiChoice.PHONE -> "Your phone's own emoji."
+            } + " Only on this phone — everyone else sees their own emoji.",
+                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+        }
+        Box {
+            TextButton(onClick = { open = true }) { Text("${choice.label} ▾", color = SkAccent) }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                for (c in EmojiChoice.entries) DropdownMenuItem(
+                    text = { Text(c.label + if (c == choice) "  ✓" else "") },
+                    onClick = { open = false; settings.emojiChoice = c })
+            }
+        }
+    }
+}
+
+/** Android app updates: the daily check, and checking / installing now. Never server updates. */
+@Composable
+private fun AppUpdateSettings() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    UpdateSettingRow()
+    val info = Updater.available
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Skwod app ${BuildConfig.VERSION_NAME}", color = Color.White)
+            Text("Android app build ${BuildConfig.VERSION_CODE}. App updates only — your Skwod server updates separately.",
+                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+        }
+        TextButton(
+            onClick = {
+                if (info != null) scope.launch { Updater.install(ctx) }
+                else scope.launch { Updater.check(manual = true) }
+            },
+            enabled = Updater.phase !is Updater.Phase.Checking,
+        ) {
+            Text(when {
+                info != null -> "Update to ${info.version}"
+                Updater.phase is Updater.Phase.Checking -> "Checking…"
+                Updater.lastCheckManual -> "Up to date"
+                else -> "Check now"
+            }, color = SkAccent)
+        }
+    }
+    (Updater.phase as? Updater.Phase.Failed)?.let {
+        Text(it.msg, color = Color(0xFFF87171), style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+@Composable
+private fun AboutSettings() {
+    var showLicenses by remember { mutableStateOf(false) }
+    TextButton(onClick = { showLicenses = true }) { Text("Licenses & acknowledgements", color = SkAccent) }
+    if (showLicenses) LicensesDialog { showLicenses = false }
+    Text("Where your data lives", color = Color.White, modifier = Modifier.padding(top = 6.dp))
+    Text("Everything on this device — your keys, messages, and cached files — is stored in Skwod's private " +
+        "app storage, encrypted at rest. No other app can read it, and it never leaves the device except as " +
+        "end-to-end-encrypted ciphertext to your host.",
+        color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+    Text("Skwod ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        color = Color.White.copy(alpha = 0.4f), style = MaterialTheme.typography.labelSmall,
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp), textAlign = TextAlign.Center)
 }

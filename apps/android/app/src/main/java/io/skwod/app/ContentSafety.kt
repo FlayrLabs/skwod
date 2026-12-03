@@ -55,6 +55,46 @@ object LinkPolicy {
         return -1
     }
 
+    /** A bare web address in running text (no spaces, quotes or angle brackets). */
+    private val BARE_URL = Regex("""https?://[^\s<>"'`]+""", RegexOption.IGNORE_CASE)
+
+    /** Sentence punctuation after an address isn't part of it; a ")" only if it has no "(" partner. */
+    fun trimUrlTail(u: String): String {
+        var e = u.length
+        while (e > 0) {
+            val c = u[e - 1]
+            if (c in ".,;:!?'\"]}*_~") { e--; continue }
+            if (c == ')' && u.substring(0, e).count { it == '(' } < u.substring(0, e).count { it == ')' }) { e--; continue }
+            break
+        }
+        return u.substring(0, e)
+    }
+
+    /**
+     * [s] without the bare address [url] once its preview card is showing: the card stands for
+     * the link, so the address isn't shown twice. `[label](target)` links and other addresses
+     * stay. Blank when the message was only the link.
+     */
+    fun withoutPreviewedLink(s: String, url: String): String {
+        val lines = s.lines()
+        for ((n, line) in lines.withIndex()) {
+            val m = BARE_URL.findAll(line).firstOrNull { m ->
+                openable(trimUrlTail(m.value)) == url && !insideMarkdownTarget(line, m.range.first)
+            } ?: continue
+            val owned = trimUrlTail(m.value).length
+            val rest = (line.substring(0, m.range.first) + line.substring(m.range.first + owned))
+                .replace(Regex("[ \t]{2,}"), " ")
+                .replace(Regex(" ([,.!?;:])"), "$1")
+                .trim()
+            val kept = lines.toMutableList()
+            if (rest.isEmpty() || rest.all { it in ",.!?;:" }) kept.removeAt(n) else kept[n] = rest
+            return kept.joinToString("\n").trim().trimStart { it in ",.!?;:" || it.isWhitespace() }
+        }
+        return s
+    }
+
+    private fun insideMarkdownTarget(s: String, at: Int): Boolean = at >= 2 && s[at - 1] == '(' && s[at - 2] == ']'
+
     /** One piece of a message body: plain/styled text, or a link with its real target. */
     sealed class Piece {
         data class Text(val text: String) : Piece()

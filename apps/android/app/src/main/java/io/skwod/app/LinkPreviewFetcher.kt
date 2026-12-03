@@ -101,6 +101,14 @@ object LinkPreviewFetcher {
                 val deadline = System.nanoTime() + LinkPreviewRules.TIMEOUT_MS * 1_000_000L
                 runCatching {
                     val client = newClient()
+                    // YouTube and Reddit hide their tags from anything but a browser: their own preview
+                    // endpoint instead (same site, same checks).
+                    LinkPreviewRules.oEmbedEndpoint(link)?.let { endpoint ->
+                        val (json, _) = get(client, endpoint, 64 * 1024, html = false, deadline, json = true) ?: return@runCatching null
+                        val page = LinkPreviewRules.parseOEmbed(String(json, Charsets.UTF_8)) ?: return@runCatching null
+                        val image = page.image?.let { get(client, it, LinkPreviewRules.MAX_IMAGE_BYTES, html = false, deadline)?.first }?.let(::thumbnail)
+                        return@runCatching LinkPreview(link, page.title, page.summary, page.site, image)
+                    }
                     val (bytes, finalUrl) = get(client, link, LinkPreviewRules.MAX_HTML_BYTES, html = true, deadline) ?: return@runCatching null
                     val page = LinkPreviewRules.page(String(bytes, Charsets.UTF_8), finalUrl)
                     val image = page.image?.let { get(client, it, LinkPreviewRules.MAX_IMAGE_BYTES, html = false, deadline)?.first }?.let(::thumbnail)
@@ -112,11 +120,11 @@ object LinkPreviewFetcher {
     }
 
     /** Body (bounded) and the address it finally came from; null if refused or not what was asked. */
-    private fun get(client: OkHttpClient, start: String, cap: Int, html: Boolean, deadline: Long): Pair<ByteArray, String>? {
+    private fun get(client: OkHttpClient, start: String, cap: Int, html: Boolean, deadline: Long, json: Boolean = false): Pair<ByteArray, String>? {
         var url = start
         repeat(4) { hop ->
             if (!LinkPreviewRules.fetchable(url)) return null
-            val req = request(url, html)
+            val req = request(url, html).let { if (json) it.newBuilder().header("Accept", "application/json").build() else it }
             val left = (deadline - System.nanoTime()) / 1_000_000L
             if (left <= 0) return null
             client.newBuilder().callTimeout(left, TimeUnit.MILLISECONDS).build().newCall(req).execute().use { r ->
@@ -130,7 +138,8 @@ object LinkPreviewFetcher {
                 val body = r.body ?: return null
                 val type = body.contentType()?.let { "${it.type}/${it.subtype}" }?.lowercase() ?: ""
                 if (html && type.isNotEmpty() && !type.contains("html")) return null
-                if (!html && type.isNotEmpty() && !type.startsWith("image/")) return null
+                if (json) { if (type.isNotEmpty() && !type.contains("json")) return null }
+                else if (!html && type.isNotEmpty() && !type.startsWith("image/")) return null
                 if (body.contentLength() > cap && !html) return null
                 val src = body.byteStream()
                 val out = java.io.ByteArrayOutputStream()

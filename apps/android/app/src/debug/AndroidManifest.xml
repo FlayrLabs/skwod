@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: test benches for the video player and the + panel. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name="io.skwod.app.VideoLabActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Skwod" />
+        <activity
+            android:name="io.skwod.app.AttachLabActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Skwod" />
+        <activity
+            android:name="io.skwod.app.ScrollLabActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Skwod" />
+    </application>
+</manifest>

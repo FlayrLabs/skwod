@@ -15,6 +15,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.composed
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -93,7 +96,9 @@ object ChatComfort {
      * Message rows: the picture and name sit on a header line and the text runs the full width
      * BELOW them, flush with the picture's left edge (no column kept free under the picture).
      */
-    const val AVATAR = 26
+    const val AVATAR = 34
+    /** The picture grows and shrinks with the pinched text size, within these bounds (dp). */
+    fun avatarSize(textScale: Float): Int = (AVATAR * textScale).toInt().coerceIn(22, 96)
     val AVATAR_GAP = 8.dp
     /** The text starts a little in from the picture's left edge: well left of the old column, not flush. */
     val BODY_INDENT = 12.dp
@@ -114,44 +119,36 @@ object ChatComfort {
         if (stored.isNaN() || stored < MIN_TEXT_SCALE || stored > MAX_TEXT_SCALE) 1f else stored
 
     /**
-     * How far to scroll forward when the list's visible height changes from [old] to [new] px, so
-     * whatever sat at the bottom edge stays there (the keyboard opening shrinks the list from
-     * below). Growing needs nothing: the list fills the new room on its own.
-     */
-    fun followDelta(old: Int, new: Int): Int = if (old > 0 && new in 1 until old) old - new else 0
-
-    /**
      * Does the reader still have the newest message in view? True at the very end, and also when
      * the newest row is at least half on screen, so a small nudge of the thumb doesn't count as
      * "scrolled up to read history" (which would stop new messages from being followed).
-     * [lastIndex]/[lastOffset]/[lastSize]: the last VISIBLE row; [total]: rows in the list.
+     * The list is anchored at its bottom: row 0 is the newest, [firstOffset] px of the lowest
+     * visible row ([firstIndex], [firstSize] px tall) are hidden below the edge.
      */
-    fun showsNewest(canScrollForward: Boolean, lastIndex: Int?, total: Int, lastOffset: Int, lastSize: Int, viewportEnd: Int): Boolean =
-        !canScrollForward || lastIndex == null ||
-            (lastIndex == total - 1 && lastOffset + lastSize / 2 <= viewportEnd)
-}
-
-/** [ChatComfort.showsNewest] for a live list. */
-fun LazyListState.showsNewest(): Boolean {
-    val info = layoutInfo
-    val last = info.visibleItemsInfo.lastOrNull()
-    return ChatComfort.showsNewest(canScrollForward, last?.index, info.totalItemsCount, last?.offset ?: 0, last?.size ?: 0, info.viewportEndOffset)
+    fun showsNewest(firstIndex: Int, firstOffset: Int, firstSize: Int): Boolean =
+        firstIndex == 0 && firstOffset <= firstSize / 2
 }
 
 /**
- * Keeps the bottom of the conversation in view while the list gets shorter — the keyboard opening,
- * a reply banner appearing — instead of letting the newest messages slide under the message box.
- * Uses a raw scroll, which is not a user scroll: it never closes the keyboard or counts as the
- * reader leaving the bottom.
+ * [ChatComfort.showsNewest] for a live conversation list. Conversations are drawn bottom-up
+ * (`reverseLayout`): the newest message is row 0 and sits at the bottom from the first frame, so
+ * a chat opens there without scrolling, pictures that load push older messages up, and the
+ * keyboard lifts the newest messages with it.
+ */
+fun LazyListState.showsNewest(): Boolean =
+    ChatComfort.showsNewest(firstVisibleItemIndex, firstVisibleItemScrollOffset, layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 }?.size ?: 0)
+
+/**
+ * A reader at the newest message stays there when rows arrive below ([newestId] changes), with no
+ * scroll to be seen: the list is measured at its end in that very frame.
  */
 @Composable
-fun KeepBottomInView(listState: LazyListState) {
-    LaunchedEffect(listState) {
-        var last = 0
-        snapshotFlow { listState.layoutInfo.viewportSize.height }.collect { h ->
-            val d = ChatComfort.followDelta(last, h)
-            if (d > 0) listState.dispatchRawDelta(d.toFloat())
-            last = h
+fun StayAtNewest(listState: LazyListState, newestId: String?, atBottom: Boolean) {
+    val seen = remember(listState) { arrayOfNulls<String>(1) }
+    androidx.compose.runtime.SideEffect {
+        if (newestId != null && newestId != seen[0]) {
+            seen[0] = newestId
+            if (atBottom) listState.requestScrollToItem(0)
         }
     }
 }
@@ -174,25 +171,24 @@ fun rememberChatTextScale(): ChatTextScale {
 }
 
 /**
- * Two fingers on the conversation make its text bigger or smaller. One finger is left alone
- * (scrolling, taps and the long-press menu work as before); while two are down the list does not
- * scroll, so the pinch doesn't also jump the conversation.
+ * Two fingers on the conversation make its text bigger or smaller ([io.skwod.app.ChatPinch], which
+ * listens at the window so the list's scrolling can't take the touch). This marks where the
+ * conversation is and connects the pinch to [scale] while it's on screen.
  */
-fun Modifier.pinchToScaleText(scale: ChatTextScale): Modifier = this.pointerInput(scale) {
-    awaitEachGesture {
-        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        var pinched = false
-        do {
-            val ev = awaitPointerEvent(PointerEventPass.Initial)
-            if (ev.changes.count { it.pressed } >= 2) {
-                val zoom = ev.calculateZoom()
-                if (zoom != 1f) { scale.pinch(zoom); pinched = true }
-                ev.changes.forEach { it.consume() }
-            }
-        } while (ev.changes.any { it.pressed })
-        if (pinched) scale.commit()
+fun Modifier.pinchToScaleText(scale: ChatTextScale): Modifier = composed {
+    val owner = androidx.compose.runtime.remember { Any() }
+    androidx.compose.runtime.DisposableEffect(scale) {
+        io.skwod.app.ChatPinch.attach(owner, onScale = { scale.pinch(it) }, onEnd = { scale.commit() })
+        onDispose { io.skwod.app.ChatPinch.detach(owner) }
+    }
+    onGloballyPositioned { c ->
+        val r = c.boundsInWindow()
+        io.skwod.app.ChatPinch.place(owner, floatArrayOf(r.left, r.top, r.right, r.bottom))
     }
 }
+
+/** The pinched text size of the conversation on screen (1 = normal): profile pictures follow it. */
+val LocalChatTextScale = androidx.compose.runtime.compositionLocalOf { 1f }
 
 /** Draws [content] with its text (sp) scaled by the pinch; sizes in dp — pictures, spacing — stay. */
 @Composable
@@ -202,7 +198,7 @@ fun ScaledChatText(scale: ChatTextScale, content: @Composable () -> Unit) {
     // 15sp only ~1.5x bigger), which made the pinch feel like it did almost nothing.
     val f = d.fontScale * scale.live
     val linear = remember(d.density, f) { LinearTextDensity(d.density, f) }
-    CompositionLocalProvider(LocalDensity provides linear) { content() }
+    CompositionLocalProvider(LocalDensity provides linear, LocalChatTextScale provides scale.live) { content() }
 }
 
 /** A density whose sp → dp is exactly fontScale × sp, with no non-linear curve. */
@@ -327,7 +323,7 @@ fun BoxScope.JumpToLatestArrow(listState: LazyListState, modifier: Modifier = Mo
     val away by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { !listState.showsNewest() } }
     androidx.compose.animation.AnimatedVisibility(away, modifier, enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut()) {
         androidx.compose.material3.SmallFloatingActionButton(
-            onClick = { scope.launch { val n = listState.layoutInfo.totalItemsCount; if (n > 0) listState.animateScrollToItem(n - 1) } },
+            onClick = { scope.launch { listState.animateScrollToItem(0) } },
             containerColor = Color(0xFF100E1C), contentColor = SkAccent, shape = androidx.compose.foundation.shape.CircleShape,
         ) { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.KeyboardArrowDown, "Jump to newest message") }
     }

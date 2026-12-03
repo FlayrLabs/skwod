@@ -36,20 +36,12 @@ fun ConnectionPill(modifier: Modifier = Modifier, compact: Boolean = false) {
     P2PManager.quality.value            // observe: recompose when the path changes
     val q = model.connection
     var showDetail by remember { mutableStateOf(false) }
-    Row(modifier.clip(RoundedCornerShape(50)).background(SkInk.copy(alpha = 0.07f))
-        .clickable { showDetail = true }.padding(horizontal = if (compact) 6.dp else 10.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(q.color))
-        if (!compact) {
-            Spacer(Modifier.width(6.dp))
-            Text(q.title, color = inkA(0.75f), fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-        }
-    }
+    ConnectionPillFace(q.title, q.color, modifier, compact) { showDetail = true }
     if (showDetail) {
         AlertDialog(
             onDismissRequest = { showDetail = false },
             confirmButton = { TextButton(onClick = { showDetail = false }) { Text("OK") } },
-            title = { Text(q.title, color = q.color) },
+            title = { Text(q.title, color = if (Skwod98.on) Color.White else q.color) },
             text = {
                 Column {
                     Text(q.detail)
@@ -60,6 +52,20 @@ fun ConnectionPill(modifier: Modifier = Modifier, compact: Boolean = false) {
                 }
             }
         )
+    }
+}
+
+/** The bubble itself, tight around its words (the text's own line height, not the paragraph one). */
+@Composable
+internal fun ConnectionPillFace(title: String, dot: Color, modifier: Modifier = Modifier, compact: Boolean = false, onClick: () -> Unit) {
+    Row(modifier.clip(RoundedCornerShape(50)).background(SkInk.copy(alpha = 0.07f))
+        .clickable(onClick = onClick).padding(horizontal = if (compact) 6.dp else 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(skTone(dot)))
+        if (!compact) {
+            Spacer(Modifier.width(5.dp))
+            Text(title, color = inkA(0.75f), fontSize = 11.sp, lineHeight = 14.sp, letterSpacing = 0.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
     }
 }
 

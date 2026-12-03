@@ -860,6 +860,26 @@ private fun VoiceParticipantRow(p: VoiceParticipant, serverId: String, onOpen: (
 }
 
 /** The floating user pill: avatar + presence, name + status, and a menu. */
+/** My picture, name and status, with the connection bubble at the far end and clear of the name. */
+@Composable
+internal fun YouBarRow(avatarKey: String?, name: String, status: String, pill: @Composable () -> Unit) {
+    Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box {
+            AvatarImage(avatarKey, name, size = 36)
+            Box(Modifier.align(Alignment.BottomEnd).size(11.dp).clip(RoundedCornerShape(50)).background(presenceColor(status)))
+        }
+        Spacer(Modifier.width(10.dp))
+        // The name takes the room that is left and shortens before it reaches the bubble.
+        Column(Modifier.weight(1f)) {
+            Text(name, color = SkInk, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            Text(presenceLabel(status), color = presenceColor(status), style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        }
+        Spacer(Modifier.width(14.dp))
+        pill()
+    }
+}
+
 @Composable
 private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
     val model = AppModel.get(LocalContext.current)
@@ -883,21 +903,8 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
     Box(modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
         Surface(color = GlassCardTone.copy(alpha = if (Skwod98.on) 1f else 0.95f), shape = RoundedCornerShape(if (Skwod98.on) 0.dp else 16.dp),
             modifier = Modifier.fillMaxWidth().then(if (Skwod98.on) Modifier.window98() else Modifier).clickable { menu = true }) {
-            Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box {
-                    AvatarImage(model.session?.userId?.let { AvatarStore.userKey(it) }, myName, size = 36)
-                    Box(Modifier.align(Alignment.BottomEnd).size(11.dp).clip(RoundedCornerShape(50))
-                        .background(presenceColor(status)))
-                }
-                Spacer(Modifier.width(10.dp))
-                Column {
-                    Text(myName, color = SkInk, fontWeight = FontWeight.SemiBold)
-                    Text(presenceLabel(status), color = presenceColor(status), style = MaterialTheme.typography.labelSmall)
-                }
-                Spacer(Modifier.weight(1f))
-                // How we're connected, honestly and simply: directly, through a relay, or not at all.
-                ConnectionPill()
-            }
+            // How we're connected, honestly and simply: directly, through a relay, or not at all.
+            YouBarRow(model.session?.userId?.let { AvatarStore.userKey(it) }, myName, status) { ConnectionPill() }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             // Server-accepted values only; "offline" is presented as "Invisible" (matches iOS).

@@ -34,6 +34,20 @@ class Look98LabActivity : ComponentActivity() {
                 color = if (Skwod98.on) Skwod98.Face else Color.Transparent) {
                 when (screen) {
                     "main" -> MainScreen {}
+                    "youbar" -> Column(Modifier.padding(start = 68.dp, top = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        for (n in listOf("meandherin", "A very long user name here")) for (t in listOf("Connected", "Connected directly", "Connected through a relay"))
+                            Surface(color = GlassCardTone, modifier = Modifier.padding(horizontal = 10.dp).fillMaxWidth()) {
+                                YouBarRow(null, n, "online") { ConnectionPillFace(t, Color(0xFF4ADE80)) {} } }
+                        Surface(color = GlassCardTone, modifier = Modifier.padding(horizontal = 10.dp).fillMaxWidth()) {   // the old bubble
+                            Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Monogram("m", 36); Spacer(Modifier.width(10.dp)); Column { Text("meandherin (before)", color = SkInk); Text("Online", color = SkInk, style = MaterialTheme.typography.labelSmall) }
+                                Spacer(Modifier.weight(1f))
+                                Row(Modifier.padding(0.dp).then(Modifier.windowInsetsPadding(WindowInsets(0))).let { it }, verticalAlignment = Alignment.CenterVertically) {
+                                    Surface(color = SkInk.copy(alpha = 0.07f), shape = androidx.compose.foundation.shape.RoundedCornerShape(50)) {
+                                        Row(Modifier.padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Spacer(Modifier.width(14.dp)); Text("Connected", color = SkInk, fontSize = androidx.compose.ui.unit.TextUnit(11f, androidx.compose.ui.unit.TextUnitType.Sp), maxLines = 1) } } }
+                            } }
+                    }
                     "settings" -> AppSettingsScreen {}
                     "dialog" -> AlertDialog(onDismissRequest = {}, title = { Text("Sign out of Home?") },
                         text = { Text("Your messages and keys stay on this device, locked.") },

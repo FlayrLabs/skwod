@@ -83,8 +83,8 @@ object BackRule {
 /** Pure rules (unit-tested in ChatComfortTest). */
 object ChatComfort {
     /** Smallest and largest text size the pinch allows, relative to the system text size. */
-    const val MIN_TEXT_SCALE = 0.7f
-    const val MAX_TEXT_SCALE = 3.0f
+    const val MIN_TEXT_SCALE = 0.8f
+    const val MAX_TEXT_SCALE = 2.4f
 
     /** How strongly the text follows the fingers (1 = one-to-one, which felt like nothing happened). */
     const val PINCH_GAIN = 2.0f
@@ -116,7 +116,8 @@ object ChatComfort {
 
     /** A stored value that is missing, broken or out of range reads as the default (1 = system size). */
     fun sanitize(stored: Float): Float =
-        if (stored.isNaN() || stored < MIN_TEXT_SCALE || stored > MAX_TEXT_SCALE) 1f else stored
+        if (stored.isNaN() || stored < 0.7f || stored > 3f) 1f   // 0.7–3 was the range before 0.54.6: those sizes move to the nearest end
+        else stored.coerceIn(MIN_TEXT_SCALE, MAX_TEXT_SCALE)
 
     /**
      * Does the reader still have the newest message in view? True at the very end, and also when

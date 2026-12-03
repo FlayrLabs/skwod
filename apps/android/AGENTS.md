@@ -116,6 +116,8 @@ Unless the Android maintainer asks for it in the task you were given:
 
   - Opening a chat, or coming back to it, clears its notification (`Notifications.seen`, `SeenNotices`); other chats' stay.
 
+  - The connection bubble is tight around its words and the name shortens before it (`ConnectionPillFace`, `YouBarRow`).
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

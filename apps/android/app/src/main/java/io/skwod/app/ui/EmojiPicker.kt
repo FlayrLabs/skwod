@@ -44,13 +44,13 @@ fun EmojiPickerSheet(onPick: (String) -> Unit, onDismiss: () -> Unit) {
                 leadingIcon = { Icon(Icons.Filled.Search, null) }, modifier = Modifier.fillMaxWidth())
             if (query.isBlank()) Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                 EmojiCatalog.categories.forEachIndexed { i, c ->
-                    Text(c.emoji.first(), fontSize = 18.sp, modifier = Modifier.weight(1f).clickable { scope.launch { grid.scrollToItem(sections[i]) } }
-                        .padding(vertical = 4.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    EmojiGlyph(c.emoji.first(), 18.sp, modifier = Modifier.weight(1f).clickable { scope.launch { grid.scrollToItem(sections[i]) } }
+                        .padding(vertical = 4.dp))
                 }
             }
             LazyVerticalGrid(GridCells.Adaptive(44.dp), state = grid, modifier = Modifier.fillMaxSize()) {
                 fun cells(list: List<String>) = items(list) { e ->
-                    Text(e, fontSize = 26.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    EmojiGlyph(e, 26.sp,
                         modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { EmojiCatalog.noteUsed(ctx, e); onPick(e); onDismiss() }.padding(vertical = 8.dp))
                 }
                 fun header(t: String) = item(span = { GridItemSpan(maxLineSpan) }) {

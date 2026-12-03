@@ -191,7 +191,7 @@ fun MessageRow(
         if (!grouped) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // A tap opens the picture large (the long press still opens the message menu).
-                TappableAvatar(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = ChatComfort.AVATAR)
+                TappableAvatar(authorId?.let { AvatarStore.userKey(it) }, if (mine) "You" else author, size = ChatComfort.avatarSize(LocalChatTextScale.current))
                 Spacer(Modifier.width(ChatComfort.AVATAR_GAP))
                 Text(if (mine) "You" else author, color = if (mine) SkAccent else Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 if (!mine && nameTrust != null) NameTrustMark(nameTrust)
@@ -222,7 +222,7 @@ fun MessageRow(
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(r.emoji, fontSize = 12.sp)
+                            EmojiGlyph(r.emoji, 12.sp)
                             if (r.count > 1) Text(" ${r.count}", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
                         }
                     }
@@ -234,7 +234,7 @@ fun MessageRow(
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     for (e in quickReactions) {
-                        Text(e, fontSize = 20.sp, modifier = Modifier
+                        EmojiGlyph(e, 20.sp, modifier = Modifier
                             .combinedClickable(onClick = { menu = false; actions.onReact(e) }, onLongClick = {})
                             .padding(4.dp))
                     }
@@ -332,33 +332,37 @@ fun isEmojiOnly(s: String): Boolean {
  */
 @Composable
 fun MarkdownOrEmoji(text: String, mentions: List<Mentions.Mention> = emptyList()) {
+    val squid = squidEmojiOn()
     if (mentions.isEmpty() && isEmojiOnly(text)) {
-        Text(text, fontSize = 40.sp, color = Color.White)
+        if (squid && SquidEmoji.hasFace(text))
+            Text(buildAnnotatedString { with(SquidEmojiViews) { appendSquid(AnnotatedString(text)) } },
+                fontSize = 40.sp, color = Color.White, inlineContent = SquidEmojiViews.inline)
+        else Text(text, fontSize = 40.sp, color = Color.White)
         return
     }
     var pending by remember { mutableStateOf<String?>(null) }
     // A tapped mention: that person's card (the name this device has for them).
     var card by remember { mutableStateOf<Pair<String, String>?>(null) }
     val nameOf = LocalMentionName.current
-    val body = remember(text, mentions, nameOf) {
+    val body = remember(text, mentions, nameOf, squid) {
         // Ranges are re-checked against THIS string (in bounds, from '@', sorted, no overlaps).
         val ranges = Mentions.valid(text, mentions)
-        if (ranges.isEmpty()) messageText(text) { pending = it }
+        if (ranges.isEmpty()) messageText(text, squid) { pending = it }
         else buildAnnotatedString {
             // A mention shows the name THIS device knows for the account (its trust label),
             // never the text the sender typed.
             var at = 0
             for (m in ranges) {
-                if (m.start > at) append(messageText(text.substring(at, m.start)) { pending = it })
+                if (m.start > at) append(messageText(text.substring(at, m.start), squid) { pending = it })
                 val label = nameOf(m.userId, text.substring(m.start + 1, m.start + m.length))
                 val style = TextLinkStyles(SpanStyle(color = SkAccent, background = SkAccent.copy(alpha = 0.18f), fontWeight = FontWeight.SemiBold))
                 withLink(LinkAnnotation.Clickable("mention:${m.userId}", style) { card = m.userId to label }) { append("@$label") }
                 at = m.start + m.length
             }
-            if (at < text.length) append(messageText(text.substring(at)) { pending = it })
+            if (at < text.length) append(messageText(text.substring(at), squid) { pending = it })
         }
     }
-    Text(body, color = Color.White.copy(alpha = 0.92f))
+    Text(body, color = Color.White.copy(alpha = 0.92f), inlineContent = if (squid) SquidEmojiViews.inline else emptyMap())
     pending?.let { url -> ConfirmLinkDialog(url, onClose = { pending = null }) }
     card?.let { (uid, label) -> MentionCard(uid, label, onClose = { card = null }) }
 }
@@ -382,12 +386,13 @@ fun MentionCard(userId: String, label: String, onClose: () -> Unit) {
 }
 
 /** The message body as text with clickable, honest links. `onLink` gets the address to confirm. */
-fun messageText(s: String, onLink: (String) -> Unit): AnnotatedString = buildAnnotatedString {
+fun messageText(s: String, squid: Boolean = false, onLink: (String) -> Unit): AnnotatedString = buildAnnotatedString {
     val linkStyle = TextLinkStyles(SpanStyle(color = SkLink, textDecoration = TextDecoration.Underline))
     val targetStyle = TextLinkStyles(SpanStyle(color = Color.White.copy(alpha = 0.55f)))
     for (piece in LinkPolicy.pieces(s)) {
         when (piece) {
-            is LinkPolicy.Piece.Text -> append(inlineMarkdown(piece.text))
+            // Squid faces (Settings → Appearance → Emoji) go in as inline pictures; links stay plain text.
+            is LinkPolicy.Piece.Text -> if (squid) with(SquidEmojiViews) { appendSquid(inlineMarkdown(piece.text)) } else append(inlineMarkdown(piece.text))
             is LinkPolicy.Piece.Link -> {
                 // A label that IS its address (a bare link) shows exactly as written: markdown
                 // would eat the underscores of `…/a_b_c` and it would no longer read as where it goes.

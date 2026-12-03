@@ -185,6 +185,33 @@ object LinkPreviewRules {
     fun proxyConfigured(selected: List<java.net.Proxy>?, property: (String) -> String?): Boolean =
         selected == null || selected.any { it.type() != java.net.Proxy.Type.DIRECT } ||
             listOf("http.proxyHost", "https.proxyHost", "socksProxyHost").any { !property(it).isNullOrBlank() }
+
+    /**
+     * Sites that hide their preview tags from anything but a full browser but publish an official
+     * preview endpoint (oEmbed) instead: the endpoint for [url], or null for an ordinary page.
+     */
+    fun oEmbedEndpoint(url: String): String? {
+        val u = try { URI(url) } catch (_: Exception) { return null }
+        val host = u.host?.lowercase() ?: return null
+        val q = java.net.URLEncoder.encode(url, "UTF-8")
+        return when {
+            host == "youtu.be" || host == "youtube.com" || host.endsWith(".youtube.com") ->
+                "https://www.youtube.com/oembed?format=json&url=$q"
+            (host == "reddit.com" || host.endsWith(".reddit.com")) && (u.path ?: "").contains("/comments/") ->
+                "https://www.reddit.com/oembed?format=json&url=$q"
+            else -> null
+        }
+    }
+
+    /** What an oEmbed answer says (a title is required; its picture only from a [fetchable] address). */
+    fun parseOEmbed(json: String): Page? = try {
+        val o = org.json.JSONObject(json)
+        fun tidy(k: String) = o.optString(k).split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+        val title = tidy("title").take(LinkPreview.MAX_TITLE)
+        if (title.isEmpty()) null else Page(title, tidy("author_name").take(LinkPreview.MAX_SUMMARY),
+            tidy("provider_name").take(LinkPreview.MAX_SITE), o.optString("thumbnail_url").takeIf { fetchable(it) })
+    } catch (_: Exception) { null }
+
     const val TIMEOUT_MS = 5_000
     const val USER_AGENT = "Mozilla/5.0 (compatible; LinkPreview)"
 

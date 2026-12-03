@@ -191,14 +191,14 @@ private fun NewDmDialog(onCancel: () -> Unit, onDone: () -> Unit) {
 
 /** A group conversation: the DM screen, sealed to the group's members as the user sees them. */
 @Composable
-fun GroupChatView(group: GroupConversation, onBack: () -> Unit) {
+fun GroupChatView(group: GroupConversation, onBack: () -> Unit, inFront: Boolean = true) {
     // The 1:1 fields are unused for a group; the entry only carries the conversation id.
-    DmChatView(DMConversation("", "", "", group.conversationId), onBack, group)
+    DmChatView(DMConversation("", "", "", group.conversationId), onBack, group, inFront)
 }
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation? = null) {
+fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation? = null, inFront: Boolean = true) {
     val model = AppModel.get(LocalContext.current)
     val me = model.session?.userId ?: return
     val scope = rememberCoroutineScope()
@@ -327,7 +327,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         scope.launch {
             val page = try { withContext(Dispatchers.IO) { c.historyPage(scopeName, before, HistoryWindow.PAGE.toUInt()) } } catch (_: Exception) { emptyList() }
             if (page.isEmpty()) reachedStart = true
-            else { older.addAll(0, page); try { listState.scrollToItem(page.size) } catch (_: Exception) {} }
+            else older.addAll(0, page)
         }
     }
 
@@ -433,41 +433,46 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
     val clipHasImage = rememberClipboardHasImage()
 
     /** Prepare a file (picked, or a pasted picture) and queue it in this conversation. */
-    fun sendFile(make: suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared) {
-        val from = Compose.sender(model.bound, home) ?: run { error = Compose.OPENING; return }
+    fun sendFiles(makes: List<suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared>): Boolean {
+        val from = Compose.sender(model.bound, home) ?: run { error = Compose.OPENING; return false }
         val sealedTo = peers
         uploading = true; error = null
         model.launchJob {
-            var prepared: Uploads.Prepared? = null
-            try {
-                // Encrypted file-to-file by the core (nothing is uploaded yet), then queued WITH
-                // the upload: it goes out — and resumes — whenever the connection allows. A DM
-                // leaves nothing on the server that access to the blob could hang on, so the
-                // descriptor carries a download token: whoever can read the message can fetch the file.
-                val up = make(from)
-                prepared = up
-                from.client.queueDm(dm.conversationId, sealedTo, up.body, null, listOf(up.uploadId))
-                if (model.chat.spacesWorkspaceId == from.workspaceId) model.chat.claimDM(dm)
-                prepared = null
-                withContext(Dispatchers.Main) { try { reload() } catch (_: Exception) {} }
-                Uploads.watch(model)
-                Outbox.kick(model, composed = true)
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    if (e is uniffi.skwod_core.CoreException.IdentityChanged) failedHeld = true
-                    error = when (e) {
-                        is uniffi.skwod_core.CoreException.IdentityChanged -> "Not delivered — ${peerName}'s security key changed. Accept or verify it, then attach the file again."
-                        is AttachmentException -> e.message
-                        is uniffi.skwod_core.CoreException.Invalid -> HistoryWindow.sendError(e.detail, "Couldn't send the file.")
-                        else -> "Couldn't send the file."
+            // Several go one after another, in the order they were picked.
+            for (make in makes) {
+                var prepared: Uploads.Prepared? = null
+                try {
+                    // Encrypted file-to-file by the core (nothing is uploaded yet), then queued WITH
+                    // the upload: it goes out — and resumes — whenever the connection allows. A DM
+                    // leaves nothing on the server that access to the blob could hang on, so the
+                    // descriptor carries a download token: whoever can read the message can fetch the file.
+                    val up = make(from)
+                    prepared = up
+                    from.client.queueDm(dm.conversationId, sealedTo, up.body, null, listOf(up.uploadId))
+                    if (model.chat.spacesWorkspaceId == from.workspaceId) model.chat.claimDM(dm)
+                    prepared = null
+                    withContext(Dispatchers.Main) { try { reload() } catch (_: Exception) {} }
+                    Uploads.watch(model)
+                    Outbox.kick(model, composed = true)
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        if (e is uniffi.skwod_core.CoreException.IdentityChanged) failedHeld = true
+                        error = when (e) {
+                            is uniffi.skwod_core.CoreException.IdentityChanged -> "Not delivered — ${peerName}'s security key changed. Accept or verify it, then attach the file again."
+                            is AttachmentException -> e.message
+                            is uniffi.skwod_core.CoreException.Invalid -> HistoryWindow.sendError(e.detail, "Couldn't send the file.")
+                            else -> "Couldn't send the file."
+                        }
                     }
                 }
+                // Prepared but never queued: nobody holds its key, so drop it (and what reached the host).
+                prepared?.let { Uploads.release(from.client, it.uploadId) }
             }
-            // Prepared but never queued: nobody holds its key, so drop it (and what reached the host).
-            prepared?.let { Uploads.release(from.client, it.uploadId) }
             withContext(Dispatchers.Main) { uploading = false }
         }
+        return true
     }
+    fun sendFile(make: suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared) { sendFiles(listOf(make)) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) sendFile { from -> Uploads.prepare(ctx, model, from, uri, forDm = true) }
@@ -476,7 +481,11 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
     val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) sendFile { from -> Uploads.prepare(ctx, model, from, uri, forDm = true) }
     }
-    var attachMenu by remember { mutableStateOf(false) }
+    var attachMenu by remember(dm.conversationId) { mutableStateOf(false) }
+    // Swiping to the sidebar closes it (picks stay), so Back there works as always.
+    LaunchedEffect(inFront) { if (!inFront) attachMenu = false }
+    // Recent photos and videos picked in the + panel: they go with the next Send, in this conversation only.
+    var picks by remember(dm.conversationId) { mutableStateOf<List<RecentItem>>(emptyList()) }
 
     // Build 51: keyed on the client too — opened before it was up, or kept across a re-bind,
     // the conversation reloads from (and catches up through) the client that is up now.
@@ -530,7 +539,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         // …of the STORED set: a row by anyone else filed under this conversation is not shown.
         if (group != null) m.isSystem || GroupRules.rowShown(a, me, group.others)
         else (!m.isSystem && a == dm.peerUserId) || (!dm.isSplit && (own || m.isSystem))
-    }
+    }.distinctBy { it.messageId }
     val newestId = all.lastOrNull()?.messageId
     // Build 51: lands at the newest; follows an arrival only for a reader at the bottom (or my
     // own / just sent) — someone reading history is not yanked down ([ChatScrollRule]).
@@ -540,9 +549,9 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         val mine = all.lastOrNull()?.let { it.authorId == "__me__" || it.authorId == me } == true
         val arrival = ChatScrollRule.onArrival(!openedAt || dmAtBottom, mine, dmJustSent, 1)
         if (arrival == ChatScrollRule.Arrival.FOLLOW) {
-            dmJustSent = false; dmFollowing = true
-            try { listState.animateScrollToItem(all.size) } finally { dmFollowing = false }
-            dmAtBottom = true
+            // At the bottom already: [StayAtNewest] kept it there. My own message from further up: go down.
+            if (openedAt && !dmAtBottom) { dmFollowing = true; try { listState.animateScrollToItem(0) } finally { dmFollowing = false } }
+            dmJustSent = false; dmAtBottom = true
         }
         openedAt = true
     }
@@ -569,7 +578,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
 
     // The newest messages rise with the keyboard; narrow side margins give the conversation the width.
     val textScale = rememberChatTextScale()
-    KeepBottomInView(listState)
+    StayAtNewest(listState, newestId, dmAtBottom)
     Column(Modifier.fillMaxSize().imePadding().padding(start = 2.dp, end = 2.dp, top = 0.dp, bottom = 4.dp)) {
         Row(Modifier.fillMaxWidth().titleBar().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
@@ -621,7 +630,72 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         ) {
         ScaledChatText(textScale) {
         LazyColumn(Modifier.fillMaxSize().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
+            // Bottom-up: row 0 is the newest ([showsNewest]). A short conversation still starts at the top.
+            reverseLayout = true, verticalArrangement = Arrangement.Top,
             contentPadding = PaddingValues(bottom = ChatComfort.BOTTOM_GAP)) {
+            items(all.size, key = { all[all.lastIndex - it].messageId }) { fromNewest ->
+                val i = all.lastIndex - fromNewest
+                val m = all[i]
+                Column(Modifier.fillMaxWidth()) {
+                    when (RowKind.of(m.isSystem, m.isUndecryptable)) {
+                        // A security notice about this contact, kept in the conversation itself.
+                        RowKind.SYSTEM -> {
+                            io.skwod.app.SecurityNotices.systemRow(m.content ?: "") { id ->
+                                if (group != null) model.groups.shown(id, group).label else if (id == dm.peerUserId) peerName else "A member (${id.take(6)}…)" }
+                                // "View safety number" on a row about this contact's devices.
+                                ?.let { SystemRow(it, m.createdAt, onAction = if (group == null) ({ showVerify = true }) else null) }
+                            return@Column
+                        }
+                        // A message this device could not decrypt: a muted stand-in, replaced in
+                        // place when its author's device sends it again.
+                        RowKind.UNDECRYPTABLE -> {
+                            val info = try { uniffi.skwod_core.undecryptablePlaceholder(m) } catch (_: Exception) { null }
+                            UndecryptableRowView(UndecryptableRow.text(info?.isFinal ?: true, shownAuthor(info?.fromUserId ?: m.authorId).label), m.createdAt)
+                            return@Column
+                        }
+                        RowKind.MESSAGE -> {}
+                    }
+                    val mine = m.authorId == "__me__" || (m.authorId != null && m.authorId == model.session?.userId)
+                    val grouped = i > 0 && all[i - 1].authorId == m.authorId && !all[i - 1].isSystem && !all[i - 1].isUndecryptable
+                    // My rows use my userId; the rest are the peer — or, in a group, whoever wrote the row.
+                    val authorId = if (mine) model.session?.userId else if (group != null) m.authorId else dm.peerUserId
+                    val rowShown = shownAuthor(authorId)
+                    val rowName = if (group != null) rowShown.name else peerName
+                    // The same menu a channel message has: react, reply, edit and delete (for
+                    // everyone) — sealed to every device of both people, like the message itself.
+                    val actions = MessageActions(
+                        onReact = { emoji ->
+                            val already = reactionsByMsg[m.messageId]?.firstOrNull { it.emoji == emoji }?.mine ?: false
+                            queue("Couldn't change the reaction — try again.") { c -> c.queueDmReaction(dm.conversationId, peers, m.messageId, emoji, already) }
+                        },
+                        onReply = { editing = null; replyingTo = m },
+                        onEdit = { replyingTo = null; editing = m; draft = ChatTags.parse(m.content ?: "").text },
+                        onForward = null,
+                        onDelete = { queue("Couldn't delete that message — try again.") { c -> c.queueDmDelete(dm.conversationId, peers, m.messageId) } },
+                        onReport = authorId?.let { id -> { reporting = SafetyTarget(id, rowName, ChatTags.parse(m.content ?: "").text.ifBlank { null }) } },
+                        onBlock = authorId?.let { id -> { blocking = SafetyTarget(id, rowName) } },
+                        onRetry = { Outbox.retry(model, it) },
+                        onDiscard = { Outbox.discard(model, it, scopeName, m.messageId) },
+                        heldName = { uid -> if (group != null) shownAuthor(uid).name else peerName },
+                        onKeyNote = authorId?.takeIf { group != null && !mine && it in keyHeld }?.let { id -> { keyNoteFor = id } },
+                    )
+                    // A reply quotes only what this conversation's two participants wrote: never a
+                    // system row, never a row some other account got filed under this conversation id.
+                    val replyPreview = m.replyToId?.let { id -> all.firstOrNull { it.messageId == id } }
+                        ?.takeIf { p -> !p.isSystem && !p.isUndecryptable &&
+                            (if (group != null) DmReplyPolicy.quotable(p.authorId, p.isDeleted, me, group.others) else DmReplyPolicy.quotable(p.authorId, p.isDeleted, me, dm.peerUserId)) }
+                        ?.let { p -> "${if (DmReplyPolicy.mine(p.authorId, me)) "you" else shownAuthor(p.authorId).name}: ${ChatTags.parse(p.content ?: "").text.take(60)}" }
+                    // A mention of me (or, in a group, a reply to me) is highlighted like in a channel.
+                    val replyToMine = group != null && m.replyToId?.let { id -> all.firstOrNull { it.messageId == id }?.authorId }?.let { DmReplyPolicy.mine(it, me) } == true
+                    val mentionsMe = !mine && Mentions.mentionsMe(ChatTags.parse(m.content ?: "").mentions, me, m.authorId,
+                        everyoneHonoured = false, replyToMine = replyToMine)
+                    MessageRow(if (mine) "you" else rowName, m.content ?: "", mine, m.createdAt, grouped, authorId,
+                        isEdited = m.isEdited, isDeleted = m.isDeleted, replyPreview = replyPreview,
+                        reactions = reactionsByMsg[m.messageId] ?: emptyList(), actions = actions,
+                        nameTrust = if (mine) null else rowShown, sendState = if (mine) sendStates[m.messageId] else null,
+                        mentionsMe = mentionsMe, mentionName = mentionName)
+                }
+            }
             item {
                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
                     if (reachedStart) Text(if (group != null) "This is the beginning of this group" else "This is the beginning of your conversation with ${peerName}", color = Color.White.copy(alpha = 0.4f),
@@ -629,65 +703,6 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                     // Offered once the window is full: a short conversation is already all there.
                     else if (all.size >= HistoryWindow.PAGE) TextButton(onClick = { loadOlder() }) { Text("Load older messages", color = SkAccent) }
                 }
-            }
-            itemsIndexed(all) { i, m ->
-                when (RowKind.of(m.isSystem, m.isUndecryptable)) {
-                    // A security notice about this contact, kept in the conversation itself.
-                    RowKind.SYSTEM -> {
-                        io.skwod.app.SecurityNotices.systemRow(m.content ?: "") { id ->
-                            if (group != null) model.groups.shown(id, group).label else if (id == dm.peerUserId) peerName else "A member (${id.take(6)}…)" }
-                            // "View safety number" on a row about this contact's devices.
-                            ?.let { SystemRow(it, m.createdAt, onAction = if (group == null) ({ showVerify = true }) else null) }
-                        return@itemsIndexed
-                    }
-                    // A message this device could not decrypt: a muted stand-in, replaced in
-                    // place when its author's device sends it again.
-                    RowKind.UNDECRYPTABLE -> {
-                        val info = try { uniffi.skwod_core.undecryptablePlaceholder(m) } catch (_: Exception) { null }
-                        UndecryptableRowView(UndecryptableRow.text(info?.isFinal ?: true, shownAuthor(info?.fromUserId ?: m.authorId).label), m.createdAt)
-                        return@itemsIndexed
-                    }
-                    RowKind.MESSAGE -> {}
-                }
-                val mine = m.authorId == "__me__" || (m.authorId != null && m.authorId == model.session?.userId)
-                val grouped = i > 0 && all[i - 1].authorId == m.authorId && !all[i - 1].isSystem && !all[i - 1].isUndecryptable
-                // My rows use my userId; the rest are the peer — or, in a group, whoever wrote the row.
-                val authorId = if (mine) model.session?.userId else if (group != null) m.authorId else dm.peerUserId
-                val rowShown = shownAuthor(authorId)
-                val rowName = if (group != null) rowShown.name else peerName
-                // The same menu a channel message has: react, reply, edit and delete (for
-                // everyone) — sealed to every device of both people, like the message itself.
-                val actions = MessageActions(
-                    onReact = { emoji ->
-                        val already = reactionsByMsg[m.messageId]?.firstOrNull { it.emoji == emoji }?.mine ?: false
-                        queue("Couldn't change the reaction — try again.") { c -> c.queueDmReaction(dm.conversationId, peers, m.messageId, emoji, already) }
-                    },
-                    onReply = { editing = null; replyingTo = m },
-                    onEdit = { replyingTo = null; editing = m; draft = ChatTags.parse(m.content ?: "").text },
-                    onForward = null,
-                    onDelete = { queue("Couldn't delete that message — try again.") { c -> c.queueDmDelete(dm.conversationId, peers, m.messageId) } },
-                    onReport = authorId?.let { id -> { reporting = SafetyTarget(id, rowName, ChatTags.parse(m.content ?: "").text.ifBlank { null }) } },
-                    onBlock = authorId?.let { id -> { blocking = SafetyTarget(id, rowName) } },
-                    onRetry = { Outbox.retry(model, it) },
-                    onDiscard = { Outbox.discard(model, it, scopeName, m.messageId) },
-                    heldName = { uid -> if (group != null) shownAuthor(uid).name else peerName },
-                    onKeyNote = authorId?.takeIf { group != null && !mine && it in keyHeld }?.let { id -> { keyNoteFor = id } },
-                )
-                // A reply quotes only what this conversation's two participants wrote: never a
-                // system row, never a row some other account got filed under this conversation id.
-                val replyPreview = m.replyToId?.let { id -> all.firstOrNull { it.messageId == id } }
-                    ?.takeIf { p -> !p.isSystem && !p.isUndecryptable &&
-                        (if (group != null) DmReplyPolicy.quotable(p.authorId, p.isDeleted, me, group.others) else DmReplyPolicy.quotable(p.authorId, p.isDeleted, me, dm.peerUserId)) }
-                    ?.let { p -> "${if (DmReplyPolicy.mine(p.authorId, me)) "you" else shownAuthor(p.authorId).name}: ${ChatTags.parse(p.content ?: "").text.take(60)}" }
-                // A mention of me (or, in a group, a reply to me) is highlighted like in a channel.
-                val replyToMine = group != null && m.replyToId?.let { id -> all.firstOrNull { it.messageId == id }?.authorId }?.let { DmReplyPolicy.mine(it, me) } == true
-                val mentionsMe = !mine && Mentions.mentionsMe(ChatTags.parse(m.content ?: "").mentions, me, m.authorId,
-                    everyoneHonoured = false, replyToMine = replyToMine)
-                MessageRow(if (mine) "you" else rowName, m.content ?: "", mine, m.createdAt, grouped, authorId,
-                    isEdited = m.isEdited, isDeleted = m.isDeleted, replyPreview = replyPreview,
-                    reactions = reactionsByMsg[m.messageId] ?: emptyList(), actions = actions,
-                    nameTrust = if (mine) null else rowShown, sendState = if (mine) sendStates[m.messageId] else null,
-                    mentionsMe = mentionsMe, mentionName = mentionName)
             }
         }
         }
@@ -757,6 +772,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         // Only this conversation's other people can show as typing here.
         TypingLine(scopeName, accept = { uid -> if (group != null) uid in group.others else uid == dm.peerUserId },
             nameOf = { uid -> MemberLabel.of(shownAuthor(uid), uid) })
+        if (editing == null) PickedStrip(picks) { picks = it }
         pasted?.let { p -> PastedImagePreview(p, onRemove = { pasted = null }) }
             ?: run { if (clipHasImage && !uploading && editing == null) PasteImageChip {
                 // Tagged with the conversation it started in: a picture read after a switch is dropped.
@@ -770,17 +786,9 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         if (editing == null) ComposerLinkPreviewSlot(linkPreview, model.settings)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
-                IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
+                IconButton(onClick = { attachMenu = !attachMenu }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
                     if (uploading) CircularProgressIndicator(Modifier.size(22.dp), color = SkAccent)
-                    else Icon(Icons.Filled.AddCircle, "Attach", tint = SkAccent)
-                }
-                DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
-                    DropdownMenuItem(text = { Text("Photos & videos") }, onClick = {
-                        attachMenu = false
-                        mediaPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                    }, leadingIcon = { Icon(Icons.Filled.Image, null) })
-                    DropdownMenuItem(text = { Text("Upload a file") }, onClick = { attachMenu = false; picker.launch("*/*") },
-                        leadingIcon = { Icon(Icons.Filled.AttachFile, null) })
+                    else Icon(if (attachMenu) Icons.Filled.Close else Icons.Filled.AddCircle, if (attachMenu) "Close attachments" else "Attach", tint = SkAccent)
                 }
             }
             IconButton(onClick = { showMusic = true }, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) { Icon(Icons.Filled.MusicNote, "Share a song", tint = SkAccent) }
@@ -788,15 +796,25 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
             Spacer(Modifier.width(6.dp))
             FilledIconButton(modifier = Modifier.size(ChatComfort.SEND_BUTTON), onClick = {
                 // A pasted picture goes exactly like one picked with + (stripped, encrypted, queued).
-                pasted?.takeIf { editing == null }?.let { pic ->
-                    pasted = null
-                    sendFile { from -> Uploads.prepareImage(ctx, from, pic.bytes, forDm = true) }
+                // Photos picked in the + panel follow it, in the order they were picked.
+                val pic = pasted; val going = picks
+                if (editing == null && !uploading && (pic != null || going.isNotEmpty())) {
+                    val makes = ArrayList<suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared>()
+                    if (pic != null) makes += { from -> Uploads.prepareImage(ctx, from, pic.bytes, forDm = true) }
+                    for (item in going) makes += { from -> Uploads.prepare(ctx, model, from, item.uri, forDm = true) }
+                    if (sendFiles(makes)) { pasted = null; picks = emptyList(); attachMenu = false }
                 }
                 sendDraft()
-            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
+            }, enabled = !sending && (draft.isNotBlank() || ((pasted != null || picks.isNotEmpty()) && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
                 Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
             }
         }
+        if (attachMenu) AttachPanel(picks, { picks = it }, onClose = { attachMenu = false },
+            onCamera = null,
+            // Photos AND videos in one gallery, like the phone's own messaging app.
+            onGallery = { attachMenu = false; mediaPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+            onFile = { attachMenu = false; picker.launch("*/*") },
+            onSong = null)
         }
     }
 }

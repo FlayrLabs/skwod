@@ -28,6 +28,27 @@ making voice/video calls, or would otherwise lose a core Skwod feature. Only the
 
 A server change the current Android app already copes with needs no Android change at all.
 
+## The maintainer runs their own build
+
+The Android maintainer uses an app they build and sign themselves, updated through their own channel.
+The official APK **cannot** be installed over it: it has another signing certificate and a lower
+`versionCode`.
+
+- **Never tell them to uninstall, clear data, or install the official APK.** Uninstalling erases their
+  security key.
+- Changes here reach them when they merge them into their build, not through the official update.
+- **A feature that needs build settings, keys, a gateway or a certificate allow-list is not finished for
+  them until their build can use it.** Say what it needs in the pull request and release notes ("Android
+  maintainer's build: needs X"), send private values privately, and allow their certificate.
+  Their certificate's SHA-256 is
+  `b3524df608989f4ec60397f81b5127ad15cb494566318d3abca801a92879cb29` (not a secret).
+- Their update feed, update key and version numbers live in their own build and are not in this
+  repository's defaults. Say when an app update is needed because of a server update, or the reverse.
+- **Ask first on overlap.** If a change replaces or alters a feature or design choice listed below, get the
+  maintainer's answer before it is merged, also when the project owner asked for it. Listing it afterwards
+  is not asking. An urgent security fix may go first: make it as small as possible, and say so at the top.
+- Keep security fixes separate from visual or feature changes, so the fix can be taken on its own.
+
 ## Do not undo, restyle or "re-sync" their work
 
 Unless the Android maintainer asks for it in the task you were given:
@@ -37,18 +58,30 @@ Unless the Android maintainer asks for it in the task you were given:
   Apple or web app.
 - **Do not remove, disable, hide or rework Android features they added**, even if no other
   platform has them. Examples so far:
-  - Pinch to zoom the conversation text (`ChatTextScale`, `pinchToScaleText` in `ui/ChatComfort.kt`).
+  - Pinch to zoom the conversation text, like Google Messages (`ChatTextScale`, `pinchToScaleText`
+    in `ui/ChatComfort.kt`). The pinch is caught at the window (`ChatPinch`,
+    `MainActivity.dispatchTouchEvent`) so the list's scrolling can't swallow it; keep it there.
   - Tap a profile picture to see it large (`TappableAvatar` in `ui/ChatComfort.kt`).
-  - The conversation follows the keyboard up (`KeepBottomInView`). Scrolling never closes the
+  - Message profile pictures are 34dp and grow/shrink with the pinched text size
+    (`ChatComfort.avatarSize`, `LocalChatTextScale`).
+  - Conversations are drawn from the newest message up (`reverseLayout`, `StayAtNewest`): a chat opens at the
+    newest message without moving, and follows the keyboard up. Scrolling never closes the
     keyboard; only a tap on the conversation or the back button does (`dismissKeyboardOnTapOrDrag`).
   - Back button order: keyboard closes → chat goes to the sidebar/main screen → app exits (`BackRule`).
   - Full-resolution camera photos (`CameraCapture`), and a zoomable full-screen photo viewer (`ZoomableImage`).
   - Narrow side margins in conversations, with a gap above the message box (`ChatComfort.BOTTOM_GAP`).
   - Photos and videos together in the attach picker (channels and DMs).
+  - The + button opens a panel in the keyboard's place (`AttachPanel`, `RecentMedia`): Camera / Gallery /
+    Files / Song, then the phone's newest photos and videos. Taps pick several (numbered, up to 10), shown
+    above the message box (`PickedStrip`), sent in order with Send. The photo permission is asked for only
+    there, and everything but the recents works without it.
   - New messages are followed (auto-jump to the newest) unless the reader has scrolled up so the
     newest message is mostly out of view (`ChatComfort.showsNewest`, `ChatScrollRule`).
   - The in-chat video player with controls: tap to show/hide, play/pause, seek bar, mute and
-    full screen (`VideoWithControls`, `FullscreenVideo` in `ui/VideoPlayer.kt`).
+    full screen (`VideoWithControls`, `FullscreenVideo` in `ui/VideoPlayer.kt`). In a narrow
+    (portrait) video the bar shrinks (`VideoRules.barLayout`) so full screen always fits.
+    Full screen turns a sideways-filmed video itself (`VideoRules.turnsInFullscreen`, `TextureVideo`),
+    whatever the phone's orientation lock says; don't swap it back to VideoView, which can't be turned.
 
   - The '90s look (`Theme.kt`): near-black indigo background with faint scanlines, the logo's
     cyan/blue as accents (`SkAccent`, `SkAccentBlue`, `AccentHairline`), near-square corners,
@@ -56,6 +89,8 @@ Unless the Android maintainer asks for it in the task you were given:
     and times.
   - Slim, inset message box (`SlimMessageField`) and full-width message text (`ChatComfort.BODY_INDENT`).
   - Large, sharp photo previews that load in full, and sharper video covers (`MediaPreview`, `ThumbRule`).
+  - Video previews take the video's own shape and fill it edge to edge, never black bars
+    (`MediaPreview.videoAspect`, ContentScale.Crop, upright frames via `VideoShape`).
 
   - The log-in screen moves up above the keyboard (`imePadding` in `ui/AuthScreen.kt`).
 
@@ -65,12 +100,29 @@ Unless the Android maintainer asks for it in the task you were given:
   - Blob emoji: the bundled Blobmoji font through EmojiCompat, on by default (`EmojiStyle`,
     `assets/BlobmojiCompat.ttf`, license in `assets/licenses/`). Don't remove the font or the
     manifest entry that turns off the library's automatic emoji initializer.
-  - The Preferences menu (you-bar menu → Preferences, `ui/Preferences.kt`): Blob emoji, CRT screen
-    effect, and the shortcut to hide the connection notification.
+  - Squid emoji: the maintainer's own face emoji, the Skwod squid in the Outline style
+    (`SquidEmoji`, `ui/SquidEmojiViews.kt`, `assets/squid/outline/`), drawn in messages, reactions
+    and the emoji picker; every other emoji stays a blob. Settings → Appearance → Emoji is a choice
+    of Squid (outline), Blob or Phone's own (`EmojiChoice`), not an on/off switch. Only this phone
+    is affected: messages still carry the normal emoji characters.
+  - App settings live behind the cog at the bottom left of the main sidebar (`AppSettingsScreen`
+    in `ui/Preferences.kt`): Notifications, Appearance (blob emoji, CRT effect, link previews),
+    Privacy, Connection, App updates, About. Profile is only you and your Skwods (photo, Skwods,
+    encryption/devices, sign out); a Skwod's own settings stay in its menu. Don't move app
+    settings back into Profile or Skwod settings.
+  - App updates are announced only by the banner inside Skwod, never a phone notification
+    (`Updater.autoCheck`), and always worded as an app update, not a server update.
   - Notification icons from the logo: plain squid = connection, squid + speech bubble = messages,
     squid + asterisk = app updates (`drawable-*/ic_stat_*.png`).
   - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the
     old `skwod.connection` channel is deleted on start).
+
+  - Link previews are the sender's (0.54: "Add preview" in the composer, `LinkPreviewWire`), drawn as the
+    maintainer's card (`LinkPreviewCard`: cyan bar, pixel-font site, full-width picture). YouTube and Reddit
+    use their oEmbed endpoints. While a card shows, the address itself is not repeated as text
+    (`LinkPolicy.withoutPreviewedLink`). Settings → Link previews turns "Add preview" off.
+
+  - Calls: their window fits the screen (`CallWindow`, `callInsets`), so the buttons clear the navigation bar.
 
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.

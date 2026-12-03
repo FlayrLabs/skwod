@@ -61,6 +61,13 @@ fun MainScreen(onSignOut: () -> Unit) {
     LaunchedEffect(pager.settledPage) {
         chat.chatPageVisible = pager.settledPage == 1
     }
+    // Leaving a chat (the back arrow, the back gesture or a swipe) closes the keyboard with it:
+    // it must not stay up over the main screen.
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    LaunchedEffect(pager.targetPage) {
+        if (pager.targetPage == 0) { keyboard?.hide(); focusManager.clearFocus(force = true) }
+    }
     // Back in a chat returns to the main screen; on the main screen it leaves the app ([BackRule]).
     androidx.activity.compose.BackHandler(enabled = BackRule.next(onChatPage = pager.currentPage == 1, gameOpen = false) == BackRule.Step.TO_MAIN) {
         scope.launch { pager.animateScrollToPage(0) }
@@ -117,7 +124,7 @@ fun MainScreen(onSignOut: () -> Unit) {
             onDecline = { Notifications.cancelIncomingCall(uiCtx); model.incomingCall = null })
     }
     callServer?.let { sid ->
-        Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CallWindow(onDismiss = {}) {
             VoiceCallScreen(serverId = sid, onClose = { callServer = null; model.callOpening = false })
         }
     }
@@ -176,7 +183,7 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
             Icon(Icons.Filled.SystemUpdateAlt, null, tint = SkAccent)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text("Update available — ${info.version} (${info.build})",
+                Text("App update available — Android ${info.version}",
                     color = Color.White, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                 val sub = when (val p = Updater.phase) {
                     is Updater.Phase.Downloading -> "Downloading… ${p.pct}%"
@@ -257,6 +264,7 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
     var rolesFor by remember { mutableStateOf<RealSpace?>(null) }
     var iconFor by remember { mutableStateOf<RealSpace?>(null) }
     var confirmSignOut by remember { mutableStateOf(false) }
+    var showAppSettings by remember { mutableStateOf(false) }
 
     Column(
         // No backing of its own: the rail sits directly on the pager's dark chrome veil, exactly
@@ -337,7 +345,16 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
                 }
             }
         }
+        // App settings: the cog at the bottom left, level with the you-bar (Android maintainer's layout).
+        Spacer(Modifier.weight(1f))
+        RailTile(active = false, onClick = { showAppSettings = true }) {
+            Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Settings, "Settings", tint = Color.White.copy(alpha = 0.85f))
+            }
+        }
+        Spacer(Modifier.height(14.dp))
     }
+    if (showAppSettings) AppSettingsScreen(onClose = { showAppSettings = false })
 
     if (showAdd) {
         Dialog(onDismissRequest = { showAdd = false }) {
@@ -671,7 +688,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
     if (showReports) ReportsDialog { showReports = false }
     if (showCreate) CreateServerDialog(onCancel = { showCreate = false }, onCreate = { chat.addSpace(it); showCreate = false })
     voiceCallServer?.let { sid ->
-        Dialog(onDismissRequest = { voiceCallServer = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CallWindow(onDismiss = { voiceCallServer = null }) {
             VoiceCallScreen(serverId = sid, onClose = { voiceCallServer = null })
         }
     }
@@ -817,7 +834,6 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     var showProfile by remember { mutableStateOf(false) }
-    var showPreferences by remember { mutableStateOf(false) }
     var mutingSkwod by remember { mutableStateOf(false) }
     if (mutingSkwod) MuteDialog(model, MuteList.SKWOD) { mutingSkwod = false }
     var status by remember { mutableStateOf(model.myStatus) }
@@ -865,12 +881,9 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
             MuteMenuItem(model, MuteList.SKWOD, onPick = { mutingSkwod = true }, onDone = { menu = false })
             DropdownMenuItem(text = { Text("Profile & Skwods") }, onClick = { menu = false; showProfile = true },
                 leadingIcon = { Icon(Icons.Filled.AccountCircle, null) })
-            DropdownMenuItem(text = { Text("Preferences") }, onClick = { menu = false; showPreferences = true },
-                leadingIcon = { Icon(Icons.Filled.Tune, null) })
         }
     }
 
-    if (showPreferences) PreferencesDialog(onClose = { showPreferences = false })
     if (showProfile) {
         Dialog(onDismissRequest = { showProfile = false }) {
             Surface(color = GlassDialogTone, shape = RoundedCornerShape(20.dp)) {
@@ -889,8 +902,8 @@ private fun DrawerChat(chat: AppChat, inFront: Boolean) {
         // Keyed by conversation: switching chats starts a fresh composition, so nothing waiting
         // in one composer (a pasted picture, a paste still being read) follows into the next.
         is SidebarItem.Space -> key("channel:" + chat.conversationKey(sel.space)) { ChannelView(sel.space, onBack = { chat.requestPage(0) }, inFront = inFront) }
-        is SidebarItem.Dm -> key("dm:" + chat.directKey(sel.dm.conversationId)) { DmChatView(sel.dm, onBack = { chat.requestPage(0) }) }
-        is SidebarItem.Group -> key("group:" + chat.directKey(sel.group.conversationId)) { GroupChatView(sel.group, onBack = { chat.requestPage(0) }) }
+        is SidebarItem.Dm -> key("dm:" + chat.directKey(sel.dm.conversationId)) { DmChatView(sel.dm, onBack = { chat.requestPage(0) }, inFront = inFront) }
+        is SidebarItem.Group -> key("group:" + chat.directKey(sel.group.conversationId)) { GroupChatView(sel.group, onBack = { chat.requestPage(0) }, inFront = inFront) }
         null -> if (chat.homeMode) DmHomeView(chat) else LandingPane(chat)
     }
 }
@@ -1053,15 +1066,11 @@ fun ProfileScreen(onSignOut: () -> Unit) {
         PlayCard("Whiteboard", "Sketch with friends", Icons.Filled.Brush) { game = "whiteboard" }
         PlayCard("Chess", "Pass-and-play 8×8", Icons.Filled.GridOn) { game = "chess" }
 
-        Spacer(Modifier.height(24.dp))
-        var showLicenses by remember { mutableStateOf(false) }
-        PrivacySection()
+        // App settings (notifications, privacy, look, connection, app updates) live behind the cog
+        // at the bottom left of the sidebar ([AppSettingsScreen]); this screen is you and your Skwods.
         Spacer(Modifier.height(24.dp))
         EncryptionSection()
         Spacer(Modifier.height(24.dp))
-        OutlinedButton(onClick = { showLicenses = true }, modifier = Modifier.fillMaxWidth()) { Text("Licenses & acknowledgements") }
-        if (showLicenses) LicensesDialog { showLicenses = false }
-        Spacer(Modifier.height(10.dp))
         val skwodName = model.current?.displayName ?: "this Skwod"
         OutlinedButton(onClick = { confirmSignOut = "one" }, modifier = Modifier.fillMaxWidth()) { Text("Sign out of $skwodName") }
         if (model.workspaces.count { !it.isSignedOut } > 1) {
@@ -1092,35 +1101,6 @@ fun ProfileScreen(onSignOut: () -> Unit) {
             }
         }
 
-        Spacer(Modifier.height(20.dp))
-        // Build identity — confirm exactly which build is running. versionName (build) mirrors iOS.
-        Text("Skwod ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-            color = Color.White.copy(alpha = 0.4f), style = MaterialTheme.typography.labelSmall,
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-
-        // Manual update check — works whether or not the automatic daily one is switched on.
-        val updateCtx = LocalContext.current
-        val updateInfo = Updater.available
-        UpdateSettingRow()
-        TextButton(
-            onClick = {
-                if (updateInfo != null) scope.launch { Updater.install(updateCtx) }
-                else scope.launch { Updater.check(manual = true) }
-            },
-            enabled = Updater.phase !is Updater.Phase.Checking,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                when {
-                    updateInfo != null -> "Update to ${updateInfo.version} (${updateInfo.build})"
-                    Updater.phase is Updater.Phase.Checking -> "Checking…"
-                    Updater.lastCheckManual -> "Up to date"
-                    else -> "Check for updates"
-                },
-                color = SkAccent
-            )
-        }
     }
 
     if (confirmDeleteAll) {

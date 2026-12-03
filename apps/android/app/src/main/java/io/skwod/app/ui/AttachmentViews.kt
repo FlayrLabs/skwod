@@ -41,11 +41,17 @@ fun MessageBody(body: String) {
     Column {
         parsed.attachment?.let { AttachmentContent(it); if (parsed.text.isNotBlank()) Spacer(Modifier.height(6.dp)) }
         parsed.music?.let { MusicContent(it); if (parsed.text.isNotBlank()) Spacer(Modifier.height(6.dp)) }
-        if (parsed.text.isNotBlank() || (parsed.attachment == null && parsed.music == null)) {
+        // Build 54: the sender's preview of a link in it (drawn from the message alone).
+        // While it shows, the address itself isn't repeated as text (Android maintainer's choice).
+        val preview = if (parsed.attachment == null && parsed.music == null) parsed.linkPreview else null
+        val text = if (preview != null) remember(parsed.text, preview.url) { LinkPolicy.withoutPreviewedLink(parsed.text, preview.url) } else parsed.text
+        if (text.isNotBlank()) {
+            MarkdownOrEmoji(text, parsed.mentions.mentions)
+            if (preview != null) Spacer(Modifier.height(6.dp))
+        } else if (preview == null && parsed.attachment == null && parsed.music == null) {
             MarkdownOrEmoji(parsed.text, parsed.mentions.mentions)
         }
-        // Build 54: the sender's preview of a link in it (drawn from the message alone).
-        parsed.linkPreview?.let { Spacer(Modifier.height(4.dp)); LinkPreviewCard(it) }
+        preview?.let { Spacer(Modifier.height(4.dp)); LinkPreviewCard(it) }
     }
 }
 
@@ -105,11 +111,10 @@ private fun ImageAttachment(a: ChatAttachment) {
             decodeThumb(b64)
         }
     }
-    // Build 54 (privacy): the full picture is fetched without a tap only when its message was
-    // synced ([AttachmentPrefetch]: up to 15 MB, never on a metered or Data Saver connection) —
-    // never because the row came into view, which would tell the host when it was looked at.
-    // Here only what is already on this device is used; otherwise a tap fetches it. Once it is
-    // here it replaces the sender's small preview, sharp ([MediaPreview]).
+    // 0.54 (privacy): the full picture is fetched without a tap only when its message was synced
+    // ([AttachmentPrefetch]: up to 15 MB, never on a metered or Data Saver connection), never because
+    // the row came into view, which would tell the host when it was looked at. Here only what is
+    // already on this device is used; otherwise a tap fetches it. Then it shows sharp ([MediaPreview]).
     LaunchedEffect(a.blobId) {
         if (loader.localFile == null)
             loader.localFile = withContext(Dispatchers.IO) { AttachmentService.cachedFile(ctx, a) }
@@ -177,12 +182,12 @@ private fun VideoAttachment(a: ChatAttachment) {
         value = if (file == null) null else withContext(Dispatchers.IO) { MediaPreview.videoFrame(file) }
     }
     val cover = frame ?: poster
-    val aspect = cover?.let { MediaPreview.aspect(it.width, it.height) } ?: (16f / 9f)
-    // Build 54 (privacy): a video is never fetched because its row came into view (that would tell
-    // the host when it was looked at); one already on this device is used, else Play fetches it.
+    // The box takes the video's own shape and the cover fills it edge to edge: no black bars.
+    val aspect = cover?.let { MediaPreview.videoAspect(it.width, it.height) } ?: (16f / 9f)
+    // Never unasked on mobile data or Data Saver (a tap still plays it); a copy already here costs nothing.
     LaunchedEffect(a.blobId) {
-        if (loader.localFile == null)
-            loader.localFile = withContext(Dispatchers.IO) { AttachmentService.cachedFile(ctx, a) }
+        val cached = withContext(Dispatchers.IO) { AttachmentService.cachedFile(ctx, a) != null }
+        if (MediaPreview.videoLoadsOnSight(a.size, cached, AttachmentService.isCostly(ctx))) fetch(ctx, a, loader)
     }
     Box(Modifier.widthIn(max = MediaPreview.VIDEO_MAX_WIDTH).heightIn(max = MediaPreview.VIDEO_MAX_HEIGHT).aspectRatio(aspect)
         .clip(RoundedCornerShape(2.dp)).background(Color.Black),
@@ -191,11 +196,11 @@ private fun VideoAttachment(a: ChatAttachment) {
             VideoWithControls(file, session, fullscreen = false, onToggleFullscreen = { fullscreen = true },
                 modifier = Modifier.fillMaxSize())
         } else if (playing && file != null) {
-            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
+            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
             Text("Playing full screen", color = Color.White, style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
         } else {
-            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
+            if (cover != null) Image(cover.asImageBitmap(), a.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, filterQuality = androidx.compose.ui.graphics.FilterQuality.High)
             IconButton(onClick = { scope.launch { fetch(ctx, a, loader); if (loader.localFile != null) { session.playing = true; playing = true } } }) {
                 if (loader.busy) CircularProgressIndicator(color = Color.White)
                 else Icon(Icons.Filled.PlayCircle, "Play", tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(48.dp))
@@ -402,15 +407,21 @@ object MediaPreview {
     /** Videos up to this size are fetched on sight, so their cover is a sharp frame of the video itself. */
     const val VIDEO_AUTO_LOAD_BYTES = 30L * 1024 * 1024
     fun videoAutoLoads(size: Long) = size in 1..VIDEO_AUTO_LOAD_BYTES
+    fun videoLoadsOnSight(size: Long, cached: Boolean, costly: Boolean) = cached || (videoAutoLoads(size) && !costly)
     /** Width ÷ height, kept between a tall phone shot (9:16-ish) and a wide panorama. */
     fun aspect(width: Int, height: Int): Float =
         if (width <= 0 || height <= 0) 1f else (width.toFloat() / height).coerceIn(0.56f, 2.4f)
 
+    /** Width ÷ height for a video cover: its real shape, only extreme shapes trimmed (then cropped, never barred). */
+    fun videoAspect(width: Int, height: Int): Float =
+        if (width <= 0 || height <= 0) 16f / 9f else (width.toFloat() / height).coerceIn(0.45f, 2.4f)
+
+    /** A sharp frame of the video, upright (as it plays), for its cover. */
     fun videoFrame(file: java.io.File): android.graphics.Bitmap? = try {
         val r = android.media.MediaMetadataRetriever()
         try {
             r.setDataSource(file.absolutePath)
-            r.getScaledFrameAtTime(500_000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, INLINE_EDGE, INLINE_EDGE)
+            VideoShape.upright(r, r.getScaledFrameAtTime(500_000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, INLINE_EDGE, INLINE_EDGE))
         } finally { r.release() }
     } catch (_: Throwable) { null }
 }

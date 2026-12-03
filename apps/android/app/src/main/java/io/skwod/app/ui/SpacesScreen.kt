@@ -1,7 +1,6 @@
 package io.skwod.app
 
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -200,14 +199,18 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     older.addAll(0, page)
                     // Stop once the page added something the conversation actually shows.
                     val shown = page.count { it.isDeleted || !isFeedHidden(it.content ?: "") }
-                    if (shown > 0) { try { listState.scrollToItem(shown) } catch (_: Exception) {}; break }
+                    if (shown > 0) break
                 }
             } catch (_: Exception) { sendError = "Couldn't load older messages — check your connection." }
             loadingOlder = false
         }
     }
 
-    var attachMenu by remember { mutableStateOf(false) }
+    var attachMenu by remember(space.channelId) { mutableStateOf(false) }
+    // Swiping to the sidebar closes it (picks stay), so Back there works as always.
+    LaunchedEffect(inFront) { if (!inFront) attachMenu = false }
+    // Recent photos and videos picked in the + panel: they go with the next Send, in this channel only.
+    var picks by remember(space.channelId) { mutableStateOf<List<RecentItem>>(emptyList()) }
     // A picture pasted from the clipboard: previewed (and removable) until Send.
     // It belongs to this channel only ([StagingRule]).
     var pasted by remember(space.channelId) { mutableStateOf<PastedImage?>(null) }
@@ -246,39 +249,44 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
 
     var showMusic by remember { mutableStateOf(false) }
 
-    fun sendAttachment(make: suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared) {
-        if (!Landing.maySend(composedIn, model.chat.conversationKey(space))) return
-        val from = Compose.sender(model.bound, home) ?: run { sendError = Compose.OPENING; return }
+    fun sendAttachments(makes: List<suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared>): Boolean {
+        if (!Landing.maySend(composedIn, model.chat.conversationKey(space))) return false
+        val from = Compose.sender(model.bound, home) ?: run { sendError = Compose.OPENING; return false }
         uploading = true; sendError = null
         model.launchJob {
-            var prepared: Uploads.Prepared? = null
-            try {
-                // Encrypted file-to-file by the core — nothing is read into memory and nothing
-                // is uploaded yet. The message is queued WITH the upload: at the next flush the
-                // core uploads it (resuming after a dropped connection or a restart), links the
-                // blob to the message — which is what lets everyone else in the channel open it —
-                // and sends the message once.
-                val up = make(from)
-                prepared = up
-                from.client.queueChannelMessage(space.channelId, up.body, null, emptyList(), listOf(up.uploadId))
-                prepared = null
-                withContext(Dispatchers.Main) { try { reloadLocal() } catch (_: Exception) {} }
-                Uploads.watch(model)
-                Outbox.kick(model, composed = true)
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    sendError = when (e) {
-                        is AttachmentException -> e.message
-                        is uniffi.skwod_core.CoreException.Invalid -> HistoryWindow.sendError(e.detail, "Couldn't send the file.")
-                        else -> "Couldn't send the file."
+            // Several go one after another, in the order they were picked.
+            for (make in makes) {
+                var prepared: Uploads.Prepared? = null
+                try {
+                    // Encrypted file-to-file by the core — nothing is read into memory and nothing
+                    // is uploaded yet. The message is queued WITH the upload: at the next flush the
+                    // core uploads it (resuming after a dropped connection or a restart), links the
+                    // blob to the message — which is what lets everyone else in the channel open it —
+                    // and sends the message once.
+                    val up = make(from)
+                    prepared = up
+                    from.client.queueChannelMessage(space.channelId, up.body, null, emptyList(), listOf(up.uploadId))
+                    prepared = null
+                    withContext(Dispatchers.Main) { try { reloadLocal() } catch (_: Exception) {} }
+                    Uploads.watch(model)
+                    Outbox.kick(model, composed = true)
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        sendError = when (e) {
+                            is AttachmentException -> e.message
+                            is uniffi.skwod_core.CoreException.Invalid -> HistoryWindow.sendError(e.detail, "Couldn't send the file.")
+                            else -> "Couldn't send the file."
+                        }
                     }
                 }
+                // Prepared but never queued: drop it again.
+                prepared?.let { Uploads.release(from.client, it.uploadId) }
             }
-            // Prepared but never queued: drop it again.
-            prepared?.let { Uploads.release(from.client, it.uploadId) }
             withContext(Dispatchers.Main) { uploading = false }
         }
+        return true
     }
+    fun sendAttachment(make: suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared) { sendAttachments(listOf(make)) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) sendAttachment { from -> Uploads.prepare(ctx, model, from, uri, forDm = false) }
@@ -375,7 +383,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     val all = HistoryWindow.merge(older, messages, { it.messageId }, { it.createdAt })
     // Feed posts, stories, comments, and game moves ride this channel but belong to the Feed /
     // game views, not the conversation — hide them here (attachments/music DO show).
-    val visible = all.filter { it.isDeleted || !isFeedHidden(it.content ?: "") }
+    val visible = all.filter { it.isDeleted || !isFeedHidden(it.content ?: "") }.distinctBy { it.messageId }
     // Follow the conversation when something NEW arrives at the end (not when older pages load).
     val newestId = visible.lastOrNull()?.messageId
     // Something was queued, delivered or failed — or someone was blocked: redraw from the cache.
@@ -420,8 +428,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         openedAt = System.currentTimeMillis()
         unreadAtOpen = io.skwod.app.UnreadRule.atOpen(unreadItems, markerAtOpen, openedAt)?.let { (i, n) -> Triple(unreadItems[i].id, n, unreadItems[i].createdAt) }
         lastSeenId = newestId
-        // The "load older" row is item 0, so the newest message is item visible.size.
-        listState.scrollToItem(visible.size)
+        // (No scroll: the list is drawn from the newest message up.)
     }
     // A catch-up that lands after opening (cold launch: the cache first) brings rows written before
     // the open: they join what was unread at open (it only grows; dismissed, it stays down).
@@ -436,9 +443,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         val arrival = ChatScrollRule.onArrival(atBottom, unreadItems.lastOrNull()?.mine == true, justSent,
             io.skwod.app.UnreadRule.newBelow(unreadItems, lastSeenId))
         if (arrival == ChatScrollRule.Arrival.FOLLOW) {
-            justSent = false; followingDown = true
-            try { listState.animateScrollToItem(visible.size) } finally { followingDown = false }
-            atBottom = true; lastSeenId = newestId
+            // At the bottom already: [StayAtNewest] kept it there. My own message from further up: go down.
+            if (!atBottom) { followingDown = true; try { listState.animateScrollToItem(0) } finally { followingDown = false } }
+            justSent = false; atBottom = true; lastSeenId = newestId
         }
     }
     // At the newest message: read up to it (kept in the encrypted cache, one key per channel).
@@ -460,11 +467,11 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     }
 
 
-    // imePadding lifts the composer above the on-screen keyboard so the input stays visible, and
-    // KeepBottomInView lifts the newest messages with it. Narrow side margins: the conversation
+    // imePadding lifts the composer above the on-screen keyboard so the input stays visible; the
+    // list is anchored at its bottom, so the newest messages rise with it. Narrow side margins: the conversation
     // gets the width.
     val textScale = rememberChatTextScale()
-    KeepBottomInView(listState)
+    StayAtNewest(listState, newestId, atBottom)
     Column(Modifier.fillMaxSize().imePadding().padding(start = 2.dp, end = 2.dp, top = 0.dp, bottom = 4.dp)) {
         Row(Modifier.fillMaxWidth().titleBar().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
@@ -508,7 +515,84 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         ) {
         ScaledChatText(textScale) {
         LazyColumn(Modifier.fillMaxSize().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
+            // Bottom-up: row 0 is the newest ([showsNewest]). A short conversation still starts at the top.
+            reverseLayout = true, verticalArrangement = Arrangement.Top,
             contentPadding = PaddingValues(bottom = ChatComfort.BOTTOM_GAP)) {
+            items(visible.size, key = { visible[visible.lastIndex - it].messageId }) { fromNewest ->
+                val i = visible.lastIndex - fromNewest
+                val m = visible[i]
+                Column(Modifier.fillMaxWidth()) {
+                    if (m.messageId == unreadAtOpen?.first) NewMessagesDivider()
+                    // What the row IS comes from the flags the core set when it wrote it — never from
+                    // the author id or the text, which any member controls. A message whose body
+                    // merely starts with the system or placeholder tag falls through and is drawn
+                    // as the ordinary message it is.
+                    when (RowKind.of(m.isSystem, m.isUndecryptable)) {
+                        // A security / membership event the core wrote into this channel
+                        // ("X joined (approved by Y)", "X added a device"): not a message from anyone.
+                        RowKind.SYSTEM -> {
+                            // The member list is the server's word: these names go through the contact book too.
+                            val nameOf = { id: String -> if (id == me) "You" else MemberLabel.of(model.contacts.shown(id, memberNames[id]), id) }
+                            io.skwod.app.SecurityNotices.systemRow(m.content ?: "", nameOf)
+                                ?.let { it.settledIfNotWaiting(model.waiting.waiting(space.serverId).any { w -> w.userId == it.userId }, nameOf) }
+                                // "Review" on a held member opens the member list, where "Waiting to join" is.
+                                ?.let { row -> SystemRow(row, m.createdAt, onAction = if (row.kind == "member_held" && row.actionLabel != null) ({ showMembers = true }) else null) }
+                            return@Column
+                        }
+                        // A message this device could not decrypt: its author's device has been asked
+                        // to send it again, and the row is replaced in place when it does.
+                        RowKind.UNDECRYPTABLE -> {
+                            val info = try { uniffi.skwod_core.undecryptablePlaceholder(m) } catch (_: Exception) { null }
+                            val from = info?.fromUserId ?: m.authorId
+                            val name = model.contacts.shown(from, memberNames[from] ?: (from ?: "member").take(6)).label
+                            UndecryptableRowView(UndecryptableRow.text(info?.isFinal ?: true, name), m.createdAt)
+                            return@Column
+                        }
+                        RowKind.MESSAGE -> {}
+                    }
+                    val mine = m.authorId == "__me__" || (m.authorId != null && m.authorId == me)
+                    // The member list is the server's word: the name goes through the contact book.
+                    val shownAuthor = if (mine) null else model.contacts.shown(m.authorId, memberNames[m.authorId] ?: (m.authorId ?: "member").take(6))
+                    val author = shownAuthor?.name ?: "you"
+                    val grouped = i > 0 && visible[i - 1].authorId == m.authorId && !visible[i - 1].isSystem && !visible[i - 1].isUndecryptable
+                    // My rows carry "__me__"; use my real userId so my avatar renders too.
+                    val authorId = if (mine) model.session?.userId else m.authorId
+                    val replyPreview = m.replyToId?.let { bodyById[it] }?.let { "${it.first}: ${it.second.take(60)}" }
+                    val actions = MessageActions(
+                        onReact = { emoji ->
+                            val already = reactionsByMsg[m.messageId]?.firstOrNull { it.emoji == emoji }?.mine ?: false
+                            // The core seals the emoji under the space key; the server only gets a keyed tag.
+                            queue("Couldn't change the reaction — try again.") { c ->
+                                c.queueReaction(space.channelId, m.messageId, emoji, already)
+                                Outbox.flush(model)
+                                try { refreshMessages() } catch (_: Exception) {}
+                            }
+                        },
+                        onReply = { editing = null; replyingTo = m },
+                        onEdit = { replyingTo = null; editing = m; draft = ChatTags.parse(m.content ?: "").text },
+                        onForward = { forwarding = m },
+                        onDelete = {
+                            older.removeAll { it.messageId == m.messageId }
+                            queue("Couldn't delete that message — try again.") { c -> c.queueChannelDelete(space.channelId, m.messageId) }
+                        },
+                        // The report also tells the owner WHERE the message is (sealed to them only),
+                        // so their inbox can look it up in their own copy of the channel.
+                        onReport = m.authorId?.let { id -> { reporting = SafetyTarget(id, author, ChatTags.parse(m.content ?: "").text.ifBlank { null }, space.serverId, space.channelId, m.messageId) } },
+                        onBlock = m.authorId?.let { id -> { blocking = SafetyTarget(id, author, serverId = space.serverId) } },
+                        onRetry = { Outbox.retry(model, it) },
+                        onDiscard = { Outbox.discard(model, it, "channel:${space.channelId}", m.messageId) },
+                        onKeyNote = m.authorId?.takeIf { !mine && it in keyHeld }?.let { id -> { keyNoteFor = id } },
+                    )
+                    val myId = model.session?.userId ?: ""
+                    val replyToMine = m.replyToId?.let { id -> visible.firstOrNull { it.messageId == id }?.authorId }?.let { it == "__me__" || it == myId } == true
+                    val mentionsMe = !mine && Mentions.mentionsMe(ChatTags.parse(m.content ?: "").mentions, myId, m.authorId,
+                        everyoneHonoured = Mentions.everyoneHonoured(m.authorId, everyoneAllowed, pinnedOwner), replyToMine = replyToMine)
+                    MessageRow(author, m.content ?: "", mine, m.createdAt, grouped, authorId,
+                        isEdited = m.isEdited, isDeleted = m.isDeleted, replyPreview = replyPreview,
+                        reactions = reactionsByMsg[m.messageId] ?: emptyList(), actions = actions, nameTrust = shownAuthor,
+                        sendState = if (mine) sendStates[m.messageId] else null, mentionsMe = mentionsMe, mentionName = mentionName)
+                }
+            }
             item {
                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
                     when {
@@ -517,77 +601,6 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         visible.isNotEmpty() -> TextButton(onClick = { loadOlder() }) { Text("Load older messages", color = SkAccent, fontSize = 13.sp) }
                     }
                 }
-            }
-            itemsIndexed(visible) { i, m ->
-                if (m.messageId == unreadAtOpen?.first) NewMessagesDivider()
-                // What the row IS comes from the flags the core set when it wrote it — never from
-                // the author id or the text, which any member controls. A message whose body
-                // merely starts with the system or placeholder tag falls through and is drawn
-                // as the ordinary message it is.
-                when (RowKind.of(m.isSystem, m.isUndecryptable)) {
-                    // A security / membership event the core wrote into this channel
-                    // ("X joined (approved by Y)", "X added a device"): not a message from anyone.
-                    RowKind.SYSTEM -> {
-                        // The member list is the server's word: these names go through the contact book too.
-                        val nameOf = { id: String -> if (id == me) "You" else MemberLabel.of(model.contacts.shown(id, memberNames[id]), id) }
-                        io.skwod.app.SecurityNotices.systemRow(m.content ?: "", nameOf)
-                            ?.let { it.settledIfNotWaiting(model.waiting.waiting(space.serverId).any { w -> w.userId == it.userId }, nameOf) }
-                            // "Review" on a held member opens the member list, where "Waiting to join" is.
-                            ?.let { row -> SystemRow(row, m.createdAt, onAction = if (row.kind == "member_held" && row.actionLabel != null) ({ showMembers = true }) else null) }
-                        return@itemsIndexed
-                    }
-                    // A message this device could not decrypt: its author's device has been asked
-                    // to send it again, and the row is replaced in place when it does.
-                    RowKind.UNDECRYPTABLE -> {
-                        val info = try { uniffi.skwod_core.undecryptablePlaceholder(m) } catch (_: Exception) { null }
-                        val from = info?.fromUserId ?: m.authorId
-                        val name = model.contacts.shown(from, memberNames[from] ?: (from ?: "member").take(6)).label
-                        UndecryptableRowView(UndecryptableRow.text(info?.isFinal ?: true, name), m.createdAt)
-                        return@itemsIndexed
-                    }
-                    RowKind.MESSAGE -> {}
-                }
-                val mine = m.authorId == "__me__" || (m.authorId != null && m.authorId == me)
-                // The member list is the server's word: the name goes through the contact book.
-                val shownAuthor = if (mine) null else model.contacts.shown(m.authorId, memberNames[m.authorId] ?: (m.authorId ?: "member").take(6))
-                val author = shownAuthor?.name ?: "you"
-                val grouped = i > 0 && visible[i - 1].authorId == m.authorId && !visible[i - 1].isSystem && !visible[i - 1].isUndecryptable
-                // My rows carry "__me__"; use my real userId so my avatar renders too.
-                val authorId = if (mine) model.session?.userId else m.authorId
-                val replyPreview = m.replyToId?.let { bodyById[it] }?.let { "${it.first}: ${it.second.take(60)}" }
-                val actions = MessageActions(
-                    onReact = { emoji ->
-                        val already = reactionsByMsg[m.messageId]?.firstOrNull { it.emoji == emoji }?.mine ?: false
-                        // The core seals the emoji under the space key; the server only gets a keyed tag.
-                        queue("Couldn't change the reaction — try again.") { c ->
-                            c.queueReaction(space.channelId, m.messageId, emoji, already)
-                            Outbox.flush(model)
-                            try { refreshMessages() } catch (_: Exception) {}
-                        }
-                    },
-                    onReply = { editing = null; replyingTo = m },
-                    onEdit = { replyingTo = null; editing = m; draft = ChatTags.parse(m.content ?: "").text },
-                    onForward = { forwarding = m },
-                    onDelete = {
-                        older.removeAll { it.messageId == m.messageId }
-                        queue("Couldn't delete that message — try again.") { c -> c.queueChannelDelete(space.channelId, m.messageId) }
-                    },
-                    // The report also tells the owner WHERE the message is (sealed to them only),
-                    // so their inbox can look it up in their own copy of the channel.
-                    onReport = m.authorId?.let { id -> { reporting = SafetyTarget(id, author, ChatTags.parse(m.content ?: "").text.ifBlank { null }, space.serverId, space.channelId, m.messageId) } },
-                    onBlock = m.authorId?.let { id -> { blocking = SafetyTarget(id, author, serverId = space.serverId) } },
-                    onRetry = { Outbox.retry(model, it) },
-                    onDiscard = { Outbox.discard(model, it, "channel:${space.channelId}", m.messageId) },
-                    onKeyNote = m.authorId?.takeIf { !mine && it in keyHeld }?.let { id -> { keyNoteFor = id } },
-                )
-                val myId = model.session?.userId ?: ""
-                val replyToMine = m.replyToId?.let { id -> visible.firstOrNull { it.messageId == id }?.authorId }?.let { it == "__me__" || it == myId } == true
-                val mentionsMe = !mine && Mentions.mentionsMe(ChatTags.parse(m.content ?: "").mentions, myId, m.authorId,
-                    everyoneHonoured = Mentions.everyoneHonoured(m.authorId, everyoneAllowed, pinnedOwner), replyToMine = replyToMine)
-                MessageRow(author, m.content ?: "", mine, m.createdAt, grouped, authorId,
-                    isEdited = m.isEdited, isDeleted = m.isDeleted, replyPreview = replyPreview,
-                    reactions = reactionsByMsg[m.messageId] ?: emptyList(), actions = actions, nameTrust = shownAuthor,
-                    sendState = if (mine) sendStates[m.messageId] else null, mentionsMe = mentionsMe, mentionName = mentionName)
             }
         }
         }
@@ -602,7 +615,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         barText?.let { text ->
             NewMessagesBar(text, Modifier.align(Alignment.TopCenter).padding(horizontal = 4.dp, vertical = 6.dp),
                 onJump = {
-                    unreadAtOpen?.first?.let { id -> scope.launch { listState.animateScrollToItem(visible.indexOfFirst { it.messageId == id }.coerceAtLeast(0) + 1) } }
+                    unreadAtOpen?.first?.let { id -> scope.launch { visible.indexOfFirst { it.messageId == id }.takeIf { it >= 0 }?.let { listState.animateScrollToItem(visible.lastIndex - it) } } }
                     barDismissed = true
                 },
                 onMarkRead = {
@@ -615,7 +628,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 })
         }
         if (newBelow > 0) JumpToNewPill(newBelow, Modifier.align(Alignment.BottomEnd).padding(10.dp)) {
-            scope.launch { listState.animateScrollToItem(visible.size) }
+            scope.launch { listState.animateScrollToItem(0) }
         }
         }
         // Reply / edit banner above the composer, with a cancel.
@@ -661,6 +674,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         // Only this server's members (as listed) can show as typing here.
         TypingLine("channel:${space.channelId}", accept = { it.isNotEmpty() && it in memberNames },
             nameOf = { MemberLabel.of(model.contacts.shown(it, memberNames[it]), it) })
+        if (editing == null) PickedStrip(picks) { picks = it }
         pasted?.let { p -> PastedImagePreview(p, onRemove = { pasted = null }) }
             ?: run { if (clipHasImage && !uploading && editing == null) PasteImageChip {
                 // Tagged with the channel it started in: a picture read after a switch is dropped.
@@ -674,27 +688,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         if (editing == null) ComposerLinkPreviewSlot(linkPreview, model.settings)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
-                IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
+                IconButton(onClick = { attachMenu = !attachMenu }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
                     if (uploading) CircularProgressIndicator(Modifier.size(22.dp), color = SkAccent)
-                    else Icon(Icons.Filled.AddCircle, "Attach", tint = SkAccent)
-                }
-                DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
-                    DropdownMenuItem(text = { Text("Take Photo") }, onClick = {
-                        attachMenu = false
-                        if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA) ==
-                            android.content.pm.PackageManager.PERMISSION_GRANTED) takePhoto()
-                        else cameraPermission.launch(android.Manifest.permission.CAMERA)
-                    },
-                        leadingIcon = { Icon(Icons.Filled.PhotoCamera, null) })
-                    // Photos AND videos in one gallery, like the phone's own messaging app.
-                    DropdownMenuItem(text = { Text("Photos & videos") }, onClick = {
-                        attachMenu = false
-                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                    }, leadingIcon = { Icon(Icons.Filled.Image, null) })
-                    DropdownMenuItem(text = { Text("Upload a file") }, onClick = { attachMenu = false; picker.launch("*/*") },
-                        leadingIcon = { Icon(Icons.Filled.AttachFile, null) })
-                    DropdownMenuItem(text = { Text("Share a song") }, onClick = { attachMenu = false; showMusic = true },
-                        leadingIcon = { Icon(Icons.Filled.MusicNote, null) })
+                    else Icon(if (attachMenu) Icons.Filled.Close else Icons.Filled.AddCircle, if (attachMenu) "Close attachments" else "Attach", tint = SkAccent)
                 }
             }
             SlimMessageField(draft, { draft = it; announceTyping(it) }, "Message #${space.channelName}…", Modifier.weight(1f))
@@ -704,9 +700,13 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 // (Nothing is taken from the composer unless it can be handed over now.)
                 val c = Compose.sender(model.bound, home)?.client ?: run { sendError = Compose.OPENING; return@FilledIconButton }
                 // A pasted picture goes exactly like one picked with + (stripped, encrypted, queued).
-                pasted?.takeIf { editing == null }?.let { pic ->
-                    pasted = null
-                    sendAttachment { from -> Uploads.prepareImage(ctx, from, pic.bytes, forDm = false) }
+                // Photos picked in the + panel follow it, in the order they were picked.
+                val pic = pasted; val going = picks
+                if (editing == null && !uploading && (pic != null || going.isNotEmpty())) {
+                    val makes = ArrayList<suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared>()
+                    if (pic != null) makes += { from -> Uploads.prepareImage(ctx, from, pic.bytes, forDm = false) }
+                    for (item in going) makes += { from -> Uploads.prepare(ctx, model, from, item.uri, forDm = false) }
+                    if (sendAttachments(makes)) { pasted = null; picks = emptyList(); attachMenu = false }
                 }
                 val text = draft.trim(); if (text.isEmpty()) return@FilledIconButton
                 lastTyping = 0L
@@ -719,7 +719,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 // connection allows — typing while offline loses nothing.
                 // Sending always goes to the bottom ([ChatScrollRule]).
                 justSent = true
-                scope.launch { try { listState.animateScrollToItem(visible.size) } catch (_: Exception) {} }
+                scope.launch { try { listState.animateScrollToItem(0) } catch (_: Exception) {} }
                 // (Not this screen's scope: leaving it must not take back what was sent.)
                 model.launchJob {
                     try {
@@ -737,10 +737,21 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         }
                     }
                 }
-            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
+            }, enabled = !sending && (draft.isNotBlank() || ((pasted != null || picks.isNotEmpty()) && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
                 Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
             }
         }
+        if (attachMenu) AttachPanel(picks, { picks = it }, onClose = { attachMenu = false },
+            onCamera = {
+                attachMenu = false
+                if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED) takePhoto()
+                else cameraPermission.launch(android.Manifest.permission.CAMERA)
+            },
+            // Photos AND videos in one gallery, like the phone's own messaging app.
+            onGallery = { attachMenu = false; photoPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+            onFile = { attachMenu = false; picker.launch("*/*") },
+            onSong = { attachMenu = false; showMusic = true })
     }
 
     blocking?.let { BlockDialog(model, it) { blocking = null } }

@@ -574,7 +574,7 @@ object AttachmentService {
     internal fun videoThumbBase64(ctx: Context, uri: Uri): String? = try {
         val retriever = MediaMetadataRetriever()
         retriever.setDataSource(ctx, uri)
-        val frame = retriever.getFrameAtTime(500_000)
+        val frame = VideoShape.upright(retriever, retriever.getFrameAtTime(500_000))
         retriever.release()
         if (frame == null) null else {
             // Sharpest poster that fits inside one message ([ThumbRule]); was 480 px at quality 40.

@@ -588,18 +588,6 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
             Spacer(Modifier.height(14.dp))
         }
 
-        Surface(color = GlassCardTone, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Where your data lives", color = Color.White, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(6.dp))
-                Text("Everything on this device — your keys, messages, and cached files — is stored in " +
-                    "Skwod's private app storage, encrypted at rest. No other app can read it, and it never " +
-                    "leaves the device except as end-to-end-encrypted ciphertext to your host.",
-                    color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-
         // Owner-only: wipe all message content across this skwod's servers, keeping members + roles.
         if (model.isInstanceOwner) {
             Surface(color = GlassCardTone, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {

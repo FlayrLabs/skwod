@@ -2,13 +2,13 @@ package io.skwod.app
 
 import android.media.MediaPlayer
 import android.net.Uri
-import android.widget.VideoView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -40,6 +40,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -50,6 +52,35 @@ import java.io.File
 
 /** Pure rules for the in-chat video player (unit-tested in VideoPlayerTest). */
 object VideoRules {
+    /** What fits in the control bar: everything, or (narrow in-chat video) mute + seek + full screen, or just the two buttons. */
+    enum class Bar { FULL, COMPACT, BUTTONS }
+    fun barLayout(widthDp: Float): Bar = when {
+        widthDp >= 280f -> Bar.FULL
+        widthDp >= 150f -> Bar.COMPACT
+        else -> Bar.BUTTONS
+    }
+
+    /** The largest size of a [vw]×[vh] video inside [w]×[h] (all of it while the video's size is unknown). */
+    fun fit(vw: Int, vh: Int, w: Int, h: Int): Pair<Int, Int> = when {
+        vw <= 0 || vh <= 0 || w <= 0 || h <= 0 -> w to h
+        vw.toLong() * h > w.toLong() * vh -> w to (w.toLong() * vh / vw).toInt()
+        else -> (h.toLong() * vw / vh).toInt() to h
+    }
+
+    /** Full screen turns the picture when a wide video is on an upright screen (a tall one never is). */
+    fun turnsInFullscreen(vw: Int, vh: Int, screenW: Int, screenH: Int): Boolean =
+        vw > 0 && vh > 0 && vw > vh && screenH > screenW
+
+    /**
+     * Which way to turn it: 90 (phone's top to the left) or 270 (to the right), from the phone's
+     * tilt in degrees clockwise ([tilt], -1 = flat). Unclear tilts keep [current].
+     */
+    fun turnFor(tilt: Int, current: Int): Int = when (tilt) {
+        in 60..120 -> 270
+        in 240..300 -> 90
+        else -> current
+    }
+
     /** How long the controls stay up after the last touch while the video plays. */
     const val CONTROLS_HIDE_MS = 3_000L
 
@@ -83,7 +114,7 @@ class VideoSession {
 @Composable
 fun VideoWithControls(file: File, session: VideoSession, fullscreen: Boolean, onToggleFullscreen: () -> Unit,
                       onClose: (() -> Unit)? = null, modifier: Modifier = Modifier) {
-    var view by remember { mutableStateOf<VideoView?>(null) }
+    var view by remember { mutableStateOf<TextureVideo?>(null) }
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
     var duration by remember { mutableIntStateOf(0) }
     var position by remember { mutableIntStateOf(session.positionMs) }
@@ -102,19 +133,19 @@ fun VideoWithControls(file: File, session: VideoSession, fullscreen: Boolean, on
     }, contentAlignment = Alignment.Center) {
         AndroidView(
             factory = { c ->
-                VideoView(c).apply {
-                    setVideoURI(Uri.fromFile(file))
-                    setOnPreparedListener { mp ->
+                TextureVideo(c).apply {
+                    onPrepared = { mp ->
                         player = mp; duration = mp.duration
                         applyMute(mp, session.muted)
                         if (session.positionMs > 0) seekTo(session.positionMs)
                         if (session.playing) start()
                     }
-                    setOnCompletionListener { session.playing = false; ended = true; controls = true }
+                    onCompleted = { session.playing = false; ended = true; controls = true }
+                    setVideo(Uri.fromFile(file))
                     view = this
                 }
             },
-            // Not filling the box: the VideoView then keeps the video's own shape, centred.
+            // Not filling the box: the view then keeps the video's own shape, centred.
             modifier = Modifier.align(Alignment.Center),
         )
 
@@ -123,7 +154,7 @@ fun VideoWithControls(file: File, session: VideoSession, fullscreen: Boolean, on
             while (true) {
                 view?.let { v ->
                     try {
-                        if (dragging == null) position = v.currentPosition
+                        if (dragging == null) v.currentPosition?.let { position = it }
                         session.positionMs = position
                     } catch (_: Exception) {}
                 }
@@ -162,7 +193,7 @@ fun VideoWithControls(file: File, session: VideoSession, fullscreen: Boolean, on
                 },
                 onMute = { touched(); session.muted = !session.muted; applyMute(player, session.muted) },
                 onFullscreen = {
-                    try { view?.let { session.positionMs = it.currentPosition } } catch (_: Exception) {}
+                    try { view?.currentPosition?.let { session.positionMs = it } } catch (_: Exception) {}
                     onToggleFullscreen()
                 },
             )
@@ -173,20 +204,34 @@ fun VideoWithControls(file: File, session: VideoSession, fullscreen: Boolean, on
 @Composable
 private fun BoxScope.ControlBar(positionMs: Int, durationMs: Int, muted: Boolean, fullscreen: Boolean,
                                 onSeekDrag: (Float) -> Unit, onSeekDone: () -> Unit, onMute: () -> Unit, onFullscreen: () -> Unit) {
-    Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))))
-        .padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(VideoRules.clock(positionMs), color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))
-        Slider(value = VideoRules.fraction(positionMs, durationMs), onValueChange = onSeekDrag, onValueChangeFinished = onSeekDone,
-            enabled = durationMs > 0, modifier = Modifier.weight(1f),
-            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = SkAccent, inactiveTrackColor = Color.White.copy(alpha = 0.3f)))
-        Text(VideoRules.clock(durationMs), color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))
-        IconButton(onClick = onMute) {
-            Icon(if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp, if (muted) "Unmute" else "Mute", tint = Color.White)
-        }
-        IconButton(onClick = onFullscreen) {
-            Icon(if (fullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
-                if (fullscreen) "Exit full screen" else "Full screen", tint = Color.White)
+    // A portrait video in the chat is narrow: the bar drops the times (then the seek bar) so mute
+    // and FULL SCREEN always fit — full screen is never pushed off the edge.
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+        val layout = VideoRules.barLayout(maxWidth.value)
+        val button = if (layout == VideoRules.Bar.FULL) 48.dp else 36.dp
+        Row(Modifier.fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))))
+            .padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (layout == VideoRules.Bar.FULL)
+                Text(VideoRules.clock(positionMs), color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))
+            else IconButton(onClick = onMute, modifier = Modifier.size(button)) {
+                Icon(if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp, if (muted) "Unmute" else "Mute", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+            if (layout != VideoRules.Bar.BUTTONS) {
+                Slider(value = VideoRules.fraction(positionMs, durationMs), onValueChange = onSeekDrag, onValueChangeFinished = onSeekDone,
+                    enabled = durationMs > 0, modifier = Modifier.weight(1f),
+                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = SkAccent, inactiveTrackColor = Color.White.copy(alpha = 0.3f)))
+            } else Spacer(Modifier.weight(1f))
+            if (layout == VideoRules.Bar.FULL) {
+                Text(VideoRules.clock(durationMs), color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))
+                IconButton(onClick = onMute) {
+                    Icon(if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp, if (muted) "Unmute" else "Mute", tint = Color.White)
+                }
+            }
+            IconButton(onClick = onFullscreen, modifier = Modifier.size(button)) {
+                Icon(if (fullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
+                    if (fullscreen) "Exit full screen" else "Full screen", tint = Color.White)
+            }
         }
     }
 }
@@ -215,10 +260,47 @@ fun FullscreenVideo(file: File, session: VideoSession, onExit: () -> Unit) {
             }
             onDispose {}
         }
-        // The controls stay clear of the edge-swipe zones (back gesture, home bar).
-        Box(Modifier.fillMaxSize().background(Color.Black).padding(horizontal = 12.dp, vertical = 20.dp)) {
-            VideoWithControls(file, session, fullscreen = true, onToggleFullscreen = onExit, onClose = onExit,
-                modifier = Modifier.fillMaxSize())
+        // A sideways-filmed video is turned HERE, not by rotating the phone's screen, so the phone's
+        // orientation lock doesn't matter (and the screen rotating would restart the app's window).
+        // The screen's own orientation is held meanwhile; tilting the other way flips the picture.
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        DisposableEffect(ctx) {
+            var c: android.content.Context? = ctx
+            while (c is android.content.ContextWrapper && c !is android.app.Activity) c = c.baseContext
+            val activity = c as? android.app.Activity
+            val before = activity?.requestedOrientation
+            activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            onDispose { if (before != null) activity.requestedOrientation = before }
         }
+        var turn by remember { mutableIntStateOf(90) }
+        DisposableEffect(ctx) {
+            val tilt = object : android.view.OrientationEventListener(ctx) {
+                override fun onOrientationChanged(orientation: Int) { turn = VideoRules.turnFor(orientation, turn) }
+            }
+            if (tilt.canDetectOrientation()) tilt.enable()
+            onDispose { tilt.disable() }
+        }
+        // The video's shape as it plays; null while it is being read.
+        val shape by androidx.compose.runtime.produceState<Pair<Int, Int>?>(null, file) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { VideoShape.of(file) }
+        }
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+            val (vw, vh) = shape ?: return@BoxWithConstraints
+            val turned = VideoRules.turnsInFullscreen(vw, vh, constraints.maxWidth, constraints.maxHeight)
+            // The controls stay clear of the edge-swipe zones (back gesture, home bar).
+            Box(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 20.dp).turned(if (turned) turn else 0)) {
+                VideoWithControls(file, session, fullscreen = true, onToggleFullscreen = onExit, onClose = onExit,
+                    modifier = Modifier.fillMaxSize())
+            }
+        }
+    }
+}
+
+/** Lays the content out sideways and turns it by [degrees] (0, 90 or 270); touches follow it. */
+private fun Modifier.turned(degrees: Int): Modifier = layout { measurable, c ->
+    val sideways = degrees % 180 != 0
+    val p = measurable.measure(if (sideways) Constraints.fixed(c.maxHeight, c.maxWidth) else Constraints.fixed(c.maxWidth, c.maxHeight))
+    layout(c.maxWidth, c.maxHeight) {
+        p.placeWithLayer((c.maxWidth - p.width) / 2, (c.maxHeight - p.height) / 2) { rotationZ = degrees.toFloat() }
     }
 }

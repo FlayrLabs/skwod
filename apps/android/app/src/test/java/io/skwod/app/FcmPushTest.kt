@@ -75,7 +75,7 @@ class FcmPushTest {
     @Test fun theOptionDefaultsOnAndTheServiceFollowsIt() {
         assertTrue(src("src/main/java/io/skwod/app/Settings.kt").contains("""flag("fcmPush", true)"""))
         val prefs = src("src/main/java/io/skwod/app/ui/Preferences.kt")
-        assertTrue(prefs.contains("if (FcmPush.available(ctx))"))
+        assertTrue(prefs.contains("if (!FcmPush.available(ctx)) return"))
         assertTrue(prefs.contains("Push through Google (FCM)"))
         assertTrue(prefs.contains("FcmPush.disable(ctx)"))
         assertTrue(src("src/main/java/io/skwod/app/ConnectionService.kt").contains("FcmPush.active(app)"))

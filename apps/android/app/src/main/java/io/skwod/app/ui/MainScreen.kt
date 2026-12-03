@@ -174,7 +174,6 @@ fun MainScreen(onSignOut: () -> Unit) {
 fun UpdateBanner(modifier: Modifier = Modifier) {
     val info = Updater.available ?: return
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     val settings = AppSettings.get(ctx)
     val dismissed by UpdateBannerRule.dismissed
     LaunchedEffect(Unit) { UpdateBannerRule.dismissed.intValue = settings.updateDismissedBuild }
@@ -220,7 +219,7 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
             when (Updater.phase) {
                 is Updater.Phase.Downloading, Updater.Phase.Installing ->
                     CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = SkAccent)
-                else -> Button(onClick = { scope.launch { Updater.install(ctx) } },
+                else -> Button(onClick = { Updater.startInstall(ctx) },
                     colors = ButtonDefaults.buttonColors(containerColor = SkAccent)) { Text("Update") }
             }
         }
@@ -261,7 +260,7 @@ fun HostNewerBanner(modifier: Modifier = Modifier) {
                 busy = true; note = null
                 scope.launch {
                     val found = Updater.available ?: Updater.check(manual = true)
-                    if (found != null) Updater.install(ctx)
+                    if (found != null) Updater.startInstall(ctx)
                     else note = "No newer Skwod is published yet. Try again later, or ask your host which version they run."
                     busy = false
                 }

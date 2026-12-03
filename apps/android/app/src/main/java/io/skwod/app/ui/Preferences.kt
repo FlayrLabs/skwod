@@ -154,12 +154,14 @@ private fun AppUpdateSettings() {
         }
         TextButton(
             onClick = {
-                if (info != null) scope.launch { Updater.install(ctx) }
+                if (info != null) Updater.startInstall(ctx)
                 else scope.launch { Updater.check(manual = true) }
             },
-            enabled = Updater.phase !is Updater.Phase.Checking,
+            enabled = Updater.phase !is Updater.Phase.Checking && Updater.phase !is Updater.Phase.Downloading && Updater.phase != Updater.Phase.Installing,
         ) {
             Text(when {
+                Updater.phase is Updater.Phase.Downloading -> "Downloading… ${(Updater.phase as Updater.Phase.Downloading).pct}%"
+                Updater.phase == Updater.Phase.Installing -> "Opening installer…"
                 info != null -> "Update to ${info.version}"
                 Updater.phase is Updater.Phase.Checking -> "Checking…"
                 Updater.lastCheckManual -> "Up to date"

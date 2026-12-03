@@ -19,7 +19,7 @@ class Look98LabActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        AppSettings.get(this).look98 = intent.getBooleanExtra("on", true)
+        AppSettings.get(this).look = Look.of(intent.getStringExtra("look") ?: if (intent.getBooleanExtra("on", true)) "SKWOD98" else "USUAL")
         val screen = intent.getStringExtra("screen") ?: "chat"
         // --ez notices true: three chats notify; the "lab" chat is then opened with --ez openchat true.
         if (intent.getBooleanExtra("notices", false)) for (t in listOf("dm:lab", "dm:other", "messages"))
@@ -64,7 +64,7 @@ class Look98LabActivity : ComponentActivity() {
                             IconButton({}) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
                             Text("#general", color = Color.White, style = MaterialTheme.typography.titleMedium)
                             Spacer(Modifier.weight(1f))
-                            IconButton({}) { Icon(Icons.Filled.PersonAdd, "Invite", tint = SkCyan) }
+                            IconButton({}) { Icon(Icons.Filled.PersonAdd, "Invite", tint = SkOnTitle) }
                         }
                         AccentHairline(Modifier.padding(top = 2.dp, bottom = 6.dp))
                         LazyColumn(Modifier.weight(1f).fillMaxWidth().page98()) {
@@ -75,7 +75,7 @@ class Look98LabActivity : ComponentActivity() {
                         }
                         Row(Modifier.fillMaxWidth().padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             SlimMessageField("", {}, "Message #general", Modifier.weight(1f)); Spacer(Modifier.width(6.dp))
-                            FilledIconButton({}, Modifier.size(ChatComfort.SEND_BUTTON), shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)) { Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black) }
+                            FilledIconButton({}, Modifier.size(ChatComfort.SEND_BUTTON), shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)) { Icon(Icons.Filled.ArrowUpward, "Send", tint = SkButtonInk) }
                         }
                     }
                 }

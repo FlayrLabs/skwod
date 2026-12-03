@@ -22,11 +22,14 @@ class AppSettings(ctx: Context) {
     private val blobEmojiFlag = flag("blobEmoji", true)
     private val squidEmojiFlag = flag("squidEmoji", true)
     private val crtLookFlag = flag("crtLook", true)
-    private val look98Flag = flag("skwod98", false).also { Skwod98.on = it.value }
-    /** Preferences: the Skwod '98 look. Live; off by default. */
-    var look98: Boolean
-        get() = look98Flag.value
-        set(v) { look98Flag.value = v; Skwod98.on = v }
+    /** Preferences: the theme. Live; the usual look by default. ("skwod98" is the 0.54.4–7 switch.) */
+    var look: Look
+        get() = Skwod98.look
+        set(v) { Skwod98.look = v; prefs.edit().putString("look", v.name).apply() }
+    init {
+        Skwod98.look = if (prefs.contains("look")) Look.of(prefs.getString("look", null))
+            else if (prefs.getBoolean("skwod98", false)) Look.SKWOD98 else Look.USUAL
+    }
     /** Preferences: draw emoji as Google's old "blob" emoji (Blobmoji). Applies after a restart. */
     var blobEmoji: Boolean
         get() = blobEmojiFlag.value

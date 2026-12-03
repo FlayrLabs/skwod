@@ -254,7 +254,7 @@ fun SlimMessageField(value: String, onValueChange: (String) -> Unit, placeholder
         textStyle = TextStyle(color = SkInk, fontSize = 15.sp),
         cursorBrush = SolidColor(SkAccent),
         modifier = modifier.defaultMinSize(minHeight = ChatComfort.COMPOSER_MIN_HEIGHT)
-            .background(if (Skwod98.on) Color.White else Color.Black.copy(alpha = 0.35f), shape)
+            .background(if (Skwod98.on) Skwod98.c.page else Color.Black.copy(alpha = 0.35f), shape)
             .bevel(raised = false)
             .border(1.dp, if (focused) SkAccent.copy(alpha = 0.45f) else Color.Transparent, shape),
         decorationBox = { inner ->

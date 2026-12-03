@@ -605,8 +605,8 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
                             model.current?.displayName ?: "this Skwod")
                     },
                         colors = ButtonDefaults.buttonColors(containerColor = skTone(Color(0xFFF87171)))) {
-                        Icon(Icons.Filled.ClearAll, null, tint = Color.Black); Spacer(Modifier.width(6.dp))
-                        Text("Clear all messages", color = Color.Black)
+                        Icon(Icons.Filled.ClearAll, null, tint = SkButtonInk); Spacer(Modifier.width(6.dp))
+                        Text("Clear all messages", color = SkButtonInk)
                     }
                 }
             }
@@ -623,8 +623,8 @@ fun SkwodSettingsSheet(onClose: () -> Unit, onSignOut: () -> Unit) {
                 Spacer(Modifier.height(10.dp))
                 Button(onClick = { showErase = true },
                     colors = ButtonDefaults.buttonColors(containerColor = skTone(Color(0xFFF87171)))) {
-                    Icon(Icons.Filled.DeleteForever, null, tint = Color.Black); Spacer(Modifier.width(6.dp))
-                    Text("Erase this device…", color = Color.Black)
+                    Icon(Icons.Filled.DeleteForever, null, tint = SkButtonInk); Spacer(Modifier.width(6.dp))
+                    Text("Erase this device…", color = SkButtonInk)
                 }
             }
         }

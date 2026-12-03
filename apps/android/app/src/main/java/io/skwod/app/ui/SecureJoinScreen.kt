@@ -159,7 +159,7 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
                                 tick++
                             }
                         }, colors = IconButtonDefaults.filledIconButtonColors(containerColor = skTone(Color(0xFF4ADE80)))) {
-                            Icon(Icons.Filled.Check, "Approve", tint = Color.Black)
+                            Icon(Icons.Filled.Check, "Approve", tint = SkButtonInk)
                         }
                         Spacer(Modifier.width(6.dp))
                         OutlinedIconButton(onClick = {

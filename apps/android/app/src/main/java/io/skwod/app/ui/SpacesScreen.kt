@@ -738,7 +738,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     }
                 }
             }, enabled = !sending && (draft.isNotBlank() || ((pasted != null || picks.isNotEmpty()) && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
-                Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
+                Icon(Icons.Filled.ArrowUpward, "Send", tint = SkButtonInk)
             }
         }
         if (attachMenu) AttachPanel(picks, { picks = it }, onClose = { attachMenu = false },

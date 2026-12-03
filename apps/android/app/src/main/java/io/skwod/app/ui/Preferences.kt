@@ -102,14 +102,34 @@ private fun AppearanceSettings() {
             TextButton(onClick = { EmojiStyle.restartApp(ctx) }) { Text("Restart now", color = SkAccent) }
         }
     }
-    SettingRow(Skwod98.NAME, "Grey windows, navy title bars and a teal desktop. Calls, videos and photo editing keep their dark look.",
-        settings.look98) { settings.look98 = it }
+    ThemeRow(settings)
     SettingRow("CRT screen effect",
         "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
         settings.crtLook) { settings.crtLook = it }
     SettingRow("Link previews",
         "When your message has a link, you can tap “Add preview”: only then does this phone load the page's title and picture, and send them inside your encrypted message, so the people you send it to never contact that site. The site sees this phone's internet address. Off: no “Add preview”, and nothing is loaded.",
         settings.linkPreviews) { settings.linkPreviews = it }
+}
+
+/** Settings → Appearance → Theme ([Look]). */
+@Composable
+private fun ThemeRow(settings: AppSettings) {
+    var open by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Theme", color = SkInk)
+            Text(settings.look.detail + " Calls, videos and photo editing are always dark.",
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
+        }
+        Box {
+            TextButton(onClick = { open = true }) { Text("${settings.look.label} ▾", color = SkAccent) }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                for (l in Look.entries) DropdownMenuItem(
+                    text = { Text(l.label + if (l == settings.look) "  ✓" else "") },
+                    onClick = { open = false; settings.look = l })
+            }
+        }
+    }
 }
 
 /**

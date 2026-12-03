@@ -359,7 +359,7 @@ private fun CommentSheet(feed: FeedModel, post: FeedItem, onClose: () -> Unit) {
                 sending = true; draft = ""
                 scope.launch { if (!feed.comment(post, t)) draft = t; sending = false }
             }, enabled = !sending && draft.isNotBlank(), shape = CircleShape) {
-                Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
+                Icon(Icons.Filled.ArrowUpward, "Send", tint = SkButtonInk)
             }
         }
     }

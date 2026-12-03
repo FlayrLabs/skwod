@@ -40,31 +40,62 @@ import androidx.compose.ui.window.DialogProperties
  * full-screen media and calls keep their dark look in both ([ClassicTheme]).
  */
 object Skwod98 {
-    var on by mutableStateOf(false)
-    const val NAME = "Skwod '98"
-    val Face = Color(0xFFC0C0C0)
-    val Desktop = Color(0xFF008080)
-    val Navy = Color(0xFF000080)
-    val TitleEnd = Color(0xFF1084D0)
-    val Shadow = Color(0xFF808080)
-    val Dark = Color(0xFF0A0A0A)
-    /** Faded text: never fainter than this on grey (unit-tested in Skwod98Test). */
+    /** Which look; set from Settings ([AppSettings.look]). */
+    var look by mutableStateOf(Look.USUAL)
+    /** Either '98. */
+    val on: Boolean get() = look != Look.USUAL
+    val dark: Boolean get() = look == Look.DARK98
+    /** The name of the '98 in use. */
+    val NAME: String get() = if (dark) Look.DARK98.label else Look.SKWOD98.label
+
+    /** One set of '98 colours. Dark is the same windows in charcoal, never black. */
+    class Palette(val face: Color, val page: Color, val desktop: Color, val titleStart: Color, val titleEnd: Color,
+                  val light: Color, val light2: Color, val shadow: Color, val dark: Color, val ink: Color, val disabled: Color,
+                  val accent: Color, val onAccent: Color, val link: Color, val quiet: Color, val inset: Color,
+                  val danger: Color, val warn: Color, val good: Color)
+    private val day = Palette(Color(0xFFC0C0C0), Color.White, Color(0xFF008080), Color(0xFF000080), Color(0xFF1084D0),
+        Color.White, Color(0xFFDFDFDF), Color(0xFF808080), Color(0xFF0A0A0A), Color.Black, Color(0xFF808080),
+        Color(0xFF000080), Color.White, Color(0xFF0000CC), Color(0xFF404040), Color(0xFFD4D0C8),
+        Color(0xFF9B0000), Color(0xFF6B3A00), Color(0xFF004D00))
+    private val night = Palette(Color(0xFF454545), Color(0xFF303030), Color(0xFF0F4A4A), Color(0xFF000060), Color(0xFF1A5C96),
+        Color(0xFF8A8A8A), Color(0xFF666666), Color(0xFF2A2A2A), Color(0xFF101010), Color(0xFFEDEDED), Color(0xFF9A9A9A),
+        Color(0xFF9CC8FF), Color.Black, Color(0xFF9CC8FF), Color(0xFFC4C4C4), Color(0xFF525252),
+        Color(0xFFFFB0B0), Color(0xFFFFC870), Color(0xFF8CEBA8))
+    val c: Palette get() = if (dark) night else day
+    internal fun palette(dark: Boolean) = if (dark) night else day
+
+    val Face: Color get() = c.face
+    val Desktop: Color get() = c.desktop
+    val Navy: Color get() = c.titleStart
+    val TitleEnd: Color get() = c.titleEnd
+    val Shadow: Color get() = c.shadow
+    /** Faded text: never fainter than this (unit-tested in Skwod98Test). */
     const val MIN_INK = 0.72f
-    /** A bright status colour, darkened enough to read as text on grey; same colour when off. */
-    fun tone(c: Color): Color = when (c) {
-        Color(0xFFF87171) -> Color(0xFF9B0000)
-        Color(0xFFFFA726), Color(0xFFFACC15), Color(0xFFFB923C) -> Color(0xFF6B3A00)
-        Color(0xFF4ADE80) -> Color(0xFF004D00)
-        else -> c
+    /** A status colour that reads as text on this look's windows. */
+    fun tone(k: Color): Color = when (k) {
+        Color(0xFFF87171) -> c.danger
+        Color(0xFFFFA726), Color(0xFFFACC15), Color(0xFFFB923C) -> c.warn
+        Color(0xFF4ADE80) -> c.good
+        else -> k
     }
 }
 
+/** Settings → Appearance → Theme. */
+enum class Look(val label: String, val detail: String) {
+    USUAL("Skwod", "The usual dark look."),
+    SKWOD98("Skwod '98", "Grey windows, navy title bars and a teal desktop."),
+    DARK98("Skwod '98 Dark", "Skwod '98 with charcoal windows and a deep teal desktop.");
+    companion object { fun of(name: String?): Look = entries.firstOrNull { it.name == name } ?: USUAL }
+}
+
 /** Text and icons on an ordinary screen. */
-val SkInk: Color get() = if (Skwod98.on) Color.Black else Color.White
+val SkInk: Color get() = if (Skwod98.on) Skwod98.c.ink else Color.White
 /** Faded text and icons. */
-fun inkA(alpha: Float): Color = if (Skwod98.on) Color.Black.copy(alpha = maxOf(alpha, Skwod98.MIN_INK)) else Color.White.copy(alpha = alpha)
+fun inkA(alpha: Float): Color = if (Skwod98.on) Skwod98.c.ink.copy(alpha = maxOf(alpha, Skwod98.MIN_INK)) else Color.White.copy(alpha = alpha)
+/** Text and icons on a button face (grey in either '98). */
+val SkButtonInk: Color get() = if (Skwod98.on) Skwod98.c.ink else Color.Black
 /** Text and icons on a block of the accent colour. */
-val SkOnAccent: Color get() = if (Skwod98.on) Color.White else Color.Black
+val SkOnAccent: Color get() = if (Skwod98.on) Skwod98.c.onAccent else Color.Black
 fun skTone(c: Color): Color = if (Skwod98.on) Skwod98.tone(c) else c
 /** A floating panel's background. */
 fun SkPopupOf(classic: Color): Color = if (Skwod98.on) Skwod98.Face else classic
@@ -84,12 +115,13 @@ private fun DrawScope.edges98(raised: Boolean) {
         drawRect(tl, Offset(inset, inset), Size(r - inset, w)); drawRect(tl, Offset(inset, inset), Size(w, b - inset))
         drawRect(br, Offset(inset, b - w), Size(r - inset, w)); drawRect(br, Offset(r - w, inset), Size(w, b - inset))
     }
-    if (raised) { ring(0f, Color.White, Skwod98.Dark); ring(w, Color(0xFFDFDFDF), Skwod98.Shadow) }
-    else { ring(0f, Skwod98.Shadow, Color.White); ring(w, Skwod98.Dark, Color(0xFFDFDFDF)) }
+    val c = Skwod98.c
+    if (raised) { ring(0f, c.light, c.dark); ring(w, c.light2, c.shadow) }
+    else { ring(0f, c.shadow, c.light); ring(w, c.dark, c.light2) }
 }
 
 /** A conversation's white, sunken page; nothing in the usual look. */
-fun Modifier.page98(): Modifier = if (Skwod98.on) background(Color.White).edge98(raised = false).padding(2.dp) else this
+fun Modifier.page98(): Modifier = if (Skwod98.on) background(Skwod98.c.page).edge98(raised = false).padding(2.dp) else this
 
 /** The strip at the top of the main window, with the squid and the name. Only in '98. */
 @Composable
@@ -113,7 +145,7 @@ fun Button(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean 
     if (!is98) { androidx.compose.material3.Button(onClick, modifier, enabled, shape, colors, border = border, contentPadding = contentPadding, content = content); return }
     val press = remember { MutableInteractionSource() }
     val down by press.collectIsPressedAsState()
-    CompositionLocalProvider(LocalContentColor provides if (enabled) Color.Black else Skwod98.Shadow,
+    CompositionLocalProvider(LocalContentColor provides if (enabled) Skwod98.c.ink else Skwod98.c.disabled,
         LocalTextStyle provides androidx.compose.material3.MaterialTheme.typography.labelLarge) {
         Row(modifier.defaultMinSize(minWidth = 58.dp, minHeight = 44.dp).background(Skwod98.Face).edge98(raised = !down)
             .clickable(press, null, enabled = enabled, role = Role.Button, onClick = onClick).padding(contentPadding),
@@ -148,8 +180,8 @@ fun Switch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, modifier: Mo
     if (!is98) { androidx.compose.material3.Switch(checked, onCheckedChange, modifier, enabled = enabled, colors = colors); return }
     Box(modifier.size(48.dp).toggleable(checked, enabled = enabled && onCheckedChange != null, role = Role.Switch) { onCheckedChange?.invoke(it) },
         contentAlignment = Alignment.Center) {
-        Box(Modifier.size(24.dp).background(Color.White).edge98(raised = false), contentAlignment = Alignment.Center) {
-            if (checked) Text("✓", color = Color.Black, fontSize = 16.sp, fontWeight = FontWeight.Black)
+        Box(Modifier.size(24.dp).background(Skwod98.c.page).edge98(raised = false), contentAlignment = Alignment.Center) {
+            if (checked) Text("✓", color = Skwod98.c.ink, fontSize = 16.sp, fontWeight = FontWeight.Black)
         }
     }
 }

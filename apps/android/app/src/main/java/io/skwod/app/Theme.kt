@@ -31,14 +31,14 @@ private val SurfaceGlass = Color(0xFF100E1C)
 /** Logo cyan, softened (CRT phosphor rather than neon): buttons, links, the send button. */
 val SkCyan = Color(0xFF52D6E8)
 /** The accent in the look in use: the cyan, or navy in Skwod '98. */
-val SkAccent: Color get() = if (Skwod98.on) Skwod98.Navy else SkCyan
+val SkAccent: Color get() = if (Skwod98.on) Skwod98.c.accent else SkCyan
 /** Logo blue: the far end of the accent hairline, and quiet depth in the backdrop. */
 /** Accent on a title bar. */
 val SkOnTitle: Color get() = if (Skwod98.on) Color.White else SkCyan
 val SkAccentBlue = Color(0xFF2F62E8)
 /** Links in messages: the accent, so a link never reads as the white text around it. */
-val SkLink: Color get() = if (Skwod98.on) Color(0xFF0000CC) else SkCyan
-val SkAccentWash: Color get() = if (Skwod98.on) Color(0xFF404040) else Color(0.72f, 0.72f, 0.72f)
+val SkLink: Color get() = if (Skwod98.on) Skwod98.c.link else SkCyan
+val SkAccentWash: Color get() = if (Skwod98.on) Skwod98.c.quiet else Color(0.72f, 0.72f, 0.72f)
 
 // Frosted-glass surface tones (translucent — the backdrop's glow shows through, like iOS material).
 /** Cards / rows floating on the backdrop. */
@@ -64,15 +64,18 @@ private val SkwodColors = darkColorScheme(
     surfaceContainerLow = GlassCardDark,
 )
 
-private val Colors98 = lightColorScheme(
-    primary = Skwod98.Navy, onPrimary = Color.White, primaryContainer = Skwod98.Navy, onPrimaryContainer = Color.White,
-    secondary = Color(0xFF404040), onSecondary = Color.White, secondaryContainer = Skwod98.Navy, onSecondaryContainer = Color.White,
-    tertiary = Skwod98.Desktop, background = Skwod98.Face, onBackground = Color.Black,
-    surface = Skwod98.Face, onSurface = Color.Black, surfaceVariant = Color(0xFFD4D0C8), onSurfaceVariant = Color(0xFF202020),
-    surfaceTint = Skwod98.Face, outline = Color(0xFF505050), outlineVariant = Skwod98.Shadow, error = Color(0xFF9B0000),
-    surfaceContainerLowest = Color.White, surfaceContainerLow = Skwod98.Face, surfaceContainer = Skwod98.Face,
-    surfaceContainerHigh = Skwod98.Face, surfaceContainerHighest = Color(0xFFD4D0C8),
-)
+private fun scheme98(dark: Boolean) = Skwod98.palette(dark).let { c ->
+    (if (dark) darkColorScheme() else lightColorScheme()).copy(
+        primary = c.accent, onPrimary = c.onAccent, primaryContainer = c.accent, onPrimaryContainer = c.onAccent,
+        secondary = c.quiet, onSecondary = c.onAccent, secondaryContainer = c.accent, onSecondaryContainer = c.onAccent,
+        tertiary = c.desktop, background = c.face, onBackground = c.ink, surface = c.face, onSurface = c.ink,
+        surfaceVariant = c.inset, onSurfaceVariant = if (dark) c.ink else Color(0xFF202020), surfaceTint = c.face,
+        outline = if (dark) Color(0xFFA0A0A0) else Color(0xFF505050), outlineVariant = if (dark) c.light2 else c.shadow, error = c.danger,
+        surfaceContainerLowest = c.page, surfaceContainerLow = c.face, surfaceContainer = c.face,
+        surfaceContainerHigh = c.face, surfaceContainerHighest = c.inset)
+}
+private val Day98 = scheme98(false)
+private val Dark98 = scheme98(true)
 
 /** Square corners everywhere Material draws a shape (dialogs, menus, cards, fields): '90s windows. */
 private val SkwodShapes = Shapes(
@@ -120,7 +123,7 @@ else this
 @Composable
 fun SkwodTheme(content: @Composable () -> Unit) {
     AppSettings.get(androidx.compose.ui.platform.LocalContext.current)   // loads the chosen look
-    if (Skwod98.on) MaterialTheme(colorScheme = Colors98, typography = Type98, shapes = Shapes98, content = content)
+    if (Skwod98.on) MaterialTheme(colorScheme = if (Skwod98.dark) Dark98 else Day98, typography = Type98, shapes = Shapes98, content = content)
     else MaterialTheme(colorScheme = SkwodColors, typography = SkwodType, shapes = SkwodShapes, content = content)
 }
 
@@ -188,7 +191,7 @@ fun SkwodBackground(modifier: Modifier = Modifier) {
 fun AccentHairline(modifier: Modifier = Modifier) {
     if (Skwod98.on) {
         Column(modifier.fillMaxWidth()) {
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Skwod98.Shadow)); Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Skwod98.c.shadow)); Box(Modifier.fillMaxWidth().height(1.dp).background(Skwod98.c.light))
         }
         return
     }
@@ -260,7 +263,7 @@ fun presenceColor(status: String): Color = when (status) {
     "online" -> skTone(Color(0xFF4ADE80))
     "idle" -> skTone(Color(0xFFFACC15))
     "dnd" -> skTone(Color(0xFFF87171))
-    else -> if (Skwod98.on) Color(0xFF505050) else Color(0xFF8E8E93)
+    else -> if (Skwod98.on) Skwod98.c.quiet else Color(0xFF8E8E93)
 }
 
 fun presenceLabel(status: String): String = when (status) {

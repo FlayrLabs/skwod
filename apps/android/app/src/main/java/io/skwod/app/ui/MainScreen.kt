@@ -604,7 +604,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                         Spacer(Modifier.height(14.dp))
                         if (servers == ServerRecovery.State.FAILED) OutlinedButton(onClick = { model.launchIO { chat.recoverMemberships() } }) { Text("Retry") }
                         if (servers == ServerRecovery.State.NONE) Button(onClick = { showJoin = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black)) {
+                            colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = SkButtonInk)) {
                             Icon(Icons.Filled.ConfirmationNumber, null); Spacer(Modifier.width(6.dp))
                             Text("Join with a code", fontWeight = FontWeight.SemiBold)
                         }

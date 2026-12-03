@@ -524,7 +524,7 @@ fun AuthScreen(onDone: () -> Unit) {
                             if (ok) onDone() else error = "Couldn't verify that address is really “$name.”"
                         }
                     }, enabled = !busy, shape = RoundedCornerShape(50),
-                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black),
+                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = SkButtonInk),
                         modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Filled.Link, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
                         Text(if (busy) "…" else "Reconnect to $name", fontWeight = FontWeight.SemiBold)
@@ -571,7 +571,7 @@ fun AuthScreen(onDone: () -> Unit) {
                         confirmingHost = false
                         signIn(hostJustConfirmed = true)
                     }, enabled = !busy, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black)) {
+                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = SkButtonInk)) {
                         Text(AccountFlow.SIGN_IN, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(onClick = { confirmingHost = false }, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f)) {
@@ -587,7 +587,7 @@ fun AuthScreen(onDone: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { offerCreate = false; confirmCreate = true; passwordAgain = ""; error = null },
                         shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black)) {
+                        colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = SkButtonInk)) {
                         Text(AccountFlow.CREATE, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(onClick = { offerCreate = false; password = "" }, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f)) {
@@ -600,7 +600,7 @@ fun AuthScreen(onDone: () -> Unit) {
                     onClick = { submit() },
                     enabled = !busy && (if (creating) createValid else formValid),
                     shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = Color.Black,
+                    colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = SkButtonInk,
                         disabledContainerColor = inkA(0.25f), disabledContentColor = Color.Black.copy(alpha = 0.5f)),
                     modifier = Modifier.fillMaxWidth().height(52.dp)
                 ) { Text(if (busy) "Connecting to your host…" else if (confirmCreate) AccountFlow.CREATE else AccountFlow.CONTINUE, fontWeight = FontWeight.SemiBold) }

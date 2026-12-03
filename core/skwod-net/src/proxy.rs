@@ -99,6 +99,50 @@ pub(crate) fn authorize(headers: &mut hyper::HeaderMap, token: impl FnOnce(&str)
     false
 }
 
+/// Longest LiveKit room token the front passes on as a header (the host mints ~400 bytes).
+const MAX_LIVEKIT_JWT: usize = 8 * 1024;
+
+/// Shaped like a LiveKit room JWT: three non-empty base64url segments, bounded. Not verified —
+/// the host checks its room and identity and LiveKit its signature. No Skwod credential has this
+/// shape (session tokens are hex, front credentials `front-<hex>`: neither has a dot).
+fn is_livekit_jwt_shaped(t: &str) -> bool {
+    t.len() <= MAX_LIVEKIT_JWT
+        && !t.starts_with(FRONT_CREDENTIAL_PREFIX)
+        && t.split('.').count() == 3
+        && t.split('.').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+/// The Authorization rule of the front on `/lk` (pure, tested). The LiveKit SDKs send the room
+/// token as `Authorization: Bearer <jwt>`; it is kept — re-emitted as exactly one normalized
+/// header — only when it is the request's ONLY credential: one Authorization value, scheme
+/// bearer, JWT-shaped, and no `access_token` in the query (the key decoded as the host decodes
+/// it). With a query token the header is dropped, as before, so the host sees one token and
+/// every request that worked before behaves the same. Anything else is dropped: the front
+/// credential and the session token never reach LiveKit, and the token source is never asked.
+pub(crate) fn livekit_authorization(headers: &mut hyper::HeaderMap, query: Option<&str>) {
+    use hyper::header::AUTHORIZATION;
+    let query_token = query
+        .unwrap_or("")
+        .split('&')
+        .any(|p| crate::host::percent_decode(p.split_once('=').map_or(p, |(k, _)| k)) == "access_token");
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let keep = match (values.next(), values.next()) {
+        (Some(v), None) if !query_token => v
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, t)| t.trim())
+            .filter(|t| is_livekit_jwt_shaped(t))
+            .and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok()),
+        _ => None,
+    };
+    while headers.remove(AUTHORIZATION).is_some() {}
+    if let Some(v) = keep {
+        headers.insert(AUTHORIZATION, v);
+    }
+}
+
 /// Requests that test a credential without a session — the ones the host wants a stamp on.
 fn needs_pow(method: &hyper::Method, path: &str) -> bool {
     // Plus the session-less QR pair request (first contact, it stores a row). Its claim is not
@@ -1259,7 +1303,9 @@ async fn handle(
             return Ok(res);
         }
     } else {
-        while req.headers_mut().remove(hyper::header::AUTHORIZATION).is_some() {}
+        // Only a LiveKit room token passes, and only as the request's one credential.
+        let query = req.uri().query().map(str::to_string);
+        livekit_authorization(req.headers_mut(), query.as_deref());
     }
     let wants_upgrade = req.headers().contains_key(UPGRADE);
     let downstream = wants_upgrade.then(|| hyper::upgrade::on(&mut req));
@@ -1355,6 +1401,38 @@ mod tests {
         assert_eq!(run(Some("Bearer someone-elses-token")), None, "a client's own token: refused");
         assert_eq!(run(Some(&format!("Bearer front-{}", "b".repeat(32)))), None, "an unknown credential: refused");
         assert_eq!(run(Some("Basic Zm9vOmJhcg==")), None);
+    }
+
+    /// On `/lk` only a LiveKit room token passes as Authorization, and only as the request's
+    /// one credential; Skwod's own credentials never do.
+    #[test]
+    fn on_lk_only_a_lone_livekit_jwt_passes_as_authorization() {
+        use hyper::header::AUTHORIZATION;
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtZSJ9.c2lnbmF0dXJl";
+        let run = |sent: &[&str], query: Option<&str>| {
+            let mut h = hyper::HeaderMap::new();
+            for s in sent { h.append(AUTHORIZATION, HeaderValue::from_str(s).unwrap()); }
+            livekit_authorization(&mut h, query);
+            let out: Vec<String> = h.get_all(AUTHORIZATION).iter().map(|v| v.to_str().unwrap().to_string()).collect();
+            out
+        };
+        let kept = vec![format!("Bearer {jwt}")];
+        assert_eq!(run(&[&format!("Bearer {jwt}")], None), kept, "the SDK's header form");
+        assert_eq!(run(&[&format!("bearer  {jwt} ")], Some("auto_subscribe=1")), kept, "normalized");
+        assert!(run(&[], None).is_empty(), "nothing is ever added");
+        // A query token wins; the header goes (the host sees exactly one).
+        for q in [format!("access_token={jwt}"), format!("a=1&access%5Ftoken={jwt}"), "access_token=".into(), "access_token".into()] {
+            assert!(run(&[&format!("Bearer {jwt}")], Some(&q)).is_empty(), "{q}");
+        }
+        assert!(run(&[&format!("Bearer {jwt}"), &format!("Bearer {jwt}")], None).is_empty(), "two headers: neither");
+        let front = format!("Bearer front-{}", "a".repeat(32));
+        let session = format!("Bearer {}", "ab".repeat(32));
+        let long = format!("Bearer a.{}.c", "b".repeat(MAX_LIVEKIT_JWT));
+        for bad in [front.as_str(), "Bearer skwod-front", session.as_str(), "Basic Zm9vOmJhcg==", "Bearer a.b", "Bearer a.b.c.d",
+                    "Bearer a..c", "Bearer a.b+/.c", "Bearer a.b.c=", "Bearer", "Token a.b.c", long.as_str()] {
+            assert!(run(&[bad], None).is_empty(), "{bad}");
+        }
+        assert!(!is_livekit_jwt_shaped("front-a.b.c"));
     }
 
     #[test]

@@ -144,9 +144,9 @@ struct HostBackupRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Backup").font(.caption).foregroundStyle(.white.opacity(0.5))
+                    Text("Backup").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                     Text("One encrypted file with everything: move this skwod to another Mac, or keep it safe. A copy of the database is also kept here every day for a week.")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Button("Export…") { chooseExport() }.buttonStyle(.glass).disabled(!host.hasHostedBefore || busy)
@@ -155,7 +155,7 @@ struct HostBackupRow: View {
                     .accessibilityIdentifier("host.import")
             }
             if let result {
-                Text(result).font(.caption).foregroundStyle(failed ? .orange : .green)
+                Text(result).font(.skCaption).foregroundStyle(failed ? .orange : .green)
                     .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("host.backupResult")
             }
         }
@@ -190,15 +190,15 @@ struct HostBackupRow: View {
 
     @ViewBuilder private func passphraseSheet(_ m: Mode) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(m == .export ? "Protect the backup" : "Open the backup").font(.title3.bold())
+            Text(m == .export ? "Protect the backup" : "Open the backup").font(.skTitle3.bold())
             Text(m == .export
                  ? "Choose a passphrase of at least 14 characters. Anyone with this file AND the passphrase has your whole skwod; without the passphrase the file cannot be opened — not by you either. Write it down."
                  : "Enter the passphrase this backup was exported with.")
-                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.skFootnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             SecureField("Passphrase", text: $passphrase).textFieldStyle(.roundedBorder).accessibilityIdentifier("host.passphrase")
             if m == .export {
                 SecureField("Passphrase again", text: $again).textFieldStyle(.roundedBorder)
-                if let p = problem(m), !p.isEmpty { Text(p).font(.caption).foregroundStyle(.orange) }
+                if let p = problem(m), !p.isEmpty { Text(p).font(.skCaption).foregroundStyle(.orange) }
             }
             HStack {
                 Button("Cancel") { mode = nil }.keyboardShortcut(.cancelAction)

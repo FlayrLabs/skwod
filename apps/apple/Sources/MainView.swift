@@ -226,9 +226,9 @@ private struct UserPanel: View {
                             .offset(x: 1, y: 1)
                     }
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(myName).font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(white: 0.95))
+                        Text(myName).font(.skSubhead.weight(.semibold)).foregroundStyle(Color(white: 0.95))
                             .lineLimit(1)
-                        Text(PresenceStyle.label(myStatus)).font(.system(size: 10)).foregroundStyle(Color(white: 0.55))
+                        Text(PresenceStyle.label(myStatus)).font(.skMicro).foregroundStyle(Color(white: 0.55))
                     }
                     Spacer(minLength: 0)
                 }
@@ -306,8 +306,8 @@ struct JoinStatusBanner: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title(status)).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                    Text(detail(status)).font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.7))
+                    Text(title(status)).font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
+                    Text(detail(status)).font(.skCaption).foregroundStyle(.white.opacity(0.7))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 6)
@@ -402,7 +402,7 @@ private struct ChannelBoxesView: View {
                     VStack(alignment: .leading, spacing: 24) {
                         ForEach(groups) { g in
                             VStack(alignment: .leading, spacing: 12) {
-                                Text(g.name).font(.title3.bold()).foregroundStyle(.white)
+                                Text(g.name).font(.skTitle3.bold()).foregroundStyle(.white)
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 14)], alignment: .leading, spacing: 14) {
                                     ForEach(g.channels) { s in
                                         Button { chat.openChannel(s) } label: { ChannelBox(name: s.channelName) }
@@ -423,9 +423,9 @@ private struct ChannelBoxesView: View {
         VStack(spacing: 14) {
             Image(systemName: "square.grid.2x2").font(.system(size: 42)).foregroundStyle(.white.opacity(0.5))
             let state = chat.serversState
-            Text(state.title).font(.title2.bold()).foregroundStyle(.white).multilineTextAlignment(.center)
+            Text(state.title).font(.skTitle.bold()).foregroundStyle(.white).multilineTextAlignment(.center)
             Text(state == .none ? "Create your first server to add channels your friends can join." : state.detail)
-                .font(.subheadline).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
             if state == .none, app.canCreateServers {
                 Button { showCreate = true } label: {
                     Label("Create a server", systemImage: "plus").padding(.horizontal, 8).padding(.vertical, 2)
@@ -456,7 +456,7 @@ struct ServersEmptyNote: View {
             if state == .failed { Button("Retry") { chat.recoverMemberships() }.controlSize(.small) }
             if state == .waitingForKeys { Button("Restore from key backup", action: restore).buttonStyle(.plain).underline() }
         }
-        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(centered ? .center : .leading)
+        .font(.skCaption).foregroundStyle(.secondary).multilineTextAlignment(centered ? .center : .leading)
         .padding(.horizontal, 12).padding(.vertical, 6)
         .accessibilityIdentifier("servers.empty")
     }
@@ -471,10 +471,10 @@ private struct ChannelBox: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "number").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
-                Text(name).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                Text(name).font(.skBody.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
             }
             Spacer(minLength: 0)
-            Text("Open channel").font(.caption).foregroundStyle(.skAccent)
+            Text("Open channel").font(.skCaption).foregroundStyle(.skAccent)
         }
         .padding(14).frame(height: 92, alignment: .topLeading).frame(maxWidth: .infinity, alignment: .leading)
         .background(.white.opacity(hovering ? 0.09 : 0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -512,12 +512,12 @@ private struct DMHomeView: View {
                             GroupInvitations()
                             ForEach(chat.groups) { g in
                                 Button { chat.selection = .group(g) } label: { GroupRow(group: g) }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                                     .muteMenu(scope: "dm:\(g.conversationId)")
                             }
                             ForEach(chat.dms) { dm in
                                 Button { chat.selection = .dm(dm) } label: { DMHomeRow(dm: dm) }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                                     .muteMenu(scope: "dm:\(dm.conversationId)")
                             }
                         }
@@ -536,7 +536,7 @@ private struct DMHomeView: View {
     /// reference app's member avatars above the conversation list.
     private var peopleStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("People").font(.caption.weight(.semibold)).textCase(.uppercase)
+            Text("People").font(.skCaption.weight(.semibold)).textCase(.uppercase)
                 .foregroundStyle(.secondary).padding(.horizontal, 16).padding(.top, 12)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 16) {
@@ -557,7 +557,7 @@ private struct DMHomeView: View {
                                 // The name as the contact book allows it, with its marker — not
                                 // whatever the server's member list says.
                                 let shown = app.contacts.display(m.userId, claimedName: m.username)
-                                Text(shown.text).font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                                Text(shown.text).font(.skCaption).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
                                 TrustBadge(badge: shown.badge, compact: true)
                             }
                             .frame(width: 74)
@@ -602,8 +602,8 @@ private struct DMHomeView: View {
 
     private var header: some View {
         HStack {
-            Image(systemName: "bubble.left.and.text.bubble.right.fill").font(.title3).foregroundStyle(.skAccent)
-            Text("Direct Messages").font(.system(size: 18, weight: .bold)).foregroundStyle(.white)
+            Image(systemName: "bubble.left.and.text.bubble.right.fill").font(.skTitle3).foregroundStyle(.skAccent)
+            Text("Direct Messages").font(.skTitle3.weight(.bold)).foregroundStyle(.white)
             Spacer()
             Button { showNewGroup = true } label: {
                 Image(systemName: "person.3.fill").font(.system(size: 14, weight: .semibold))
@@ -619,9 +619,9 @@ private struct DMHomeView: View {
         VStack(spacing: 14) {
             Spacer()
             Image(systemName: "person.2.circle").font(.system(size: 56)).foregroundStyle(.white.opacity(0.25))
-            Text("No conversations yet").font(.title3.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
+            Text("No conversations yet").font(.skTitle3.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
             Text("Start an end-to-end encrypted DM with anyone on this server.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
             Button { showNewDM = true } label: {
                 Label("Start a message", systemImage: "square.and.pencil").padding(.horizontal, 6).padding(.vertical, 2)
             }.controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black).padding(.top, 4)
@@ -650,15 +650,15 @@ private struct DMHomeRow: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(shown.text).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
-                    TrustBadge(badge: shown.badge, compact: true)
+                    Text(shown.text).font(.skBody.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                    TrustBadge(badge: shown.badge, compact: true, surface: .dmRow)
                 }
                 Text(["offline", "unknown"].contains(status) ? "end-to-end encrypted" : PresenceStyle.label(status))
-                    .font(.caption)
+                    .font(.skCaption)
                     .foregroundStyle(["offline", "unknown"].contains(status) ? .white.opacity(0.4) : PresenceStyle.color(status).opacity(0.9))
             }
             Spacer()
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.25))
+            Image(systemName: "chevron.right").font(.skCaption).foregroundStyle(.white.opacity(0.25))
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -689,11 +689,11 @@ private struct LandingPane: View {
                 case .closed:
                     let draft = chat.closedDraft ?? ""
                     notice(chat.closedDraft == nil ? "No channel is open" : "This channel isn't available any more", draft.isEmpty ? "" : "You were writing:")
-                    if !draft.isEmpty { Text(draft).font(.subheadline).foregroundStyle(.white.opacity(0.7)).textSelection(.enabled) }
+                    if !draft.isEmpty { Text(draft).font(.skSubhead).foregroundStyle(.white.opacity(0.7)).textSelection(.enabled) }
                     if !chat.spaces.isEmpty { button("Open a channel") { chat.openAnother() } }
                 case .open, .loading, .channel:
                     ProgressView().controlSize(.small).tint(.white)
-                    Text("Loading channels…").font(.subheadline).foregroundStyle(.white.opacity(0.4))
+                    Text("Loading channels…").font(.skSubhead).foregroundStyle(.white.opacity(0.4))
                 }
             }
             .padding(40)
@@ -705,8 +705,8 @@ private struct LandingPane: View {
     @ViewBuilder private func notice(_ title: String, _ detail: String) -> some View {
         Image(systemName: "bubble.left.and.bubble.right")
             .font(.system(size: 54)).foregroundStyle(.white.opacity(0.25))
-        Text(title).font(.title3.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
-        Text(detail).font(.subheadline).foregroundStyle(.white.opacity(0.4)).multilineTextAlignment(.center)
+        Text(title).font(.skTitle3.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
+        Text(detail).font(.skSubhead).foregroundStyle(.white.opacity(0.4)).multilineTextAlignment(.center)
     }
 
     private func button(_ title: String, action: @escaping () -> Void) -> some View {
@@ -829,17 +829,17 @@ private struct MobileYouBar: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
-                        Text(myName).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                        Text(myName).font(.skBody.weight(.semibold)).foregroundStyle(.white)
                         Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.5))
                     }
-                    Text(PresenceStyle.label(myStatus)).font(.caption2).foregroundStyle(.white.opacity(0.5))
+                    Text(PresenceStyle.label(myStatus)).font(.skMicro).foregroundStyle(.white.opacity(0.5))
                 }
                 Spacer()
                 // How we're connected, at a glance (green = direct, yellow = via a relay, red =
                 // host offline). The full explanation is in Profile → Privacy.
                 HStack(spacing: 5) {
                     Circle().fill(app.connection.color).frame(width: 8, height: 8)
-                    Text(app.connection.title).font(.caption2).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    Text(app.connection.title).font(.skMicro).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                 }
                 .accessibilityElement(children: .combine)
                 Image(systemName: "bell").font(.system(size: 17)).foregroundStyle(.white.opacity(0.75))
@@ -983,7 +983,7 @@ private struct DrawerList: View {
                         HStack(spacing: 7) {
                             Text(chat.inChannelsMode ? (chat.currentServer?.name ?? app.current?.displayName ?? "Skwod")
                                                      : (app.current?.displayName ?? "Skwod"))
-                                .font(.title2.bold()).foregroundStyle(.white).lineLimit(1)
+                                .font(.skTitle.bold()).foregroundStyle(.white).lineLimit(1)
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
                         }
@@ -1023,12 +1023,12 @@ private struct DrawerList: View {
                         if chat.provisioning {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small).tint(.white)
-                                Text("Setting up your channels…").font(.caption).foregroundStyle(.secondary)
+                                Text("Setting up your channels…").font(.skCaption).foregroundStyle(.secondary)
                             }
                             .padding(.horizontal, 12).padding(.vertical, 10)
                             // Waiting on another member to come online — a passphrase backup skips that.
                             Button { showRestoreBackup = true } label: {
-                                Label("Restore from key backup", systemImage: "key.horizontal.fill").font(.caption)
+                                Label("Restore from key backup", systemImage: "key.horizontal.fill").font(.skCaption)
                             }
                             .buttonStyle(.plain).foregroundStyle(.secondary)
                             .padding(.horizontal, 12).padding(.vertical, 2)
@@ -1049,7 +1049,7 @@ private struct DrawerList: View {
                     } else if chat.inChannelsMode, let group = chat.currentServer {
                         // Inside a server: its channels.
                         HStack {
-                            Text(group.name).font(.subheadline).foregroundStyle(.white.opacity(0.55))
+                            Text(group.name).font(.skSubhead).foregroundStyle(.white.opacity(0.55))
                             Spacer()
                             Button { newChannelTarget = ServerRef(serverId: group.serverId, name: group.name) } label: {
                                 Image(systemName: "plus").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
@@ -1059,7 +1059,7 @@ private struct DrawerList: View {
                         ForEach(filteredChannels(group)) { s in
                             Button { chat.openChannel(s) } label: {
                                 ChannelCard(name: s.channelName, selected: chat.highlightedChannelId == s.channelId)
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                             .overlay(alignment: .trailing) { MutedMark(key: "channel:\(s.channelId)") }
                             .overlay(alignment: .topTrailing) { TopicMentionBadge(topic: "channel:\(s.channelId)").padding(4) }
                             .contextMenu {
@@ -1077,7 +1077,7 @@ private struct DrawerList: View {
                     } else {
                         // Skwod overview: the list of servers. Tapping one opens its channels.
                         HStack {
-                            Text("Servers").font(.subheadline).foregroundStyle(.white.opacity(0.55))
+                            Text("Servers").font(.skSubhead).foregroundStyle(.white.opacity(0.55))
                             Spacer()
                         }
                         .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
@@ -1085,7 +1085,7 @@ private struct DrawerList: View {
                             Button { chat.openServer(g) } label: {
                                 ServerCard(name: g.name, channels: g.channels.count,
                                            inVoice: app.voiceRoster.count(serverId: g.serverId, hidden: BlockList.shared.ids))
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                         }
                     }
                 }
@@ -1114,7 +1114,7 @@ private struct ChannelCard: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(selected ? .white : .white.opacity(0.5))
             Text(name)
-                .font(.system(size: 16, weight: selected ? .semibold : .regular))
+                .font(.skBody.weight(selected ? .semibold : .regular))
                 .foregroundStyle(selected ? .white : .white.opacity(0.8))
                 .lineLimit(1)
             Spacer()
@@ -1141,28 +1141,28 @@ private struct MobileVoiceSection: View {
     var body: some View {
         let inVoice = app.voiceRoster.participants(serverId: serverId, hidden: BlockList.shared.ids)
         VStack(alignment: .leading, spacing: 0) {
-            Text("Voice").font(.subheadline).foregroundStyle(.white.opacity(0.55))
+            Text("Voice").font(.skSubhead).foregroundStyle(.white.opacity(0.55))
                 .padding(.horizontal, 12).padding(.top, 14).padding(.bottom, 6)
             HStack(spacing: 0) {
                 Button { Task { await join() } } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "speaker.wave.2.fill").font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white.opacity(inVoice.isEmpty ? 0.5 : 0.9))
-                        Text("General").font(.system(size: 16)).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
+                        Text("General").font(.skBody).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
                         Spacer()
                         if checking { ProgressView().controlSize(.small) }
                     }
                     .padding(.leading, 14).padding(.trailing, inVoice.isEmpty ? 14 : 4).padding(.vertical, 13)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                 if !inVoice.isEmpty {
                     // Beside the join button, not inside it: folding never starts a call.
                     Button { folded.toggle() } label: {
                         HStack(spacing: 4) {
                             if folded {
                                 Image(systemName: "person.2.fill").font(.system(size: 11))
-                                Text("\(inVoice.count)").font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                                Text("\(inVoice.count)").font(.skSubhead.weight(.semibold)).monospacedDigit()
                             }
                             Image(systemName: folded ? "chevron.right" : "chevron.down").font(.system(size: 11, weight: .bold))
                         }
@@ -1211,18 +1211,18 @@ private struct ServerCard: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(name.prefix(1).uppercased()).font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
+            Text(name.prefix(1).uppercased()).font(.skBody.weight(.bold)).foregroundStyle(.white)
                 .frame(width: 36, height: 36)
                 .background(Color.seeded(name).gradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             VStack(alignment: .leading, spacing: 1) {
-                Text(name).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
-                Text("\(channels) channel\(channels == 1 ? "" : "s")").font(.caption).foregroundStyle(.white.opacity(0.5))
+                Text(name).font(.skBody.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                Text("\(channels) channel\(channels == 1 ? "" : "s")").font(.skCaption).foregroundStyle(.white.opacity(0.5))
             }
             Spacer()
             if inVoice > 0 {
                 HStack(spacing: 3) {
                     Image(systemName: "speaker.wave.2.fill").font(.system(size: 11))
-                    Text("\(inVoice)").font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                    Text("\(inVoice)").font(.skSubhead.weight(.semibold)).monospacedDigit()
                 }
                 .foregroundStyle(Color.green.opacity(0.85))
                 .accessibilityLabel(VoiceRoster.countLabel(inVoice) ?? "")
@@ -1253,12 +1253,12 @@ private struct DMListPage: View {
                         NavigationLink {
                             GroupChatView(group: g).id(chat.directKey(g.conversationId)).toolbar(.hidden, for: .navigationBar)
                         } label: { GroupRow(group: g) }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                             .muteMenu(scope: "dm:\(g.conversationId)")
                     }
                     if chat.dms.isEmpty && chat.groups.isEmpty {
                         Text("No conversations yet — start an encrypted DM.")
-                            .font(.subheadline).foregroundStyle(.white.opacity(0.5)).padding(.top, 48)
+                            .font(.skSubhead).foregroundStyle(.white.opacity(0.5)).padding(.top, 48)
                     } else {
                         ForEach(chat.dms) { dm in
                             // The chat brings its own header (with back), so the
@@ -1266,7 +1266,7 @@ private struct DMListPage: View {
                             NavigationLink {
                                 DMChatView(convo: dm).id(chat.directKey(dm.conversationId)).toolbar(.hidden, for: .navigationBar)
                             } label: { DMHomeRow(dm: dm) }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                                 .muteMenu(scope: "dm:\(dm.conversationId)")
                         }
                     }

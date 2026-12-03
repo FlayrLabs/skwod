@@ -18,8 +18,16 @@
 //! that FAILED for good (refused by the server, too large, …) steps aside — it is shown as
 //! failed with the reason and the user retries or discards it — and does not hold the rest up.
 //!
-//! **States.** `sending` (queued or being retried) and `failed` (needs the user). A delivered
-//! operation simply leaves the queue.
+//! **States.** `sending` (queued or being retried), `held` and `failed` (needs the user). A
+//! delivered operation simply leaves the queue.
+//!
+//! **On hold** (build 55). A direct-message operation to a contact whose security key changed
+//! and who is not accepted yet (`Engine::contact_held`) is `held`: it is not encrypted to
+//! anyone, it is not a failure and costs no attempt, and what comes after it in the same
+//! conversation waits behind it. Once the user accepts (or verifies) — here or on one of their
+//! own other devices — the next flush sends it, in order. If the user blocks the new key
+//! instead, it is no longer held and goes to the contact's trusted devices, or fails ("Not
+//! sent") when they have none.
 
 use skwod_sync::cache::OutboxItem;
 use skwod_sync::{ClientError, EngineError, SELF_AUTHOR};
@@ -43,12 +51,16 @@ pub struct PendingSend {
     pub message_id: String,
     /// `send`, `edit`, `delete` or `reaction`.
     pub kind: String,
-    /// `sending` or `failed`.
+    /// `sending`, `held` (waiting for the user to accept `held_for`'s new key) or `failed`.
     pub state: String,
     /// For `failed`: a sentence to show.
     pub error: Option<String>,
     pub attempts: u32,
     pub created_at: i64,
+    /// For `held`: the contact whose new security key it waits for. Show "On hold — waiting
+    /// for you to accept <Name>'s new key".
+    #[uniffi(default = None)]
+    pub held_for: Option<String>,
 }
 
 /// What a flush did.
@@ -60,6 +72,9 @@ pub struct OutboxReport {
     pub pending: u32,
     /// Need the user (`retry_send` / `discard_send`).
     pub failed: u32,
+    /// On hold for a contact's new security key (build 55).
+    #[uniffi(default = 0)]
+    pub held: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +102,8 @@ pub(crate) struct Entry {
     /// Not before this time (ms).
     pub next_at: i64,
     pub created_at: i64,
+    /// On hold for this contact's new security key (build 55; absent in older entries).
+    pub held: Option<String>,
 }
 
 fn strings(v: &serde_json::Value) -> Vec<String> {
@@ -126,6 +143,9 @@ impl Entry {
         body["attempts"] = self.attempts.into();
         body["error"] = self.error.clone().into();
         body["next_at"] = self.next_at.into();
+        if let Some(user) = &self.held {
+            body["held_for"] = user.clone().into();
+        }
         OutboxItem { local_id: self.local_id.clone(), scope: self.scope.clone(), content: body.to_string(), reply_to_id: None, created_at: self.created_at }
     }
 
@@ -157,6 +177,7 @@ impl Entry {
             error: s("error"),
             next_at: v["next_at"].as_i64().unwrap_or(0),
             created_at: item.created_at,
+            held: s("held_for"),
         })
     }
 }
@@ -164,8 +185,13 @@ impl Entry {
 /// What a failed attempt means for the entry.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// The network or the server was not there: keep trying, however long it takes.
+    /// The network or the server was not there: keep trying, however long it takes. Everything
+    /// queued waits for the next pass (there is no point knocking for each entry).
     Wait,
+    /// Not now for THIS operation's target — a rate limit on it (429: e.g. the per-target prekey
+    /// bundle limit, shared by all of the account's devices) or a 425: keep trying, with a
+    /// backoff, while only its own conversation waits behind it. Everything else goes ahead.
+    WaitScope,
     /// Might pass on another try (keys in flight); becomes `Fatal` after [`SOFT_TRIES`].
     Soft(String),
     /// It will not go through as it is: show the sentence, let the user decide.
@@ -181,11 +207,15 @@ fn server_sentence(body: &str) -> Option<String> {
 pub(crate) fn judge(kind: &str, e: &EngineError) -> Verdict {
     match e {
         EngineError::Client(ClientError::Transport(_) | ClientError::StaleCredential) => Verdict::Wait,
-        EngineError::Client(ClientError::Status { status, body }) => match *status {
+        EngineError::Client(ClientError::Status { status, body, .. }) => match *status {
             // Not signed in right now, rate-limited, or the server is having a moment.
             // The host's disk is full: that will not clear by retrying in a minute.
             413 | 507 => Verdict::Fatal(server_sentence(body).unwrap_or_else(|| "That is too big to send.".into())),
-            401 | 408 | 425 | 429 | 500..=599 => Verdict::Wait,
+            // A rate limit is about one key the server counts (most per target: a contact's
+            // bundles, a mailbox), not the host: only this conversation waits. A 425 ("too
+            // early", a proxy's replay guard) is about this one request.
+            425 | 429 => Verdict::WaitScope,
+            401 | 408 | 500..=599 => Verdict::Wait,
             404 if kind == "delete" => Verdict::Done,
             404 => Verdict::Fatal("That message or conversation no longer exists.".into()),
             403 => Verdict::Fatal(server_sentence(body).filter(|s| s.contains(' ')).unwrap_or_else(|| "You are not allowed to do that here.".into())),
@@ -195,8 +225,29 @@ pub(crate) fn judge(kind: &str, e: &EngineError) -> Verdict {
         EngineError::Client(ClientError::Shape) => Verdict::Soft("The server answered in a way this app did not understand.".into()),
         EngineError::TooLarge(s) => Verdict::Fatal((*s).to_string()),
         EngineError::UpdateRequired(s) => Verdict::Fatal(s.clone()),
-        EngineError::IdentityChanged(_) => Verdict::Fatal("Their safety number changed. Check it, then send again.".into()),
+        // (A direct message to a contact whose key change is on hold never gets here: the flush
+        // keeps it `held`. This is the rest — e.g. a key the user blocked.)
+        EngineError::IdentityChanged(_) => Verdict::Fatal(IDENTITY_FAILURE.into()),
         other => Verdict::Soft(format!("Couldn't send: {other}")),
+    }
+}
+
+/// The sentence for an operation refused on a contact's keys that is not on hold. Keeps the
+/// words "safety number" (what builds ≤ 54 of the apps match on).
+pub(crate) const IDENTITY_FAILURE: &str = "Not sent: their security key changed. Check their safety number, then send again.";
+/// The sentence for a direct message whose contact's new key the user blocked.
+pub(crate) const KEY_BLOCKED_FAILURE: &str = "Not sent: you blocked their new security key.";
+
+/// Does this operation go to a contact pairwise (and so wait on hold for their new key)?
+fn is_dm(op: &Op) -> bool {
+    matches!(op, Op::DmSend { .. } | Op::DmEdit { .. } | Op::DmDelete { .. } | Op::DmReaction { .. })
+}
+
+/// The wait a refusal asked for (`Retry-After`), in ms; 0 when it asked for none.
+fn retry_after_ms(e: Option<&EngineError>) -> i64 {
+    match e {
+        Some(EngineError::Client(ClientError::Status { retry_after: Some(s), .. })) => (*s as i64).saturating_mul(1000),
+        _ => 0,
     }
 }
 
@@ -229,6 +280,7 @@ impl SkwodClient {
             error: None,
             next_at: 0,
             created_at: next_queued_ms(),
+            held: None,
         };
         let stored = self.with_cache(|c| {
             if c.outbox_pending().map(|p| p.len()).unwrap_or(0) >= MAX_QUEUED {
@@ -483,12 +535,47 @@ impl SkwodClient {
                 report.failed += 1;
                 continue;
             }
+            // On hold for a contact's new key: stays so (and keeps its place) until the user
+            // accepts or verifies them, or blocks the key.
+            if let Some(user) = e.held.clone() {
+                if self.engine.lock().await.contact_held(&user) {
+                    held.insert(e.scope.clone());
+                    report.held += 1;
+                    continue;
+                }
+                e.held = None;
+                e.next_at = 0;
+                self.outbox_save(&e);
+            }
             if offline || held.contains(&e.scope) || e.next_at > now_ms() {
                 held.insert(e.scope.clone());
                 report.pending += 1;
                 continue;
             }
             let result = self.deliver(&e).await;
+            // A direct message refused on the contact's keys: on hold while the contact is held
+            // here (no attempt counted), "Not sent" when the user blocked the new key.
+            if let (true, Err(EngineError::IdentityChanged(user))) = (is_dm(&e.op), result.as_ref()) {
+                let (on_hold, blocked) = {
+                    let engine = self.engine.lock().await;
+                    (engine.contact_held(user), engine.contact_key_blocked(user))
+                };
+                if on_hold {
+                    e.held = Some(user.clone());
+                    self.outbox_save(&e);
+                    held.insert(e.scope.clone());
+                    report.held += 1;
+                    continue;
+                }
+                if blocked {
+                    e.failed = true;
+                    e.attempts += 1;
+                    e.error = Some(KEY_BLOCKED_FAILURE.into());
+                    self.outbox_save(&e);
+                    report.failed += 1;
+                    continue;
+                }
+            }
             match result.as_ref().map_err(|err| judge(e.kind(), err)) {
                 Ok(()) | Err(Verdict::Done) => {
                     self.outbox_drop(&e.local_id);
@@ -508,6 +595,8 @@ impl SkwodClient {
                             offline = true;
                             None
                         }
+                        // Only this conversation waits (below): the rest of the queue goes on.
+                        Verdict::WaitScope => None,
                         Verdict::Done => None,
                     };
                     match fatal {
@@ -517,8 +606,12 @@ impl SkwodClient {
                             report.failed += 1;
                         }
                         None => {
-                            // The network being away is not the entry's fault: retry soon.
-                            e.next_at = if offline { 0 } else { now_ms() + backoff_ms(e.attempts) };
+                            // The network being away is not the entry's fault: retry soon. A
+                            // target that is rate-limited is knocked on again only after a
+                            // backoff — every refused try counts against the limit too — or after
+                            // what the answer asked for, if that is longer (the engine answers a
+                            // contact's bundle hold itself, with the time it has left).
+                            e.next_at = if offline { 0 } else { now_ms() + backoff_ms(e.attempts).max(retry_after_ms(result.as_ref().err())) };
                             held.insert(e.scope.clone());
                             report.pending += 1;
                         }
@@ -535,20 +628,7 @@ impl SkwodClient {
     /// Overlay it on history: a row whose id has a `send` here is "Sending…" or, when `failed`,
     /// "Not sent" with `error` and Retry / Discard.
     pub async fn pending_sends(&self, scope: Option<String>) -> Vec<PendingSend> {
-        self.outbox_all()
-            .into_iter()
-            .filter(|e| scope.as_ref().is_none_or(|s| &e.scope == s))
-            .map(|e| PendingSend {
-                kind: e.kind().to_string(),
-                state: if e.failed { "failed" } else { "sending" }.to_string(),
-                local_id: e.local_id,
-                scope: e.scope,
-                message_id: e.message_id,
-                error: e.error,
-                attempts: e.attempts,
-                created_at: e.created_at,
-            })
-            .collect()
+        pending_view(self.outbox_all().into_iter().filter(|e| scope.as_ref().is_none_or(|s| &e.scope == s)).collect())
     }
 
     /// Put a failed operation back in line (then `flush_outbox`).
@@ -558,6 +638,7 @@ impl SkwodClient {
             e.attempts = 0;
             e.error = None;
             e.next_at = 0;
+            e.held = None;
             self.outbox_save(&e);
         }
     }
@@ -571,6 +652,36 @@ impl SkwodClient {
     }
 }
 
+
+/// What the UI is shown of the queue. An operation queued behind one that is on hold in the
+/// same conversation waits for the same decision, and is shown as held for it too.
+pub(crate) fn pending_view(entries: Vec<Entry>) -> Vec<PendingSend> {
+    let mut held_scopes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    entries
+        .into_iter()
+        .map(|e| {
+            let held_for = if e.failed {
+                None
+            } else if let Some(user) = &e.held {
+                held_scopes.entry(e.scope.clone()).or_insert_with(|| user.clone());
+                Some(user.clone())
+            } else {
+                held_scopes.get(&e.scope).cloned()
+            };
+            PendingSend {
+                kind: e.kind().to_string(),
+                state: if e.failed { "failed" } else if held_for.is_some() { "held" } else { "sending" }.to_string(),
+                held_for,
+                local_id: e.local_id,
+                scope: e.scope,
+                message_id: e.message_id,
+                error: e.error,
+                attempts: e.attempts,
+                created_at: e.created_at,
+            }
+        })
+        .collect()
+}
 
 /// The time a queued item is filed under: the clock, but never the same millisecond twice, so
 /// messages queued in quick succession keep the order they were written in (history sorts by
@@ -594,7 +705,7 @@ mod tests {
     use super::*;
 
     fn status(status: u16, body: &str) -> EngineError {
-        EngineError::Client(ClientError::Status { status, body: body.to_string() })
+        EngineError::Client(ClientError::Status { status, body: body.to_string(), retry_after: None })
     }
 
     #[test]
@@ -620,6 +731,7 @@ mod tests {
                 error: (i % 3 == 0).then(|| "why".to_string()),
                 next_at: 5,
                 created_at: 9,
+                held: (i % 4 == 1).then(|| "bob".to_string()),
             };
             assert_eq!(Entry::from_item(&e.to_item()), Some(e));
         }
@@ -627,19 +739,59 @@ mod tests {
         assert_eq!(Entry::from_item(&junk), None, "an entry this build cannot read is skipped, not sent as garbage");
     }
 
+    fn entry(local_id: &str, scope: &str, held: Option<&str>, failed: bool) -> Entry {
+        Entry {
+            local_id: local_id.into(),
+            scope: scope.into(),
+            message_id: format!("m-{local_id}"),
+            op: Op::DmSend { peers: vec!["bob".into()], text: "hi".into(), reply_to_id: None, uploads: vec![] },
+            failed,
+            attempts: 0,
+            error: None,
+            next_at: 0,
+            created_at: 1,
+            held: held.map(str::to_string),
+        }
+    }
+
+    /// Build 55: a held send is shown as held, and so is what queued behind it in the same
+    /// conversation; another conversation, and a failed entry, are not.
+    #[test]
+    fn what_waits_behind_a_held_send_is_shown_held_too() {
+        let view = pending_view(vec![
+            entry("a", "dm:1", None, false),
+            entry("b", "dm:1", Some("bob"), false),
+            entry("c", "dm:1", None, false),
+            entry("d", "dm:2", None, false),
+            entry("e", "dm:1", None, true),
+        ]);
+        let states: Vec<(&str, Option<&str>)> = view.iter().map(|p| (p.state.as_str(), p.held_for.as_deref())).collect();
+        assert_eq!(states, [("sending", None), ("held", Some("bob")), ("held", Some("bob")), ("sending", None), ("failed", None)]);
+        assert!(is_dm(&entry("x", "dm:1", None, false).op) && !is_dm(&Op::ChannelDelete));
+    }
+
     #[test]
     fn a_missing_network_waits_and_a_refusal_fails_with_a_sentence() {
         assert_eq!(judge("send", &EngineError::Client(ClientError::Transport("connection refused".into()))), Verdict::Wait);
-        for s in [401, 429, 500, 502, 503] {
+        for s in [401, 408, 500, 502, 503] {
             assert_eq!(judge("send", &status(s, "")), Verdict::Wait, "{s}");
+        }
+        // A rate limit (or a replay guard) is about this operation's target: only its
+        // conversation waits.
+        for s in [425, 429] {
+            assert_eq!(judge("send", &status(s, r#"{"error":"rate limited"}"#)), Verdict::WaitScope, "{s}");
         }
         assert_eq!(judge("delete", &status(404, "")), Verdict::Done, "deleting what is gone is done");
         assert!(matches!(judge("edit", &status(404, "")), Verdict::Fatal(_)));
         assert_eq!(judge("send", &status(413, r#"{"error":"you have used all of your attachment storage"}"#)), Verdict::Fatal("you have used all of your attachment storage".into()));
         assert_eq!(judge("send", &status(403, r#"{"error":"forbidden"}"#)), Verdict::Fatal("You are not allowed to do that here.".into()));
         assert!(matches!(judge("send", &EngineError::TooLarge("too big")), Verdict::Fatal(s) if s == "too big"));
-        assert!(matches!(judge("send", &EngineError::IdentityChanged("u".into())), Verdict::Fatal(_)));
+        assert!(matches!(judge("send", &EngineError::IdentityChanged("u".into())), Verdict::Fatal(s) if s.contains("safety number")));
         assert!(matches!(judge("send", &EngineError::Protocol("no space key for server")), Verdict::Soft(_)));
         assert!(backoff_ms(0) == 2_000 && backoff_ms(3) == 16_000 && backoff_ms(30) == MAX_BACKOFF_MS);
+        let limited = |after| EngineError::Client(ClientError::Status { status: 429, body: String::new(), retry_after: after });
+        assert_eq!(retry_after_ms(Some(&limited(Some(90)))), 90_000, "a Retry-After is waited out");
+        assert_eq!(retry_after_ms(Some(&limited(None))), 0);
+        assert_eq!(retry_after_ms(None), 0);
     }
 }

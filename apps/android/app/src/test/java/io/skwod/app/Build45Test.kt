@@ -188,9 +188,10 @@ class Build45Test {
         assertFalse(AttachmentLimits.acceptable(1500 * mib, AttachmentLimits.MAX_BYTES))
         assertTrue(AttachmentLimits.maxCiphertext(1500 * mib) >= 1500 * mib)
         // …and nothing over the fixed bound is ever fetched without being asked, on any network.
-        assertTrue(AttachmentLimits.mayAutoDownload("image", 50 * mib, inFeed = false, metered = false))
-        assertFalse(AttachmentLimits.mayAutoDownload("image", 101 * mib, inFeed = false, metered = false))
-        assertFalse(AttachmentLimits.mayAutoDownload("image", 1500 * mib, inFeed = false, metered = false))
+        assertTrue(AttachmentLimits.mayAutoDownload("image", 10 * mib, inFeed = false, costly = false))
+        assertFalse(AttachmentLimits.mayAutoDownload("image", 50 * mib, inFeed = false, costly = false))
+        assertFalse(AttachmentLimits.mayAutoDownload("image", 101 * mib, inFeed = false, costly = false))
+        assertFalse(AttachmentLimits.mayAutoDownload("image", 1500 * mib, inFeed = false, costly = false))
     }
 
     @Test fun theRealNumberIsWhatTheUserReads() {

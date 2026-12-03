@@ -260,7 +260,11 @@ enum AttachmentCache {
     }
 
     /// Remove every decrypted copy — and the folder older builds used under the temp directory.
+    /// Bumped by every `wipe` (`CacheGeneration`).
+    static let generation = CacheGeneration()
+
     static func wipe() {
+        generation.bump()
         let fm = FileManager.default
         try? fm.removeItem(at: directory)
         guard Profile.name == nil else { return }

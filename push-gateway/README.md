@@ -1,16 +1,24 @@
 # Skwod push gateway
 
-A blind APNs wake gateway for Skwod, as a single Cloudflare Worker.
+A blind wake gateway for Skwod — APNs for iPhones, Firebase Cloud Messaging (FCM) for Android —
+as a single Cloudflare Worker.
 
 Skwod servers are self-hosted, but only the app publisher holds the Apple push
-key for the iOS app. This Worker is the one piece of infrastructure the
-publisher runs: a self-hosted server asks it to wake a device, and it forwards
-a content-free push to Apple. A device registers its push tokens here and gets
+key for the iOS app and the Firebase service account for the Android app. This Worker is the
+one piece of infrastructure the publisher runs: a self-hosted server asks it to wake a device,
+and it forwards a content-free push to Apple or Google. A device registers its push tokens here and gets
 a sealed **wake credential** to hand to one server; the server presents that
 credential and a kind. The gateway is never given a server identity, sender,
 channel or message content, and a server is never given the device's tokens.
 
-iOS only. Android clients keep a persistent connection and do not use this.
+iOS and Android. **With FCM, Google sees WHEN an Android phone is woken and an opaque
+per-registration id (`skwod_cred`) with each wake — enough to count how many Skwods wake that
+phone and tell their wakes apart, never which Skwods, content or sender.** The FCM path is
+built here; the Android app turns it on in a later app update (until then Android phones use
+their persistent connection). In exchange the Android app needs
+no permanent "connected" notification and uses far less battery. An Android phone without Google
+Play services cannot get an FCM token; the app then keeps its persistent connection as before
+and does not use this gateway. The Android side is described under "Android (FCM)" below.
 
 License: AGPL-3.0-only.
 
@@ -192,10 +200,96 @@ The tag is not part of the budget key (a caller could invent tags for fresh budg
 | 410 | `{"ok":false,"error":"gone"}` | credential revoked, evicted, expired or cut off; token dead (APNs 410, or `BadDeviceToken` on both hosts); or raw wakes are switched off. On a message wake: delete the registration |
 | 413 / 415 | `too_large` / `unsupported_media_type` | body over 2 KB / not JSON |
 | 429 | `{"ok":false,"error":"rate_limited"}` + `retry-after` | per-credential, per-raw-token or per-device limit hit; registration or challenge cap hit |
-| 503 | `{"ok":false,"error":"upstream"}` | APNs 429/5xx, unreachable, or APNs rejected the gateway's own request; the APNs reason is never passed on |
-| 503 | `{"ok":false,"error":"unavailable"}` | gateway not configured (missing or short `RATE_KEY_SALT`: every route; missing APNs secret; or, for the credential routes, missing `WAKE_CRED_SECRET`) or internal failure |
+| 503 | `{"ok":false,"error":"upstream"}` | APNs or FCM 429/5xx, unreachable, or the provider rejected the gateway's own request; the provider's reason is never passed on. With FCM backing off, `retry-after` says for how long |
+| 503 | `{"ok":false,"error":"unavailable"}` | gateway not configured (missing or short `RATE_KEY_SALT`: every route; missing APNs secret for iOS, missing FCM service account for Android; or, for the credential routes, missing `WAKE_CRED_SECRET`) or internal failure |
 
 `GET /health` returns `{"status":"ok"}` and nothing else.
+
+### Android (FCM)
+
+The same five routes, the same credentials, limits and status codes. An Android device names
+its **FCM registration token** where an iPhone names its APNs token, and has no second token:
+one FCM token takes both message and call wakes.
+
+| Route | Android body |
+|---|---|
+| `/v1/challenge` | `{ "fcm_token": "<token>", "topic": "<package name>" }` |
+| `/v1/register` | `{ "fcm_token": "<token>", "topic": "<package name>", "challenge": "c1.…" }` (or `"revoke": "r1.…"`), optional `"tag"` (sealed in the credential, never sent to Google; the Android app sends none) |
+| `/v1/revoke-all` | `{ "fcm_token": "<token>", "topic": "<package name>", "challenge" or "revoke" }` |
+| `/v1/revoke`, `/v1/wake` | unchanged |
+
+| Field | Rule |
+|---|---|
+| `fcm_token` | 32–512 characters of `[A-Za-z0-9_:-]`, **case-sensitive** (kept exactly as given) |
+| `topic` | an Android package name (`a.b`, segments of `[A-Za-z0-9_]`), listed in `ALLOWED_FCM_PACKAGES` — a list of its own, separate from `ALLOWED_TOPICS` |
+
+A body naming both `fcm_token` and `apns_token`, or `fcm_token` with `voip_token`, is `400`.
+
+**Credential.** The same `w1.` sealed blob; inside it the platform is recorded (`"p":"fcm"`;
+APNs credentials have no such field, so every credential issued before Android opens as it
+did). The skwod sees no difference: it registers the credential with `POST /api/push/register`
+`{ "provider": "gateway", … }` and wakes with `{ "credential", "kind" }` as for an iPhone. Every
+row is keyed by an HMAC of `fcm\0<token>`, so an FCM token and an APNs token can never share a
+budget, a dead mark, a challenge or a cut-off, and a challenge pushed to one is no proof for the
+other. The longest token (512) gives a credential of at most 1600 characters after `w1.`.
+
+**What is sent** to `POST https://fcm.googleapis.com/v1/projects/<project>/messages:send` — always
+data-only (no `notification` block: Google is given nothing to show, and the app builds the
+notification itself after decrypting), no analytics label, nothing but these keys:
+
+| | `message` | `call` | challenge |
+|---|---|---|---|
+| `data` | `kind: "message"`, `skwod_cred` | `kind: "call"`, `skwod_cred` | `skwod_challenge` |
+| `android.priority` | `HIGH` | `HIGH` | `NORMAL` |
+| `android.ttl` | `3600s` | `30s` | `120s` |
+| `android.restricted_package_name` | the package | the package | the package |
+
+Why: a **message** wake is HIGH because a NORMAL data message waits for Doze's next maintenance
+window — minutes to hours — and the app could not post a notification in time; it is the
+counterpart of APNs priority 10. Google lowers the priority of an app whose high-priority
+messages do not lead to a visible notification, so the app shows one for every message wake
+(the generic one when it cannot decrypt). Its TTL is the APNs alert's hour. There is **no
+collapse key** on any message: a per-registration key would group wakes per skwod in Google's
+bookkeeping, and a fixed one would let one skwod's wake replace another's while the phone is
+offline; the per-credential budgets bound the backlog, and the app syncs every skwod once if
+Google drops some (`onDeletedMessages`). There is **no `tag`**: it outlives credentials, so
+Google is given only `skwod_cred`, which changes with every registration and renewal. A
+**call** is HIGH with a 30 s TTL — the phone rings for 45 s, so an older ring is not worth
+delivering. The **challenge** leads to no notification, so it is NORMAL; the app asks for it while
+it is in front, when normal messages arrive at once. Every value is a constant per kind, so
+the TTL says nothing the wake itself does not.
+
+**Auth.** The Firebase project's service-account key (`FCM_SERVICE_ACCOUNT_JSON` secret; only
+`project_id`, `client_email`, `private_key`, `private_key_id` are read) is held by this Worker
+alone — never by a skwod server. The Worker signs an RS256 JWT-bearer assertion with WebCrypto
+(`iss` = the service account, `scope` = `https://www.googleapis.com/auth/firebase.messaging`,
+`aud` = Google's token endpoint, one hour), exchanges it for an access token, and reuses that
+until five minutes before it expires (per isolate; only the resolved token is cached — an
+in-flight exchange is never shared between requests, which Workers forbid; a `401` from FCM
+drops it).
+
+**Errors.**
+
+| FCM answer | Gateway |
+|---|---|
+| `UNREGISTERED` (404) | `410`, and the token is marked dead for 10 minutes (no budget spent): the skwod drops the registration on a message wake |
+| `INVALID_ARGUMENT` about the token (Google's "not a valid FCM registration token", or a field violation naming only `message.token`) | `410`, as above |
+| any other `INVALID_ARGUMENT` (a field of the request), a bare `404`, `SENDER_ID_MISMATCH`, `THIRD_PARTY_*`, `401`/`403` | `503 upstream`: a fault on this side — the registration is kept for when it is fixed |
+| `QUOTA_EXCEEDED` (429) for the project | `503 upstream` + `retry-after`; FCM is not asked again for at least a minute (exponential up to 10 minutes, or the `Retry-After` Google gave, whichever is longer) |
+| `QUOTA_EXCEEDED` for one device's rate (told apart by "device" in the error's `QuotaFailure` or message — an assumption, not documented by Google) | `503 upstream`, no backoff for anyone else |
+| `UNAVAILABLE` (503), `INTERNAL` (500), other 5xx | `503 upstream`. No backoff after the first such failure unless Google sent `Retry-After` (a skwod retries a call wake within a second, and that retry must reach Google); from the second in a row, a backoff from one second, doubling, with `retry-after` |
+
+The backoff, the access token and the provider configuration are FCM's own: a broken or missing
+service account, an outage at Google or a quota backoff affects Android wakes only, and an APNs
+failure never reaches Android. While FCM is backing off, Android challenges and wakes are
+answered `503` before the limiter, so no budget or challenge allowance is spent on them. Without `FCM_SERVICE_ACCOUNT_JSON` the Android routes answer
+`503 unavailable` and iOS works as before (and the reverse without the APNs key).
+
+**Rate limits** are the APNs ones, per credential and per device: the device ceiling for
+messages is keyed by the proven FCM token, and for calls by the same token in rows of their own
+(there is no unproven second token to pair it with). Challenges, registrations and live
+credentials are capped per FCM token exactly as per APNs token. There is no raw-token path for
+Android.
 
 ## Rate limits
 
@@ -390,8 +484,8 @@ There is deliberately no shared cap one caller could exhaust for everyone (see
 **What the gateway operator can see** (anyone with access to the Cloudflare
 account, and Cloudflare itself):
 
-- the APNs device token, the topic, the kind, and the time of each wake and
-  each registration, in memory for the duration of the request;
+- the APNs device token or FCM registration token, the topic (bundle id or package), the kind,
+  and the time of each wake and each registration, in memory for the duration of the request;
 - how many registrations and challenges a token made in the last day, how many
   credentials are outstanding for it, and that two wakes used the same
   credential — not which server holds it;
@@ -420,7 +514,14 @@ for; who sent the message; any message content, ciphertext or metadata; who is
 calling. None of that is in the request.
 
 **What Apple sees:** the device token, topic, push type and timing, coming from
-Cloudflare. Cloudflare adds its own headers to Worker subrequests (for example
+Cloudflare.
+
+**What Google sees (Android):** the FCM token, the package, priority, TTL and timing, and the
+data keys above — `kind` and `skwod_cred` — coming from Cloudflare with the publisher's
+service account. `skwod_cred` is an opaque random id, one per skwod the phone registered with,
+replaced at every registration and renewal: Google can count how many skwods wake a phone and
+tell their wakes apart while a credential lasts, never which skwods, who, or what. On the phone, Google Play services and the Firebase SDK also
+see the installation (a Firebase Installation ID, used to manage the token). Cloudflare adds its own headers to Worker subrequests (for example
 `cf-worker`, naming the Worker's zone); the Worker cannot remove those.
 
 **No logging.** The code contains no `console.*` call and catches errors
@@ -440,6 +541,9 @@ Prerequisites:
   `AuthKey_XXXXXXXXXX.p8` (only downloadable once), note its **Key ID** and your
   **Team ID**. This one key serves both alert and VoIP pushes, for production
   and sandbox.
+- For Android: a Firebase project with the Android app (its package name) added, and a
+  service account whose only role is **Firebase Cloud Messaging API Admin**
+  (`roles/firebasecloudmessaging.admin`). Download its JSON key.
 - Node 22 and npm.
 
 Steps, from this directory:
@@ -448,8 +552,8 @@ Steps, from this directory:
 npm ci
 ```
 
-Edit `wrangler.toml`: set `ALLOWED_TOPICS` to the app's bundle id (comma-separate
-several). The placeholder `com.example.skwod` must be replaced.
+Edit `wrangler.toml`: set `ALLOWED_TOPICS` to the app's bundle id and `ALLOWED_FCM_PACKAGES`
+to the Android app's package name (comma-separate several).
 
 ```sh
 npx wrangler login
@@ -458,6 +562,7 @@ npx wrangler secret put APNS_KEY_ID                           # paste the 10-cha
 npx wrangler secret put APNS_TEAM_ID                          # paste the Team ID
 openssl rand -hex 32 | npx wrangler secret put WAKE_CRED_SECRET  # seals wake credentials (>= 32 chars)
 openssl rand -hex 32 | npx wrangler secret put RATE_KEY_SALT  # REQUIRED: keys every stored row (>= 16 chars)
+npx wrangler secret put FCM_SERVICE_ACCOUNT_JSON < service-account.json  # Android; then delete the file
 npx wrangler deploy
 ```
 
@@ -551,13 +656,16 @@ put the secret first, then deploy; until the secret exists the new routes answer
 
 ```sh
 npm run typecheck      # tsc --noEmit, strict
-npm test               # vitest in workerd; APNs is a stubbed fetch, the P-256 key is generated per run
+npm test               # vitest in workerd; APNs and FCM are stubbed fetches, the P-256 and RSA keys are generated per run
 npm run e2e            # test/e2e-local.sh: wrangler dev --local against test/fake-apns.mjs on 127.0.0.1
 npm run dev            # needs a .dev.vars with the three APNS_* secrets
 ```
 
-`APNS_HOST` / `APNS_SANDBOX_HOST` (full origins) replace Apple's endpoints; they
-exist for tests and must stay unset in production.
+`APNS_HOST` / `APNS_SANDBOX_HOST` (full origins) replace Apple's endpoints; they exist for tests
+and must stay unset in production. `FCM_HOST` and `FCM_OAUTH_URL` replace Google's only when
+`FCM_TEST_ENDPOINTS = "1"` is also set (the tests do): without that flag the Worker always uses
+`fcm.googleapis.com` and `oauth2.googleapis.com`, so a stray variable cannot send the
+service-account assertion or the wakes anywhere else.
 
 `package-lock.json` was generated with npm 12 because npm 10.9's resolver
 crashes on vitest 4's peer set; `npm ci` works with npm 10.9.
@@ -569,3 +677,10 @@ contacted: the tests and the local end-to-end check use stand-ins over
 HTTP/1.1. APNs requires HTTP/2, which depends on Cloudflare's outbound `fetch`
 negotiating it. The first wake with a real device token after deploying is the
 check for that, for the Apple credentials, and for the deploy steps above.
+
+The same holds for FCM: the tests run against a stubbed FCM and token endpoint. The error bodies
+follow Google's documented examples (`UNREGISTERED`; `INVALID_ARGUMENT` with "The registration
+token is not a valid FCM registration token"; a `BadRequest` field violation on a data value);
+the `message.token` field violation and the per-device `QuotaFailure` shape are assumptions to
+confirm against a real response. Google's real endpoints, the service-account exchange and delivery to
+an Android phone have not been exercised.

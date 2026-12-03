@@ -41,7 +41,7 @@ class RtEvent(val topic: String, val event: String, val payload: JSONObject)
  * is announced is decided on this device after decrypting ([MessageNotifier]).
  *
  * The socket lives as long as the process does, and [ConnectionService] keeps the process alive
- * while the user is signed in — that is the whole notification transport on Android (no FCM).
+ * while the user is signed in — that is the notification transport on Android unless push through Google carries the wakes ([FcmPush]).
  * For a p2p skwod `baseUrl` is the loopback proxy, so the socket rides the p2p session.
  */
 class Realtime(private val model: AppModel) {
@@ -284,9 +284,13 @@ class Realtime(private val model: AppModel) {
             "message" -> {
                 val foreign = payload.optString("author_id") != myUserId
                 val onScreen = appActive && topic == focusedTopic
-                // Nothing from someone this account blocked is announced (the core would not show it).
-                if (foreign && !onScreen && topic.startsWith("channel:") && !BlockList.contains(payload.optString("author_id"))) {
-                    model.launchIO { model.notifier.channelMessage(topic.removePrefix("channel:"), payload.optString("message_id")) }
+                // Nothing from someone this account blocked is announced (the notifier checks: the
+                // core would not show it). It is still fetched like any other, so its picture is
+                // fetched — and, for a blocked author, thrown away — as it syncs: the host must
+                // not be able to read the block list off what this device never asks for.
+                // On screen too: the message's small picture is fetched as it syncs, not when seen.
+                if (foreign && topic.startsWith("channel:")) {
+                    model.launchIO { model.notifier.channelMessage(topic.removePrefix("channel:"), payload.optString("message_id"), announce = !onScreen) }
                 }
             }
             // The SERVER says the channel was cleared. That is its word alone — nothing in the

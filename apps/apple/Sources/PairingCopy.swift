@@ -43,6 +43,7 @@ enum PairingCopy {
     /// or a failed check reads as such, and nothing reads as a raw protocol message.
     static func failure(detail: String) -> String {
         let d = detail.lowercased()
+        if isPairingOff(d) { return pairingOff }
         if d.contains("did not match") { return mismatch }
         if d.contains("not approved") || d.contains("expired") { return notApproved }
         if d.hasPrefix("protocol error:") {
@@ -50,6 +51,33 @@ enum PairingCopy {
             return rest.prefix(1).uppercased() + rest.dropFirst()
         }
         return detail
+    }
+
+    /// The host has QR pairing off (`SKWOD_QR_PAIRING`): the core turns its 404 into these words.
+    static func isPairingOff(_ detail: String) -> Bool {
+        detail.lowercased().contains("hasn't turned on adding devices by qr")
+    }
+
+    /// The new device, when the host has pairing off: what to ask for, and the other way in
+    /// (sign in with the password, then approve this device on the other one).
+    static let pairingOff = "Adding a device by code is turned off on this skwod. Ask the host to turn on “Add a device by QR”. Or sign in with your username and password, and approve this device on your other one."
+
+    // MARK: pasting the code (a Mac has no camera)
+
+    static let pasteCodeButton = "Paste a code from your other device"
+    /// The clipboard holds something else.
+    static let notAPairingCode = "That isn't a code from “Add a device”. On your other device: Profile → Devices → Add a device → Copy."
+    /// Under the QR on the device that shows it.
+    static let copyHint = "No camera on the new device? Copy this code, then choose “Paste a code from your other device” there."
+
+    /// On the device that already has the account, wherever it shows, copies or approves a code
+    /// (build 54 review): a code sent to someone else adds THEIR device to this account.
+    static let neverSend = "Never send this code to anyone. Only continue if the new device is in your hand."
+
+    /// Is `text` (from the clipboard) a pairing code? The same check a scanned QR goes through
+    /// follows (`pairingQrDecode`); this only decides which message a wrong paste gets.
+    static func looksLikePairingCode(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("skwod-pair:")
     }
 
     // MARK: the device that shows the QR

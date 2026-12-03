@@ -107,7 +107,8 @@ final class Build48Tests: XCTestCase {
         let mismatch = "protocol error: the other device's check did not match this code, so nothing was added; make a new code on your other device"
         XCTAssertEqual(PairingCopy.failure(detail: mismatch), PairingCopy.mismatch)
         let off = "protocol error: this Skwod's host hasn't turned on adding devices by QR"
-        XCTAssertEqual(PairingCopy.failure(detail: off), "This Skwod's host hasn't turned on adding devices by QR")
+        // 53.1: says what to ask the host, and points to signing in with the password instead.
+        XCTAssertEqual(PairingCopy.failure(detail: off), PairingCopy.pairingOff)
         let denied = "protocol error: this pairing was not approved, or it expired; make a new code on your other device"
         XCTAssertEqual(PairingCopy.failure(detail: denied), PairingCopy.notApproved)
     }

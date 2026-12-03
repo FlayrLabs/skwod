@@ -406,8 +406,7 @@ failing `./check-deps.sh`; the commit id is inside the signed manifest statement
    workflow moves, change `IDENTITY_REGEXP` in that script in the same commit.
 5. **Repository settings this relies on.** `main` is protected. A tag ruleset lets only
    maintainers create, move or delete `skwod-v*` tags. The `release` environment requires a
-   maintainer's approval. These live in the repository's settings, not in code; see
-   docs/GOING-PUBLIC.md, section 8, in the monorepo. The GHCR
+   maintainer's approval. These live in the repository's settings, not in code. The GHCR
    package `skwod-server` must be **public**, or hosts cannot pull it. The repository variable
    `SKWOD_DEFAULT_PUSH_GATEWAY` (not a secret) is baked in as the built-in push gateway; when it is
    empty, the workflow warns and the image has none (docs/PUSH.md).

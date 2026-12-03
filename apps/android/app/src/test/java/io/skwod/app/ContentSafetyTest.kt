@@ -57,15 +57,19 @@ class ContentSafetyTest {
     @Test fun parenthesesInsideATargetBelongToIt() {
         val link = LinkPolicy.pieces("[wiki](https://en.wikipedia.org/wiki/Rust_(language)) rest")[0] as LinkPolicy.Piece.Link
         assertEquals("https://en.wikipedia.org/wiki/Rust_(language)", link.url)
-        assertEquals(listOf(LinkPolicy.Piece.Text("[a](https://example.com\nx)")), LinkPolicy.pieces("[a](https://example.com\nx)"))
+        // A target never spans a line: no "[a]" link — only the bare address in it (build 54).
+        assertEquals(listOf(LinkPolicy.Piece.Text("[a]("), LinkPolicy.Piece.Link("https://example.com", "https://example.com", null),
+            LinkPolicy.Piece.Text("\nx)")), LinkPolicy.pieces("[a](https://example.com\nx)"))
     }
 
     @Test fun textWithoutLinksIsLeftAlone() {
         assertEquals(listOf(LinkPolicy.Piece.Text("a [b] (c) [d]( e")), LinkPolicy.pieces("a [b] (c) [d]( e"))
         assertEquals(listOf(LinkPolicy.Piece.Text("**bold** and `code`")), LinkPolicy.pieces("**bold** and `code`"))
         assertEquals(emptyList<LinkPolicy.Piece>(), LinkPolicy.pieces(""))
-        // A bare address is never auto-linked (same as the Apple app's inline-only markdown).
-        assertEquals(listOf(LinkPolicy.Piece.Text("go to https://example.com")), LinkPolicy.pieces("go to https://example.com"))
+        // Build 54: a bare address IS a link — Apple's markdown parser links bare `https://…` and
+        // `www.…` addresses, and the two apps now agree (see Build54Test).
+        assertEquals(listOf(LinkPolicy.Piece.Text("go to "), LinkPolicy.Piece.Link("https://example.com", "https://example.com", null)),
+            LinkPolicy.pieces("go to https://example.com"))
     }
 
     // ---- music-card hosts (must match Apple's MusicTrack.isAppleHost) ----

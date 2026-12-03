@@ -46,6 +46,11 @@ pub enum ApiError {
     DeviceRemoved,
     /// The session has not proved which install of the device it is (`devices/:id/bind`).
     BindRequired,
+    /// A registration of an identity key the account already has a device row for (0.53.1).
+    /// 409 with that row's `device_id`: the install that holds the identity re-keys it
+    /// (`devices/:id/rekey`, which proves the identity key and the install), it is never seated
+    /// twice and never moved by a registration.
+    AlreadyADevice(String),
     /// A re-key by an install without the device's current install secret was recorded as a
     /// recovery request. It completes at this unix-ms time unless a current device cancels it —
     /// or at once when one approves it or the registration PIN is given. The second field is
@@ -97,6 +102,9 @@ impl IntoResponse for ApiError {
         if let ApiError::ResetPending(completes_at) = self {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "device reset pending", "completes_at": completes_at }))).into_response();
         }
+        if let ApiError::AlreadyADevice(device_id) = self {
+            return (StatusCode::CONFLICT, Json(json!({ "error": "this device is already on the account", "device_id": device_id }))).into_response();
+        }
         if let ApiError::RecoveryPending(completes_at, contested_at) = self {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "device recovery pending", "completes_at": completes_at, "contested_at": contested_at }))).into_response();
         }
@@ -140,7 +148,7 @@ impl IntoResponse for ApiError {
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::UpgradeRequired(m) => (StatusCode::UPGRADE_REQUIRED, m),
             ApiError::LinkRequired => (StatusCode::FORBIDDEN, "device link required"),
-            ApiError::VoiceOff { .. } | ApiError::ResetPending(_) | ApiError::RecoveryPending(..) | ApiError::PinIncorrect { .. } | ApiError::FileTooLarge { .. } => unreachable!("handled above"),
+            ApiError::VoiceOff { .. } | ApiError::AlreadyADevice(_) | ApiError::ResetPending(_) | ApiError::RecoveryPending(..) | ApiError::PinIncorrect { .. } | ApiError::FileTooLarge { .. } => unreachable!("handled above"),
             ApiError::PinRequired => (StatusCode::FORBIDDEN, "registration pin required"),
             ApiError::DeviceSuperseded => (StatusCode::CONFLICT, "device superseded"),
             ApiError::DeviceRemoved => (StatusCode::FORBIDDEN, "device removed"),

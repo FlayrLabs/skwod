@@ -250,6 +250,7 @@ fun RecoveryKeyDialog(reason: RecoveryKeyReason, onClose: () -> Unit) {
     }
 
     AlertDialog(
+        properties = SecretDialog.properties,   // M1: never in a screenshot
         // The key is shown once: a stray tap outside must not throw it away.
         onDismissRequest = {},
         confirmButton = {
@@ -459,6 +460,7 @@ fun RestoreDialog(onClose: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
 
     AlertDialog(
+        properties = SecretDialog.properties,   // M1: never in a screenshot
         onDismissRequest = { if (!busy) onClose() },
         confirmButton = {
             TextButton(enabled = !busy && key.isNotBlank(), onClick = {

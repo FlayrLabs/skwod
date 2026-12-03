@@ -44,6 +44,10 @@ const MAX_RETRY_IDS: usize = 200;
 const MAX_RETRY_ASKS: usize = 5_000;
 /// A request that got no answer may be made again after this long.
 const RETRY_REASK_MS: i64 = 10 * 60 * 1000;
+/// `retry_asked` keys of channel rows held for a re-read (`Engine::hold_channel_row`).
+const HELD_ROW: &str = "held:";
+/// `retry_asked` marker: `Engine::sweep_refused_asks` has run on this state.
+const SWEPT: &str = "swept:held-rows";
 /// Per-device DM deliveries still owed, at most.
 const MAX_PENDING_DELIVERIES: usize = 2_000;
 /// Deliveries retried per mailbox pass.
@@ -200,6 +204,29 @@ pub(super) struct AccountsState {
     /// complete by itself (unix ms; 0 = not asked yet). Until then this install is not the
     /// device.
     pub recovery_pending: Option<i64>,
+}
+
+/// State section holding [`NoticeLedger`] (0.53.1). Skipped by a build that does not know it.
+pub(super) const SECTION_NOTICES: u8 = 0xA3;
+/// The need for a new recovery key is brought up again at most this often while it lasts.
+pub(super) const NOTICE_REMIND_MS: i64 = 24 * 3_600_000;
+
+/// What this INSTALL has already told its user about the account (0.53.1), so a reload of the
+/// state — on iOS, every return to the front — does not raise the same notice again. Persisted
+/// in a section of its own (postcard structs never grow); not in the backup: a restored
+/// install tells its user afresh. Only the notices are gated by it; what the engine does about
+/// a device (trust, tombstones) or about the recovery key never is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct NoticeLedger {
+    /// The last recovery-key change (the server's `recovery_key_changed_at`) told here — or
+    /// made here (it is not announced to the device that made it).
+    pub recovery_key_changed_at: Option<i64>,
+    /// When "save a new recovery key" was last raised here (this device's clock); cleared once
+    /// the server no longer says so, so the next time is raised at once.
+    pub recovery_key_needed_at: Option<i64>,
+    /// Own-account devices raised as unverified: `(device id, identity key)`. Only those the
+    /// server still lists are kept.
+    pub unverified: BTreeSet<(String, Vec<u8>)>,
 }
 
 /// What a key backup carries beyond the build-43 `BackupState`: the trust state, so a restore
@@ -797,6 +824,8 @@ impl Engine {
     pub(super) fn note_recovery_key_consumed(&mut self, resp: &serde_json::Value) {
         if resp["recovery_key_consumed"].as_bool() == Some(true) {
             self.acct.recovery_key_needed = true;
+            // Raised here: the next listing (which says so too) does not raise it again.
+            self.ledger.recovery_key_needed_at = Some(now_ms() as i64);
             let user_id = self.user_id.clone().unwrap_or_default();
             self.notices.push(SecurityNotice { kind: "recovery_key_needed".into(), user_id, device_id: String::new(), at_ms: now_ms(), was_verified: false });
         }
@@ -1133,18 +1162,46 @@ impl Engine {
         self.acct.pending_dm.len()
     }
 
+    /// Is an owed delivery to be tried in this pass? When it is due — or, on a FORCED pass, when
+    /// it was never tried or the network was all that stopped it last time. One that was refused
+    /// (a 429, another 4xx, a key on hold, anything else) waits for its backoff whatever the
+    /// pass: each refused bundle fetch counts against the allowance all our devices share.
+    pub(super) fn delivery_due(&self, p: &PendingDelivery, force: bool, now: i64) -> bool {
+        if p.next_at_ms <= now {
+            return true;
+        }
+        force
+            && match self.pacing.delivery_fail.get(&super::pacing::delivery_key(&p.message_id, &p.device)) {
+                None => p.attempts == 0,
+                Some(kind) => *kind == super::pacing::FailKind::Transport,
+            }
+    }
+
     /// Try the deliveries that are due again. Each device is retried on its own schedule
-    /// (30 s doubling to 6 h) for up to 30 days, or until it leaves the directory.
+    /// (30 s doubling to 6 h, longer if its account's bundles are on hold) for up to 30 days,
+    /// or until it leaves the directory. `force` (the apps' sealed events, push wakes and
+    /// timer) is held to [`Engine::delivery_due`].
     pub async fn retry_deliveries(&mut self, force: bool) {
         let Ok(local) = self.local() else { return };
         let now = now_ms() as i64;
         self.acct.pending_dm.retain(|p| now - p.created_ms < SENT_RETENTION_MS);
         let due: Vec<usize> =
-            self.acct.pending_dm.iter().enumerate().filter(|(_, p)| force || p.next_at_ms <= now).map(|(i, _)| i).take(DELIVERIES_PER_PASS).collect();
+            self.acct.pending_dm.iter().enumerate().filter(|(_, p)| self.delivery_due(p, force, now)).map(|(i, _)| i).take(DELIVERIES_PER_PASS).collect();
         let mut done = Vec::new();
         let mut refreshed: BTreeSet<String> = BTreeSet::new();
+        // A device that failed in this pass is not tried again for its other messages now: they
+        // take the same failure and wait as long (they would not have gone either).
+        let mut failed: BTreeMap<DeviceAddress, (super::pacing::FailKind, i64)> = BTreeMap::new();
         for i in due {
             let p = self.acct.pending_dm[i].clone();
+            if let Some((kind, next_at)) = failed.get(&p.device).copied() {
+                if let Some(entry) = self.acct.pending_dm.get_mut(i) {
+                    entry.attempts += 1;
+                    entry.next_at_ms = entry.next_at_ms.max(next_at);
+                    self.pacing.delivery_fail.insert(super::pacing::delivery_key(&p.message_id, &p.device), kind);
+                }
+                continue;
+            }
             let Some(dm) = self.sent.get(&format!("dm:{}", p.message_id)).and_then(|b| postcard::from_bytes::<SentDm>(&b).ok()) else {
                 done.push(i); // nothing left to send it from
                 continue;
@@ -1161,22 +1218,35 @@ impl Engine {
                 continue;
             }
             let chat = super::content::dm_message(&dm.conversation_id, &p.message_id, &dm.text, dm.sent_at, dm.reply_to.as_deref(), own.then_some(dm.peer_user_id));
-            match self.send_content(std::slice::from_ref(&p.device), &chat).await {
-                Ok(delivered) if delivered.contains(&p.device) => done.push(i),
-                _ => {
-                    // `device_gone` may have emptied the list meanwhile.
-                    if let Some(entry) = self.acct.pending_dm.get_mut(i).filter(|e| e.message_id == p.message_id && e.device == p.device) {
-                        entry.attempts += 1;
-                        entry.next_at_ms = now + backoff_ms(entry.attempts);
-                    }
+            let kind = match self.send_content(std::slice::from_ref(&p.device), &chat).await {
+                Ok(delivered) if delivered.contains(&p.device) => {
+                    done.push(i);
+                    continue;
                 }
+                Ok(_) => super::pacing::FailKind::Other,
+                Err(e) => super::pacing::FailKind::of(&e),
+            };
+            // Not before the hold on their bundles ends, if there is one.
+            let hold = self.pacing.bundle_hold(&p.device.user_id, now).map_or(0, |h| h.until_ms);
+            let mut next_at = (now + backoff_ms(p.attempts + 1)).max(hold);
+            // `device_gone` may have emptied the list meanwhile.
+            if let Some(entry) = self.acct.pending_dm.get_mut(i).filter(|e| e.message_id == p.message_id && e.device == p.device) {
+                entry.attempts += 1;
+                entry.next_at_ms = (now + backoff_ms(entry.attempts)).max(hold);
+                next_at = entry.next_at_ms;
+                self.pacing.delivery_fail.insert(super::pacing::delivery_key(&p.message_id, &p.device), kind);
             }
+            failed.insert(p.device.clone(), (kind, next_at));
         }
         let mut i = 0;
         self.acct.pending_dm.retain(|_| {
             i += 1;
             !done.contains(&(i - 1))
         });
+        // What is no longer owed has no last failure to remember.
+        let owed: BTreeSet<String> = self.acct.pending_dm.iter().map(|p| super::pacing::delivery_key(&p.message_id, &p.device)).collect();
+        self.pacing.delivery_fail.retain(|k, _| owed.contains(k));
+        self.pacing.bound();
         self.sent.prune(now - SENT_RETENTION_MS);
     }
 
@@ -1198,7 +1268,7 @@ impl Engine {
             return false;
         }
         if self.acct.retry_asked.len() >= MAX_RETRY_ASKS {
-            if let Some(oldest) = self.acct.retry_asked.iter().min_by_key(|(_, a)| a.at_ms).map(|(k, _)| k.clone()) {
+            if let Some(oldest) = self.acct.retry_asked.iter().filter(|(k, _)| k.as_str() != SWEPT).min_by_key(|(_, a)| a.at_ms).map(|(k, _)| k.clone()) {
                 self.acct.retry_asked.remove(&oldest);
             }
         }
@@ -1209,25 +1279,155 @@ impl Engine {
     /// A sealed envelope from `sender` did not decrypt (the session is gone or has diverged).
     /// After the session has been repaired: show a placeholder where their messages go and ask
     /// that device to send it again, naming the envelope by its hash.
-    pub(super) async fn ask_envelope_again(&mut self, sender: &DeviceAddress, envelope: &[u8], received_at: i64) {
+    ///
+    /// `send = false`: the placeholder only (the sender could not be reached a moment ago in this
+    /// pass). Returns false when a send was made and failed.
+    pub(super) async fn ask_envelope_again(&mut self, sender: &DeviceAddress, envelope: &[u8], received_at: i64, send: bool) -> bool {
         let id = envelope_id(envelope);
         let own = self.user_id.as_deref() == Some(sender.user_id.as_str());
         let scope = if own { None } else { self.dm_conversation_with(&sender.user_id).await.map(|c| format!("dm:{c}")) };
         if !self.note_ask(format!("env:{id}"), sender, scope.clone()) {
-            return;
+            return true;
         }
         if let Some(scope) = scope {
             self.acct.retry_events.push(RetryEvent::Placeholder { scope, id: format!("retry:{id}"), author_id: sender.user_id.clone(), at_ms: received_at });
         }
-        let _ = self.send_content(std::slice::from_ref(sender), &Content::RetryRequest { channel_id: None, ids: vec![id] }).await;
+        !send || self.send_content(std::slice::from_ref(sender), &Content::RetryRequest { channel_id: None, ids: vec![id] }).await.is_ok()
     }
 
     /// Should a channel row from `author` that did not decrypt get a placeholder and a retry
     /// request? Yes if we were already receiving from them in this scope when it was written
     /// (it was ours to read and got lost), or if it predates this install's restore (it was
     /// ours to read with keys that are gone). No for what was written before we were let in.
-    pub(super) fn should_ask_again(&self, scope: &str, author: &str, created_at: i64) -> bool {
-        self.acct.first_key_at.get(&format!("{scope}|{author}")).is_some_and(|since| created_at >= *since) || self.acct.restored_at.is_some_and(|at| created_at <= at)
+    ///
+    /// Never for a row written by a DEVICE this one does not accept: a contact's new
+    /// key that is not accepted here (a reinstall, a reset), an unvouched device. Its sender key
+    /// is held (or refused) like everything else it sends, so the row is not "couldn't decrypt",
+    /// and a retry request to it would be refused by `send_content` — the placeholder would say
+    /// "asking X to resend" while nothing was asked, for good. Such a row is held instead
+    /// (`hold_channel_row`). The first key from the AUTHOR (`first_key_at`) says nothing about
+    /// that device.
+    pub(super) fn should_ask_again(&self, scope: &str, device: &DeviceAddress, created_at: i64) -> bool {
+        self.accepts_device(device)
+            && (self.acct.first_key_at.get(&format!("{scope}|{}", device.user_id)).is_some_and(|since| created_at >= *since) || self.acct.restored_at.is_some_and(|at| created_at <= at))
+    }
+
+    /// Is `device` one this device takes traffic from: a verified sibling of our own, or a
+    /// chain-verified, listed device of a contact (exactly what `send_content` sends to).
+    pub(super) fn accepts_device(&self, device: &DeviceAddress) -> bool {
+        if self.user_id.as_deref() == Some(device.user_id.as_str()) {
+            self.siblings.contains_key(&device.device_id)
+        } else {
+            self.contact_device_trusted(device)
+        }
+    }
+
+    /// Did the user block the key `device` lists now ("Block this key", `Engine::key_rejected`)?
+    pub(super) fn device_key_rejected(&self, device: &DeviceAddress) -> bool {
+        self.contacts.get(&device.user_id).and_then(|c| c.unvouched.get(&device.device_id)).is_some_and(|k| self.key_rejected(&device.user_id, k))
+    }
+
+    /// Is a channel row this device could not read, written by `device`, held for a re-read
+    /// (`hold_channel_row`)? Only while `device` is not accepted here AND its key is not one the
+    /// user blocked: a row from a blocked key is dropped quietly — never held, never shown as
+    /// "couldn't decrypt", never read later (Block discards what that key sent).
+    pub(super) fn holds_channel_row_from(&self, device: &DeviceAddress) -> bool {
+        !self.accepts_device(device) && !self.device_key_rejected(device)
+    }
+
+    /// The user blocked `user`'s key(s) on `devices`: channel rows held from those devices are
+    /// forgotten (they are dropped, as everything else that key sent).
+    pub(super) fn drop_held_rows(&mut self, user: &str, devices: &BTreeSet<&String>) {
+        self.acct.retry_asked.retain(|k, a| !(k.starts_with(HELD_ROW) && a.device.user_id == user && devices.contains(&a.device.device_id)));
+    }
+
+    /// Remember channel row `mid` (written at `created_at` by `device`, which this device does
+    /// not accept) to be read again once it is. Kept with the retry asks (same bound), under
+    /// a key of its own: `at_ms` is the row's time, `scope` its channel.
+    pub(super) fn hold_channel_row(&mut self, channel_id: &str, mid: &str, device: &DeviceAddress, created_at: i64) {
+        let key = format!("{HELD_ROW}{channel_id}:{mid}");
+        if self.acct.retry_asked.contains_key(&key) {
+            return;
+        }
+        if self.acct.retry_asked.len() >= MAX_RETRY_ASKS {
+            if let Some(oldest) = self.acct.retry_asked.iter().filter(|(k, _)| k.as_str() != SWEPT).min_by_key(|(_, a)| a.at_ms).map(|(k, _)| k.clone()) {
+                self.acct.retry_asked.remove(&oldest);
+            }
+        }
+        self.acct.retry_asked.insert(key, RetryAsk { device: device.clone(), at_ms: created_at.max(1), scope: Some(format!("channel:{channel_id}")) });
+    }
+
+    /// Where to read channel `channel_id` again from, if rows held there (`hold_channel_row`)
+    /// came from a device this one accepts now (the user accepted the new key): the earliest
+    /// such row's time. `Some(0)`: from the oldest placeholder of this channel (a refused ask
+    /// `sweep_refused_asks` turned into a held row: the row's time is not known). Changes
+    /// nothing: once the re-read is filed, call [`Engine::channel_reread`].
+    pub fn channel_rewind(&self, channel_id: &str) -> Option<i64> {
+        let prefix = format!("{HELD_ROW}{channel_id}:");
+        self.acct
+            .retry_asked
+            .iter()
+            .filter(|(k, a)| k.starts_with(&prefix) && self.accepts_device(&a.device))
+            .map(|(k, a)| if k.ends_with(':') { 0 } else { a.at_ms })
+            .min()
+    }
+
+    /// The channels [`Engine::channel_rewind`] would read again now: rows were held there from
+    /// a device this one accepts since — the user's accept or verify here, or a sibling's accept
+    /// (`KeyDecision`). The client catches each up after such a decision and after every inbox
+    /// pass, so the rows are read on every device of the account, not only when the channel is
+    /// next opened.
+    pub fn channels_to_reread(&self) -> Vec<String> {
+        let channels: BTreeSet<String> = self
+            .acct
+            .retry_asked
+            .iter()
+            .filter(|(k, a)| k.starts_with(HELD_ROW) && self.accepts_device(&a.device))
+            .filter_map(|(_, a)| a.scope.as_deref()?.strip_prefix("channel:").map(str::to_string))
+            .collect();
+        channels.into_iter().collect()
+    }
+
+    /// The re-read [`Engine::channel_rewind`] asked for went through: the rows held in
+    /// `channel_id` from devices accepted now are no longer held. (Not before: a re-read that
+    /// failed half-way is tried again on the next catch-up.)
+    pub fn channel_reread(&mut self, channel_id: &str) {
+        let prefix = format!("{HELD_ROW}{channel_id}:");
+        let done: Vec<String> = self.acct.retry_asked.iter().filter(|(k, a)| k.starts_with(&prefix) && self.accepts_device(&a.device)).map(|(k, _)| k.clone()).collect();
+        for key in done {
+            self.acct.retry_asked.remove(&key);
+        }
+    }
+
+    /// One-time repair of state an earlier build left: it put a "couldn't decrypt —
+    /// asking X to resend" placeholder on channel rows from a device it did not accept and
+    /// "asked" — a request `send_content` refused, so nothing will ever answer it. Each such
+    /// unanswered ask becomes a held row of unknown time for its channel, read again (from the
+    /// channel's oldest placeholder) once the device is accepted. Asks to a device accepted
+    /// now are left alone, except those older than the re-ask window: whatever happened to
+    /// them, nothing will re-read them, so they are read again once too. The ask itself stays,
+    /// so a resend still replaces its placeholder.
+    pub(super) fn sweep_refused_asks(&mut self) {
+        if self.acct.retry_asked.contains_key(SWEPT) {
+            return;
+        }
+        let now = now_ms() as i64;
+        let stale: Vec<(String, DeviceAddress)> = self
+            .acct
+            .retry_asked
+            .iter()
+            // (A refused ask to a key the user blocked is not read again: what it sent is dropped.)
+            .filter(|(k, a)| k.starts_with("ch:") && !self.device_key_rejected(&a.device) && (!self.accepts_device(&a.device) || now - a.at_ms >= RETRY_REASK_MS))
+            .filter_map(|(k, a)| Some((k.strip_prefix("ch:")?.split_once(':')?.0.to_string(), a.device.clone())))
+            .collect();
+        for (channel_id, device) in stale {
+            // One per channel and device: the re-read starts at the channel's oldest placeholder.
+            let key = format!("{HELD_ROW}{channel_id}:{}:", device.name().unwrap_or_default());
+            if !self.acct.retry_asked.contains_key(&key) && self.acct.retry_asked.len() < MAX_RETRY_ASKS {
+                self.acct.retry_asked.insert(key, RetryAsk { device, at_ms: 1, scope: Some(format!("channel:{channel_id}")) });
+            }
+        }
+        self.acct.retry_asked.insert(SWEPT.into(), RetryAsk { device: DeviceAddress::new("", ""), at_ms: i64::MAX, scope: None });
     }
 
     /// When this install last became the device by a restore (unix ms), if it ever did.
@@ -1410,6 +1610,9 @@ impl Engine {
         write_section(&mut out, SECTION_ACCOUNTS, &postcard::to_stdvec(&ext).expect("backup serialization is infallible"));
         let contact_tombstones = (&self.acct.contact_tombstones, self.acct.contact_tombstones_full);
         write_section(&mut out, SECTION_CONTACT_TOMBSTONES, &postcard::to_stdvec(&contact_tombstones).expect("backup serialization is infallible"));
+        // Build 55: the key-change decisions (Blocks), as the verified marks travel in the
+        // contacts above. A build-54 restore skips the section: a blocked key is held again.
+        write_section(&mut out, super::keyhold::SECTION_KEYHOLD, &self.keyhold_for_backup());
         out
     }
 
@@ -1424,6 +1627,9 @@ impl Engine {
         {
             self.acct.contact_tombstones = sets.into_iter().take(MAX_TOMBSTONE_CONTACTS).map(|(u, set)| (u, set.into_iter().take(MAX_CONTACT_TOMBSTONES).collect())).collect();
             self.acct.contact_tombstones_full = full;
+        }
+        if let Some((_, body)) = sections.iter().find(|(t, _)| *t == super::keyhold::SECTION_KEYHOLD) {
+            self.keyhold = super::keyhold::KeyHoldState::import(Some(body));
         }
         let Some(ext) = sections.into_iter().find(|(t, _)| *t == SECTION_ACCOUNTS).and_then(|(_, b)| postcard::from_bytes::<BackupExt>(b).ok()) else {
             return;

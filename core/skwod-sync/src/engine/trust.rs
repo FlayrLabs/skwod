@@ -34,6 +34,11 @@ use super::{enc, now_ms, Engine, EngineError, SecurityNotice, MAX_SERVER_ARRAY};
 /// Inbound payloads from not-yet-verified contact devices kept until the user decides.
 const MAX_HELD_INBOUND: usize = 200;
 const MAX_HELD_PER_USER: usize = 50;
+/// …and by size (review 0.54 M3): all of it lives in the engine state, which is written on
+/// every save, so a held contact (or the host, replaying for one) must not be able to grow it
+/// without limit. The oldest goes first.
+pub(super) const MAX_HELD_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_HELD_BYTES_PER_USER: usize = 512 * 1024;
 /// How far in the future an approval may be dated (clock skew).
 const APPROVAL_SKEW_MS: i64 = 10 * 60 * 1000;
 
@@ -61,7 +66,14 @@ impl ContactTrust {
     /// keys and of every listed device nobody vouched for, with its key (audit L2). The banner
     /// shows the state this is computed from; accepting names it, so a tap accepts exactly what
     /// was on screen — never a device the server listed in between.
+    #[cfg(test)]
     pub fn accept_fingerprint(&self) -> String {
+        self.accept_fingerprint_over(&self.unvouched)
+    }
+
+    /// [`Self::accept_fingerprint`] with `held` in place of every unvouched device (build 55:
+    /// the ones the user did not block — a blocked key is never part of what Accept takes on).
+    pub fn accept_fingerprint_over(&self, held: &BTreeMap<String, Vec<u8>>) -> String {
         use sha2::{Digest, Sha256};
         let mut parts: Vec<&[u8]> = vec![b"skwod-accept-v1"];
         let live: Vec<(&String, &Vec<u8>)> = self.live.iter().filter_map(|d| self.vouched.get(d).map(|k| (d, k))).collect();
@@ -71,7 +83,7 @@ impl ContactTrust {
             parts.push(d.as_bytes());
             parts.push(k);
         }
-        for (d, k) in &self.unvouched {
+        for (d, k) in held {
             parts.push(d.as_bytes());
             parts.push(k);
         }
@@ -87,13 +99,22 @@ impl ContactTrust {
 
     /// A verified contact whose device set is no longer the one that was verified, or who has a
     /// device nobody vouched for: nothing is sent until the user verifies again.
+    #[cfg(test)]
     pub fn blocked(&self) -> bool {
+        self.blocked_unless(None)
+    }
+
+    /// [`Self::blocked`], not counting listed keys the user BLOCKED (`rejected`, build 55): a
+    /// key the user refused is not theirs to this user, and must not hold — or un-verify — the
+    /// contact forever.
+    pub fn blocked_unless(&self, rejected: Option<&BTreeMap<Vec<u8>, i64>>) -> bool {
         match &self.verified {
-            Some(set) => set != &self.live_identities() || !self.unvouched.is_empty(),
+            Some(set) => set != &self.live_identities() || self.unvouched.values().any(|k| !rejected.is_some_and(|r| r.contains_key(k))),
             None => false,
         }
     }
 
+    #[cfg(test)]
     pub fn is_verified(&self) -> bool {
         self.verified.is_some() && !self.blocked()
     }
@@ -195,11 +216,16 @@ impl Engine {
     /// Fold one directory listing of `user`'s devices into what we trust about them.
     pub(super) fn update_contact(&mut self, user: &str, rows: &[DirRow]) {
         let first = !self.contacts.contains_key(user);
+        let was_held = self.contact_held(user);
+        let held_before = self.held_devices(user);
         let mut c = self.contacts.remove(user).unwrap_or_default();
-        let was_blocked = c.blocked();
+        let was_blocked = c.blocked_unless(self.keyhold.rejected.get(user));
         if first {
-            // First sight of this account: pin what the directory lists (trust on first use).
-            for r in rows {
+            // First sight of this account: pin what the directory lists (trust on first use) —
+            // except a key one of our own devices already blocked (review 0.54 L1): that one is
+            // listed unvouched, and the waiting Block applies to it below.
+            let sibling_blocked = self.pending_blocked_keys(user);
+            for r in rows.iter().filter(|r| !sibling_blocked.contains(&r.identity)) {
                 c.vouched.insert(r.device.clone(), r.identity.clone());
             }
             // Carry over the per-device "verified" marks of build 42 — only if every listed
@@ -293,8 +319,12 @@ impl Engine {
         let departed: Vec<String> = c.live.iter().filter(|d| !live.contains(*d)).cloned().collect();
         c.live = live;
         c.unvouched = unvouched;
-        let (verified, blocked) = (c.verified.is_some(), c.blocked());
+        let verified = c.verified.is_some();
         self.contacts.insert(user.to_string(), c);
+        // A sibling's Block of a key that is listed here only now (review 0.54 L1): applied
+        // before anything is said about that key.
+        self.apply_pending_block(user);
+        let blocked = self.contact_blocked(user);
         for device in departed {
             // Drop its receive keys, rotate what it held of ours, stop owing it anything.
             self.device_gone(&DeviceAddress::new(user, device));
@@ -302,12 +332,44 @@ impl Engine {
         for device in newly {
             self.notice("new_device", user, &device, false);
         }
-        for device in fresh_unvouched {
-            self.notice("unverified_contact_device", user, &device, verified);
+        // Build 55: a new key while the contact is ALREADY on hold supersedes the previous one
+        // quietly ONLY as a reinstall does: every key held before has left the listing (what it
+        // sent was dropped above, as `stale`). If the held set GREW — a key held before is still
+        // listed and another appeared — it is a new decision: said again (below), and the
+        // banner's fingerprint changes, so an Accept drawn for the old set is refused.
+        let held_after = self.held_devices(user);
+        let superseded = was_held && !held_before.is_empty() && held_before.iter().all(|k| !held_after.contains(k));
+        let grew = was_held && !superseded && held_after.iter().any(|k| !held_before.contains(k));
+        if !was_held || grew {
+            let rejected: Vec<String> = self.contacts.get(user).map_or_else(Vec::new, |c| {
+                c.unvouched.iter().filter(|(_, k)| self.key_rejected(user, k)).map(|(d, _)| d.clone()).collect()
+            });
+            for device in fresh_unvouched.iter().filter(|d| !rejected.contains(*d)) {
+                self.notice("unverified_contact_device", user, device, verified);
+            }
+        }
+        // Review 0.54 L2: a held key quietly replaced by another is said again too (the
+        // banner is redrawn, and a fingerprint drawn for the old key no longer matches), but
+        // without a per-device notice or a second "message held" notification for the hold.
+        if superseded && !held_after.is_empty() {
+            self.notice("identity_changed", user, "", verified);
+        }
+        if grew {
+            self.keyhold.notified.remove(user);
+            self.notice("identity_changed", user, "", verified);
         }
         if !was_blocked && blocked {
             self.notice("identity_changed", user, "", true);
+        } else if !was_held && self.contact_held(user) {
+            // Build 55: an unverified contact's key change is held too, and said so the same way.
+            self.notice("identity_changed", user, "", false);
         }
+        if !self.contact_held(user) {
+            // The hold ended (the new device went away, or was linked): the next one notifies.
+            self.keyhold.notified.remove(user);
+        }
+        // An accept one of our other devices made for exactly this listing (build 55).
+        self.apply_pending_accept(user);
         // A verification one of our other devices made for exactly these devices (build 49).
         self.apply_pending_verified(user);
     }
@@ -325,31 +387,65 @@ impl Engine {
 
     /// Sends to this user are blocked until the user verifies them again.
     pub(super) fn contact_blocked(&self, user_id: &str) -> bool {
-        self.contacts.get(user_id).is_some_and(ContactTrust::blocked)
+        self.contacts.get(user_id).is_some_and(|c| c.blocked_unless(self.keyhold.rejected.get(user_id)))
+    }
+
+    /// Verified for exactly the devices they have now (a key the user blocked does not count).
+    pub(super) fn contact_verified(&self, user_id: &str) -> bool {
+        self.contacts.get(user_id).is_some_and(|c| c.verified.is_some() && !c.blocked_unless(self.keyhold.rejected.get(user_id)))
     }
 
     /// What the UI needs to explain where a contact stands, without sending anything:
     /// `(verified, sends_held, live devices, unvouched devices)`. `sends_held` is the state in
-    /// which a send fails with `IdentityChanged`.
+    /// which a direct message to them waits ("on hold", build 55: any key change nobody
+    /// accepted, or a verified contact whose devices changed).
     pub fn contact_status(&self, user_id: &str) -> (bool, bool, u32, u32) {
         match self.contacts.get(user_id) {
-            Some(c) => (c.is_verified(), c.blocked(), c.live.len() as u32, c.unvouched.len() as u32),
+            Some(c) => (self.contact_verified(user_id), self.contact_held(user_id), c.live.len() as u32, self.held_devices(user_id).len() as u32),
             None => (false, false, 0, 0),
         }
+    }
+
+    /// Whether `user_id` was verified when their devices changed (the mark is kept until the
+    /// user verifies again or accepts).
+    pub fn contact_was_verified(&self, user_id: &str) -> bool {
+        self.contacts.get(user_id).is_some_and(|c| c.verified.is_some())
     }
 
     /// The fingerprint of the device set "Accept" would take on for `user_id`, as things stand
     /// here (`ContactTrust::accept_fingerprint`). Shown with the banner; passed back to
     /// [`Engine::accept_identity_change`].
     pub fn accept_fingerprint(&self, user_id: &str) -> String {
-        self.contacts.get(user_id).map(ContactTrust::accept_fingerprint).unwrap_or_default()
+        self.held_fingerprint(user_id)
     }
 
-    /// Keep an inbound payload from a device that is listed but not vouched for.
+    /// Keep an inbound payload from a device that is listed but not vouched for (build 55: a
+    /// key change nobody accepted yet). Bounded by count and by bytes (per contact and in all,
+    /// oldest first) and by age (`keyhold::MAX_HELD_AGE_MS`); never shown, never in a
+    /// notification preview. `received_at` is the host's `created_at`, which is not trusted to
+    /// be in the past: it is kept as no later than now, so a payload stamped in the future
+    /// still ages out (review 0.54 M3).
     pub(super) fn hold_inbound(&mut self, sender: DeviceAddress, plaintext: &[u8], received_at: i64) {
+        let received_at = received_at.min(now_ms() as i64);
         // The same payload from the same device is held once, however often it arrives.
         if self.held_inbound.iter().any(|h| h.sender == sender && h.plaintext == plaintext) {
             return;
+        }
+        self.prune_held();
+        if now_ms() as i64 - received_at > super::keyhold::MAX_HELD_AGE_MS {
+            return;
+        }
+        // Larger than a contact's whole budget: it could only be held by dropping everything
+        // else of theirs, and then itself. Not held.
+        if plaintext.len() > MAX_HELD_BYTES_PER_USER {
+            return;
+        }
+        // A key the user blocked: dropped, not held.
+        if self.contacts.get(&sender.user_id).and_then(|c| c.unvouched.get(&sender.device_id)).is_some_and(|k| self.key_rejected(&sender.user_id, k)) {
+            return;
+        }
+        if super::Content::decode(plaintext).is_some_and(|c| super::keyhold::is_visible(&c)) {
+            self.note_held_arrival(&sender.user_id);
         }
         let of_user = self.held_inbound.iter().filter(|h| h.sender.user_id == sender.user_id).count();
         if of_user >= MAX_HELD_PER_USER {
@@ -361,6 +457,33 @@ impl Engine {
             self.held_inbound.remove(0);
         }
         self.held_inbound.push(HeldInbound { sender, plaintext: plaintext.to_vec(), received_at });
+        self.bound_held_bytes();
+    }
+
+    /// Drop the oldest held payloads until each contact's are within
+    /// [`MAX_HELD_BYTES_PER_USER`] and all of them within [`MAX_HELD_BYTES`].
+    pub(super) fn bound_held_bytes(&mut self) {
+        let mut per_user: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut total = 0usize;
+        // Newest first: what is kept is the newest that fits; the rest (older) goes.
+        let mut keep = vec![false; self.held_inbound.len()];
+        for (i, h) in self.held_inbound.iter().enumerate().rev() {
+            let size = h.plaintext.len();
+            let mine = per_user.entry(h.sender.user_id.as_str()).or_default();
+            if *mine + size > MAX_HELD_BYTES_PER_USER || total + size > MAX_HELD_BYTES {
+                // Nothing older of this contact (or, once the total is reached, of anyone) is kept.
+                *mine = MAX_HELD_BYTES_PER_USER;
+                if total + size > MAX_HELD_BYTES {
+                    total = MAX_HELD_BYTES;
+                }
+                continue;
+            }
+            *mine += size;
+            total += size;
+            keep[i] = true;
+        }
+        let mut keep = keep.into_iter();
+        self.held_inbound.retain(|_| keep.next().unwrap_or(false));
     }
 
     /// The user compared `displayed` — the safety number that was on their screen — with the
@@ -378,6 +501,22 @@ impl Engine {
         if !skwod_crypto::link::same_safety_number(displayed, &current) {
             return Err(EngineError::IdentityChanged(user_id.to_string()));
         }
+        // Build 55: the number covers their held keys too (it is the number on THEIR screen,
+        // over the devices they have now), so a match is the user's decision about those keys:
+        // they are taken on — exactly the ones the number covered — and what they sent is
+        // delivered, as with Accept. A blocked key is not covered and stays blocked.
+        let held = self.held_devices(user_id);
+        if !held.is_empty() {
+            let local = self.local()?;
+            let fingerprint = self.held_fingerprint(user_id);
+            let accepted = self.take_on_unvouched(user_id, &held);
+            let at = now_ms() as i64;
+            self.note_accept(user_id, at);
+            self.release_held(&local, user_id).await;
+            if !accepted.is_empty() {
+                self.tell_siblings_decision(user_id, fingerprint, accepted, true, at).await;
+            }
+        }
         self.set_verified(&peer, true)
     }
 
@@ -391,7 +530,12 @@ impl Engine {
         if !self.contacts.contains_key(user_id) {
             self.fetch_devices(user_id).await?;
         }
-        let theirs = self.contacts.get(user_id).map(ContactTrust::live_identities).unwrap_or_default();
+        // Their live devices and the keys held for a decision (build 55): the devices they have
+        // now, as their own screen counts them. A key the user blocked is not part of it.
+        let mut theirs = self.contacts.get(user_id).map(ContactTrust::live_identities).unwrap_or_default();
+        theirs.extend(self.held_devices(user_id).into_iter().map(|(_, k)| k));
+        theirs.sort();
+        theirs.dedup();
         let mut ours: Vec<Vec<u8>> = self.siblings.values().cloned().collect();
         ours.push(self.store.identity_key());
         skwod_crypto::link::account_fingerprints(&local.user_id, &ours, user_id, &theirs).ok_or(EngineError::Protocol("that user has no verified device"))
@@ -460,6 +604,7 @@ impl Engine {
     /// first). NOT bound to what the user looked at: apps go through [`Engine::verify_contact`];
     /// this is the primitive under it (and what unmarking uses).
     pub fn set_verified(&mut self, peer: &DeviceAddress, verified: bool) -> Result<(), EngineError> {
+        let held = !self.held_devices(&peer.user_id).is_empty();
         let c = self.contacts.get_mut(&peer.user_id).ok_or(EngineError::Protocol("unknown contact"))?;
         if !verified {
             c.verified = None;
@@ -467,7 +612,8 @@ impl Engine {
             self.note_verification_change(&peer.user_id, false, true);
             return Ok(());
         }
-        if !c.unvouched.is_empty() || c.live.is_empty() {
+        // (A blocked key may stay listed: it is not theirs to this user and does not stop this.)
+        if held || c.live.is_empty() {
             return Err(EngineError::IdentityChanged(peer.user_id.clone()));
         }
         c.verified = Some(c.live_identities());
@@ -477,7 +623,7 @@ impl Engine {
 
     /// Whether the user verified this contact for exactly the devices they have now.
     pub fn is_verified(&self, peer: &DeviceAddress) -> bool {
-        self.contacts.get(&peer.user_id).is_some_and(ContactTrust::is_verified)
+        self.contact_verified(&peer.user_id)
     }
 
     /// The contact has unvouched devices or (for a verified contact) a changed device set, and
@@ -487,34 +633,33 @@ impl Engine {
     /// re-keyed in between), nothing is accepted and `IdentityChanged` is returned — the app
     /// shows the banner again for the new set (audit L2). The verified mark is cleared until
     /// they compare the safety number again. Anything held from those devices is then delivered.
+    ///
+    /// Build 55: this is also how the user takes on an UNVERIFIED contact's new key. The held
+    /// payloads are delivered in the order they reached the mailbox, and our own other devices
+    /// are told (they take the same set on, and only that set). Accept never forgets a Block: a
+    /// blocked key is not part of what it takes on (nor of the fingerprint), and stays blocked
+    /// until the user unblocks it (`unblock_identity_change`). The outbox sends what waited for
+    /// it (`SkwodClient::accept_identity_change`).
     pub async fn accept_identity_change(&mut self, peer: &DeviceAddress, shown: &str) -> Result<(), EngineError> {
         let local = self.local()?;
         self.fetch_devices(&peer.user_id).await?;
-        let c = self.contacts.get_mut(&peer.user_id).ok_or(EngineError::Protocol("unknown contact"))?;
-        let now = c.accept_fingerprint();
+        if !self.contacts.contains_key(&peer.user_id) {
+            return Err(EngineError::Protocol("unknown contact"));
+        }
+        // Exactly what the banner showed: the held keys as they stand now must be that set (a
+        // key listed since is not in it — refused, and the banner is drawn again). A blocked
+        // key is never part of it and stays blocked.
+        let now = self.held_fingerprint(&peer.user_id);
         if shown != now {
             return Err(EngineError::IdentityChanged(peer.user_id.clone()));
         }
-        let accepted: Vec<(String, Vec<u8>)> = std::mem::take(&mut c.unvouched).into_iter().collect();
-        for (device, identity) in &accepted {
-            c.vouched.insert(device.clone(), identity.clone());
-            c.live.insert(device.clone());
-        }
-        c.verified = None;
-        // Only a verification made after this counts from a sibling (build 49).
-        self.note_verification_change(&peer.user_id, false, false);
-        for (device, identity) in &accepted {
-            let addr = DeviceAddress::new(peer.user_id.clone(), device.clone());
-            // The user's decision is what puts this key on record (nothing a message carried
-            // did); a session with any other key is retired with it.
-            let _ = self.store.accept_identity(&addr, identity);
-        }
-        self.collect_identity_changes();
-        let (mine, rest): (Vec<HeldInbound>, Vec<HeldInbound>) =
-            std::mem::take(&mut self.held_inbound).into_iter().partition(|h| h.sender.user_id == peer.user_id);
-        self.held_inbound = rest;
-        for h in mine {
-            self.handle_content(&local, h.sender, &h.plaintext, h.received_at).await;
+        let shown_keys = self.held_devices(&peer.user_id);
+        let accepted = self.take_on_unvouched(&peer.user_id, &shown_keys);
+        let at = now_ms() as i64;
+        self.note_accept(&peer.user_id, at);
+        self.release_held(&local, &peer.user_id).await;
+        if !accepted.is_empty() {
+            self.tell_siblings_decision(&peer.user_id, now, accepted, true, at).await;
         }
         Ok(())
     }
@@ -537,7 +682,7 @@ impl Engine {
             return if self.device_id.as_deref() == Some(device) { Some(self.store.identity_key()) } else { self.siblings.get(device).cloned() };
         }
         let c = self.contacts.get(user)?;
-        if c.blocked() || !c.live.contains(device) {
+        if c.blocked_unless(self.keyhold.rejected.get(user)) || !c.live.contains(device) {
             return None;
         }
         c.vouched.get(device).cloned()

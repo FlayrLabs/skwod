@@ -67,6 +67,7 @@ fun DeviceLinkDialog(onBack: () -> Unit) {
     }
 
     AlertDialog(
+        properties = SecretDialog.properties,   // M1: never in a screenshot
         onDismissRequest = {},
         confirmButton = { TextButton(onClick = onBack) { Text("Back") } },
         title = { Text("Link from another device") },
@@ -139,6 +140,7 @@ fun DeviceLinkApproveDialog(onClose: () -> Unit) {
     }
 
     AlertDialog(
+        properties = SecretDialog.properties,   // M1: never in a screenshot
         onDismissRequest = onClose,
         confirmButton = {
             TextButton(enabled = !busy && (done || code.count { it.isLetterOrDigit() } >= 16), onClick = {
@@ -151,6 +153,8 @@ fun DeviceLinkApproveDialog(onClose: () -> Unit) {
             Column {
                 Text("1. On the new device, open Skwod and log in to this Skwod with your username and password.\n2. It then shows a code. Scan it here, or type it.\n\nOnly link a device you are holding: it will be able to read your new messages.",
                     style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(6.dp))
+                Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB923C))
                 Spacer(Modifier.height(12.dp))
                 if (!done) {
                     OutlinedButton(onClick = { scanning = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Scan the code") }
@@ -264,6 +268,7 @@ fun AddDeviceDialog(onClose: () -> Unit) {
     }
 
     AlertDialog(
+        properties = SecretDialog.properties,   // M1: never in a screenshot
         onDismissRequest = onClose,
         confirmButton = { TextButton(onClick = onClose) { Text(if (done) "Done" else "Cancel") } },
         title = { Text("Add a device") },
@@ -274,6 +279,8 @@ fun AddDeviceDialog(onClose: () -> Unit) {
                     done -> Text("Linked. The new device is setting itself up.", textAlign = TextAlign.Center)
                     cand != null -> {
                         Text(PairingCopy.PICK_TITLE, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                        Spacer(Modifier.height(10.dp))
+                        Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB923C), textAlign = TextAlign.Center)
                         Spacer(Modifier.height(10.dp))
                         for (set in cand.choices) {
                             OutlinedButton(enabled = !busy, modifier = Modifier.fillMaxWidth(), onClick = {
@@ -306,6 +313,18 @@ fun AddDeviceDialog(onClose: () -> Unit) {
                             style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
                         Spacer(Modifier.height(12.dp))
                         QrImage(qr!!, sizeDp = 200)
+                        Spacer(Modifier.height(10.dp))
+                        // The same code as text, for a new device with no camera: it pastes it on
+                        // its first screen, and it takes exactly the path a scanned QR takes.
+                        Text(PairingCopy.COPY_HINT, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(qr!!, style = MaterialTheme.typography.labelSmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Spacer(Modifier.width(8.dp))
+                            CopyButton(qr!!)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB923C), textAlign = TextAlign.Center)
                         Spacer(Modifier.height(10.dp))
                         Text("Waiting for the new device… No password is needed there: you approve it here. The code works once, for five minutes.",
                             style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
@@ -375,6 +394,7 @@ fun PairNewDeviceDialog(offer: uniffi.skwod_core.PairingOffer, onClose: () -> Un
     }
 
     AlertDialog(
+        properties = SecretDialog.properties,   // M1: never in a screenshot
         onDismissRequest = {},
         confirmButton = {
             when {

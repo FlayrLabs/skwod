@@ -51,9 +51,9 @@ struct RegistrationPinSheet: View {
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: "lock.rectangle.stack.fill").font(.system(size: 40)).foregroundStyle(.skAccent)
-            Text(hasPin ? "Change your account PIN" : "Set an account PIN").font(.title2.bold()).foregroundStyle(.white)
+            Text(hasPin ? "Change your account PIN" : "Set an account PIN").font(.skTitle.bold()).foregroundStyle(.white)
             Text("If you ever lose every device, the PIN lets you reset your account's encryption straight away. Without one, a reset waits 7 days so your devices can stop it. A new PIN starts counting after 7 days in place. It protects the account, not your messages — those are protected by your devices' keys.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
             SecureField(hasPin ? "Current PIN" : "Current PIN (only if you set one before)", text: $currentPin)
@@ -63,11 +63,11 @@ struct RegistrationPinSheet: View {
             SecureField("Repeat new PIN", text: $confirm)
                 .textFieldStyle(.plain).padding(12).glassEffect(.regular, in: .capsule)
             if !confirm.isEmpty && pin != confirm {
-                Text("The two PINs don't match.").font(.caption2).foregroundStyle(.orange.opacity(0.9))
+                Text("The two PINs don't match.").font(.skMicro).foregroundStyle(.orange.opacity(0.9))
             }
             if !message.isEmpty {
                 Label(message, systemImage: done ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(done ? .green : .orange).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(done ? .green : .orange).multilineTextAlignment(.center)
             }
 
             Button { Task { await save() } } label: {
@@ -81,7 +81,7 @@ struct RegistrationPinSheet: View {
             .disabled(busy || (!done && !valid))
 
             if hasPin && !done {
-                Button(role: .destructive) { Task { await remove() } } label: { Text("Remove the PIN").font(.caption) }
+                Button(role: .destructive) { Task { await remove() } } label: { Text("Remove the PIN").font(.skCaption) }
                     .buttonStyle(.plain).foregroundStyle(.red.opacity(0.85)).disabled(busy || currentPin.isEmpty)
             }
             Button("Cancel") { dismiss() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
@@ -138,22 +138,22 @@ struct ResetPendingSheet: View {
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: "hourglass").font(.system(size: 40)).foregroundStyle(.skAccent)
-            Text("Reset is waiting").font(.title2.bold()).foregroundStyle(.white)
+            Text("Reset is waiting").font(.skTitle.bold()).foregroundStyle(.white)
             Text(detail)
-                .font(.subheadline).foregroundStyle(.white.opacity(0.75)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.75)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             Text("Why the wait: a password alone must not be enough to take over an account. For 7 days, any device still signed in to this account stops the reset and warns its owner. If that's you on another device, link this one from there instead.")
-                .font(.caption).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
             Divider().overlay(.white.opacity(0.1))
             Text("Have an account PIN? It finishes the reset now (if the PIN is at least 7 days old).")
-                .font(.caption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
             SecureField("Account PIN", text: $pin)
                 .textFieldStyle(.plain).padding(12).glassEffect(.regular, in: .capsule)
             if !message.isEmpty {
                 Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.orange).multilineTextAlignment(.center)
             }
             Button { Task { await retry(usingPin: true) } } label: {
                 HStack(spacing: 8) {
@@ -171,7 +171,7 @@ struct ResetPendingSheet: View {
                 app.resetPending = nil
                 app.needsDeviceLink = true
             }
-            .buttonStyle(.plain).foregroundStyle(.skAccent).font(.caption)
+            .buttonStyle(.plain).foregroundStyle(.skAccent).font(.skCaption)
             Button("Close") { app.resetPending = nil }
                 .buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
         }

@@ -357,10 +357,10 @@ struct IncomingCallBanner: View {
     var body: some View {
         if let call = app.incomingCall {
             HStack(spacing: 12) {
-                Image(systemName: "phone.arrow.down.left.fill").font(.title3).foregroundStyle(.green)
+                Image(systemName: "phone.arrow.down.left.fill").font(.skTitle3).foregroundStyle(.green)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(call.label).font(.headline).foregroundStyle(.white).lineLimit(1)
-                    Text("Incoming call · end-to-end encrypted").font(.caption).foregroundStyle(.white.opacity(0.65))
+                    Text(call.label).font(.skHeadline).foregroundStyle(.white).lineLimit(1)
+                    Text("Incoming call · end-to-end encrypted").font(.skCaption).foregroundStyle(.white.opacity(0.65))
                 }
                 Spacer(minLength: 12)
                 Button("Decline") { CallCoordinator.shared.decline() }

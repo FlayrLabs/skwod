@@ -31,8 +31,32 @@ class AppSettings(ctx: Context) {
     var crtLook: Boolean
         get() = crtLookFlag.value
         set(v) { crtLookFlag.value = v }
-    private val screenSecurityFlag = flag("screenSecurity", false)
-    private val recentsPrivacyFlag = flag("recentsPrivacy", false)   // off: a normal preview and swipe-away in recent apps
+    /**
+     * Screen privacy: only an explicit choice is stored (under its own key, written only by the
+     * switch). With nothing stored, the CURRENT default applies ([ScreenSecurityDefault]), so a
+     * changed default reaches every install that never touched the switch.
+     */
+    private fun choice(key: String) = object {
+        val state = mutableStateOf(if (prefs.contains(key)) prefs.getBoolean(key, false) else null)
+        var value: Boolean?
+            get() = state.value
+            set(v) { state.value = v; if (v == null) prefs.edit().remove(key).apply() else prefs.edit().putBoolean(key, v).apply() }
+    }
+
+    init {
+        // Builds before 0.54 wrote the screenshot default into "screenSecurity" as if it were a
+        // choice. Once: an "on" is kept as a choice (never weaken it); an "off" is forgotten, so
+        // the current default applies.
+        if (prefs.contains(LEGACY_SCREEN_SECURITY)) {
+            val kept = ScreenSecurityDefault.migratedChoice(prefs.getBoolean(LEGACY_SCREEN_SECURITY, false))
+            val edit = prefs.edit().remove(LEGACY_SCREEN_SECURITY)
+            if (kept != null && !prefs.contains(SCREEN_SECURITY_CHOICE)) edit.putBoolean(SCREEN_SECURITY_CHOICE, kept)
+            edit.apply()
+        }
+    }
+
+    private val screenSecurityChoice = choice(SCREEN_SECURITY_CHOICE)
+    private val recentsPrivacyChoice = choice("recentsPrivacy")   // only ever written by the switch
     private val publicFallbackFlag = flag("p2pPublicFallback", true)
     private val keepConnectedFlag = flag("keepConnected", true)
     private val batteryAskedFlag = flag("batteryAsked", false)
@@ -57,6 +81,34 @@ class AppSettings(ctx: Context) {
         get() = typingIndicatorsFlag.value
         set(v) { typingIndicatorsFlag.value = v }
 
+    private val linkPreviewsFlag = flag(LinkPreviewFetcher.SETTING_KEY, true)
+
+    /**
+     * "Link previews" (on by default): on = the composer offers "Add preview" for a link, and
+     * only a tap on it fetches; off = no offer, this device fetches nothing and sends no preview.
+     */
+    var linkPreviews: Boolean
+        get() = linkPreviewsFlag.value
+        set(v) { linkPreviewsFlag.value = v }
+
+    private val fcmPushFlag = flag("fcmPush", true)
+
+    /**
+     * "Push through Google (FCM)" (on by default where it is available, [FcmPush.available]):
+     * Google's push service wakes the phone and the persistent connection stops. Off: no FCM
+     * token, every credential revoked, and the connection carries everything as before.
+     */
+    var fcmPush: Boolean
+        get() = fcmPushFlag.value
+        set(v) { fcmPushFlag.value = v }
+
+    private val linkPreviewExplainedFlag = flag("linkPreviewExplained", false)
+
+    /** The one-time "Adding a preview loads the page from this device…" was answered with Add preview. */
+    var linkPreviewExplained: Boolean
+        get() = linkPreviewExplainedFlag.value
+        set(v) { linkPreviewExplainedFlag.value = v }
+
     private val storyMusicTapToPlayFlag = flag("storyMusicTapToPlay", false)
 
     /**
@@ -73,23 +125,14 @@ class AppSettings(ctx: Context) {
         set(v) { hideContentFlag.value = v }
 
     /**
-     * FLAG_SECURE: no screenshots, screen recording or casting of the app. On for a NEW install,
-     * and whatever it was for an existing one ([decideScreenSecurity]).
+     * FLAG_SECURE: no screenshots, screen recording or casting of the app. The user's choice if
+     * they made one, else the current default ([ScreenSecurityDefault.SCREENSHOTS_BLOCKED], off).
+     * The recovery key, pairing and device-link codes and safety numbers block screenshots
+     * whatever this says ([SecretDialog]).
      */
     var screenSecurity: Boolean
-        get() = screenSecurityFlag.value
-        set(v) { screenSecurityFlag.value = v }
-
-    /**
-     * Settle the screen-security default once, at the first launch that knows whether this
-     * install already has a skwod: no stored preference AND no workspace = a new install, which
-     * starts with screenshots blocked. An existing install keeps what it had (off, unless the
-     * user turned it on). The answer is stored, so it is never decided twice.
-     */
-    fun decideScreenSecurity(hasWorkspace: Boolean) {
-        if (prefs.contains("screenSecurity")) return
-        screenSecurity = ScreenSecurityDefault.value(null, hasWorkspace)
-    }
+        get() = ScreenSecurityDefault.value(screenSecurityChoice.value)
+        set(v) { screenSecurityChoice.value = v }
 
     private val appLockFlag = flag("appLock", false)
 
@@ -105,10 +148,13 @@ class AppSettings(ctx: Context) {
         get() = appLockMinutesState.value
         set(v) { val m = AppLockPolicy.normalized(v); appLockMinutesState.value = m; prefs.edit().putInt("appLockMinutes", m).apply() }
 
-    /** Hide the app's content in the recent-apps overview. On by default. */
+    /**
+     * Hide the app's content in the recent-apps overview. The user's choice if they made one,
+     * else the current default ([ScreenSecurityDefault.RECENTS_HIDDEN], off).
+     */
     var recentsPrivacy: Boolean
-        get() = recentsPrivacyFlag.value
-        set(v) { recentsPrivacyFlag.value = v }
+        get() = ScreenSecurityDefault.recents(recentsPrivacyChoice.value)
+        set(v) { recentsPrivacyChoice.value = v }
 
     /**
      * Whether a relay may carry the connection when no direct route to the host exists (default
@@ -153,6 +199,10 @@ class AppSettings(ctx: Context) {
         set(v) { prefs.edit().putFloat("chatTextScale", ChatComfort.sanitize(v)).apply() }
 
     companion object {
+        /** Where builds before 0.54 kept the screenshot switch, default included. */
+        private const val LEGACY_SCREEN_SECURITY = "screenSecurity"
+        /** The screenshot switch, written only when the user sets it. */
+        private const val SCREEN_SECURITY_CHOICE = "screenSecurityChoice"
         @Volatile private var instance: AppSettings? = null
         fun get(ctx: Context): AppSettings =
             instance ?: synchronized(this) { instance ?: AppSettings(ctx.applicationContext).also { instance = it } }

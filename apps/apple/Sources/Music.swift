@@ -95,6 +95,23 @@ final class MusicService: ObservableObject {
     }
 }
 
+/// The previews the host handed over this session, kept in memory (`PreviewAudioCache`): a
+/// story or post opened again plays at once, without asking the host again (build 55).
+enum MusicPreviewAudio {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache = PreviewAudioCache()
+
+    static func data(_ url: URL, store: BlobStore) async throws -> Data {
+        if let hit = lock.withLock({ cache.get(url) }) { return hit }
+        let data = try await store.musicPreview(url)
+        lock.withLock { cache.put(url, data) }
+        return data
+    }
+
+    /// Sign-out, erase: nothing of the session stays.
+    static func clear() { lock.withLock { cache.removeAll() } }
+}
+
 /// Plays a song card's ~30-second preview (chat, feed posts). One shared player, so only a
 /// single song sounds at a time and any card can reflect what's playing.
 ///
@@ -121,6 +138,12 @@ final class MusicPreviewPlayer: ObservableObject {
 
     private var previewPlayer: AVPlayer?
     private var endObserver: NSObjectProtocol?
+    private var statusObserver: NSKeyValueObservation?
+    private var boundaryObserver: Any?
+    private var startedItem: AVPlayerItem?
+    #if os(iOS)
+    private var holdsSession = false
+    #endif
     private var file: URL?
     private var usingFullPlayer = false
 
@@ -149,7 +172,8 @@ final class MusicPreviewPlayer: ObservableObject {
         }
     }
 
-    func toggle(_ track: MusicTrack, app: AppState) {
+    /// `clip`: a post's chosen part — that part plays once (build 55); nil = the preview from its start.
+    func toggle(_ track: MusicTrack, clip: MusicClip? = nil, app: AppState) {
         if playingID == track.id || loadingID == track.id { stop(); return }
         stop()
         StoryClipPlayer.shared.stop()
@@ -157,7 +181,8 @@ final class MusicPreviewPlayer: ObservableObject {
         loadingID = track.id
         Task { [weak self] in
             guard let self else { return }
-            if await self.playFullIfChosen(track) { return }
+            // A post's chosen part is a part of the preview: the preview plays it.
+            if clip == nil, await self.playFullIfChosen(track) { return }
             guard self.loadingID == track.id else { return }
             guard let url = track.hostPreviewURL, let store = BlobStore(app: app) else {
                 self.loadingID = nil
@@ -165,7 +190,7 @@ final class MusicPreviewPlayer: ObservableObject {
                 return
             }
             let result: Result<Data, Error>
-            do { result = .success(try await store.musicPreview(url)) } catch { result = .failure(error) }
+            do { result = .success(try await MusicPreviewAudio.data(url, store: store)) } catch { result = .failure(error) }
             // Another card was tapped (or this one again) while the host answered: drop it.
             guard self.loadingID == track.id else { return }
             self.loadingID = nil
@@ -176,7 +201,7 @@ final class MusicPreviewPlayer: ObservableObject {
                 let file = dir.appendingPathComponent(UUID().uuidString + ".m4a")
                 guard (try? data.write(to: file, options: .atomic)) != nil else { self.failed = (track.id, "Couldn't load the song"); return }
                 self.file = file
-                self.play(file, id: track.id)
+                self.play(file, id: track.id, clip: clip)
             case .failure(BlobStore.MusicPreviewError.hostTooOld):
                 self.failed = (track.id, "This Skwod's host needs an update to play songs")
             case .failure:
@@ -185,19 +210,72 @@ final class MusicPreviewPlayer: ObservableObject {
         }
     }
 
-    private func play(_ url: URL, id: String) {
-        let p = AVPlayer(url: url)
+    private func play(_ url: URL, id: String, clip: MusicClip?) {
+        let item = AVPlayerItem(url: url)
+        let p = AVPlayer(playerItem: item)
         previewPlayer = p
         playingID = id
-        p.play()
+        takeAudio()
         endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: p.currentItem, queue: .main
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.stop() } }
+        // An item that cannot play used to leave the card showing "pause" in silence.
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            let status = item.status, seconds = item.duration.seconds
+            Task { @MainActor in self?.itemChanged(status, seconds: seconds, id: id, clip: clip, player: p) }
+        }
+    }
+
+    private func itemChanged(_ status: AVPlayerItem.Status, seconds: Double, id: String, clip: MusicClip?, player p: AVPlayer) {
+        guard previewPlayer === p else { return }
+        switch CardPlayback.after(itemFailed: status == .failed, current: .playing) {
+        case .failed(let why):
+            stop()
+            failed = (id, why)
+            return
+        default: break
+        }
+        guard status == .readyToPlay, startedItem !== p.currentItem else { return }
+        startedItem = p.currentItem
+        let previewMs = seconds.isFinite && seconds > 0 ? Int(seconds * 1000) : nil
+        let span = CardPlayback.span(clip: clip, previewMs: previewMs)
+        if let end = span.endMs {
+            boundaryObserver = p.addBoundaryTimeObserver(forTimes: [NSValue(time: CMTime(value: CMTimeValue(end), timescale: 1000))], queue: .main) { [weak self] in
+                MainActor.assumeIsolated { self?.stop() }
+            }
+        }
+        p.seek(to: CMTime(value: CMTimeValue(span.startMs), timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+            Task { @MainActor in if self.previewPlayer === p { p.play() } }
+        }
+    }
+
+    /// iPhone: sound like any other app's in front (other audio pauses; the ring switch is
+    /// respected), and give it back after — a call may have left the session in voice mode.
+    private func takeAudio() {
+        #if os(iOS)
+        guard !holdsSession else { return }
+        try? AVAudioSession.sharedInstance().setCategory(.soloAmbient, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        holdsSession = true
+        #endif
+    }
+
+    private func releaseAudio() {
+        #if os(iOS)
+        guard holdsSession else { return }
+        holdsSession = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
     func stop() {
+        if let boundaryObserver, let previewPlayer { previewPlayer.removeTimeObserver(boundaryObserver) }
+        boundaryObserver = nil
+        startedItem = nil
+        statusObserver?.invalidate(); statusObserver = nil
         previewPlayer?.pause()
         previewPlayer = nil
+        releaseAudio()
         if let file { try? FileManager.default.removeItem(at: file) }
         file = nil
         if usingFullPlayer {
@@ -243,6 +321,8 @@ struct HostArtwork: View {
 /// play/pause preview button, and a deep-link to Apple Music.
 struct MusicCard: View {
     let track: MusicTrack
+    /// A post's chosen part of the song (build 55): the card plays that part.
+    var clip: MusicClip? = nil
     @ObservedObject private var player = MusicPreviewPlayer.shared
     @Environment(\.openURL) private var openURL
     @EnvironmentObject private var app: AppState
@@ -257,12 +337,12 @@ struct MusicCard: View {
         HStack(spacing: 12) {
             artwork
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
-                Text(track.artist).font(.caption).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                Text(track.title).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                Text(track.artist).font(.skCaption).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                 if let failed = player.failed, failed.id == track.id {
-                    Text(failed.why).font(.caption2).foregroundStyle(.orange.opacity(0.9)).lineLimit(1)
+                    Text(failed.why).font(.skMicro).foregroundStyle(.orange.opacity(0.9)).lineLimit(1)
                 } else {
-                    Label("Apple Music", systemImage: "applelogo").font(.caption2).foregroundStyle(.white.opacity(0.4))
+                    Label("Apple Music", systemImage: "applelogo").font(.skMicro).foregroundStyle(.white.opacity(0.4))
                 }
             }
             Spacer(minLength: 0)
@@ -277,7 +357,7 @@ struct MusicCard: View {
                 if player.loadingID == track.id {
                     ProgressView().controlSize(.small).tint(.skAccent).frame(width: 34, height: 34)
                 } else {
-                    Button { tapped = true; player.toggle(track, app: app) } label: {
+                    Button { tapped = true; player.toggle(track, clip: clip, app: app) } label: {
                         Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
                             .font(.system(size: 34)).foregroundStyle(.skAccent)
                     }.buttonStyle(.plain)
@@ -319,7 +399,8 @@ struct MusicSearchSheet: View {
                         prompt(term.isEmpty ? "Search Apple Music to add a song." : "No songs found.")
                     } else {
                         List(svc.results) { t in
-                            Button { onPick(t); dismiss() } label: { MusicRow(track: t) }
+                            Button { onPick(t); dismiss() } label: { MusicRow(track: t).padding(.horizontal, 6) }
+                                .buttonStyle(.skRow)
                                 .listRowBackground(Color.clear)
                                 .listRowSeparatorTint(.white.opacity(0.08))
                         }
@@ -368,7 +449,7 @@ struct MusicSearchSheet: View {
         VStack {
             Spacer()
             Image(systemName: "music.note.list").font(.system(size: 44)).foregroundStyle(.white.opacity(0.25))
-            Text(text).font(.subheadline).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center).padding(.top, 8)
+            Text(text).font(.skSubhead).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center).padding(.top, 8)
             Spacer()
         }
     }
@@ -393,7 +474,7 @@ private struct MusicRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title).foregroundStyle(.white).lineLimit(1)
-                Text(track.artist).font(.caption).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+                Text(track.artist).font(.skCaption).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
             }
             Spacer()
             Image(systemName: "plus.circle.fill").foregroundStyle(.skAccent)

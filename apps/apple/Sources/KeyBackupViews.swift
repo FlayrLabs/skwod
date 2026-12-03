@@ -27,15 +27,15 @@ struct KeyBackupSetupSheet: View {
     var body: some View {
         VStack(spacing: 18) {
             Image(systemName: "key.icloud.fill").font(.system(size: 40)).foregroundStyle(.skAccent)
-            Text("Use your own passphrase").font(.title2.bold()).foregroundStyle(.white)
+            Text("Use your own passphrase").font(.skTitle.bold()).foregroundStyle(.white)
             Text("Your identity key and space keys are sealed under this passphrase and stored on your Skwod's server as ciphertext. If you lose every device, it brings them back. The server can try guesses against a backup offline, so a short PIN is not accepted — use a long passphrase or a generated recovery key.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
 
             Button {
                 let key = generateRecoveryKey()
                 generated = key; passphrase = key; confirm = key
             } label: {
-                Label("Generate a recovery key", systemImage: "wand.and.stars").font(.caption.weight(.semibold))
+                Label("Generate a recovery key", systemImage: "wand.and.stars").font(.skCaption.weight(.semibold))
             }
             .buttonStyle(.plain).foregroundStyle(.skAccent)
             if let generated {
@@ -44,7 +44,7 @@ struct KeyBackupSetupSheet: View {
                     .textSelection(.enabled).multilineTextAlignment(.center)
                     .padding(12).glassEffect(.regular, in: .rect(cornerRadius: 12, style: .continuous))
                 Text("Write this down or save it in a password manager. It is shown only once.")
-                    .font(.caption2).foregroundStyle(.orange.opacity(0.9)).multilineTextAlignment(.center)
+                    .font(.skMicro).foregroundStyle(.orange.opacity(0.9)).multilineTextAlignment(.center)
             }
 
             SecureField("Passphrase (14+ characters)", text: $passphrase)
@@ -60,16 +60,16 @@ struct KeyBackupSetupSheet: View {
                 hint("Passphrases don't match.")
             }
             Text("Anyone who can guess this passphrase — including whoever runs the server — can decrypt your keys. There is no reset: a forgotten passphrase means a lost backup.")
-                .font(.caption2).foregroundStyle(.orange.opacity(0.85)).multilineTextAlignment(.center)
+                .font(.skMicro).foregroundStyle(.orange.opacity(0.85)).multilineTextAlignment(.center)
             if replacesExisting {
                 Label("This account already has a backup. Turning backup on here replaces it — the old passphrase (and any keys only that backup held) stops working.",
                       systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2).foregroundStyle(.orange).multilineTextAlignment(.leading)
+                    .font(.skMicro).foregroundStyle(.orange).multilineTextAlignment(.leading)
             }
 
             if !errorText.isEmpty {
                 Label(errorText, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.red.opacity(0.9))
+                    .font(.skCaption).foregroundStyle(.red.opacity(0.9))
             }
 
             Button {
@@ -106,7 +106,7 @@ struct KeyBackupSetupSheet: View {
     }
 
     private func hint(_ text: String) -> some View {
-        Text(text).font(.caption2).foregroundStyle(.orange.opacity(0.9))
+        Text(text).font(.skMicro).foregroundStyle(.orange.opacity(0.9))
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

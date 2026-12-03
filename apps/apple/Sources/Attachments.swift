@@ -3,6 +3,7 @@ import CryptoKit
 import AVKit
 import ImageIO
 import UniformTypeIdentifiers
+import Network
 
 /// End-to-end encrypted attachments for chat (files, photos, videos, audio) and shared songs.
 ///
@@ -41,6 +42,14 @@ enum ChatTags {
     /// trailer for a plain message, the caption's own for an attachment (offsets into the whole
     /// body would point at the wrong characters of a caption), none for a song.
     static func mentions(_ raw: String) -> MentionPayload { MessageMentions.payload(raw) }
+
+    /// Build 54: the link preview inside a plain text message (`LinkPreviewWire`), if any.
+    static func linkPreview(_ raw: String) -> LinkPreview? {
+        let (rest, preview) = LinkPreviewWire.separate(raw)
+        let body = MentionCodec.decode(rest).visible
+        guard !body.hasPrefix(attach), !body.hasPrefix(music) else { return nil }
+        return preview
+    }
 }
 
 // MARK: - Crypto
@@ -346,7 +355,8 @@ enum AttachmentLimits {
     /// Nothing larger is ever held in memory, whatever the server reports as its limit.
     static var inMemoryCap: Int { Int(UploadLimit.inMemoryDownloadCap(limit: UploadLimit.current)) }
     /// Fetched without being asked only up to this size; anything larger waits for a tap.
-    static let autoCap = 10 * 1024 * 1024
+    /// 15 MB, the same as the Android app (0.54 owner decision).
+    static let autoCap = 15 * 1024 * 1024
 
     /// Is the declared size something this app will fetch at all?
     static func acceptable(declaredSize: Int64) -> Bool {
@@ -367,8 +377,8 @@ enum AttachmentLimits {
     /// - Feed: never. A fetch is made with the session credential, so fetching what scrolls
     ///   into view would tell the host who looked at which post and when.
     /// - Chat: only pictures, only up to the small cap, and not on a metered or Low Data
-    ///   connection. (The chat views here fetch on tap anyway; this is the rule any automatic
-    ///   loading has to pass.)
+    ///   connection — and only when the message SYNCS (`AttachmentPrefetch`), never because a
+    ///   row came into view: a download timed by scrolling would be a viewing receipt.
     /// Everything else is tap-to-download and shows its size.
     static func mayAutoDownload(kind: ChatAttachment.Kind, declaredSize: Int64, surface: Surface, expensiveNetwork: Bool) -> Bool {
         guard kind == .image, declaredSize >= 0, declaredSize <= Int64(autoCap) else { return false }
@@ -468,45 +478,8 @@ enum AttachmentService {
         return Outgoing(body: ChatTags.attach + json, blobIds: [blobId], attachment: payload)
     }
 
-    /// Encrypt + upload a picked file, returning the tagged message body to send over E2EE chat.
-    static func uploadFile(at url: URL, to destination: Destination, store: BlobStore) async throws -> Outgoing {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard var data = try? Data(contentsOf: url) else { throw AttachmentError.unreadable }
-        guard data.count <= inMemoryMaxBytes else { throw AttachmentError.tooLarge }
-
-        var type = UTType(filenameExtension: url.pathExtension)
-        var name = url.lastPathComponent
-        let k = kind(for: type)
-        if k == .image {
-            // A photo leaves this device as pixels only: no GPS position, camera model or capture
-            // time (see `SafeImage.stripped`). HEIC/TIFF/RAW become JPEG, so the name follows.
-            // An animated image is sent as it is (re-encoding would freeze it).
-            if let clean = SafeImage.stripped(data) {
-                data = clean.data
-                if clean.type != type {
-                    type = clean.type
-                    name = (name as NSString).deletingPathExtension + "." + (clean.type.preferredFilenameExtension ?? "jpg")
-                }
-            } else if SafeImage.hasPrivateMetadata(data) {
-                // Not re-encodable AND carrying location/camera data: refuse rather than leak it.
-                throw AttachmentError.unreadable
-            }
-        }
-        var thumb: Data?
-        switch k {
-        case .image: thumb = FeedMedia.downscaledJPEG(data, maxDimension: 480, quality: 0.4)
-        case .video: thumb = await videoThumb(url)
-        case .audio: thumb = await audioArtwork(url)   // embedded cover art, if any
-        default: break
-        }
-
-        return try await seal(data, name: name, mime: type?.preferredMIMEType ?? "application/octet-stream",
-                              kind: k, thumb: thumb, to: destination, store: store)
-    }
-
     /// Encrypt + upload raw image data (from the camera or photo library, which give bytes not a
-    /// file URL) and return the tagged E2EE message body. Same envelope as `uploadFile`, with a
+    /// file URL) and return the tagged E2EE message body. Same envelope as a streamed file, with a
     /// downscaled thumbnail for the inline preview.
     static func uploadImage(_ picked: Data, to destination: Destination, store: BlobStore,
                             thumbEdge: Int = 480, progress: BlobStore.Progress? = nil) async throws -> Outgoing {
@@ -532,6 +505,28 @@ enum AttachmentService {
     /// Download + decrypt an attachment into a cached temp file (named so players/openers can
     /// sniff the type). Idempotent per blob.
     static func localFile(for a: ChatAttachment, store: BlobStore) async throws -> URL {
+        // One fetch per attachment at a time: a picture fetched on its own as it scrolls into
+        // view may be tapped (or shown twice) while that fetch is still running.
+        let key = AttachmentCacheName.fileName(blobId: a.blobId, digestB64: a.digestB64, keyB64: a.keyB64,
+                                               safeName: safeFileName(a.name))
+        return try await LocalFileFetches.shared.run(key) { try await fetchLocalFile(for: a, store: store) }
+    }
+
+    /// The decrypted copy already in the cache, if there is one. No network, ever: what a row
+    /// shows on screen comes only from here (or a tap), so scrolling tells the host nothing.
+    static func cachedFile(for a: ChatAttachment) -> URL? {
+        guard isSafeBlobId(a.blobId) else { return nil }
+        let dest = AttachmentCache.directory.appendingPathComponent(
+            AttachmentCacheName.fileName(blobId: a.blobId, digestB64: a.digestB64, keyB64: a.keyB64, safeName: safeFileName(a.name)))
+        guard FileManager.default.fileExists(atPath: dest.path),
+              let modified = (try? dest.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+              Date().timeIntervalSince(modified) < AttachmentCache.maxAge else { return nil }
+        return dest
+    }
+
+    private static func fetchLocalFile(for a: ChatAttachment, store: BlobStore) async throws -> URL {
+        // A wipe while this runs (sign-out, erase, reset) means its file is not put in place.
+        let generation = AttachmentCache.generation.current
         // Short-lived, backup-excluded, file-protected — see `AttachmentCache`.
         let dir = AttachmentCache.prepared()
         AttachmentCache.purgeExpired()
@@ -553,8 +548,11 @@ enum AttachmentService {
             // core — nothing is written to `dest` unless the whole blob checks out against the
             // digest and key the message carries. Neither copy is ever held in memory whole.
             guard let key = Data(base64Encoded: a.keyB64), let digest = Data(base64Encoded: digestB64) else { throw AttachmentError.crypto }
-            let sealed = dir.appendingPathComponent("\(a.blobId).part")
-            let opened = dir.appendingPathComponent("\(a.blobId).open")
+            // Per fetch: two messages may name one blob (with different keys), and their
+            // fetches must not write into each other's files.
+            let attempt = UUID().uuidString
+            let sealed = dir.appendingPathComponent("\(a.blobId)-\(attempt).part")
+            let opened = dir.appendingPathComponent("\(a.blobId)-\(attempt).open")
             defer {
                 try? FileManager.default.removeItem(at: sealed)
                 try? FileManager.default.removeItem(at: opened)
@@ -565,7 +563,9 @@ enum AttachmentService {
             } catch {
                 throw AttachmentError.crypto
             }
-            try AttachmentCache.adopt(opened, as: dest)
+            guard try AttachmentCache.generation.place(generation, at: dest, { try AttachmentCache.adopt(opened, as: dest) }) else {
+                throw AttachmentError.download
+            }
             return dest
         }
         // An attachment from a pre-libsignal build (≤ 40): small, single-shot, in memory — so
@@ -578,7 +578,9 @@ enum AttachmentService {
         guard plain.count <= AttachmentLimits.inMemoryCap else { throw AttachmentError.oversized }
         // Players/openers need a real file; it is written with the strongest protection the
         // platform offers and does not outlive a day, a relaunch or a sign-out.
-        try AttachmentCache.write(plain, to: dest)
+        guard try AttachmentCache.generation.place(generation, at: dest, { try AttachmentCache.write(plain, to: dest) }) else {
+            throw AttachmentError.download
+        }
         return dest
     }
 
@@ -598,13 +600,14 @@ enum AttachmentService {
         return String(cleaned.suffix(120))
     }
 
-    /// A small JPEG poster frame for a video, for the in-chat preview.
+    /// A video's poster frame for the in-chat preview, as sharp as fits (`ChatPreview`).
     static func videoThumb(_ url: URL) async -> Data? {
         let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 480, height: 480)
+        let edge = ChatPreview.steps[0].edge
+        gen.maximumSize = CGSize(width: edge, height: edge)
         guard let cg = try? await gen.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image else { return nil }
-        return jpeg(cg)
+        return ChatPreview.jpeg(cg)
     }
 
     /// Embedded cover art from an audio file (ID3/MP4 metadata), downscaled to a JPEG thumbnail.
@@ -623,7 +626,9 @@ enum AttachmentService {
     }
 
     /// Encode a CGImage to a downscaled JPEG (max 480px, quality 0.45).
-    private static func jpeg(_ cg: CGImage) -> Data? {
+    private static func jpeg(_ source: CGImage) -> Data? {
+        // Into a generic colour space: the source's own ICC profile stays here (M5).
+        guard let cg = SafeImage.neutralColor(source) else { return nil }
         let maxDim: CGFloat = 480
         let w = CGFloat(cg.width), h = CGFloat(cg.height)
         let scale = min(1, maxDim / max(w, h))
@@ -640,6 +645,145 @@ enum AttachmentService {
 
     static func formattedSize(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+/// In-flight attachment fetches, by cache name: a second caller waits for the first.
+private actor LocalFileFetches {
+    static let shared = LocalFileFetches()
+    private var running: [String: Task<URL, Error>] = [:]
+
+    func run(_ key: String, _ fetch: @escaping @Sendable () async throws -> URL) async throws -> URL {
+        if let task = running[key] { return try await task.value }
+        let task = Task { try await fetch() }
+        running[key] = task
+        defer { running[key] = nil }
+        return try await task.value
+    }
+}
+
+/// Whether the connection costs the user (cellular, a hotspot) or they asked to save data (Low
+/// Data Mode), from `NWPathMonitor`. Asking before its first answer waits for that answer
+/// (it comes at once after the monitor starts), so a chat opened at launch is not mistaken for
+/// a costly one.
+final class NetworkCost: @unchecked Sendable {
+    static let shared = NetworkCost()
+    private let monitor = NWPathMonitor()
+    private let lock = NSLock()
+    private var costly = true
+    private var known = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            self.lock.lock()
+            self.costly = path.isExpensive || path.isConstrained || path.status != .satisfied
+            self.known = true
+            let resume = self.waiting
+            self.waiting = []
+            self.lock.unlock()
+            resume.forEach { $0.resume() }
+        }
+        monitor.start(queue: DispatchQueue(label: "io.skwod.netcost"))
+    }
+
+    /// Costly or not; until the monitor has answered, waits for it.
+    func isExpensive() async -> Bool {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if known { lock.unlock(); c.resume() } else { waiting.append(c); lock.unlock() }
+        }
+        return lock.withLock { costly }
+    }
+}
+
+// MARK: - Fetched at sync time (build 54 review, M2)
+
+extension Notification.Name {
+    /// A picture's full file was fetched at sync time. `object`: its blob id.
+    static let skwodAttachmentReady = Notification.Name("skwod.attachment.ready")
+}
+
+/// The full pictures of chat messages that just SYNCED (a DM filed from the mailbox, a channel
+/// fetched on an event or a catch-up), downloaded then — whether or not anyone looks at them —
+/// under `AttachmentLimits.mayAutoDownload` (pictures ≤ 15 MB, not on a metered or Low Data
+/// connection; never the feed). So the time of a download says when this device synced, which
+/// the host knows anyway, and not when a message was looked at. One at a time, for the skwod
+/// that was current when it synced, with that skwod's own session.
+@MainActor
+final class AttachmentPrefetch {
+    static let shared = AttachmentPrefetch()
+
+    private struct Job {
+        let attachment: ChatAttachment; let store: BlobStore; let ticket: BindTicket; let generation: Int
+        /// A blocked sender's picture: fetched like any other, then dropped unread (M7).
+        let discard: Bool
+    }
+    private var queue: [Job] = []
+    private var seen: Set<String> = []
+    private var task: Task<Void, Never>?
+    private var taskId: UUID?
+
+    /// `bodies`: decrypted bodies just synced in the skwod `ticket` names, already filtered
+    /// (`AttachmentPrefetchRule.action`; `discard` for a blocked sender). Nothing is queued unless that skwod is still the
+    /// bound one right now; the job keeps its own session and ticket.
+    func synced(_ bodies: [(content: String?, createdAt: Int64, discard: Bool)], ticket: BindTicket, app: AppState) {
+        guard app.holds(ticket), let store = BlobStore(app: app) else { return }
+        if seen.count > 5000 { seen.removeAll() }
+        let generation = AttachmentCache.generation.current
+        for body in bodies where AttachmentPrefetchRule.recent(createdAt: body.createdAt) {
+            guard let content = body.content, let a = ChatTags.parse(content).attachment, a.kind == .image, a.thumbB64 != nil,
+                  a.size >= 0, a.size <= Int64(AttachmentLimits.autoCap),
+                  seen.insert(a.blobId + "|" + a.keyB64).inserted else { continue }
+            queue.append(Job(attachment: a, store: store, ticket: ticket, generation: generation, discard: body.discard))
+        }
+        guard task == nil, !queue.isEmpty else { return }
+        let id = UUID()
+        taskId = id
+        task = Task { [weak self] in
+            await self?.drain(app)
+            // Only its own handle: a `cancelAll` + new drain since then keeps the new one.
+            if self?.taskId == id { self?.task = nil }
+        }
+    }
+
+    /// Sign-out, erase, reset: called BEFORE the cache is wiped. Nothing queued runs, and what
+    /// is running puts nothing in place (`CacheGeneration`).
+    func cancelAll() {
+        task?.cancel(); task = nil; taskId = nil
+        queue.removeAll(); seen.removeAll()
+    }
+
+    private func still(_ job: Job, _ app: AppState) -> Bool {
+        app.holds(job.ticket) && app.session?.token == job.store.token && AttachmentCache.generation.isCurrent(job.generation)
+    }
+
+    private func drain(_ app: AppState) async {
+        while !queue.isEmpty, !Task.isCancelled {
+            let job = queue.removeFirst()
+            let a = job.attachment
+            // Never against another skwod, session or cache than the one it was queued for.
+            guard still(job, app) else { continue }
+            let expensive = await NetworkCost.shared.isExpensive()
+            guard !Task.isCancelled, still(job, app) else { continue }
+            guard AttachmentLimits.mayAutoDownload(kind: .image, declaredSize: a.size, surface: .chat, expensiveNetwork: expensive) else {
+                seen.remove(a.blobId + "|" + a.keyB64)   // the rule said no: tap-to-load
+                continue
+            }
+            if job.discard {
+                // Someone this account blocked (`AttachmentPrefetchRule.Action.fetchAndDiscard`):
+                // the same request as for anyone else, into memory (bounded by the same
+                // limit) and dropped — never decrypted, never written, never shown.
+                _ = try? await job.store.download(a.blobId, token: a.token, limit: AttachmentLimits.ciphertextLimit(forPlaintext: Int(a.size)))
+                continue
+            }
+            guard AttachmentService.cachedFile(for: a) == nil else { continue }
+            guard let file = try? await AttachmentService.localFile(for: a, store: job.store) else { continue }
+            // Signed out, erased or switched while it ran: what it wrote does not stay.
+            guard !Task.isCancelled, still(job, app) else { try? FileManager.default.removeItem(at: file); continue }
+            NotificationCenter.default.post(name: .skwodAttachmentReady, object: a.blobId)
+        }
     }
 }
 
@@ -676,16 +820,26 @@ final class AttachmentLoader: ObservableObject {
     }
 }
 
-/// An encrypted image: instant thumbnail, tap to fetch + view the full-resolution original.
+/// An encrypted image: instant thumbnail, then — once the full picture is here — the picture
+/// itself at a decent resolution, so it does not stay the blurry preview it arrived with. The
+/// full picture comes without a tap only when it was fetched at SYNC time
+/// (`AttachmentPrefetch`, under `AttachmentLimits.mayAutoDownload`: chat, small, not on a
+/// metered or Low Data connection); otherwise a tap fetches it, and the row shows it from then
+/// on. Tap opens the full-resolution original.
 private struct ImageAttachmentView: View {
     let a: ChatAttachment
     @EnvironmentObject private var app: AppState
     @StateObject private var loader = AttachmentLoader()
     @State private var showFull = false
+    /// The full picture, decoded to `inlineEdge` (off the main thread).
+    @State private var inline: Image?
+
+    /// Longest edge of the in-row picture: the bubble is at most 340 pt wide, at 3×.
+    static let inlineEdge = 1024
 
     var body: some View {
         Group {
-            if let img = AttachmentThumb.image(for: a) {
+            if let img = inline ?? AttachmentThumb.image(for: a) {
                 Button {
                     showFull = true
                     Task { await loader.fetch(a, app: app) }
@@ -701,6 +855,22 @@ private struct ImageAttachmentView: View {
             } else {
                 FileAttachmentView(a: a)   // no preview — behave like a file
             }
+        }
+        .task(id: a.blobId) {
+            inline = AttachmentThumb.inline(for: a)
+            // Only what sync already fetched (`AttachmentPrefetch`); otherwise a tap. Never a
+            // request because this row appeared.
+            guard inline == nil, loader.localURL == nil, let cached = AttachmentService.cachedFile(for: a) else { return }
+            loader.localURL = cached
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .skwodAttachmentReady)) { note in
+            guard inline == nil, loader.localURL == nil, note.object as? String == a.blobId,
+                  let cached = AttachmentService.cachedFile(for: a) else { return }
+            loader.localURL = cached
+        }
+        .task(id: loader.localURL) {
+            guard inline == nil, let url = loader.localURL else { return }
+            inline = await AttachmentThumb.decodeInline(a, from: url, maxEdge: Self.inlineEdge)
         }
         .sheet(isPresented: $showFull) {
             DismissableSheet {
@@ -731,7 +901,7 @@ private struct FullImageView: View {
             // Drawn from memory: only within the fixed in-memory bound, whatever the host's limit.
             if let url = loader.localURL, a.size <= Int64(AttachmentLimits.inMemoryCap),
                let data = try? Data(contentsOf: url), let img = Image(data: data) {
-                img.resizable().scaledToFit()
+                ZoomableImage(image: img)
             } else if let error = loader.error {
                 Text(error).foregroundStyle(.orange)
             } else {
@@ -756,39 +926,53 @@ private struct FullImageView: View {
     }
 }
 
-/// An encrypted video: poster frame + play; downloads, decrypts, then plays inline with AVKit.
+/// An encrypted video: poster frame + play. A tap downloads and decrypts it, then opens it full
+/// screen with the system's playback controls (build 55; it used to play only in the row, with
+/// no way to make it bigger). Inside the app's own window, so app lock and screen security still
+/// cover it. Share (iPhone) / Show in Finder (Mac), the same as a full-size picture.
 private struct VideoAttachmentView: View {
     let a: ChatAttachment
     @EnvironmentObject private var app: AppState
     @StateObject private var loader = AttachmentLoader()
     @State private var player: AVPlayer?
+    @State private var showFull = false
 
     var body: some View {
-        Group {
-            if let player {
-                VideoPlayer(player: player)
-                    .frame(width: 340, height: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else {
-                Button { Task { await start() } } label: {
-                    ZStack {
-                        poster
-                        if loader.busy {
-                            ProgressView().tint(.white)
-                        } else {
-                            Image(systemName: "play.circle.fill")
-                                .font(.system(size: 44)).foregroundStyle(.white.opacity(0.9))
-                                .shadow(radius: 6)
-                        }
-                    }
+        Button { Task { await open() } } label: {
+            ZStack {
+                poster
+                if loader.busy {
+                    ProgressView().tint(.white)
+                } else {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 44)).foregroundStyle(.white.opacity(0.9))
+                        .shadow(radius: 6)
                 }
-                .buttonStyle(.plain)
+            }
+            .overlay(alignment: .topTrailing) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+                    .padding(6).background(.black.opacity(0.45), in: Circle()).padding(8)
+                    .accessibilityHidden(true)
             }
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Play video \(a.name) full screen")
         .overlay(alignment: .bottomLeading) {
             if let error = loader.error {
-                Text(error).font(.caption2).foregroundStyle(.orange).padding(6)
+                Text(error).font(.skMicro).foregroundStyle(.orange).padding(6)
             }
+        }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showFull, onDismiss: { player?.pause() }) { fullScreen }
+        #else
+        .sheet(isPresented: $showFull, onDismiss: { player?.pause() }) { fullScreen }
+        #endif
+    }
+
+    @ViewBuilder private var fullScreen: some View {
+        if let player, let url = loader.localURL {
+            FullVideoView(player: player, url: url, name: a.name)
         }
     }
 
@@ -801,17 +985,62 @@ private struct VideoAttachmentView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(.white.opacity(0.06))
                 .frame(width: 340, height: 220)
-                .overlay(Text(a.name).font(.caption).foregroundStyle(.white.opacity(0.5)).padding())
+                .overlay(Text(a.name).font(.skCaption).foregroundStyle(.white.opacity(0.5)).padding())
         }
     }
 
-    private func start() async {
+    private func open() async {
         await loader.fetch(a, app: app)
-        if let url = loader.localURL {
-            let p = AVPlayer(url: url)
-            player = p
-            p.play()
+        guard let url = loader.localURL else { return }
+        if player == nil { player = AVPlayer(url: url) }
+        showFull = true
+        player?.play()
+    }
+}
+
+/// A chat video, full screen: the system player (play, pause, scrub, volume) and a way out.
+private struct FullVideoView: View {
+    let player: AVPlayer
+    let url: URL
+    let name: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.ignoresSafeArea()
+            VideoPlayer(player: player).ignoresSafeArea(edges: .bottom)
+            HStack(spacing: 12) {
+                Button { player.pause(); dismiss() } label: {
+                    Image(systemName: "xmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                        .frame(width: 36, height: 36).background(.black.opacity(0.5), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close")
+                Spacer()
+                #if os(macOS)
+                Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: {
+                    Label("Show in Finder", systemImage: "folder").font(.skFootnote.weight(.semibold))
+                        .foregroundStyle(.white).padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(.black.opacity(0.5), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                #else
+                // The share sheet's "Save Video" is how a picture is saved too.
+                ShareLink(item: url) {
+                    Image(systemName: "square.and.arrow.up").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                        .frame(width: 36, height: 36).background(.black.opacity(0.5), in: Circle())
+                }
+                .accessibilityLabel("Share or save")
+                #endif
+            }
+            .padding(.horizontal, 16).padding(.top, 12)
         }
+        #if os(macOS)
+        .frame(minWidth: 720, minHeight: 480)
+        #endif
+        .onAppear { player.play() }
+        .onDisappear { player.pause() }
     }
 }
 
@@ -840,16 +1069,16 @@ private struct AudioAttachmentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(a.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                Text(a.name).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                 if audio.duration > 0 {
                     ProgressView(value: min(audio.progress, 1))
                         .tint(.skAccent)
                 } else {
                     Text(AttachmentService.formattedSize(a.size))
-                        .font(.caption).foregroundStyle(.white.opacity(0.5))
+                        .font(.skCaption).foregroundStyle(.white.opacity(0.5))
                 }
                 if let error = loader.error {
-                    Text(error).font(.caption2).foregroundStyle(.orange)
+                    Text(error).font(.skMicro).foregroundStyle(.orange)
                 }
             }
         }
@@ -918,11 +1147,11 @@ private struct FileAttachmentView: View {
             Image(systemName: "doc.fill")
                 .font(.system(size: 26)).foregroundStyle(.skAccent.opacity(0.8))
             VStack(alignment: .leading, spacing: 2) {
-                Text(a.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                Text(a.name).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                 Text(AttachmentService.formattedSize(a.size))
-                    .font(.caption).foregroundStyle(.white.opacity(0.5))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.5))
                 if let error = loader.error {
-                    Text(error).font(.caption2).foregroundStyle(.orange)
+                    Text(error).font(.skMicro).foregroundStyle(.orange)
                 }
             }
             Spacer(minLength: 8)
@@ -979,6 +1208,33 @@ enum AttachmentThumb {
         c.countLimit = 300
         return c
     }()
+
+    /// Full pictures decoded for the row, by the content they show (blob, digest and key).
+    private static let inlineCache: NSCache<NSString, Box> = {
+        let c = NSCache<NSString, Box>()
+        c.countLimit = 60
+        return c
+    }()
+
+    private static func inlineKey(_ a: ChatAttachment) -> NSString {
+        AttachmentCacheName.fileName(blobId: a.blobId, digestB64: a.digestB64, keyB64: a.keyB64, safeName: "") as NSString
+    }
+
+    @MainActor static func inline(for a: ChatAttachment) -> Image? { inlineCache.object(forKey: inlineKey(a))?.image }
+
+    /// Decode the fetched picture at `maxEdge`, bounded like every inbound image (`SafeImage`),
+    /// off the main thread; only within the fixed in-memory bound.
+    @MainActor static func decodeInline(_ a: ChatAttachment, from url: URL, maxEdge: Int) async -> Image? {
+        guard a.size <= Int64(AttachmentLimits.inMemoryCap) else { return nil }
+        let cg = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+            return SafeImage.decode(data, maxEdge: maxEdge)
+        }.value
+        guard let cg else { return nil }
+        let img = Image(decorative: cg, scale: 1)
+        inlineCache.setObject(Box(img), forKey: inlineKey(a))
+        return img
+    }
 
     @MainActor static func image(for a: ChatAttachment) -> Image? {
         guard let b64 = a.thumbB64 else { return nil }

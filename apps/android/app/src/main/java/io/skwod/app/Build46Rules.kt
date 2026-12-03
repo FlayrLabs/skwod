@@ -297,7 +297,8 @@ object ClipboardImage {
  * and a server has no link other than an invite.
  */
 object ServerMenu {
-    enum class Item { MUTE, INVITE, RENAME, ICON, PERMISSIONS, LEAVE, DELETE }
+    /** [COPY_LINK]: the skwod's link with no invite code — signs a member in on their own devices. */
+    enum class Item { MUTE, INVITE, COPY_LINK, RENAME, ICON, PERMISSIONS, LEAVE, DELETE }
 
     /** Who owns a server, as far as THIS device can tell. */
     enum class Ownership {
@@ -326,7 +327,7 @@ object ServerMenu {
      * warning ([warns]); the host enforces both anyway.
      */
     fun items(ownership: Ownership, hostSaysOwner: Boolean = false): List<Item> = buildList {
-        add(Item.MUTE); add(Item.INVITE)
+        add(Item.MUTE); add(Item.INVITE); add(Item.COPY_LINK)
         val owner = ownership == Ownership.OWNER
         if (owner) { add(Item.RENAME); add(Item.ICON); add(Item.PERMISSIONS) }
         add(when (ownership) {

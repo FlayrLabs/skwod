@@ -110,12 +110,12 @@ fn voice_code(e: &skwod_sync::ClientError) -> Option<&'static str> {
     let said = |body: &str, field: &str| serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v[field].as_str().map(str::to_string));
     match e {
         // Only these codes are read: a host's words are never shown.
-        ClientError::Status { status: 503, body } => Some(match said(body, "code").as_deref() {
+        ClientError::Status { status: 503, body, .. } => Some(match said(body, "code").as_deref() {
             Some("voice_starting") => "starting",
             Some("voice_off") => "off",
             _ => "unreachable", // the host is stopped, or a gateway answered for it
         }),
-        ClientError::Status { status: 403 | 404, body } => {
+        ClientError::Status { status: 403 | 404, body, .. } => {
             matches!(said(body, "error").as_deref(), Some("forbidden" | "not found" | "waiting for approval")).then_some("no_access")
         }
         ClientError::Status { status: 502 | 504, .. } | ClientError::Transport(_) => Some("unreachable"),
@@ -395,18 +395,32 @@ pub struct ContactStatus {
     /// The user compared the account safety number, and the contact's devices are still exactly
     /// the ones it covered.
     pub verified: bool,
-    /// The contact WAS verified and their device set has changed since (a device added or
-    /// removed, or one nobody vouched for). Every send to them fails with `IdentityChanged`
-    /// until the user verifies again or accepts the change.
+    /// Messages with them are ON HOLD until the user accepts or verifies (build 55): their
+    /// security key changed — a device nobody of theirs vouched for (a new phone, a reinstall,
+    /// a reset — or someone posing as them), or they were verified and their devices changed
+    /// since. Direct messages to them wait in the outbox as `held` and are not encrypted to
+    /// the new key; what the new key sends is held (`held_incoming`). Show the banner.
     pub sends_held: bool,
     /// Devices of theirs this device accepts and sends to.
     pub devices: u32,
-    /// Devices the server lists for them that no device of theirs vouched for (held).
+    /// Devices the server lists for them that no device of theirs vouched for and that the user
+    /// did not block: the new key(s) on hold.
     pub unvouched_devices: u32,
     /// The device-and-key set "Accept" would take on, as a fingerprint (build 45, audit L2).
     /// Read it with the rest of this status when the banner is drawn and pass it back to
     /// `accept_identity_change`: only that exact set is accepted.
     pub accept_fingerprint: String,
+    /// Messages from their new key held until the user accepts (build 55). Show them as ONE
+    /// row ("N messages from <Name>'s new key — held until you accept"), never their content.
+    #[uniffi(default = 0)]
+    pub held_incoming: u32,
+    /// The user blocked a key their account lists ("Block this key"): nothing goes to it and
+    /// what it sends is dropped. `unblock_identity_change` undoes it.
+    #[uniffi(default = false)]
+    pub key_blocked: bool,
+    /// They were verified before their devices changed (the banner may say so).
+    #[uniffi(default = false)]
+    pub was_verified: bool,
 }
 
 /// A device that finished QR pairing: its session and its new device id.
@@ -619,6 +633,8 @@ const CURSOR_PREFIX: &str = "sync-cursor:";
 const REACTIONS_PREFIX: &str = "reactions:";
 /// Pages a single catch-up may fetch (× 100 messages) before it yields; the next call continues.
 const MAX_CATCHUP_PAGES: usize = 50;
+/// Channels read again after one key decision, at most (the rest on the next pass).
+const MAX_REREAD_CHANNELS: usize = 32;
 /// A first sync keeps walking back until it holds this many CHAT messages (a channel whose
 /// recent traffic is mostly a whiteboard would otherwise open empty)…
 const FIRST_SYNC_CHAT_TARGET: u32 = 100;
@@ -1444,6 +1460,12 @@ impl SkwodClient {
             (engine.take_security_notices(), engine.user_id().map(str::to_string))
         };
         let mut out = Vec::with_capacity(notices.len());
+        // Build 55: a key change is ONE notice. When a hold starts (`identity_changed` naming no
+        // device), the per-device "unverified device" notices of the same contact in the same
+        // batch say nothing more and are not raised separately.
+        let hold_started: std::collections::HashSet<String> =
+            notices.iter().filter(|n| n.kind == "identity_changed" && n.device_id.is_empty()).map(|n| n.user_id.clone()).collect();
+        let notices: Vec<_> = notices.into_iter().filter(|n| !(n.kind == "unverified_contact_device" && hold_started.contains(&n.user_id))).collect();
         for n in notices {
             let about_contact = !n.user_id.is_empty()
                 && me.as_deref() != Some(n.user_id.as_str())
@@ -1495,7 +1517,10 @@ impl SkwodClient {
     pub async fn verify_contact(&self, user_id: String, safety_number: String) -> Result<(), CoreError> {
         let result = self.engine.lock().await.verify_contact(&user_id, &safety_number).await;
         self.persist().await;
-        Ok(result?)
+        result?;
+        // Verifying a held new key accepts it: channel rows held from it are read now.
+        self.reread_released_channels().await;
+        Ok(())
     }
 
     /// Remove the verified mark from a contact.
@@ -1566,7 +1591,49 @@ impl SkwodClient {
     pub async fn contact_status(&self, user_id: String) -> ContactStatus {
         let engine = self.engine.lock().await;
         let (verified, sends_held, devices, unvouched_devices) = engine.contact_status(&user_id);
-        ContactStatus { verified, sends_held, devices, unvouched_devices, accept_fingerprint: engine.accept_fingerprint(&user_id) }
+        ContactStatus {
+            verified,
+            sends_held,
+            devices,
+            unvouched_devices,
+            accept_fingerprint: engine.accept_fingerprint(&user_id),
+            held_incoming: engine.held_message_count(&user_id),
+            key_blocked: engine.contact_key_blocked(&user_id),
+            was_verified: engine.contact_was_verified(&user_id),
+        }
+    }
+
+    /// "Block this key": the user does not take `user_id`'s new security key. `shown` is the
+    /// `accept_fingerprint` the banner was drawn from (as for `accept_identity_change`; a
+    /// changed listing fails with `IdentityChanged`). Messages held from that key are
+    /// discarded, anything it sends later is dropped unread, nothing is sent to it, and direct
+    /// messages that were on hold for it are no longer held (with no trusted device of theirs
+    /// left they fail: "Not sent"). This account's other devices are told.
+    pub async fn reject_identity_change(&self, user_id: String, shown: String) -> Result<(), CoreError> {
+        let result = self.engine.lock().await.reject_identity_change(&user_id, &shown).await;
+        self.persist().await;
+        result?;
+        self.flush_outbox().await;
+        Ok(())
+    }
+
+    /// Undo "Block this key" for `user_id`: their new key is on hold again, and the banner asks.
+    pub async fn unblock_identity_change(&self, user_id: String) {
+        self.engine.lock().await.unblock_identity_change(&user_id);
+        self.persist().await;
+    }
+
+    /// Contacts a message arrived from that is held because their security key changed, since
+    /// the last call — at most once per key change. A notification for one may say only
+    /// "Message held: <Name>'s security key changed" (and only with a name the app trusts for
+    /// that user); never what was held. Call after an inbox sync, in the app and in the
+    /// notification extension.
+    pub async fn take_held_arrivals(&self) -> Vec<String> {
+        let users = self.engine.lock().await.take_held_arrivals();
+        if !users.is_empty() {
+            self.persist().await;
+        }
+        users
     }
 
     /// The user chose to continue with a contact whose devices changed or include one nobody
@@ -1579,7 +1646,14 @@ impl SkwodClient {
         let result = self.engine.lock().await.accept_identity_change(&PeerId { user_id, device_id }, &shown).await;
         self.store_inbound_dms().await;
         self.persist().await;
-        Ok(result?)
+        result?;
+        // Channel rows held from the accepted key are read now (its sender key was just
+        // released with the rest of what it sent). Siblings do the same when the decision
+        // reaches them (`reread_released_channels` after each inbox pass).
+        self.reread_released_channels().await;
+        // What waited on hold for them goes out now, in the order it was written.
+        self.flush_outbox().await;
+        Ok(())
     }
 
     /// "Let in": approve a user the app shows as HELD in a server (the server lists them, but no
@@ -1739,6 +1813,8 @@ impl SkwodClient {
         let result = self.engine.lock().await.sync_inbox().await;
         self.store_inbound_dms().await;
         self.persist().await;
+        // A sibling's accept may have arrived in this pass.
+        self.reread_released_channels().await;
         // Whatever was decrypted is reported even if the pass then failed part-way.
         let events = self.take_dm_events().await;
         if events.is_empty() {
@@ -1788,6 +1864,7 @@ impl SkwodClient {
         let result = self.engine.lock().await.sync_inbox().await;
         self.store_inbound_dms().await;
         self.persist().await;
+        self.reread_released_channels().await;
         result?;
         Ok(self.history_scope(&format!("dm:{conversation_id}")))
     }
@@ -1989,6 +2066,8 @@ impl SkwodClient {
         let result = self.engine.lock().await.process_control_inbox(&my_user_id).await;
         self.store_inbound_dms().await;
         self.persist().await;
+        // A sibling's accept may have arrived in this pass.
+        self.reread_released_channels().await;
         Ok(result?)
     }
 
@@ -2626,7 +2705,7 @@ impl SkwodClient {
         if self.cache.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             return Err(CoreError::Invalid { detail: "no cache attached — restored keys could not be persisted".into() });
         }
-        let too_new = |e: &skwod_sync::ClientError| matches!(e, skwod_sync::ClientError::Status { status: 409, body } if body.contains("recovery key was set less than 7 days ago"));
+        let too_new = |e: &skwod_sync::ClientError| matches!(e, skwod_sync::ClientError::Status { status: 409, body, .. } if body.contains("recovery key was set less than 7 days ago"));
         let fetched = self.engine.lock().await.fetch_key_backup().await;
         let resp = match fetched {
             Ok(v) => v,
@@ -3183,6 +3262,24 @@ impl SkwodClient {
     }
 
     /// The cursor-driven sync behind `fetch_channel_messages` / `fetch_aux_messages`.
+    /// Read again the channels where rows were held from a device accepted since
+    /// (`Engine::channels_to_reread`): the user accepted or verified a contact's new key here,
+    /// or a sibling's accept arrived. Without this the rows would wait until the channel is
+    /// next opened. Best-effort: a re-read that fails is tried again on the next call or
+    /// catch-up (the rows stay held until one is filed).
+    async fn reread_released_channels(&self) {
+        let Some(me) = self.self_user.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+        let channels = self.engine.lock().await.channels_to_reread();
+        if channels.is_empty() {
+            return;
+        }
+        for channel_id in channels.into_iter().take(MAX_REREAD_CHANNELS) {
+            let _ = self.catch_up(&channel_id, &me).await;
+        }
+        self.store_inbound_dms().await;
+        self.persist().await;
+    }
+
     async fn catch_up(&self, channel_id: &str, my_user_id: &str) -> Result<(), CoreError> {
         use skwod_sync::PageCursor;
         let scope = format!("channel:{channel_id}");
@@ -3190,6 +3287,40 @@ impl SkwodClient {
         let mut engine = self.engine.lock().await;
         // Sender keys that arrived since the last sync.
         let _ = engine.sync_inbox().await;
+        // Rows written by a device this one did not accept then, and does now (the user accepted
+        // a contact's new key): read them again, from the earliest — the cursor is past them.
+        // `0`: their time is unknown (an earlier build left placeholders for them): from the
+        // channel's oldest placeholder.
+        if let Some(at) = engine.channel_rewind(channel_id) {
+            let oldest_placeholder = || self.history_limit(&scope, i64::MAX, 100_000).into_iter().filter(|m| m.is_undecryptable).map(|m| m.created_at).min();
+            let from = if at > 0 { Some(at) } else { oldest_placeholder() };
+            let mut filed = true;
+            if let Some(mut after) = from.map(|t| t.saturating_sub(1)) {
+                for _ in 0..MAX_CATCHUP_PAGES {
+                    let page = match engine.channel_page(channel_id, my_user_id, PageCursor::After(after)).await {
+                        Ok(page) => page,
+                        // The channel is gone, or this account is no longer in it: nothing will
+                        // ever be read again there — the held rows are done with, not retried on
+                        // every inbox pass.
+                        Err(e) if channel_gone(&e) => break,
+                        Err(_) => {
+                            filed = false;
+                            break;
+                        }
+                    };
+                    self.store_page(channel_id, &page);
+                    let next = page.max_updated_at.max(after + 1);
+                    if page.rows < skwod_sync::PAGE || next <= after {
+                        break;
+                    }
+                    after = next;
+                }
+            }
+            // Held until the re-read went through: a failed fetch tries again next time.
+            if filed {
+                engine.channel_reread(channel_id);
+            }
+        }
         // After a restore onto an install that already has a cache (the device was moved away
         // and back), the cursor is ahead of the gap: while this install was stopped it still
         // paged past rows it could not use. Walk back once, as on a first sync — the walk
@@ -3388,7 +3519,7 @@ mod voice_tests {
     use super::*;
 
     fn status(status: u16, body: &str) -> Option<&'static str> {
-        voice_code(&skwod_sync::ClientError::Status { status, body: body.into() })
+        voice_code(&skwod_sync::ClientError::Status { status, body: body.into(), retry_after: None })
     }
 
     #[test]
@@ -3930,8 +4061,27 @@ impl SkwodClient {
     }
 }
 
+/// A channel read refused for good (403: no longer a member, 404: deleted), as opposed to "not
+/// now" (offline, rate-limited, the server having a moment).
+fn channel_gone(e: &skwod_sync::EngineError) -> bool {
+    matches!(e, skwod_sync::EngineError::Client(skwod_sync::ClientError::Status { status: 403 | 404 | 410, .. }))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_held_channel_reread_ends_on_a_channel_that_is_gone_and_retries_otherwise() {
+        use skwod_sync::{ClientError, EngineError};
+        let status = |s| EngineError::Client(ClientError::Status { status: s, body: String::new(), retry_after: None });
+        for s in [403, 404, 410] {
+            assert!(super::channel_gone(&status(s)), "{s}");
+        }
+        for s in [401, 408, 429, 500, 503] {
+            assert!(!super::channel_gone(&status(s)), "{s}");
+        }
+        assert!(!super::channel_gone(&EngineError::Client(ClientError::Transport("offline".into()))));
+    }
+
     use super::*;
 
     /// A server-chosen instance id is used as it is only when it is 1–64 characters of

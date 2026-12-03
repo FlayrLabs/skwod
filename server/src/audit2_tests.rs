@@ -282,6 +282,27 @@ async fn h2_an_instance_ban_survives_signing_up_again() {
 }
 
 #[tokio::test]
+async fn l7_banned_and_taken_names_answer_only_with_a_valid_invite_code() {
+    let state = test_state().await;
+    let (app, _owner, host, server, _) = hosted(&state).await;
+    let code = invite(&app, &host, &server, json!({ "kind": "code" })).await;
+    let (mallory, _) = waiting(&app, &code, "mallory").await;
+    assert_eq!(send(&app, "DELETE", &format!("/api/auth/users/{mallory}?ban=1"), Some(&host), None).await.0, StatusCode::OK);
+    let _ = member(&app, &host, &server, "alice").await;
+    // Without a valid code a banned name, a taken name and a free name all read the same: no
+    // one can probe which names the owner banned (or which are in use).
+    for name in ["mallory", "alice", "nobody_here"] {
+        assert_eq!(join_as(&app, name, "not-a-real-code").await.0, StatusCode::FORBIDDEN, "{name} with a bad code");
+    }
+    let (status, _) = send(&app, "POST", "/api/auth/signup", None, Some(json!({ "username": "mallory", "password": "password123" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "banned name, no code");
+    // With a valid code, the answers are as before.
+    let fresh = invite(&app, &host, &server, json!({ "kind": "code" })).await;
+    assert_eq!(join_as(&app, "mallory", &fresh).await.0, StatusCode::CONFLICT);
+    assert_eq!(join_as(&app, "alice", &fresh).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn h2_the_waiting_room_has_no_lan_key_and_an_unadmitted_account_hears_no_conversation() {
     let state = test_state().await;
     let (app, _owner, host, server, _) = hosted(&state).await;

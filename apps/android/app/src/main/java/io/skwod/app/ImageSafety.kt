@@ -179,6 +179,11 @@ object SafeImage {
         }
     } catch (_: Throwable) { null }
 
+    /** Decoded upright (EXIF orientation applied) for editing — pixels only, at most [maxEdge]. */
+    fun decodeUpright(data: ByteArray, maxEdge: Int): Bitmap? = try {
+        decode(data, maxEdge)?.let { applyOrientation(it, orientation(data)) }
+    } catch (_: Throwable) { null }
+
     /** Animated images carry no camera metadata and would be frozen by a re-encode: sent as is. */
     fun sendAsIs(data: ByteArray): Boolean = sniff(data).let { it == Format.GIF || it == Format.ANIMATED_WEBP }
 

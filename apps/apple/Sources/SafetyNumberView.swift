@@ -30,6 +30,8 @@ struct SafetyNumberView: View {
 
     /// The number ON SCREEN. Verification is requested for exactly this value.
     @State private var number: String?
+    /// Build 55: "Accept new key" asks once.
+    @State private var confirmAccept = false
     /// The (directional) QR payload shown with it.
     @State private var qr: String?
     @State private var failed = false
@@ -47,7 +49,7 @@ struct SafetyNumberView: View {
             ScrollView {
                 VStack(spacing: 18) {
                     header
-                    if let status, status.sendsHeld || status.unvouchedDevices > 0 { changedCard(status) }
+                    if let status, status.sendsHeld { changedCard(status) }
                     if let number {
                         if let qr {
                             QRCodeView(text: qr, size: 190).accessibilityLabel("Safety number QR code")
@@ -64,12 +66,12 @@ struct SafetyNumberView: View {
                         verifyControls
                     } else if failed {
                         Text("Couldn't work out a safety number. \(peerName) may not have set up a device yet, or you're offline.")
-                            .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center)
+                            .font(.skCaption).foregroundStyle(.orange).multilineTextAlignment(.center)
                     } else {
                         ProgressView().tint(.skAccent)
                     }
                     if let problem {
-                        Text(problem).font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center)
+                        Text(problem).font(.skCaption).foregroundStyle(.orange).multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Button("Done") { dismiss() }
@@ -98,13 +100,14 @@ struct SafetyNumberView: View {
 
     private var header: some View {
         VStack(spacing: 10) {
-            Image(systemName: status?.verified == true ? "checkmark.shield.fill" : "shield.lefthalf.filled")
-                .font(.system(size: 48))
-                .foregroundStyle(status?.verified == true ? Color.green : .skAccent)
+            Image(systemName: status?.verified == true ? "checkmark.shield" : "shield.lefthalf.filled")
+                .font(.system(size: 48, weight: .light))
+                .foregroundStyle(status?.verified == true ? Color.white.opacity(0.7) : .skAccent)
+                .accessibilityLabel(status?.verified == true ? "Verified" : "Not verified")
             Text(status?.verified == true ? "\(peerName) is verified" : "Verify \(peerName)")
-                .font(.title2.bold()).foregroundStyle(.white)
+                .font(.skTitle.bold()).foregroundStyle(.white)
             Text("This is the one safety number you share with \(peerName) — it covers all of their devices and all of yours\(deviceNote). If it is the same number on their screen, nobody is in the middle.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -122,39 +125,57 @@ struct SafetyNumberView: View {
         } icon: {
             Image(systemName: "person.2.wave.2.fill")
         }
-        .font(.caption).foregroundStyle(.white.opacity(0.75))
+        .font(.skCaption).foregroundStyle(.white.opacity(0.75))
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    /// A verified contact's devices changed, or the server lists a device nobody vouched for.
+    /// Build 55: the contact's security key changed and messages with them are on hold here —
+    /// the conversation banner's words and actions (Verify is this screen; Accept new key asks
+    /// once; Block this key). The same on iPhone, iPad and Mac.
     private func changedCard(_ s: ContactStatus) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(s.sendsHeld ? "Sending to \(peerName) is paused" : "Unconfirmed device",
-                  systemImage: "exclamationmark.shield.fill")
-                .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
-            Text(changedText(s))
-                .font(.caption).foregroundStyle(.white.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
-            Button { Task { await accept() } } label: {
-                Text(s.sendsHeld ? "Accept the change without verifying" : "Accept this device")
+            Label(IdentityHold.title(name: peerName), systemImage: "exclamationmark.shield.fill")
+                .font(.skSubhead.weight(.semibold)).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(IdentityHold.body(name: peerName))
+                .font(.skCaption).foregroundStyle(.white.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
+            if let line = IdentityHold.heldIncoming(count: s.heldIncoming, name: peerName) {
+                Text(line).font(.skCaption).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
             }
-            .buttonStyle(DecisionButtonStyle())
+            HStack(spacing: 10) {
+                Button(IdentityHold.acceptLabel) { confirmAccept = true }
+                    .buttonStyle(DecisionButtonStyle())
+                    .accessibilityIdentifier("safety.acceptKey")
+                Button(IdentityHold.blockLabel) { Task { await block() } }
+                    .buttonStyle(.plain).font(.skCaption.weight(.semibold)).foregroundStyle(.white.opacity(0.6))
+            }
         }
         .padding(14)
         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.orange.opacity(0.35), lineWidth: 1))
+        .confirmationDialog(IdentityHold.acceptConfirmTitle(name: peerName), isPresented: $confirmAccept, titleVisibility: .visible) {
+            Button(IdentityHold.acceptLabel) { Task { await accept() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(IdentityHold.acceptConfirmMessage(name: peerName))
+        }
     }
 
-    private func changedText(_ s: ContactStatus) -> String {
-        var parts: [String] = []
-        if s.sendsHeld {
-            parts.append("You verified \(peerName), and since then their devices changed — one was added, removed or reinstalled. The safety number below is the NEW one. Until you check it, nothing you write is sent to them.")
+    /// "Block this key", for exactly the set this screen showed.
+    private func block() async {
+        guard let client = app.client else { return }
+        problem = nil
+        do {
+            try await client.rejectIdentityChange(userId: peerUserId, shown: status?.acceptFingerprint ?? "")
+            await compute()
+            onAccepted?()
+        } catch CoreError.IdentityChanged {
+            await compute()
+            problem = "Their devices changed while you were deciding. Nothing was blocked — look again and decide."
+        } catch {
+            problem = "Couldn't block the new key. Check your connection and try again."
         }
-        if s.unvouchedDevices > 0 {
-            parts.append("The server lists \(s.unvouchedDevices == 1 ? "a device" : "\(s.unvouchedDevices) devices") for \(peerName) that none of their own devices vouched for. That is what an impostor's device would look like. It is not part of the number below, gets nothing from you, and what it sends is held.")
-        }
-        parts.append("Compare the number with \(peerName) and mark it verified, or — if you would rather not check — accept the change. Accepting leaves \(peerName) unverified.")
-        return parts.joined(separator: "\n\n")
     }
 
     private func scanBanner(_ r: ScanResult) -> some View {
@@ -164,7 +185,7 @@ struct SafetyNumberView: View {
         case .notASafetyNumber: ("questionmark.circle.fill", .orange, "That isn't a current Skwod safety number code. Ask \(peerName) to open this same screen and scan the code shown there.")
         }
         return Label(text, systemImage: icon)
-            .font(.caption).foregroundStyle(tint)
+            .font(.skCaption).foregroundStyle(tint)
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
@@ -172,13 +193,12 @@ struct SafetyNumberView: View {
     /// Verify (camera scan where there is one, otherwise digits + explicit confirmation) or, for
     /// an already verified contact, remove the mark.
     @ViewBuilder private var verifyControls: some View {
-        let blockedByDevice = (status?.unvouchedDevices ?? 0) > 0
         if status?.verified == true {
             VStack(spacing: 8) {
-                Label("You verified \(peerName) for the devices they have now.", systemImage: "checkmark.seal.fill")
-                    .font(.subheadline).foregroundStyle(.green)
+                Label("You verified \(peerName) for the devices they have now.", systemImage: "checkmark.shield")
+                    .font(.skSubhead).foregroundStyle(.white.opacity(0.7))
                 Text("If their devices ever change, Skwod pauses sending and asks you to check again.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
                 Button("Remove verification") { Task { await unverify() } }
                     .buttonStyle(DecisionButtonStyle())
             }
@@ -188,16 +208,15 @@ struct SafetyNumberView: View {
                 Button { scan = nil; showScanner = true } label: {
                     Label("Scan the code on \(peerName)'s screen", systemImage: "qrcode.viewfinder")
                 }
-                .buttonStyle(DecisionButtonStyle(primary: true)).disabled(blockedByDevice)
+                .buttonStyle(DecisionButtonStyle(primary: true))
                 #endif
                 Button { confirmManual = true } label: {
                     Label("I compared the digits myself…", systemImage: "eye")
                 }
-                .buttonStyle(DecisionButtonStyle()).disabled(blockedByDevice)
-                Text(blockedByDevice
-                     ? "Decide about the unconfirmed device above before verifying."
-                     : "Verifying covers every device \(peerName) has now.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
+                .buttonStyle(DecisionButtonStyle())
+                // Build 55: the number covers a held new key too, so verifying decides about it.
+                Text("Verifying covers every device \(peerName) has now.")
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
             }
         }
     }
@@ -256,9 +275,7 @@ struct SafetyNumberView: View {
     private func changedUnderneath() async {
         scan = nil
         await compute()
-        problem = (status?.unvouchedDevices ?? 0) > 0
-            ? "Not verified: the server now lists a device for \(peerName) that none of their devices vouched for. Decide about it first."
-            : "Not verified: the safety number changed while you were comparing — a device was added or removed. The number above is the new one; compare it again."
+        problem = "Not verified: the safety number changed while you were comparing — a device was added or removed. The number above is the new one; compare it again."
     }
 
     private func unverify() async {

@@ -57,31 +57,6 @@ struct PinPrompt: Identifiable, Equatable {
     var id: String { "\(purpose)" }
 }
 
-/// Why the recovery-key flow is on screen. Decides its header line and whether "Not now" is offered.
-enum RecoveryKeyReason: String, Identifiable, Equatable {
-    /// First run: this device is set up and the account has no recovery key.
-    case firstRun
-    /// The user opened it from Profile.
-    case manual
-    /// A device was removed from the account, which retired the key.
-    case deviceRemoved
-    /// The user reported the key compromised.
-    case compromised
-    /// The core says no recovery key is in force (`recovery_key_needed`).
-    case needed
-
-    var id: String { rawValue }
-
-    var header: String? {
-        switch self {
-        case .firstRun, .manual: return nil
-        case .deviceRemoved: return "Your old recovery key was retired with that device."
-        case .compromised: return "Your old recovery key no longer works."
-        case .needed: return "Your account has no recovery key now."
-        }
-    }
-}
-
 /// The recovery key as a person types part of it back.
 enum RecoveryKeyCheck {
     /// Letters and digits only, upper-cased: spaces, dashes and case never matter.

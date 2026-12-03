@@ -10,11 +10,15 @@
 //   3. in every other case (no release yet, GitHub unreachable, a manifest that looks wrong) the
 //      buttons link to the releases page, …/releases/latest, which is always right.
 //
+// Since build 54 every release also carries fixed-name copies, Skwod.dmg and skwod.apk
+// (publish-release.sh). When they exist the buttons link to
+//   …/releases/latest/download/Skwod.dmg   and   …/releases/latest/download/skwod.apk
+// which GitHub always resolves to the NEWEST release: the site never goes stale and needs no
+// redeploy after a release. The versioned links above are only the fallback for older releases.
+//
 // The visitor's browser never asks GitHub anything until they click a download: no client-side
 // fetch (GitHub's asset redirects have no CORS headers anyway, and it would be a third-party
-// request). The price is that direct links go stale when a new build ships: redeploy the site
-// after each release (DEPLOY.md). A stale link still downloads a real, signed, older build, and
-// the Mac and Android apps update themselves from there.
+// request).
 
 /** Pure: the direct links a manifest implies, or null if it is not exactly what a release writes. */
 export function linksFromManifest(manifest, repo) {
@@ -30,6 +34,12 @@ export function linksFromManifest(manifest, repo) {
   return out
 }
 
+/** Pure: the fixed-name links that always resolve to the newest release. */
+export function stableLinks(repo) {
+  const base = `https://github.com/${repo}/releases/latest/download`
+  return { apk: `${base}/skwod.apk`, dmg: `${base}/Skwod.dmg` }
+}
+
 /** Reads the latest manifest and checks each file exists. Never throws; null means "use the releases page". */
 export async function resolveRelease(repo, { fetchImpl = fetch, timeoutMs = 8000 } = {}) {
   if (process.env.SKWOD_SITE_OFFLINE === '1') return null
@@ -40,6 +50,9 @@ export async function resolveRelease(repo, { fetchImpl = fetch, timeoutMs = 8000
     const links = linksFromManifest(await res.json(), repo)
     if (!links) return null
     const exists = async (url) => (await get(url, 'HEAD')).ok
+    const latest = stableLinks(repo)
+    const [stableApk, stableDmg] = await Promise.all([exists(latest.apk), exists(latest.dmg)])
+    if (stableApk && stableDmg) return { build: links.build, apk: latest.apk, dmg: latest.dmg, testflight: links.testflight, always_latest: true }
     return {
       build: links.build,
       apk: (await exists(links.apk)) ? links.apk : null,

@@ -46,6 +46,7 @@ class PairingCopyTest {
         val mismatch = "protocol error: the other device's check did not match this code, so nothing was added; make a new code on your other device"
         assertEquals(PairingCopy.MISMATCH, PairingCopy.failure(mismatch))
         val off = "protocol error: this Skwod's host hasn't turned on adding devices by QR"
-        assertEquals("This Skwod's host hasn't turned on adding devices by QR", PairingCopy.failure(off))
+        // 53.1: says what to ask the host, and points to signing in with the password instead.
+        assertEquals(PairingCopy.PAIRING_OFF, PairingCopy.failure(off))
     }
 }

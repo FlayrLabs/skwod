@@ -37,18 +37,18 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// The user chose the action a notice offers ("Let in", "Accept", "Connect").
+    /// The user chose the action a notice offers ("Open conversation", "Connect", a recovery key).
     func perform(_ action: SecurityAlert.Action) {
         Task { @MainActor [weak self] in
             guard let self else { return }
             switch action {
-            case .acceptDevices(let userId, let workspaceId, let shown):
-                // Only through the client of the skwod the notice was about — never whichever
-                // is current when the user gets to the button. Only the set the notice was
-                // raised for (audit L2): if more was listed since, nothing is accepted and the
-                // conversation's banner shows the new set.
-                guard let client = try? BoundClient.of(self.bound, for: workspaceId) else { return }
-                try? await client.acceptIdentityChange(userId: userId, deviceId: "", shown: shown)
+            case .openConversation(let userId, let workspaceId):
+                // The decision is made on the conversation's banner, which shows every held key
+                // and binds Accept to that fingerprint (build 54 review, L2) — never here, from
+                // a notice that names one device. In the skwod the notice was about.
+                guard self.chatModel?.spacesWorkspaceId == workspaceId,
+                      let dm = self.chatModel?.dms.first(where: { $0.peerUserId == userId }) else { return }
+                await self.openFromNotification(workspaceId: workspaceId, tag: "", scope: "dm:\(dm.conversationId)")
             case .useFallback(let workspaceId):
                 self.fallbackApproved.insert(workspaceId)
                 if let w = self.workspaces.first(where: { $0.id == workspaceId }), self.current?.id == workspaceId {
@@ -801,21 +801,20 @@ final class AppState: ObservableObject {
             if n.kind == "device_linked" {
                 Task { await SiblingSync.share(self); await avatars.resendMine() }
             }
-            if var alert = SecurityAlert.from(kind: n.kind, userId: n.userId, deviceId: n.deviceId,
+            if let alert = SecurityAlert.from(kind: n.kind, userId: n.userId, deviceId: n.deviceId,
                                               wasVerified: n.wasVerified, serverId: n.serverId, name: name(of:),
                                               deviceName: deviceNames[n.deviceId], workspaceId: noticesOf) {
-                // "Accept" on this notice accepts the device set as it is NOW, when the notice
-                // is raised — not whatever is listed by the time the button is tapped (L2).
-                if case .acceptDevices(let userId, let workspaceId, _)? = alert.action {
-                    let shown = await client.contactStatus(userId: userId).acceptFingerprint
-                    alert.action = .acceptDevices(userId: userId, workspaceId: workspaceId, shown: shown)
-                }
                 // Every notice is an alert AND a row in Security activity.
                 await logSecurity(kind: n.kind, title: alert.title, message: alert.message, atMs: Int64(n.atMs))
                 // "Save a new recovery key" opens the flow itself; the notice is not one more OK.
                 if n.kind == "recovery_key_needed" {
                     if recoveryKeyPrompt == nil { recoveryKeyPrompt = .needed }
                     continue
+                }
+                // A repeated key change for the same contact is one alert (`enqueueNotice` drops an
+                // equal one still queued or up), and any open banner is redrawn for the new set.
+                if n.kind == "identity_changed" {
+                    NotificationCenter.default.post(name: .skwodIdentityChanged, object: n.userId)
                 }
                 enqueueNotice(alert)
             }
@@ -852,7 +851,7 @@ final class AppState: ObservableObject {
         // banner — so a notification on a locked phone can say who and what.
         Keychain.reclassify()
         for w in WorkspaceStore.load() { _ = SharedContainer.cachePath(forWorkspace: w.id) }
-        AttachmentCache.wipe()   // decrypted attachment copies never survive a relaunch
+        AttachmentPrefetch.shared.cancelAll(); AttachmentCache.wipe(); MusicPreviewAudio.clear()   // decrypted attachment copies never survive a relaunch
         StreamedUpload.sweepStaged()   // nor does plaintext staged for an upload
         workspaces = WorkspaceStore.load()
         // What must hold before the first unlock after a restart — "every skwod is muted until
@@ -2029,6 +2028,15 @@ final class AppState: ObservableObject {
         return known.displayName
     }
 
+    /// For a classic https skwod this device has a workspace for (matched by address): does `base`
+    /// still prove the key pinned for it? nil when there is no such pinned workspace.
+    func provesPinnedKey(for address: SkwodAddress, base: String) async -> Bool? {
+        guard case .https(let url) = address,
+              let w = workspaces.first(where: { $0.nodeId == nil && $0.server == url }),
+              let pinned = w.pinnedKey else { return nil }
+        return await proves(base, pinned)
+    }
+
     /// True if `base` presents the instanceId of a skwod you're in but FAILS its pinned-key
     /// proof — i.e. an impostor. Used to refuse sending credentials to a spoofed address.
     func impersonatesKnownSkwod(_ base: String) async -> Bool {
@@ -2114,8 +2122,9 @@ final class AppState: ObservableObject {
             endSession(w, base: w.id == liveId ? liveBase : nil, ending: targets)
             patch(w.id) { $0.token = ""; $0.expiresAt = 0; $0.rotationKey = nil }
             DirectRoutes.forget(w.id)
+            HostConfirmStore.remove(HostConfirmStore.addresses(server: w.server, nodeId: w.nodeId))
         }
-        AttachmentCache.wipe()   // decrypted copies never outlive the session that made them
+        AttachmentPrefetch.shared.cancelAll(); AttachmentCache.wipe(); MusicPreviewAudio.clear()   // decrypted copies never outlive the session that made them
         Log.app.info("signed out; this device's keys and messages stay")
         guard let liveId, targets.contains(where: { $0.id == liveId }) else { return }
         stopInboxSync()
@@ -2248,10 +2257,12 @@ final class AppState: ObservableObject {
         MuteCenter.shared.forget(workspaceId: w.id)
         UploadLimit.forget(workspace: w.id)
         realtime.forgetNotificationTargets(workspaceId: w.id)
-        AttachmentCache.wipe()
+        AttachmentPrefetch.shared.cancelAll(); AttachmentCache.wipe(); MusicPreviewAudio.clear()
         // Ciphertext waiting to upload and anything staged for it.
         StreamedUpload.removeWork(forWorkspace: w.id)
         PendingJoinStore.clear(address: w.server)
+        // Signing in to this skwod again asks "Sign in to …?" again.
+        HostConfirmStore.remove(HostConfirmStore.addresses(server: w.server, nodeId: w.nodeId))
         for key in SharedContainer.defaults.dictionaryRepresentation().keys where key.hasPrefix("notif.\(w.id).") {
             SharedContainer.defaults.removeObject(forKey: key)
         }
@@ -2325,6 +2336,7 @@ final class AppState: ObservableObject {
         Keychain.delete("workspaces")
         WorkspaceStore.currentId = nil
         PendingJoinStore.clearAll()
+        HostConfirmStore.clearAll()
         entitled = nil
     }
 
@@ -2358,7 +2370,7 @@ final class AppState: ObservableObject {
         Keychain.delete("tunnel-token")          // left behind by builds that used a Cloudflare tunnel
         Keychain.delete(HostManager.ownerCredentialsAccount)
         #endif
-        AttachmentCache.wipe()
+        AttachmentPrefetch.shared.cancelAll(); AttachmentCache.wipe(); MusicPreviewAudio.clear()
         // Sweep any orphaned client caches, then clear the whole preferences domain.
         let appSupport = SharedContainer.privateURL
         if let files = try? FileManager.default.contentsOfDirectory(at: appSupport, includingPropertiesForKeys: nil) {
@@ -2663,106 +2675,7 @@ extension AppState {
     }
 }
 
-/// A security event to put in front of the user (see `AppState.securityNotice`).
-struct SecurityAlert: Equatable {
-    /// Something the user can do about the notice (nil = just acknowledge it).
-    enum Action: Equatable {
-        /// Accept the devices the directory lists for a contact as theirs (clears "verified").
-        /// `shown`: the `acceptFingerprint` of the contact's status when the notice was raised.
-        case acceptDevices(userId: String, workspaceId: String, shown: String = "")
-        /// Reach a p2p skwod through its (proven) https address for this launch.
-        case useFallback(workspaceId: String)
-        /// Open the recovery-key flow.
-        case saveRecoveryKey(RecoveryKeyReason)
-
-        var label: String {
-            switch self {
-            case .acceptDevices: return "Accept"
-            case .useFallback: return "Connect"
-            case .saveRecoveryKey(let reason): return reason == .deviceRemoved ? "Make a new key" : "Save a recovery key"
-            }
-        }
-    }
-
-    let title: String
-    let message: String
-    var action: Action? = nil
-
-    /// A device shown by a short, recognisable prefix of its id.
-    static func device(_ id: String) -> String { id.isEmpty ? "a device" : "device \(id.prefix(8))…" }
-
-    /// What the user reads for one core security notice. One alert per notice.
-    static func from(kind: String, userId: String, deviceId: String, wasVerified: Bool, serverId: String?,
-                     name: (String) -> String, deviceName: String? = nil, workspaceId: String = "") -> SecurityAlert? {
-        let who = name(userId)
-        // One of this account's own devices: by the name its owner gave it, when known.
-        let own = deviceName.map { "“\($0)”" } ?? device(deviceId).prefix(1).uppercased() + device(deviceId).dropFirst()
-        switch kind {
-        case "account_restored":
-            return SecurityAlert(title: "Your account was restored on a new device",
-                message: "\(own) was restored from your recovery key, or came back after being erased. If that wasn't you, remove it in Devices and change your password.")
-        case "device_removed":
-            return SecurityAlert(title: "A device was removed",
-                message: "\(own) was removed from your account and your recovery key was retired. Make a new recovery key.",
-                action: .saveRecoveryKey(.deviceRemoved))
-        case "recovery_key_changed":
-            return SecurityAlert(title: "Your recovery key changed",
-                message: "The recovery key for your account was changed, removed or retired. If that wasn't you: restore with your old key within 7 days, or report it compromised in Profile → Encryption.")
-        case "recovery_key_needed":
-            return SecurityAlert(title: "Save a new recovery key",
-                message: "Your account has no recovery key now.", action: .saveRecoveryKey(.needed))
-        case "owner_changed":
-            return SecurityAlert(title: "A skwod's owner changed",
-                message: "After your restore, a skwod reports a different owner than the one this account trusted. Its owner is unconfirmed until you check with them.")
-        case "protocol_upgraded":
-            return SecurityAlert(title: "Encryption upgraded",
-                message: "Skwod now uses the Signal protocol. This device has new encryption keys, so your contacts will see that your safety number changed — and theirs changed for you. Your message history on this device is kept. If you verified anyone before, verify them again.")
-        case "reset_blocked":
-            return SecurityAlert(title: "Blocked an account reset",
-                message: "Someone signed in to your account tried to reset its encryption and remove your devices. This device cancelled it. If that wasn't you, change your password now.")
-        case "unverified_device":
-            return SecurityAlert(title: "Unrecognised device on your account",
-                message: "The server lists \(device(deviceId)) on your account that none of your devices approved. Skwod is ignoring it: nothing is sent to it and nothing from it is trusted. If you did not try to add a device, change your password.")
-        case "device_linked":
-            return SecurityAlert(title: "New device linked",
-                message: "A device (\(device(deviceId))) was linked to your account and can now read your new messages. If that wasn't you, remove it and change your password.")
-        case "new_device":
-            return SecurityAlert(title: "\(who) added a device",
-                message: "\(who) linked \(device(deviceId)), vouched for by a device of theirs you already trust. Their messages may now come from it, and yours reach it too.")
-        case "unverified_contact_device":
-            let verifiedNote = wasVerified ? " You had verified \(who): nothing at all is sent to them until you decide." : ""
-            return SecurityAlert(title: "Unverified device for \(who)",
-                message: "The server lists \(device(deviceId)) for \(who), but none of their devices vouched for it. Skwod sends it nothing and is holding anything it sends.\(verifiedNote) Only accept it if \(who) confirms — outside Skwod — that the device is theirs.",
-                action: .acceptDevices(userId: userId, workspaceId: workspaceId))
-        case "identity_changed":
-            // Build 45: the same notice stands for a key that really changed and for one
-            // somebody presented and the core refused (nothing held then, nothing to accept).
-            // The wording fits both; the conversation's banner shows which (`IdentityHold`).
-            let verifiedNote = wasVerified ? " You had verified \(who)." : ""
-            return SecurityAlert(title: "\(who)'s security key changed",
-                message: "Someone presented a different security key for \(who)'s device. Skwod has not trusted it: if messages to \(who) are on hold, your conversation lets you accept the new key or verify it — check with \(who) another way first. A new or reinstalled phone is the usual reason.\(verifiedNote)")
-        case "channel_remap_refused":
-            // `device_id` is the channel, `server_id` where this device has it confirmed.
-            return SecurityAlert(title: "A channel was claimed by another skwod space",
-                message: "The server listed a channel you already have under a different space. Skwod kept it where you first opened it, so a clear or deletion from the other space cannot touch it.")
-        case "owner_change_refused":
-            return SecurityAlert(title: "An invite claims a different owner",
-                message: "An invite pointed to a space you are already in, but named a different host as its owner. Nothing was changed. If the space really has a new owner, leave it and join again with a fresh invite.")
-        case "restored_devices_unconfirmed":
-            return SecurityAlert(title: "Confirm your other devices",
-                message: "This device was restored from a backup, which may be older than your account. Nothing is synced to the devices it lists until you confirm them: open Profile → Encryption → Devices and answer “Is this still your device?” for each one that is.")
-        case "recovery_multiple":
-            return SecurityAlert(title: "More than one install is trying to restore your account",
-                message: "Several restore requests are waiting for the same device, each with its own code. Approve only the one whose code matches the screen in front of you and block the rest. If none of them is you, block them all and change your password.")
-        case "backup_fetched":
-            return SecurityAlert(title: "Your key backup was downloaded",
-                message: "A sign-in that is not one of your devices downloaded your encrypted key backup. If this was not you, change your password and save a new recovery key.",
-                action: .saveRecoveryKey(.manual))
-        default:
-            return nil
-        }
-    }
-
+extension SecurityAlert {
     /// A persistent system row (author "__system__") as the conversation shows it, or nil if
     /// `m` is not one this build knows. `name` turns a user id into what the reader calls them.
     ///
@@ -2801,10 +2714,12 @@ struct SecurityAlert: Equatable {
             row.warning = true
             row.actionLabel = "View safety number"
         case "identity_changed":
-            text = "\(user)'s safety number changed — their devices are different now."
-                + (wasVerified ? " You had verified them, so sending is paused until you check." : "")
-            row.icon = wasVerified ? "exclamationmark.shield.fill" : "shield.lefthalf.filled"
-            row.warning = wasVerified
+            // Build 55: a key change is on hold for every contact, verified or not.
+            text = (o["device_id"] as? String ?? "").isEmpty
+                ? "\(IdentityHold.title(name: user)). Messages to and from them were put on hold until you accept or verify the new key."
+                : "Someone presented a different security key for \(user)'s \(dev). Skwod refused it."
+            row.icon = "exclamationmark.shield.fill"
+            row.warning = (o["device_id"] as? String ?? "").isEmpty || wasVerified
             row.actionLabel = "View safety number"
         default: return nil
         }
@@ -2881,7 +2796,7 @@ private struct DebugScreen: View {
         case "feed": FeedView().environmentObject(ChatModel())
         case "music": MusicSearchSheet { _ in }
         case "story": StoryComposer { _, _ in }
-        case "postcompose": PostComposer { _, _, _, _ in }
+        case "postcompose": PostComposer { _, _, _, _, _ in }
         default: MainView()
         }
     }

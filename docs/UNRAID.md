@@ -32,7 +32,7 @@ A few words used below:
 3. [Check the settings](#3-check-the-settings-mostly-leave-the-defaults)
 4. [Press Apply](#4-press-apply)
 5. [Find the one-time admin token](#5-find-the-one-time-admin-token)
-6. [Open the admin page safely](#6-open-the-admin-page-safely)
+6. [Open the admin page safely](#6-open-the-admin-page)
 7. [Start the server and become its owner](#7-start-the-server-and-become-its-owner)
 8. [Create a server and invite friends](#8-create-a-server-and-invite-friends)
 9. [Voice and video calls](#9-voice-and-video-calls)
@@ -41,7 +41,7 @@ A few words used below:
 12. [Moving to another box](#moving-to-another-box)
     - [Moving your Skwod from a Mac to Unraid](#moving-your-skwod-from-a-mac-to-unraid)
 13. [Troubleshooting](#troubleshooting)
-14. [For the cautious: pin an exact image](#for-the-cautious-pin-an-exact-image)
+14. [For the careful: choose each update yourself](#for-the-careful-choose-each-update-yourself)
 
 ---
 
@@ -89,32 +89,47 @@ right for almost everyone.**
 | Field | Leave it as | What it is |
 |---|---|---|
 | **Name** | `skwod` | The container's name. The commands in this guide assume `skwod`. |
-| **Repository** | `ghcr.io/flayrlabs/skwod-server:latest` | Where Unraid downloads the server from. It's signed by Skwod's public build system. To choose each update yourself, see [the end of this guide](#for-the-cautious-pin-an-exact-image). |
-| **Network Type** | `Bridge` | Keep **Bridge**. |
+| **Repository** | `ghcr.io/flayrlabs/skwod-server:latest` | Where Unraid downloads the server from. It's signed by Skwod's public build system, and `latest` only moves to a build that passed its tests. To choose each update yourself, see [the end of this guide](#for-the-careful-choose-each-update-yourself). |
+| **Network Type** | `Bridge` | Keep **Bridge**. Skwod needs no VPN and no other network: see [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call) for what goes wrong on a VPN container's network. |
 | **Data** | `/mnt/user/appdata/skwod` | Where everything lives: the encrypted messages and attachments, and the keys that *are* your server's address. **Back this folder up** (see [Backups](#backups)). |
 | **Connection port (UDP)** | `47474` | The one port your friends' apps use for chat *and* calls. You don't need to forward it on your router. Forwarding it is optional and can make connections faster (see [step 9](#9-voice-and-video-calls)). |
+| **Admin page access** | `local` | Who can open the admin page. **local**: only the Unraid box itself, through an SSH tunnel (step 6). **lan**: any device on your home network, with the **Admin password**; the **WebUI** button then opens it. See [step 6](#6-open-the-admin-page). |
+| **Admin password** | empty | Optional with `local`, **required** with `lan`. At least 12 characters, and not a common password: a weak one is refused, and the log says why. You sign in with it instead of the one-time token. Only a scrambled (hashed) copy is kept. Change it here and **Apply** to replace it; clear it to turn it off. |
+| **Admin page port** | `127.0.0.1:3477` | With `local`, leave it: the admin page is published on the Unraid box itself only. With `lan`, change it to `3477` (delete the `127.0.0.1:` in front) so devices on your network can reach it. **Never forward this port on your router.** |
 
 **Under "Show more settings"** (leave all of these alone unless you know you need the change):
 
 | Field | Default | What it is |
 |---|---|---|
-| **Admin page address** | `0.0.0.0:3477` | The admin page's address *inside* the container. It is **not** opened to your network: Extra Parameters (below) publish it on the Unraid box itself only. |
+| **Admin page address** | `0.0.0.0:3477` | The admin page's address *inside* the container. Who may open it is decided by **Admin page access**, not by this. |
 | **Wait for Start button** | `true` | The server lets nobody in until **you** press **Start server**, so nobody can claim it before you. After that, it starts by itself every time. |
-| **P2P port** | `47474` | Must be the same number as **Connection port (UDP)**. If you change one, change both. |
+| **P2P port** | `47474` | Must be the same number as **Connection port (UDP)**, on both its sides (Host Port and Container Port). If you change one, change all three. |
 | **Run as (uid:gid)** | `99:100` | The low-privilege user the server runs as (Unraid's usual `nobody:users`). |
-| **Use public relays as a fallback** | `true` | If a friend's app can't connect directly (common behind home routers), traffic goes through a public relay. It's still end-to-end encrypted; the relay only sees IP addresses and timing. Setting `false` is more private, but some friends may not be able to connect at all. |
-| **Find on local network** | empty (off) | Helps phones on your home Wi-Fi find the server faster. It only works with Network Type **Host**. Leave it off. |
-| **Add a device by QR** | empty (off) | Set it to `1` to turn on [adding a device by QR code](#optional-turn-on-adding-a-device-by-qr-code). |
+| **Use public relays as a fallback** (main settings) | `true` | If a friend's app can't connect directly (common behind home routers), traffic goes through a public relay. It's still end-to-end encrypted; the relay only sees IP addresses and timing. Setting `false` is more private, but some friends may not be able to connect at all. |
+| **Find on local network** | `false` | `true` announces the server on your home network so phones there connect a little faster; they connect without it too. The announcement only leaves the container with Network Type **Host** (see [Network Type Host or br0](#network-type-host-or-br0)); the admin page stays local even then. |
+| **Add a device by QR** | `false` | `true` turns on [adding a device by QR code](#optional-turn-on-adding-a-device-by-qr-code). |
 
 **Extra Parameters** (advanced view): **don't change these.** They are the safety settings:
 
-- `-p 127.0.0.1:3477:3477` puts the admin page on the Unraid box only, not on your network.
 - `--read-only`, `--cap-drop=ALL`, `--security-opt no-new-privileges:true` take away
   everything the server doesn't need.
 - `--user 0:0` with only `CHOWN`, `SETUID`, `SETGID` lets the container fix the appdata folder's
   owner once at start, then switch to user `99:100` with no special rights at all before it
   talks to the network.
-- `--memory=768m` caps its memory.
+- `--pids-limit 256` caps the number of processes, and `--log-opt max-size=10m --log-opt max-file=3`
+  keeps the log to 30 MB.
+- `--memory=768m` caps its memory (the server plus its call server). This one you may raise, for
+  example to `--memory=1g` for a big group. (It's here because Unraid's template has no memory
+  field.)
+- There is no `--restart`: Unraid's own **Autostart** switch on the Docker tab starts Skwod at
+  boot, in the order and with the wait you set there (useful if another container must start
+  first). Turn Autostart off and it stays off.
+
+**Which settings to choose before Apply:** whether you want the admin page on your home network
+(**Admin page access** `lan` plus an **Admin password**, and **Admin page port** `3477`), public
+relays, and adding devices by QR. Your server's name and who may join are chosen later, in the app:
+server names are end-to-end encrypted, so the server never sees them, and every invite the admin
+page makes needs your approval in the app.
 
 ## 4. Press Apply
 
@@ -125,6 +140,9 @@ right for almost everyone.**
    so the health shows as **healthy**.
 
 ## 5. Find the one-time admin token
+
+*With an **Admin password** set you can skip this step: sign in with the password instead. With
+**Admin page access** `lan` there is no token at all.*
 
 The admin page is locked with a token that works **once**. The server writes a new one to its
 log every time it starts.
@@ -144,7 +162,19 @@ You'll also see `Not serving yet: open the admin page and press "Start server".`
 If the token is used or lost, restart the container (Docker tab → icon → **Restart**). The
 log then shows a new one.
 
-## 6. Open the admin page safely
+## 6. Open the admin page
+
+### With Admin page access `lan`
+
+Click the Skwod icon on the **Docker** tab → **WebUI** (it opens `http://YOUR-UNRAID-ADDRESS:3477`),
+and sign in with your **Admin password**. That's all; skip to [step 7](#7-start-the-server-and-become-its-owner).
+
+The page is plain, unencrypted HTTP, so use `lan` only on a home network you trust: someone else on
+that network who can watch its traffic could read the password or the owner setup link. **Never
+forward port 3477 on your router.** Once you own the server and have invited your friends, you can
+switch back to `local` (and the port back to `127.0.0.1:3477`).
+
+### With Admin page access `local` (the default)
 
 **Why it isn't just a web address on your network.** The admin page uses plain, unencrypted
 HTTP. Until someone owns the server, the page shows the *owner setup link*, and whoever uses
@@ -173,8 +203,8 @@ on the Unraid box.
    shows while you type; that's normal. Press **Enter**.
 5. You're now logged in to the Unraid box in that window. **Leave the window open.** The tunnel
    works only while it is open.
-6. In your web browser, open **http://127.0.0.1:3477**. Or, on the Docker tab, click the Skwod
-   icon → **WebUI**, which opens that same address.
+6. In your web browser, open **http://127.0.0.1:3477**. (The **WebUI** button opens your Unraid
+   box's address instead, which only works with `lan`.)
 
 When you're done with the admin page, type `exit` in the terminal window, or just close it.
 
@@ -194,9 +224,10 @@ on your Tailscale or network address instead. The tunnel is what keeps the owner
 
 ## 7. Start the server and become its owner
 
-**On the admin page** (http://127.0.0.1:3477, through the tunnel):
+**On the admin page** (through the tunnel, or the WebUI button with `lan`):
 
-1. Under **Admin token**, paste the token from step 5 and click **Continue**.
+1. Under **Sign in**, paste the token from step 5 (or type your admin password) and click
+   **Continue**.
 2. The page says *"Your server is off."* Click **Start server**.
 3. After a few seconds the status shows **Running**. You'll see **Your owner setup link (not an
    invite)**: a QR code, a link that starts with `https://skwod.io/join#`, and the buttons
@@ -341,23 +372,26 @@ internet. Calls travel through the same encrypted connection as chat, over the o
 
 ## Updating
 
+**Back up first**, every time: make the encrypted backup under [Backups](#backups).
+
 1. On the **Docker** tab, click **Check for Updates** at the bottom. If Skwod has a new version,
    it shows **update ready**.
 2. Click **apply update**. Unraid downloads the new server and restarts the container. Your data
    in appdata is kept.
 3. Each new version is built from the public source code. It's tested on both kinds of processor
-   and signed before it becomes `latest`. If an update changes the database, the server first
-   keeps a copy of the old one in `appdata/skwod/snapshots/`.
+   and signed before it becomes `latest`. If an update changes the database, the server
+   automatically keeps a copy of the old one first, in `appdata/skwod/snapshots/` (named
+   `pre-migrate-…`), and doesn't change anything if it can't make that copy.
 
-**Make a backup before you update** (the encrypted one under [Backups](#backups)). Updating is
+**Why the backup matters:** updating is
 one-way once the database has changed: an older image then refuses to start, with "was written by
 a NEWER version of Skwod than this one" in the log. Your data isn't damaged. Put the newer image
 back and it starts again.
 
 **If you really must go back**, you need the encrypted backup you made **before** the update, and
-the older image's digest (see
-[pin an exact image](#for-the-cautious-pin-an-exact-image)). Everything since that backup is gone,
-and everyone signs in again.
+the older build's number (see
+[choose each update yourself](#for-the-careful-choose-each-update-yourself)). Everything since that
+backup is gone, and everyone signs in again.
 
 1. **Stop** the container and leave it stopped.
 2. In the Unraid Terminal, restore the backup with the **older** image. `--replace` sets the
@@ -367,12 +401,12 @@ and everyone signs in again.
    docker run --rm --user 0:0 --network none \
      -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' \
      -v /mnt/user/appdata:/appdata -v /mnt/user/backups/skwod:/backup \
-     ghcr.io/flayrlabs/skwod-server@sha256:<older digest> \
+     ghcr.io/flayrlabs/skwod-server:<older build number> \
      skwod restore --in /backup/skwod-2026-11-22.skwodbackup --data /appdata/skwod --replace
    ```
 
 3. Edit the container, set **Repository** to the same
-   `ghcr.io/flayrlabs/skwod-server@sha256:<older digest>`, and click **Apply**. That starts it.
+   `ghcr.io/flayrlabs/skwod-server:<older build number>`, and click **Apply**. That starts it.
    If the restore listed anything that came back (a removed device, a lifted ban), it's also in
    `restore-report.txt` in the data folder: remove those again.
 
@@ -381,6 +415,35 @@ sessions you removed and one-time keys that were already used, and signs out som
 explanation. `skwod restore` takes care of those.
 
 After an update, everyone's apps reconnect by themselves. Nobody needs a new invite.
+
+### Updating from an older template
+
+Your container keeps the settings it was created with: a fixed template doesn't reach it by
+itself. Two things changed in December 2026:
+
+- **`--restart unless-stopped`** was in **Extra Parameters**. It made Docker start Skwod at boot
+  even with Unraid's **Autostart** off, and ignore Autostart's order and wait. Delete it (and the
+  space before it) from Extra Parameters and **Apply**; then turn **Autostart** on if you want
+  Skwod started at boot.
+- The admin page was in **Extra Parameters** as
+  `-p 127.0.0.1:3477:3477`. That works with Network Type **Bridge**, but with any **Container**
+  network (for example a VPN container) Docker refuses it with *"conflicting options: port
+  publishing and the container type network mode"*, so **Apply** and **apply update** fail.
+  - **On Network Type Bridge** (the default): nothing to do. The old setting keeps working, and
+    updates apply normally.
+  - **On another container's network**: Docker tab → Skwod icon → **Edit**, switch the top-right
+    toggle to **Advanced View**, and in **Extra Parameters** delete `-p 127.0.0.1:3477:3477` (and
+    the space after it). Leave the rest exactly as it is, and click **Apply**. Better still, move
+    it back to Bridge (see
+    [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call), step 2),
+    and keep the `-p` then.
+
+The new form fields (**Admin page access**, **Admin password**) aren't in an older install's form.
+To use them, add them with **Add another Path, Port, Variable, Label or Device** (Config Type
+`Variable`; Key `SKWOD_ADMIN_ACCESS` with value `lan`, and Key `SKWOD_ADMIN_PASSWORD`), or install
+the template again from the Apps tab (or step 2) under the same name and data folder.
+
+Your data, address and invites stay the same either way.
 
 ## Backups
 
@@ -409,18 +472,20 @@ into one file locked with a passphrase, which you can safely keep off-site:
    14 characters) and **write it down**:
 
    ```sh
-   docker exec -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' skwod \
+   docker exec --user 99:100 -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' skwod \
      skwod backup --data /data --out /backup/skwod-$(date +%F).skwodbackup
    ```
 
 3. To check a backup without restoring it:
 
    ```sh
-   docker exec -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' skwod \
+   docker exec --user 99:100 -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' skwod \
      skwod restore --in /backup/skwod-2026-11-22.skwodbackup --data /data --verify-only
    ```
 
-Without the passphrase **nobody** can open the file, you included. The **User Scripts** plugin
+`--user 99:100` matters: without it the command runs as the container's start-up user, which
+may not look inside the data folder, and it fails with *"there is no skwod in /data"*. (Use your
+**Run as** value if you changed it.) Without the passphrase **nobody** can open the file, you included. The **User Scripts** plugin
 (Apps tab) can run step 2 every night.
 
 The server also keeps a daily copy of its database in `appdata/skwod/snapshots/`, with the
@@ -446,8 +511,8 @@ same members. Nobody has to be invited again.
    - **If you made an encrypted backup:** copy the `.skwodbackup` file to the new box, for
      example to `/mnt/user/backups/skwod/`, and run this in the new box's Terminal. The
      target folder must not hold a Skwod yet (if it does, add `--replace`, which sets it aside).
-     If you pin an image, use your pinned digest here instead of `:latest`: the restored Skwod
-     must be started by the same version or a newer one:
+     If you use a build number, put it here instead of `:latest`: the restored Skwod must be
+     started by the same version or a newer one:
 
      ```sh
      docker run --rm --user 0:0 --network none \
@@ -460,7 +525,7 @@ same members. Nobody has to be invited again.
      Then click **Apply** on the template. The container fixes the folder's owner by itself at
      start.
 4. Open the admin page with a new token ([steps 5](#5-find-the-one-time-admin-token) and
-   [6](#6-open-the-admin-page-safely)) and press **Start server** if it's stopped.
+   [6](#6-open-the-admin-page)) and press **Start server** if it's stopped.
 
 A restore signs everyone out once. Members just sign in again, and their apps set themselves up.
 If the restore brought back people or devices you had removed since the backup, it lists them in
@@ -581,13 +646,32 @@ explained there in plain words. Lines starting with `[skwod]` are the server's o
 the log. Each token works once. Restart the container for a new one.
 
 **The admin page doesn't load (http://127.0.0.1:3477).**
-- Is the SSH window from [step 6](#6-open-the-admin-page-safely) still open and logged in? The
+- Is the SSH window from [step 6](#6-open-the-admin-page) still open and logged in? The
   page only works while it is.
 - Is the container **started**? Check the Docker tab.
 - Did `ssh` say *"bind: Address already in use"*? Something on your computer already uses
   port 3477. Use another local number, for example `ssh -L 13477:127.0.0.1:3477 root@tower`,
   and open http://127.0.0.1:13477.
 - Did `ssh` say *"Connection refused"*? Turn on **Use SSH** in **Settings → Management Access**.
+
+**The WebUI button (or `http://YOUR-UNRAID-ADDRESS:3477`) doesn't load, or says *"This admin page
+only answers on the machine that runs Skwod"*.** That's **Admin page access** `local` doing its
+job. Either use the SSH tunnel from step 6, or set **Admin page access** to `lan`, set an **Admin
+password** (12+ characters) and **Admin page port** `3477`, and **Apply**. If the log says
+*"SKWOD_ADMIN_ACCESS=lan needs an admin password"* or *"SKWOD_ADMIN_PASSWORD refused"*, the
+password is missing or too weak, and the page stayed local.
+
+**The page says *"open this page by the server's address or local name"*.** You opened it by a
+name that looks like an internet name (for example a DNS name of your own domain). Use the IP
+address or the `tower` / `tower.local` name, or add that name to a variable `SKWOD_ADMIN_HOSTS`.
+
+**Signing in says *"busy, try again shortly"*, or takes a long time (with `lan`).** After many wrong
+passwords from your network, Skwod checks passwords slowly, one at a time, and turns extra
+attempts away. Someone (or something) on your network is guessing. To get in right away: either
+add a variable `SKWOD_ADMIN_LOCAL_PEERS` with **your own computer's** IP address (for example
+`192.168.1.20`), which gets its own, separate allowance, and **Apply**; or switch **Admin page
+access** to `local` (and the port back to `127.0.0.1:3477`), **Apply**, and use the SSH tunnel
+and the new one-time token from the log (step 5). Then find the guessing device.
 
 **The admin page says *"The owner setup link is only shown on the computer that runs the server"*.**
 You opened the page some way other than the tunnel. Use the `ssh -L` command from step 6 and
@@ -604,7 +688,8 @@ ever makes the owner, once. Make them an invite in the app instead (step 8) and 
 - If it says **Yes (direct only)**, **Use public relays as a fallback** is `false`. Friends behind
   strict routers then can't connect. Set it to `true` (Edit → Show more settings) or forward
   UDP 47474.
-- Make sure **Connection port (UDP)** and **P2P port** are the same number.
+- Make sure **Connection port (UDP)** (its Host Port and its Container Port) and **P2P port** are
+  all the same number.
 - Make sure the invite hasn't expired (7 days) or been revoked. Make a new one.
 
 **Calls don't connect, or there's no sound or picture.** What the app says tells you where to
@@ -615,6 +700,7 @@ look:
 | Voice is off on this Skwod | The call server isn't running | The admin page says why next to **Voice and video**; run the check below |
 | Voice is starting | It's being started, or started again | Wait a minute |
 | Couldn't reach the host | The app didn't reach your server at all | Same as *Friends can't connect*, above |
+| The host didn't open the call | The app reached your server, and the server said no | See [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call), below |
 | You can't join this channel | That account may not join the voice channel | **Skwod settings** → permissions |
 | Reached the call, but this device's connection blocked its sound and video | The server side works. The last step, inside the phone, fails on some connections (mobile data; a VPN that carries everything) | Join on Wi-Fi; update the app |
 | Reached the call, but sound and video didn't get through | The call server answered, the sound and picture didn't arrive | Forward **UDP 47474** ([step 9](#9-voice-and-video-calls)); run the check below |
@@ -655,6 +741,72 @@ More:
 - Check that the app has permission to use the microphone and camera (phone **Settings** →
   Skwod).
 
+### Voice calls not working ("The host didn't open the call")
+
+The app reached your server over the encrypted connection and asked it to open the call, and the
+server said no. It says no when its call server isn't running, when it can't reach it, or when
+the person asking isn't signed in as a member any more.
+
+1. **Is the call server on?** Open the admin page: **Voice and video** should say **On**. Run the
+   safe check above too. If it isn't on, the reason is next to it, and the log says more.
+2. **Which network is the container on?** Sharing another container's network doesn't stop
+   calls by itself, but it brings the problems below, and the first one breaks everything. In the
+   Unraid Terminal:
+
+   ```sh
+   docker inspect -f '{{.HostConfig.NetworkMode}}' skwod
+   ```
+
+   It should print `bridge`. If it prints `container:` and a name (often a VPN container, such
+   as gluetun or a *…vpn* container), Skwod is sharing that container's network. Chat can work
+   like that, but:
+   - Whenever that other container restarts or updates, Skwod is left **without any network**
+     until Skwod itself is restarted, and its health still shows *healthy*. Members then see
+     *"Couldn't reach the host"* or calls that fail. Restarting Skwod fixes it until next time.
+   - The UDP port `47474` must be published by the **other** container, not by Skwod, and
+     connections through a VPN often can't be direct, so everything goes through public relays.
+   - The admin page isn't at `http://127.0.0.1:3477` through the tunnel any more, and the
+     **WebUI** link doesn't work (with `lan` access, it's on the port the other container
+     publishes).
+   - Older templates can't even be applied or updated there (see
+     [Updating from an older template](#updating-from-an-older-template)).
+
+   **Fix: put Skwod back on Bridge.** Skwod doesn't need a VPN: nothing is forwarded, friends
+   reach it by its key, and messages and calls are end-to-end encrypted. (The only outside
+   parties are the public relays, which see IP addresses and timing; *Use public relays* =
+   `false` turns them off.) Docker tab → Skwod icon → **Edit** → **Network Type**: **Bridge**.
+   If the template is older, also do the steps in
+   [Updating from an older template](#updating-from-an-older-template). Check that
+   **Connection port (UDP)** is `47474`, and that the admin page is published on
+   `127.0.0.1:3477` (the **Admin page port**, or `-p 127.0.0.1:3477:3477` in
+   Extra Parameters on an older template), then **Apply**. The data folder doesn't change: same Skwod, same invites, same members.
+
+   If you keep it on the other container's network anyway, restart Skwod every time that
+   container restarts, and publish UDP `47474` on that container.
+3. **Try again.** After a change, wait until the admin page says **Voice and video: On**, then
+   start the call again. If it still says *"The host didn't open the call"*, ask that person to
+   sign out of this Skwod and back in (their session may have ended), and tell us what the safe
+   check above printed.
+
+### Network Type Host or br0
+
+The template is made for **Bridge**. On the others Unraid doesn't publish the **Admin page port**
+(it publishes ports only on Bridge), and the admin page listens on port 3477 of the network the
+container is on.
+
+- **Host:** with **Admin page access** `local` the page refuses every device except the Unraid box
+  itself, so the SSH tunnel from step 6 works and nothing else on your network gets in. With `lan`,
+  devices on your network reach it at `http://YOUR-UNRAID-ADDRESS:3477` with the password.
+  Unraid copies each Host Port into the Container Port when you save on Host, so if you go back
+  to Bridge later, Apply fails with *"invalid IP address"*. Remove **Admin page port** and add it
+  again (**Add another Path, Port, Variable, Label or Device**: Config Type `Port`, Container Port
+  `3477`, Host Port `127.0.0.1:3477`, TCP). The Host Port box only lets you *type* digits, so paste
+  `127.0.0.1:3477` into it.
+- **br0 (its own address on your network)**: `local` access is not supported there. The Unraid
+  box itself can't reach the container, and the network's router isn't treated as "this
+  machine", so with `local` nobody can open the admin page. Use `lan` with a password, and open
+  `http://CONTAINER-ADDRESS:3477`.
+
 **Permission errors in the log** (for example *"cannot open"*, *"Permission denied"*, or a
 message about the data folder's owner, and the container stops by itself).
 - Check that **Extra Parameters** still contains `--user 0:0 --cap-drop=ALL --cap-add=CHOWN
@@ -662,6 +814,9 @@ message about the data folder's owner, and the container stops by itself).
   owner at start. If you removed them, put the template's original value back.
 - Check that **Run as** is `99:100`.
 - If you copied the folder from elsewhere, restarting the container fixes the owner by itself.
+- *"could not fix data volume ownership: Permission denied"* once at every restart, and then the
+  server starts normally: harmless. Current images print it whenever the folder already belongs
+  to **Run as**; the next release stops printing it.
 
 **"Out of memory", or the container keeps restarting.** It's capped at 768 MB. Make sure the box
 has that much free memory. You can raise `--memory=768m` in Extra Parameters.
@@ -678,23 +833,22 @@ you never invited anyone.
 [github.com/FlayrLabs/skwod/issues](https://github.com/FlayrLabs/skwod/issues). Include the log
 lines starting with `[skwod]`, but **remove the admin token and any invite links** first.
 
-## For the cautious: pin an exact image
+## For the careful: choose each update yourself
 
-With `:latest`, Unraid offers each new signed release as an update, and you trust Skwod's public
-build system for each one. If you want to decide each update yourself, pin the image by its
-**digest**, the image's own fingerprint. Docker refuses anything that doesn't match it.
+With `:latest`, Unraid offers each new signed release as an update, and `latest` moves only after
+the new build passed its tests on both kinds of processor and was signed. That's the
+recommended setting.
 
-1. Find the digest in the release notes. It looks like `sha256:` followed by 64 letters and
-   numbers.
-2. Optional: check that it was signed by Skwod's build. On any computer with
-   [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3 or newer, run
-   `deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@sha256:<digest>` from a copy of the
-   Skwod source.
-3. Edit the container and set **Repository** to
-   `ghcr.io/flayrlabs/skwod-server@sha256:<digest>`, then **Apply**.
+If you'd rather decide each update yourself, use a **build number** instead:
 
-A pinned image never changes, so **Check for Updates** won't show Skwod updates any more. To
-update, put a new digest in **Repository** yourself, after making a backup.
+1. Edit the container and set **Repository** to, for example,
+   `ghcr.io/flayrlabs/skwod-server:54`. Every build number is signed, made for both kinds of
+   processor, and never changes once published. (Don't use the tags ending in `-amd64` or
+   `-arm64`: those are single-processor steps of the build.)
+2. **Apply**.
 
-Going back to an older digest only works while the database hasn't changed in between. If it has,
+**Check for Updates** then never offers a Skwod update. To update, make a backup, put the next
+number in **Repository**, and **Apply**. The release notes list each build.
+
+Going back to an older number only works while the database hasn't changed in between. If it has,
 the older image refuses to start: see [Updating](#updating).

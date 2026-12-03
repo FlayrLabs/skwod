@@ -62,8 +62,8 @@ What holds now (`skwod-crypto/src/store.rs`, `skwod-sync/src/engine.rs`):
   most once an hour per device. Sends are **not** held because of it: the pins did not change, so
   what is sent still goes only to the keys the user trusted, and holding sends would hand the host
   a way to mute any conversation by injecting one envelope. A contact's key really changing still
-  goes through the device-set rules below (held as unvouched; a verified contact is blocked until
-  verified again).
+  goes through the device-set rules below (since build 55 held for every contact until the member
+  decides — see the next section).
 - **Devices nobody vouched for.** A message from a device the server lists for a contact but that
   no trusted device linked is read without accepting its sender (`sealed_peek`: nothing is kept)
   and held for the user. The envelope is remembered by hash so it is held, and later delivered,
@@ -71,6 +71,66 @@ What holds now (`skwod-crypto/src/store.rs`, `skwod-sync/src/engine.rs`):
 
 What this does not change: the first time an account is seen its listed devices are pinned (trust
 on first use of the *account*, gap 4 below), and the host can still drop or delay envelopes.
+
+### A contact's key change is held until each member decides (build 55)
+
+Before build 55 a changed key was held only for a **verified** contact. For everyone else a reset,
+a restore without a link or a reinstall made the contact's new key one more listed device: the
+member was asked about it, but the DMs and the channel went on around it. Build 55 makes the rule
+the same for every contact (`skwod-sync/src/engine/keyhold.rs`):
+
+- **What is a key change.** A device the server lists for a contact that no device of theirs the
+  member already trusts vouched for (linked), and that this member never accepted. A reset, a
+  restore without a link and a reinstall are key changes. A device linked and vouched for by a
+  trusted device of theirs is not. The first time an account is seen is trust on first use, with
+  no hold.
+- **Held both ways, for this member only.** Until THIS member accepts or verifies:
+  - DMs to that contact wait in the outbox as `held`; nothing is encrypted to the new key. They
+    go out by themselves, in order, after Accept. A DM held for one contact never stands in front
+    of anything else (other conversations, the channels).
+  - In channels and groups, only the held device is skipped: everybody else, including the
+    contact's other trusted devices, is reached as usual.
+  - What the new key sends is read without accepting it (`sealed_peek`), kept only in the held
+    store, never shown, never in a notification preview, and never as an undecryptable row. At
+    most a content-free "Message held: <Name>'s security key changed", once per hold, and only
+    with a name the app trusts for that person. Accept inserts what was held in the order it
+    reached the mailbox; Block discards it.
+  - The held store is bounded: 50 per contact, 200 in all, 30 days (by the mailbox's time).
+- **Verify decides too.** The account safety number counts the contact's live devices AND their
+  held keys — the devices they have now, which is what their own screen counts — so after a reset
+  it is the number on their new phone. A match takes on exactly the held keys it covered, delivers
+  what they sent and marks the contact verified (and tells the member's other devices, as Accept
+  does). A blocked key is not counted.
+- **Each member decides alone; the host has no say.** The decision is local and travels only to
+  the member's OWN verified devices (`Content::KeyDecision`, sibling sync, as verifications do
+  since build 49).
+- **Accept names exactly what the banner showed.** The banner carries a fingerprint over the
+  contact's live devices and the held keys. Accept and Block are refused (`IdentityChanged`) if
+  that set changed in between, and a key listed after the banner was drawn stays held.
+- **A Block wins over any accept.** A blocked key is never part of the accept fingerprint, the
+  decision or what is told to siblings. An accept, here or from a sibling, never lifts a Block,
+  whenever either was made: a sibling's accept that names a key blocked here does not apply, and
+  one made before a Block that arrives after it does not undo it. A sibling's Block applies to
+  keys still held here (it does not un-accept one already accepted here). Only the member's own
+  Unblock, on that device, lifts a Block. A blocked key neither holds a contact nor un-verifies
+  a verified one: it is not theirs to this member.
+- **One hold per contact.** A contact who reinstalls again before anyone accepted makes no further
+  notice or notification: the new key supersedes the unaccepted one in the same hold, and what the
+  superseded key sent is dropped. That is quiet ONLY when every key held before has left the
+  listing. If the held set grows (a held key still listed and another appears beside it), the
+  member is told again and the banner's fingerprint changes, so an Accept drawn for the old set
+  is refused and the extra device needs a fresh Accept.
+- **Forward secrecy for the channels.** A newly accepted device receives the sender's CURRENT chain
+  only, and resends answer only for messages since that device was keyed (`keyed_at`). What was
+  written in a channel while the key was held does not become readable to it.
+- **What the host can and cannot do.** A malicious host can list a device for a contact and so
+  PAUSE that contact's DMs for a member until the member decides — a visible denial of service,
+  as dropping envelopes already is. It cannot read anything: nothing is encrypted to a held key,
+  and what a held key sends is never shown unless the member accepts it. Re-presenting a key the
+  member blocked, beside a genuine new one, gets that key nowhere.
+- **Compatibility.** The state is in its own tagged section (`0xA4`) of the state blob and of the
+  key backup; a build ≤ 54 skips it. A build ≤ 54 sibling drops the new `KeyDecision` message
+  unread (its own rules apply there: nothing it holds is lost, it just asks its user again).
 
 ## What is not libsignal
 
@@ -806,13 +866,14 @@ number changed" notice. Old builds get an explicit "update required" from the se
 Operators with their own Apple/Google keys can still use the **direct** mode (`APNS_*`, `FCM_*`
 env; silent data-only pushes; no shipped app registers for it). A direct token is checked when
 it is registered and again before it is used (Apple: hex only — it becomes part of a URL
-path), belongs to the session that registered it, and an account holds at most eight. Everyone else's iOS installs are woken through the **blind push
-gateway** (`push-gateway/`, the only thing the app publisher runs):
+path), belongs to the session that registered it, and an account holds at most eight. Everyone else's iOS installs — and Android installs with Google Play services — are woken through the **blind push
+gateway** (`push-gateway/`, the only thing the app publisher runs; APNs for iPhones, FCM for
+Android):
 
-- The app first registers with the **gateway** (proving by a silent push that the APNs token
-  is its own) and gets a *wake credential* for this one skwod; it hands the server only that:
+- The app first registers with the **gateway** (proving by a silent push that the APNs or FCM
+  token is its own) and gets a *wake credential* for this one skwod; it hands the server only that:
   `{ provider: "gateway", gateway, wake_credential, device_id }` (`POST /api/push/register`).
-  The server never sees an APNs or PushKit token, the credential is useless anywhere else, and
+  The server never sees an APNs, PushKit or FCM token (nor which platform the credential is for), the credential is useless anywhere else, and
   the device can revoke it at the gateway without the server's cooperation. `docs/PUSH.md` is
   the contract. The row is tied to the session: logout, session expiry, account deletion
   (cascade) and device removal delete it. Removing a device removes that device's rows only.
@@ -835,6 +896,22 @@ gateway** (`push-gateway/`, the only thing the app publisher runs):
   identity, sender, channel, message id or content, no identifying header. (For a raw row:
   `{"token","kind","topic"}` plus the optional `tag` the device chose.) A failed wake is
   retried once after a jittered pause.
+- **Android through FCM.** The FCM path is in the gateway; the Android app turns it on in a later
+  app update, and until then every Android phone uses its persistent connection and nothing
+  about Skwod goes through Google. When on, the gateway sends a *data-only* FCM message (no
+  `notification` block, no collapse key) carrying only `kind` and `skwod_cred`; the device's
+  `tag` stays sealed in the credential. The app decrypts and builds the notification itself.
+  Google sees the FCM token, the package, priority, TTL and time of each message, and its data:
+  `kind` and `skwod_cred` — an opaque random registration id, one per Skwod the phone registered
+  with, replaced at every registration and renewal (credentials last at most 30 days). So Google
+  can count how many Skwods wake a phone and tell their wakes apart while a credential lasts — not
+  which Skwods they are, who sent what, or any content. No `tag`, no collapse key, no notification
+  text, no analytics label. The Google service account
+  is a Worker secret of the gateway alone. On the phone, the Firebase Messaging SDK registers a
+  Firebase Installation (an installation ID sent to Google to manage the token); the app adds no
+  Analytics, Crashlytics or other measurement and turns their auto-collection off in the
+  manifest (`apps/android/PUSH-GATEWAY-SPEC.md`). Phones without Google Play services keep the
+  persistent connection.
 - **Who is woken.** For a channel message: the members who may *read* that channel, minus
   anyone who has blocked the author. For a direct message: the other participants, minus
   blockers. Sealed mail names no sender, so it cannot be filtered that way: any deposit the
@@ -876,10 +953,12 @@ gateway** (`push-gateway/`, the only thing the app publisher runs):
   a per-caller rate limit (an HMAC of it, kept one minute, not linked to the credential); the
   network operator sees it regardless.
 - *How many skwods a phone is in, and which wake came from which.* Each credential is a
-  separate budget row, and the push payload carries the registration id (`skwod_cred`) and
+  separate budget row, and the APNs payload carries the registration id (`skwod_cred`) and
   the per-skwod `tag` the device chose. Both are stable for as long as the registration
   lives — the tag survives signing in again — so the gateway and Apple can count a device's
-  skwods and tell their activity apart. Neither value says which skwod, who, or what.
+  skwods and tell their activity apart. Neither value says which skwod, who, or what. Google
+  (Android, FCM) gets `skwod_cred` alone — no tag, no collapse key — so it can do the same
+  only for as long as each credential lives (at most 30 days).
 - *The device's own address*, at Cloudflare's edge, when it registers or revokes
   (`docs/PUSH.md` "Limits").
 
@@ -919,6 +998,17 @@ What the server can still tell about channel traffic, beyond the routing metadat
   hash of a random download token, the token travels inside the encrypted message, and the
   download carries no session — the server sees an upload by an account and, later, an anonymous
   fetch.
+- **Which pictures a device downloads, and when** (Apple and Android apps). The full picture of a chat
+  message (up to 15 MB, not on a metered or Low Data connection, never the feed) is fetched when
+  the message syncs, not when it is looked at, so a download's time says when the device synced
+  (which the host knows anyway), not when anyone read it. A message from someone this account
+  **blocked** is fetched under exactly the same rule, and the bytes are dropped as they arrive:
+  never decrypted, never written to disk, never shown (build 54 review, M7). This is belt and
+  braces, not a secret kept: the host already knows who blocked whom, because it enforces blocks
+  (see **Blocks** above). Channel history leaves a blocked author's rows out before the apps see
+  them, so their channel pictures are simply not fetched; that reveals nothing the host lacks. Own messages,
+  system rows, rows this device could not decrypt and deleted ones are never prefetched, whoever
+  wrote them (`AttachmentPrefetchRule`).
 - **Edits, deletions and reactions** are separate API calls and visible as such (the emoji is
   sealed; its keyed tag lets the server count equal reactions without learning which emoji).
 - **Which device of the author** sealed a message or an edit (`author_device_id`; readers need

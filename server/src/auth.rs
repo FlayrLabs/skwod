@@ -672,12 +672,6 @@ async fn signup(
     if req.password.len() > MAX_PASSWORD {
         return Err(ApiError::BadRequest("password too long"));
     }
-    // A name the instance owner banned (`delete_user`, `?ban=1`) is not available again.
-    // Answered like a name that is in use.
-    if instance_banned(&state, "username", req.username.as_bytes()).await? {
-        return Err(ApiError::Conflict("username taken"));
-    }
-
     // Join-code gate (ADR-003): required once the instance is initialized. We track HOW the code
     // validated so a bootstrap (admin_setup_code) signup can claim instance ownership below.
     let mut is_bootstrap = false;
@@ -689,6 +683,12 @@ async fn signup(
             crate::join::JoinAuth::Invite => invite_code = Some(code),
             crate::join::JoinAuth::Invalid => return Err(ApiError::Forbidden),
         }
+    }
+    // A name the instance owner banned (`delete_user`, `?ban=1`) is not available again.
+    // Answered like a name that is in use — and only AFTER the join code checked out, so
+    // nobody without a valid code can probe which names are banned (or taken).
+    if instance_banned(&state, "username", req.username.as_bytes()).await? {
+        return Err(ApiError::Conflict("username taken"));
     }
 
     let user_id = new_id();

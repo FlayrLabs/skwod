@@ -51,56 +51,20 @@ enum OverlayStyle: String, CaseIterable {
     }
 }
 
-/// Photo filter presets (CoreImage), Instagram-style names.
-enum StoryFilter: String, CaseIterable, Identifiable {
-    case original = "Normal"
-    case vivid = "Vivid"
-    case warm = "Warm"
-    case cool = "Cool"
-    case fade = "Fade"
-    case instant = "Retro"
-    case mono = "Mono"
-    case noir = "Noir"
+/// The editor's filters are the app-wide presets (`PhotoFilter`, build 55): the same ten in
+/// chat, posts and stories, on both platforms.
+typealias StoryFilter = PhotoFilter
 
-    var id: String { rawValue }
-
+extension PhotoFilter {
     /// Apply this preset to encoded image data → a platform image (nil = undecodable input).
     func apply(to data: Data) -> PlatformImage? {
-        guard let base = CIImage(data: data) else { return nil }
-        let output: CIImage
-        switch self {
-        case .original:
-            output = base
-        case .vivid:
-            let f = CIFilter.vibrance(); f.inputImage = base; f.amount = 0.9
-            let c = CIFilter.colorControls(); c.inputImage = f.outputImage; c.saturation = 1.15; c.contrast = 1.05
-            output = c.outputImage ?? base
-        case .warm:
-            let f = CIFilter.temperatureAndTint(); f.inputImage = base
-            f.neutral = CIVector(x: 6500, y: 0); f.targetNeutral = CIVector(x: 4800, y: 0)
-            output = f.outputImage ?? base
-        case .cool:
-            let f = CIFilter.temperatureAndTint(); f.inputImage = base
-            f.neutral = CIVector(x: 6500, y: 0); f.targetNeutral = CIVector(x: 8500, y: 0)
-            output = f.outputImage ?? base
-        case .fade:
-            let f = CIFilter.photoEffectFade(); f.inputImage = base; output = f.outputImage ?? base
-        case .instant:
-            let f = CIFilter.photoEffectInstant(); f.inputImage = base; output = f.outputImage ?? base
-        case .mono:
-            let f = CIFilter.photoEffectMono(); f.inputImage = base; output = f.outputImage ?? base
-        case .noir:
-            let f = CIFilter.photoEffectNoir(); f.inputImage = base; output = f.outputImage ?? base
-        }
-        guard let cg = StoryFilter.context.createCGImage(output, from: output.extent) else { return nil }
+        guard let cg = PhotoEdit.renderCG(data, PhotoEditState(filter: self), maxEdge: 2400) else { return nil }
         #if os(macOS)
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         #else
         return UIImage(cgImage: cg)
         #endif
     }
-
-    private static let context = CIContext()
 }
 
 // MARK: - Editor
@@ -120,7 +84,7 @@ struct StoryEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var pickerItem: PhotosPickerItem?
     @State private var imageData: Data?
-    @State private var filter: StoryFilter = .original
+    @State private var filter: StoryFilter = .normal
     /// Filtered full-res image cache (recomputed when photo or filter changes).
     @State private var filteredImage: PlatformImage?
     /// Which (photo, filter) produced `filteredImage` — guards against racing detached renders
@@ -133,6 +97,11 @@ struct StoryEditorView: View {
     @State private var clip = MusicClip.fallback
     @State private var showMusic = false
     @State private var showFilters = false
+    @State private var showCamera = false
+    /// The crop / rotate editor over the base photo (build 55).
+    @State private var showAdjust = false
+    /// The styled picture could not be made (build 54 review, M4): said, nothing shared.
+    @State private var flattenFailed = false
     @State private var canvasSize: CGSize = .zero
     /// In-flight gesture state per layer (committed on end).
     @GestureState private var dragOffset: CGSize = .zero
@@ -160,10 +129,15 @@ struct StoryEditorView: View {
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 760)
         #endif
+        .alert("Couldn't make the picture", isPresented: $flattenFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(EditExport.failedSentence)
+        }
         .task(id: pickerItem) {
             if let item = pickerItem, let data = try? await item.loadTransferable(type: Data.self) {
                 imageData = data
-                filter = .original
+                filter = .normal
                 refilter()
             }
         }
@@ -172,7 +146,25 @@ struct StoryEditorView: View {
             refilter()
         }
         .sheet(isPresented: $showMusic) { MusicSearchSheet { music = $0; clip = .fallback } }
-        .onDisappear { StoryClipPlayer.shared.stop() }
+        .sheet(isPresented: $showAdjust) {
+            if let data = imageData {
+                PhotoEditorView(original: data, initialTool: .crop, onDone: { edited in
+                    // The edit (and any filter chosen there) becomes the photo; the canvas filter starts over.
+                    imageData = edited
+                    filter = .normal
+                    refilter()
+                    showAdjust = false
+                }, onCancel: { showAdjust = false })
+            }
+        }
+        #if os(iOS)
+        .cameraCapture(isPresented: $showCamera) { data in
+            imageData = data
+            filter = .normal
+            refilter()
+        }
+        #endif
+        // The trimmer stops its own song (owner-scoped); nothing unconditional here (build 55).
     }
 
     private func fittedCanvas(in container: CGSize) -> CGSize {
@@ -242,15 +234,28 @@ struct StoryEditorView: View {
                                     Color(red: 0.34, green: 0.2, blue: 0.44)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
             if imageData == nil {
-                PhotosPicker(selection: $pickerItem, matching: .images) {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo.badge.plus").font(.system(size: 44)).foregroundStyle(.white)
-                        Text("Add a photo").font(.headline).foregroundStyle(.white.opacity(0.85))
+                VStack(spacing: 12) {
+                    PhotosPicker(selection: $pickerItem, matching: .images) {
+                        VStack(spacing: 10) {
+                            Image(systemName: "photo.badge.plus").font(.system(size: 44)).foregroundStyle(.white)
+                            Text("Add a photo").font(.skHeadline).foregroundStyle(.white.opacity(0.85))
+                        }
+                        .padding(24)
+                        .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     }
-                    .padding(24)
-                    .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .buttonStyle(.plain)
+                    #if os(iOS)
+                    if CameraAccess.available {
+                        Button { showCamera = true } label: {
+                            Label("Take a photo", systemImage: "camera").font(.skHeadline).foregroundStyle(.white.opacity(0.85))
+                                .padding(.horizontal, 18).padding(.vertical, 10)
+                                .background(.white.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("story.camera")
+                    }
+                    #endif
                 }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -313,7 +318,17 @@ struct StoryEditorView: View {
                 if imageData != nil {
                     PhotosPicker(selection: $pickerItem, matching: .images) { chromeIcon("photo") }
                         .buttonStyle(.plain)
+                    #if os(iOS)
+                    if CameraAccess.available {
+                        Button { showCamera = true } label: { chromeIcon("camera") }
+                    }
+                    #endif
                     Button { withAnimation(.snappy) { showFilters.toggle() } } label: { chromeIcon("wand.and.stars") }
+                        .accessibilityLabel("Filters")
+                    // Crop, turn and straighten the photo itself (build 55).
+                    Button { showAdjust = true } label: { chromeIcon("crop.rotate") }
+                        .accessibilityLabel("Crop and rotate")
+                        .accessibilityIdentifier("story.crop")
                 }
                 Button { newTextLayer() } label: {
                     Text("Aa").font(.system(size: 17, weight: .heavy)).foregroundStyle(.white)
@@ -334,9 +349,9 @@ struct StoryEditorView: View {
                     .padding(.horizontal, 16).padding(.bottom, 6)
             } else if let m = music {
                 HStack(spacing: 8) {
-                    Image(systemName: "music.note").font(.caption.bold())
-                    Text("\(m.title) — \(m.artist)").font(.caption.weight(.semibold)).lineLimit(1)
-                    Button { music = nil } label: { Image(systemName: "xmark").font(.caption2.bold()) }
+                    Image(systemName: "music.note").font(.skCaption.bold())
+                    Text("\(m.title) — \(m.artist)").font(.skCaption.weight(.semibold)).lineLimit(1)
+                    Button { music = nil } label: { Image(systemName: "xmark").font(.skMicro.bold()) }
                         .buttonStyle(.plain)
                 }
                 .foregroundStyle(.white)
@@ -387,7 +402,7 @@ struct StoryEditorView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .strokeBorder(filter == f ? .white : .white.opacity(0.15), lineWidth: 2))
-                            Text(f.rawValue).font(.caption2.weight(filter == f ? .bold : .regular))
+                            Text(f.rawValue).font(.skMicro.weight(filter == f ? .bold : .regular))
                                 .foregroundStyle(filter == f ? .white : .white.opacity(0.6))
                         }
                     }
@@ -497,7 +512,16 @@ struct StoryEditorView: View {
     // MARK: Flatten + share
 
     private func share() {
-        let out = flatten()
+        let out: Data?
+        switch flatten() {
+        case .nothing: out = nil
+        case .image(let data): out = data
+        case .failed:
+            // Never the unedited photo in place of the styled one (build 54 review, M4): the
+            // editor stays open and says so; nothing is shared.
+            flattenFailed = true
+            return
+        }
         StoryClipPlayer.shared.stop()
         onDone(out, music, music != nil && mode == .story ? clip : nil)
         dismiss()
@@ -505,7 +529,12 @@ struct StoryEditorView: View {
 
     /// Flatten the styled canvas — filtered photo + all text layers — into one image, at story
     /// resolution. The result is a plain photo, so every existing viewer just renders it.
-    private func flatten() -> Data? {
+    private func flatten() -> EditExport.Flattened {
+        EditExport.flattened(hasContent: imageData != nil || !overlays.isEmpty, encoded: render())
+    }
+
+    /// The flattened picture, or nil when it could not be made (never the unedited photo).
+    private func render() -> Data? {
         guard imageData != nil || !overlays.isEmpty else { return nil }
         let renderSize = mode == .story ? CGSize(width: 1080, height: 1920) : CGSize(width: 1080, height: 1080)
         let renderScale = canvasSize.width > 0 ? renderSize.width / canvasSize.width : 1
@@ -540,11 +569,11 @@ struct StoryEditorView: View {
         renderer.proposedSize = ProposedViewSize(renderSize)
         #if os(macOS)
         guard let img = renderer.nsImage, let tiff = img.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return imageData }
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) ?? imageData
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88])
         #else
-        guard let img = renderer.uiImage else { return imageData }
-        return img.jpegData(compressionQuality: 0.88) ?? imageData
+        guard let img = renderer.uiImage else { return nil }
+        return img.jpegData(compressionQuality: 0.88)
         #endif
     }
 }
@@ -581,7 +610,7 @@ private struct TextLayerEditor: View {
                         .buttonStyle(.plain).foregroundStyle(.red.opacity(0.9))
                     Spacer()
                     Button("Done", action: onDone)
-                        .buttonStyle(.plain).font(.headline).foregroundStyle(.white)
+                        .buttonStyle(.plain).font(.skHeadline).foregroundStyle(.white)
                 }
                 .padding(.horizontal, 20).padding(.top, 14)
 

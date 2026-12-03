@@ -50,7 +50,7 @@ struct AvatarPickerSheet: View {
                     .padding(.top, 12)
 
                     Text("Square images look best — we'll center-crop and encrypt it. Only members who share a server with you can see it.")
-                        .font(.caption).foregroundStyle(.white.opacity(0.55))
+                        .font(.skCaption).foregroundStyle(.white.opacity(0.55))
                         .multilineTextAlignment(.center).padding(.horizontal, 24)
 
                     // iOS: the Photos library (the natural source on a phone). macOS: a file

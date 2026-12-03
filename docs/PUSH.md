@@ -1,10 +1,24 @@
-# Push notifications — the blind gateway (iOS)
+# Push notifications — the blind gateway (iOS and Android)
 
-The publisher runs no chat infrastructure, and a self-hosted Skwod has no Apple push credentials.
-iOS wake-ups therefore go through a **gateway that is told as little as possible**. This document
-is the contract between the three parties (app, Skwod server, gateway) and what the Apple app does
-with it. Client code: `apps/apple/Sources/PushManager.swift`,
+The publisher runs no chat infrastructure, and a self-hosted Skwod has no Apple or Google push
+credentials. Wake-ups therefore go through a **gateway that is told as little as possible**:
+APNs for iPhones, Firebase Cloud Messaging (FCM) for Android phones with Google Play services.
+This document is the contract between the three parties (app, Skwod server, gateway) and what
+the Apple app does with it; the Android differences are in "Android (FCM)" below and the
+Android app's side in [`apps/android/PUSH-GATEWAY-SPEC.md`](../apps/android/PUSH-GATEWAY-SPEC.md).
+Client code: `apps/apple/Sources/PushManager.swift`,
 `apps/apple/NotificationService/NotificationService.swift`.
+
+**The trade-off on Android, in plain words: with FCM, Google sees WHEN an Android phone is
+woken, and an opaque per-registration id with each wake — enough to count how many Skwods wake
+that phone and tell their wakes apart, never which Skwods they are, who sent what, or any
+content.** Apple sees the same for iPhones (plus the device's `tag`, below). In exchange the
+Android app no longer needs a permanent "connected" notification, and the phone's battery lasts
+longer. A phone without Google Play services keeps the persistent connection.
+
+**Status: the FCM path is in the gateway; the Android app turns it on in a later app update.**
+Until then every Android phone keeps its persistent connection and nothing about Skwod goes
+through Google.
 
 ## Contract
 
@@ -24,7 +38,8 @@ Gateway side: `push-gateway/` (its README has every field rule and status code).
 | 6 | app → gateway | `POST <gateway>/v1/revoke-all` `{ "apns_token", "topic", "challenge" or "revoke" }` on erase and for "cut off every Skwod": every credential minted under that APNs token so far is dead (alerts and rings); credentials minted under another APNs token are untouched |
 
 The gateway never learns which Skwod is calling, who sent what, or any content. The Skwod never
-talks to Apple and never sees an APNs or PushKit token. Apple sees a generic alert.
+talks to Apple or Google and never sees an APNs, PushKit or FCM token. Apple sees a generic
+alert; Google sees a data message with no content (below).
 
 - **Registration is proven by push.** The challenge reaches only the device that owns the APNs
   token, is bound to that token, lasts 10 minutes and works once. Someone who merely *knows* a
@@ -114,6 +129,64 @@ talks to Apple and never sees an APNs or PushKit token. Apple sees a generic ale
   what that exposes.
 - **`topic`** is the app's bundle id (`com.skwod.app`). For the VoIP push the APNs topic is
   `<topic>.voip` — appending that suffix is the gateway's job.
+
+### Android (FCM)
+
+**Status: the FCM path is in the gateway; the Android app turns it on in a later app update.**
+Until then every Android phone keeps its persistent connection and nothing about Skwod goes
+through Google.
+
+The same contract, steps 0–6, with these differences (field rules and status codes:
+`push-gateway/README.md` "Android (FCM)"):
+
+| Step | Android |
+|---|---|
+| 0 | `POST <gateway>/v1/challenge` `{ "fcm_token": "<token>", "topic": "<package name>" }`; the gateway sends a **data-only, normal-priority** FCM message whose data is `{ "skwod_challenge": "c1.…" }` |
+| 1 | `POST <gateway>/v1/register` `{ "fcm_token", "topic", "challenge" or "revoke" }` — no `voip_token`: one FCM token takes both kinds. The gateway still accepts a `tag` but never forwards it to Google, so the Android app sends none |
+| 2, 3, 5 | unchanged. The Skwod registers and wakes an Android credential exactly like an iPhone's; it cannot tell them apart and does not need to |
+| 4a | `kind: "message"` → FCM data message `{ "kind": "message", "skwod_cred" }`, priority HIGH, TTL 1 h, no collapse key |
+| 4b | `kind: "call"` → FCM data message `{ "kind": "call", "skwod_cred" }`, priority HIGH, TTL 30 s, no collapse key. Never downgraded to a message |
+| 6 | `POST <gateway>/v1/revoke-all` `{ "fcm_token", "topic", "challenge" or "revoke" }` |
+
+- **Data-only, always.** No FCM message has a `notification` block, so Google is given nothing to
+  display and the app builds every notification itself after decrypting — the counterpart of the
+  generic "New message" that the iOS extension rewrites. Google sees the FCM token, the package, priority, TTL and time of each message, and its data:
+  `kind` and `skwod_cred` — an opaque random registration id, one per Skwod the phone registered
+  with, replaced at every registration and renewal (credentials last at most 30 days). So Google
+  can count how many Skwods wake a phone and tell their wakes apart while a credential lasts — not
+  which Skwods they are, who sent what, or any content. No `tag`, no collapse key, no notification
+  text, no analytics label.
+- **Why `skwod_cred` stays, and nothing else.** The app needs to know which of its Skwods to
+  dial: a wake that named none would have to make the phone contact every Skwod it is in, so one
+  busy (or hostile) host could make it dial all the others and show each of them when the first
+  is active. `skwod_cred` is the shortest-lived value that names the registration; the per-Skwod
+  `tag` outlives credentials (it survives signing in again), so it stays sealed in the
+  credential. There is no collapse key: a per-registration one would group wakes per Skwod in
+  Google's own bookkeeping, and a fixed one would let one Skwod's wake replace another's while
+  the phone is offline. Uncollapsed wakes are bounded by the per-credential budgets; if Google
+  drops some, the app syncs every Skwod once (`onDeletedMessages`).
+- **The platform is inside the credential.** The gateway seals `"p":"fcm"` into the credential
+  (and keys every row by the FCM token in its own namespace), so the Skwod server stays
+  platform-agnostic: `/api/push/register` and `/v1/wake` are unchanged and carry no platform.
+- **Priorities.** Message wakes are HIGH so they arrive during Doze and the app can post its
+  notification at once; Google deprioritises apps whose high-priority messages lead to no
+  visible notification, so the app shows one for every message wake (generic when it cannot
+  decrypt; quiet when the Skwod is muted). Calls are HIGH with a 30 s TTL: the phone rings for
+  45 s, so an older ring is dropped rather than delivered late. Challenges are NORMAL.
+- **Same limits and rules** as APNs: per-credential budgets, a per-device ceiling keyed by the
+  proven FCM token, 3 challenges per 10 minutes and 10 a day, 24 registrations a day, 16 live
+  credentials per token, 30-day credentials, `skwod_cred` checked by the app on every wake.
+- **Errors.** FCM `UNREGISTERED`, and `INVALID_ARGUMENT` about the token, are `410` to the Skwod
+  (registration dropped on a message wake). `QUOTA_EXCEEDED`, `UNAVAILABLE` and `INTERNAL` are
+  `503` with a backoff for FCM only. Nothing on the FCM side affects iPhones, nor the reverse.
+- **On the phone.** The Firebase Messaging SDK brings **Firebase Installations**: an
+  installation ID is sent to Google to manage the FCM token. It must bring nothing else — no
+  Analytics, Crashlytics or other measurement; the exact dependency and manifest settings are in
+  the Android spec. Without Google Play services there is no FCM token, and the app keeps its
+  persistent connection (foreground service) as before.
+- **Who holds the Google key.** Only the gateway, as a Worker secret (a service account that may
+  only send FCM messages). A self-hosted Skwod never holds it; the older direct mode for
+  operators with their own key (note 5 below) is separate.
 
 ### Transition: raw tokens (build 44)
 
@@ -223,14 +296,15 @@ Stated plainly, because they are the difference between this and the full design
 5. **A revoked credential stops wakes, not knowledge.** The Skwod still knows the account
    existed and when it was woken. That was always so.
 6. **Stable pseudonyms in the push.** `skwod_cred` (per registration) and `tag` (per Skwod,
-   chosen by the device and kept when the user signs in again) travel in the push payload, and
+   chosen by the device and kept when the user signs in again) travel in the APNs payload, and
    each credential has its own budget row. The gateway and Apple can therefore count how many
    Skwods a device is registered with and tell their wakes apart — not which Skwods, who, or
    what. Rotating the tag on every registration would shorten that to a credential's lifetime
-   (30 days); the apps do not do it yet.
+   (30 days); the iOS app does not do it yet. Google (Android) is given `skwod_cred` alone, no
+   tag and no collapse key, so what it can link ends with each credential.
 7. **The gateway's edge sees which server wakes which credentials.** Every wake arrives from
    the Skwod's IP address. For a self-hosted Skwod that is the host's home address, and the
-   credentials it wakes are that Skwod's exact set of iOS devices. The Worker uses the address only
+   credentials it wakes are that Skwod's exact set of iOS and Android devices. The Worker uses the address only
    for its per-caller rate limit (an HMAC, kept one minute, not linked to the credential) and
    logs nothing; Cloudflare, and the publisher as account owner, could see more.
    **Next:** nothing planned; an onion-routed or batched wake would be a different design.
@@ -389,12 +463,17 @@ limited to 3 per minute per caller and channel and 6 per minute per caller overa
    ringing (see "Which room" above). The room is learned from the Skwod after connecting — never
    added to the wake.
 5. `{ "token", "platform" }` on `/api/push/register` is a third, older shape for operators with
-   their own APNs/FCM keys (`server/src/push.rs`); it has nothing to do with the gateway, and
-   no shipped app sends it. The token is validated (Apple: 64–200 hex characters; FCM: 32–512
+   their own APNs/FCM keys (`server/src/push.rs`, `apns.rs`, `fcm.rs`); it has nothing to do with
+   the gateway, and no shipped app sends it. (Its FCM sender posted to a URL that is not FCM's
+   send method through build 54, so direct Android wakes could not have reached FCM — inferred from the URL, not observed; fixed since.) The token is validated (Apple: 64–200 hex characters; FCM: 32–512
    of `[A-Za-z0-9_:-]`), tied to the registering session (it ends with it), limited to 30
    registrations an hour and 8 tokens per account, and checked again before it is used.
 
 ## Not verified
+
+Android: the gateway's FCM provider is covered by its tests against a stubbed FCM and token
+endpoint, and the server by a test with an Android-sized credential. Nothing has been sent
+through Google, and the Android app has not been built against it yet.
 
 The credential flow (register, wake by credential, revoke) is covered by the gateway's tests
 against a stubbed APNs and has **not been exercised against Apple or on a device**. The VoIP push

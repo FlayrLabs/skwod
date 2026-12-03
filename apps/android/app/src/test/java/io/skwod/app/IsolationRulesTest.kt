@@ -95,9 +95,9 @@ class IsolationRulesTest {
 
     @Test fun aNoticeKeepsItsTextButNotItsActionAfterASwitch() {
         val plain = SecurityAlert("Update required", "…")
-        val acting = SecurityAlert("Safety number changed", "…", NoticeAction.AcceptDevices("user-in-a"))
+        val acting = SecurityAlert("Safety number changed", "…", NoticeAction.OpenConversation("user-in-a"))
         val after = NoticeRules.afterSwitch(listOf(plain, acting))
-        // Nothing is dropped; "Accept devices" can no longer run against another skwod's client.
+        // Nothing is dropped; its action can no longer run against another skwod's client.
         assertEquals(listOf("Update required", "Safety number changed"), after.map { it.title })
         assertTrue(after.all { it.action == null })
     }

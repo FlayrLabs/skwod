@@ -19,24 +19,37 @@ struct SecureJoinView: View {
     /// The skwod's p2p address (host key), once known — invite links are built on it.
     @State private var hostNodeId: String?
     @State private var showQR: String?
+    /// May this account create invites here (owner, Manage Invites, Administrator)? Assumed so
+    /// until the roles say otherwise; the host enforces it either way (`InviteRule`).
+    @State private var mayInvite = true
 
     var body: some View {
         ZStack {
             SkwodBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("Invite to \(space.name)").font(.title2.bold()).foregroundStyle(.white)
+                    Text("Invite to \(space.name)").font(.skTitle.bold()).foregroundStyle(.white)
 
                     // No key-sharing here: approving a member auto-provisions the space key +
                     // channel keys to their device over an E2EE DM. The invite link is everything.
-                    inviteToolsCard
-                    activeInvitesCard
+                    if mayInvite {
+                        inviteToolsCard
+                        activeInvitesCard
+                    } else {
+                        memberCard
+                    }
                     approvalQueueCard
                 }
                 .padding(24).frame(maxWidth: 520)
             }
         }
-        .task { await loadNodeId(); await refreshQueue(); await refreshInvites() }
+        .task {
+            if let chat = app.chatModel, chat.inviteRightsKnown.contains(space.serverId) {
+                mayInvite = chat.inviteCreators.contains(space.serverId)
+            }
+            await loadNodeId(); await refreshQueue()
+            if mayInvite { await refreshInvites() }
+        }
         .sheet(isPresented: Binding(get: { showQR != nil }, set: { if !$0 { showQR = nil } })) {
             DismissableSheet {
                 ZStack {
@@ -49,6 +62,31 @@ struct SecureJoinView: View {
     }
 
     // MARK: cards
+
+    /// A member who can't create invites: why, and the Skwod link (no code) for their own devices.
+    private var memberCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: "Invite people", systemImage: "person.badge.plus")
+            Text(InviteRule.noPermission)
+                .font(.skCaption).foregroundStyle(.white.opacity(0.65))
+                .fixedSize(horizontal: false, vertical: true)
+            if let link = skwodLink { skwodLinkRow(link) }
+        }
+        .padding(16).glassEffect(.regular, in: .rect(cornerRadius: 18, style: .continuous))
+    }
+
+    /// The Skwod link with its Copy button ("Copied" for a moment).
+    private func skwodLinkRow(_ link: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "link").foregroundStyle(.skAccent)
+            Text(link).font(.system(.footnote, design: .monospaced)).foregroundStyle(.white)
+                .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            Spacer()
+            CopyButton(link, sensitive: true)
+                .accessibilityIdentifier("invite.copySkwodLink")
+        }
+        .padding(10).glassEffect(.regular, in: .rect(cornerRadius: 12, style: .continuous))
+    }
 
     private var inviteToolsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -75,11 +113,21 @@ struct SecureJoinView: View {
             if let g = generated {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(kindLabel(g.kind)) — one tap or paste; the link says where the Skwod is too")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.5))
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.5))
                     copyRow(inviteLink(g.code))
                 }
             }
-            if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.skAccent) }
+            if !status.isEmpty {
+                Text(status).font(.skCaption).foregroundStyle(.skAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("invite.status")
+            }
+            // For this account's own devices: the Skwod link signs in without an invite.
+            if let link = skwodLink {
+                Text("Signing in on another device of yours? Use the Skwod link — no invite needed.")
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.5))
+                skwodLinkRow(link)
+            }
         }
         .padding(16).glassEffect(.regular, in: .rect(cornerRadius: 18, style: .continuous))
     }
@@ -95,16 +143,16 @@ struct SecureJoinView: View {
             let active = invites.filter { $0.status == "active" }
             if active.isEmpty {
                 Text("No active invites. Create one above to let friends in.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.45))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.45))
             } else {
                 Text("Revoke any code to cut off access immediately. To rotate, revoke then create a fresh one.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.55))
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.55))
                 ForEach(active, id: \.code) { inv in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(inv.code).font(.system(.footnote, design: .monospaced)).foregroundStyle(.white)
                                 .lineLimit(1).truncationMode(.middle)
-                            Text(subtitle(for: inv)).font(.caption2).foregroundStyle(.white.opacity(0.5))
+                            Text(subtitle(for: inv)).font(.skMicro).foregroundStyle(.white.opacity(0.5))
                         }
                         Spacer()
                         CopyButton(inviteLink(inv.code), compact: true, sensitive: true)
@@ -151,12 +199,12 @@ struct SecureJoinView: View {
                     .buttonStyle(.glass)
             }
             if pending.isEmpty {
-                Text("No one waiting to join.").font(.caption).foregroundStyle(.white.opacity(0.45))
+                Text("No one waiting to join.").font(.skCaption).foregroundStyle(.white.opacity(0.45))
             } else {
                 ForEach(pending, id: \.userId) { req in
                     HStack {
                         Circle().fill(Color.seeded(req.username).gradient).frame(width: 30, height: 30)
-                            .overlay(Text(req.username.prefix(1).uppercased()).font(.caption.bold()).foregroundStyle(.white))
+                            .overlay(Text(req.username.prefix(1).uppercased()).font(.skCaption.bold()).foregroundStyle(.white))
                         Text(req.username).foregroundStyle(.white)
                         Spacer()
                         Button { Task { await decide(req, approve: true) } } label: { Image(systemName: "checkmark") }
@@ -180,9 +228,17 @@ struct SecureJoinView: View {
                 serverId: space.serverId, kind: kind,
                 reservedUsername: kind == "username" ? reserveName.lowercased() : nil)
             generated = (kind, code)
-            status = kind == "code" ? "Share this link. You'll approve each person below." : "Share this link — whoever opens it is in."
+            // Copied at once, and said so: a tap that "did nothing" was the complaint.
+            Clipboard.copy(inviteLink(code), sensitive: true)
+            CopyFeedback.tap()
+            status = kind == "code" ? "Link copied. Share it — you'll approve each person below." : "Link copied. Share it — whoever opens it is in."
             await refreshInvites()
-        } catch { status = "Couldn't create the invite." }
+        } catch {
+            let text = String(describing: error)
+            status = InviteRule.message(text)
+            // The host says this account can't: show what it CAN do instead.
+            if InviteRule.failure(text) == .noPermission { mayInvite = false }
+        }
         busy = false
     }
 
@@ -246,6 +302,14 @@ struct SecureJoinView: View {
         }
         if let https = httpsAddress { return "\(https)#\(code)" }
         return code
+    }
+
+    /// This skwod's link with no invite code: it lets nobody in by itself, and signs a member in
+    /// on another of their devices.
+    private var skwodLink: String? {
+        if let nodeId = hostNodeId ?? app.current?.nodeId { return InviteLink.shareLink(nodeId: nodeId, joinCode: nil) }
+        guard let w = app.current, !w.server.isEmpty else { return nil }
+        return httpsAddress ?? w.server
     }
 
     /// The https address of this skwod, if it has one that other people can reach.

@@ -178,3 +178,41 @@ enum ServerNameRule {
         return nil
     }
 }
+
+/// "Invite people": who may create invites, and what a failed one says. The host lets only
+/// members with Manage Invites (or Administrator, or the owner) create them (`create_invite`,
+/// 403 otherwise); everyone can still copy the Skwod link (no code) to sign in on their own
+/// devices. Same rules and words as Android's `InviteRule`.
+enum InviteRule {
+    static let manageInvites: Int64 = 1024
+
+    static func mayCreateInvites(isOwner: Bool, permissions: Int64) -> Bool {
+        isOwner || permissions & (manageInvites | ServerRoleRule.administrator) != 0
+    }
+
+    enum Failure: Equatable { case noPermission, offline, other }
+
+    /// From the core's error text: the HTTP status when there is one, else the transport's words.
+    static func failure(_ errorText: String) -> Failure {
+        if let status = SessionRefusal.httpStatus(errorText) { return status == 403 ? .noPermission : .other }
+        let d = errorText.lowercased()
+        if d.contains("forbidden") { return .noPermission }
+        let offline = ["could not reach", "couldn't reach", "unreachable", "timed out", "timeout", "connect",
+                       "network", "offline", "dns", "not connected"]
+        return offline.contains(where: d.contains) ? .offline : .other
+    }
+
+    static let noPermission = "Only members who can manage invites can create links here. Ask the host for one, or use Copy link to sign in on your own devices."
+    static let offline = "Couldn't reach the host."
+    static let other = "Couldn't create the invite."
+
+    static func message(_ errorText: String) -> String {
+        switch failure(errorText) {
+        case .noPermission: return noPermission
+        case .offline: return offline
+        case .other: return other
+        }
+    }
+
+    static let copyLinkTitle = "Copy Skwod link"
+}

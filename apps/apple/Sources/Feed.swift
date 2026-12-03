@@ -320,8 +320,9 @@ final class FeedModel: ObservableObject {
     /// Post to a server's feed. `serverId` nil = the only server (or the first, when the caller
     /// did not offer a choice). Returns whether it went out; on failure `error` says why.
     @discardableResult
-    func post(text: String, music: MusicTrack?, photo: Data?, serverId: String? = nil) async -> Bool {
-        await send(FeedDraft(isStory: false, text: text, music: music, clip: nil, photo: photo, serverId: serverId))
+    /// `clip` (build 55): the part of the song the post plays, chosen in the composer.
+    func post(text: String, music: MusicTrack?, clip: MusicClip? = nil, photo: Data?, serverId: String? = nil) async -> Bool {
+        await send(FeedDraft(isStory: false, text: text, music: music, clip: music == nil ? nil : clip, photo: photo, serverId: serverId))
     }
 
     /// `clip`: which part of the song plays (ignored without a song).
@@ -486,7 +487,7 @@ struct FeedPhoto: View {
             }
             if full == nil, attachment != nil {
                 if let error = loader.error {
-                    Text(error).font(.caption2).foregroundStyle(.orange).multilineTextAlignment(.center)
+                    Text(error).font(.skMicro).foregroundStyle(.orange).multilineTextAlignment(.center)
                         .padding(8).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .padding(12)
                 } else if loader.busy {
@@ -495,13 +496,13 @@ struct FeedPhoto: View {
                     if AttachmentLimits.acceptable(declaredSize: attachment.size) && attachment.size <= Int64(AttachmentLimits.inMemoryCap) {
                         Button { requested = true } label: {
                             Label("Show full photo · \(AttachmentService.formattedSize(attachment.size))", systemImage: "arrow.down.circle.fill")
-                                .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                                .font(.skCaption.weight(.semibold)).foregroundStyle(.white)
                                 .padding(.horizontal, 12).padding(.vertical, 7)
                                 .background(.black.opacity(0.6), in: Capsule())
                         }
                         .buttonStyle(.plain)
                     } else {
-                        Text("Too large to open").font(.caption2).foregroundStyle(.orange)
+                        Text("Too large to open").font(.skMicro).foregroundStyle(.orange)
                             .padding(8).background(.black.opacity(0.55), in: Capsule())
                     }
                 }
@@ -539,7 +540,9 @@ enum FeedMedia {
             kCGImageSourceThumbnailMaxPixelSize: maxDimension,
             kCGImageSourceCreateThumbnailWithTransform: true,
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        // Into a generic colour space: the source's own ICC profile (a display's name) stays here (M5).
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary),
+              let cg = SafeImage.neutralColor(thumb) else { return nil }
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)

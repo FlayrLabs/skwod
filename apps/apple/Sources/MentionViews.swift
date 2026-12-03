@@ -24,7 +24,7 @@ struct MentionSuggestions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Members").font(.system(size: 10, weight: .semibold)).textCase(.uppercase)
+            Text("Members").font(.skMicro.weight(.semibold)).textCase(.uppercase)
                 .foregroundStyle(.white.opacity(0.45)).padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
             ForEach(Array(matches.enumerated()), id: \.element.userId) { i, m in
                 Button { onPick(m) } label: {
@@ -60,33 +60,26 @@ struct MentionSuggestions: View {
 enum MentionRender {
     static let scheme = "skwod-mention"
 
-    static func apply(_ base: AttributedString, visible: String, payload: MentionPayload,
+    /// `text` renders the words between mentions (markdown and honest links, `MessageText`).
+    static func apply(visible: String, payload: MentionPayload, text: (String) -> AttributedString,
                       label: (String) -> String, everyoneAllowed: Bool,
                       trust: (String) -> ContactTrust.Display? = { _ in nil }) -> AttributedString {
-        guard !payload.isEmpty else { return base }
-        // Rebuild from the plain text when there are mentions: ranges are offsets into it.
-        var out = AttributedString()
-        let ns = visible as NSString
-        var cursor = 0
-        // Checked again against exactly the text shown here: only mention tokens are replaced.
-        for m in MentionCodec.valid(payload.mentions, in: ns) {
-            out += AttributedString(ns.substring(with: NSRange(location: cursor, length: m.start - cursor)))
+        guard !payload.isEmpty else { return text(visible) }
+        var out = MentionLayout.compose(visible: visible, mentions: payload.mentions, text: text) { m in
             let shown = trust(m.userId)
             // The plain name in the chip; words stay for a flagged name (unconfirmed, look-alike).
             let words = shown?.chipWords.map { " (\($0))" } ?? ""
-            var token = AttributedString("@" + label(m.userId) + words)
+            var token = MentionLayout.token(label: label(m.userId) + words, userId: m.userId, scheme: scheme)
             token.foregroundColor = .skAccent
             token.backgroundColor = Color.skAccent.opacity(0.18)
             // Only an untrusted name is marked: a dotted underline for "not verified".
             if shown?.badge == .unverified { token.underlineStyle = Text.LineStyle(pattern: .dot, color: .white.opacity(0.6)) }
-            token.link = URL(string: "\(scheme)://\(m.userId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")")
-            out += token
-            cursor = m.start + m.length
+            return token
         }
-        out += AttributedString(ns.substring(from: min(cursor, ns.length)))
         if payload.everyone && everyoneAllowed, let r = out.range(of: "@everyone") {
             out[r].foregroundColor = .skAccent
             out[r].backgroundColor = Color.skAccent.opacity(0.18)
+            out[r].inlinePresentationIntent = .stronglyEmphasized
         }
         return out
     }
@@ -106,9 +99,9 @@ struct MentionProfileCard: View {
     var body: some View {
         VStack(spacing: 10) {
             AvatarImage(key: AvatarStore.userKey(userId), name: label, size: 64)
-            Text(label).font(.headline).foregroundStyle(.white)
-            if badge != .none { TrustBadge(badge: badge) }
-            Text("User \(userId.prefix(8))…").font(.caption.monospaced()).foregroundStyle(.white.opacity(0.45))
+            Text(label).font(.skHeadline).foregroundStyle(.white)
+            if badge != .none { TrustBadge(badge: badge, surface: .profile) }
+            Text("User \(userId.prefix(8))…").font(.skCaption.monospaced()).foregroundStyle(.white.opacity(0.45))
         }
         .padding(24)
         .frame(minWidth: 220)

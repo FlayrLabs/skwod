@@ -22,6 +22,10 @@ extension Notification.Name {
     static let skwodCatchUp = Notification.Name("skwod.live.catchUp")
     /// A server's membership or channel list changed. `object` is the server id.
     static let skwodServerChanged = Notification.Name("skwod.live.serverChanged")
+    /// The core said a contact's held key set changed (`identity_changed`; build 54 review, L2:
+    /// also when a held key is quietly replaced). `object` is the user id. An open conversation
+    /// with them redraws its hold banner for the new set: the one drawn before is void.
+    static let skwodIdentityChanged = Notification.Name("skwod.live.identityChanged")
 }
 
 /// Screens refresh on live events; this is how often they also look on their own, in case an
@@ -32,13 +36,8 @@ enum LiveSync {
     /// What a notification says about a decrypted body, honouring the "show previews" setting.
     static func preview(_ body: String) -> String {
         guard NotificationState.showPreviews else { return "New message" }
-        if body.hasPrefix("\u{2}skwod/attach|") { return "Sent an attachment" }
-        if body.hasPrefix("\u{2}skwod/music|") { return "Shared a song" }
-        if body.hasPrefix("\u{2}skwod/feed|") { return "Posted to the feed" }
-        if body.hasPrefix("\u{2}skwod/story|") { return "Added to their story" }
-        if body.hasPrefix("\u{2}skwod/") { return "New activity" }
-        let oneLine = body.replacingOccurrences(of: "\n", with: " ")
-        return oneLine.count > 180 ? String(oneLine.prefix(180)) + "…" : oneLine
+        // The visible text only, whatever the caller passed (`NotificationPreview`, L5).
+        return NotificationPreview.text(body)
     }
 }
 
@@ -238,9 +237,25 @@ extension AppState {
             guard let rows = try? await client.fetchChannelMessages(channelId: channelId, myUserId: me) else { return }
             guard holds(asked) else { return }
             await drainDmEvents()
-            _ = rows
+            prefetchSynced(rows, channelId: channelId, ticket: asked)
             NotificationCenter.default.post(name: .skwodChannelChanged, object: channelId)
         }
+    }
+
+    /// Pictures in channel messages that just synced in the skwod `ticket` names (never a feed
+    /// channel's): someone else's real chat (`AttachmentPrefetchRule`). A blocked author's are
+    /// fetched the same way and dropped unread, so the downloads do not reveal the block list.
+    func prefetchSynced(_ rows: [Message], channelId: String, ticket: BindTicket) {
+        guard holds(ticket), let me = session?.userId, chatModel?.feedChannels.values.contains(channelId) != true else { return }
+        let bodies = rows.compactMap { m -> (content: String?, createdAt: Int64, discard: Bool)? in
+            switch AttachmentPrefetchRule.action(authorId: m.authorId, me: me, isSystem: m.isSystem, isUndecryptable: m.isUndecryptable,
+                                                 isDeleted: m.isDeleted, blocked: { BlockList.shared.contains($0) }) {
+            case .skip: return nil
+            case .fetch: return (m.content, m.createdAt, false)
+            case .fetchAndDiscard: return (m.content, m.createdAt, true)
+            }
+        }
+        AttachmentPrefetch.shared.synced(bodies, ticket: ticket, app: self)
     }
 
     // MARK: Mailbox (direct messages, keys)
@@ -336,7 +351,15 @@ extension AppState {
                 // a blocked account sends; this is the same rule where the banner is made, for
                 // a group conversation the blocked person is also in and for a block that has
                 // not reached the core's list yet.)
-                guard !BlockList.shared.contains(e.peerUserId) else { continue }
+                let blocked = BlockList.shared.contains(e.peerUserId)
+                // Its picture (if any) is fetched now, at sync time — not when it is looked at;
+                // only someone else's, in the skwod it synced in. A blocked sender's is fetched
+                // too and dropped unread (`AttachmentPrefetchRule.Action.fetchAndDiscard`): the
+                // host must not learn the block list from which pictures are not downloaded.
+                if !e.fromSelf, chatModel.holds(ticket), let bind = BindTicket(workspaceId: ticket.workspaceId, turn: ticket.turn) {
+                    AttachmentPrefetch.shared.synced([(e.text, e.createdAt, blocked)], ticket: bind, app: self)
+                }
+                guard !blocked else { continue }
                 guard !e.fromSelf, messageNotifies(text: e.text), notified.insert(e.messageId).inserted else { continue }
                 // One notification per message across both processes: not again if the
                 // notification extension already announced it (a push wake that raced this),
@@ -347,7 +370,7 @@ extension AppState {
                 let alert = incomingAlert(topic: topic)
                 if alert.inAppSound { SoundPlayer.play(.received) }
                 guard alert.banner else { continue }
-                realtime.notify(title: name ?? "Direct message", body: LiveSync.preview(e.text), privacy: .personal, thread: topic,
+                realtime.notify(title: name ?? "Direct message", body: LiveSync.preview(MentionCodec.visible(e.text)), privacy: .personal, thread: topic,
                                 sound: alert.bannerSound, target: NotificationTarget(workspaceId: ledger, scope: topic))
             }
         }
@@ -401,6 +424,9 @@ extension AppState {
                 // Fetched for the workspace that was active when it was asked: not announced
                 // (under another workspace's names) after a switch.
                 guard let asked, bound?.workspaceId == asked.workspaceId, bound?.turn == asked.turn else { return }
+                if let bind = BindTicket(workspaceId: asked.workspaceId, turn: asked.turn) {
+                    prefetchSynced(rows.filter { ids.contains($0.messageId) }, channelId: channelId, ticket: bind)
+                }
                 await drainDmEvents()
                 let serverId = chatModel?.spaces.first(where: { $0.channelId == channelId })?.serverId
                 avatars.ingest(rows, authority: await avatars.authority(serverId: serverId))

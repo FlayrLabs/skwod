@@ -2,6 +2,9 @@ import { CHALLENGE_RE, CREDENTIAL_RE, REVOKE_RE } from "./creds";
 
 export type Kind = "message" | "call";
 
+/** Which push service a token belongs to. Absent everywhere it was before Android: APNs. */
+export type Platform = "apns" | "fcm";
+
 export interface Wake {
   token: string;
   kind: Kind;
@@ -17,6 +20,8 @@ export interface Wake {
    * device knows it (`"id"` from `/v1/register`). Sent to the device as `skwod_cred`.
    */
   cred?: string;
+  /** Set by the gateway from the credential: "fcm" sends through FCM. Absent: APNs. */
+  platform?: Platform;
 }
 
 /** A wake by capability: the sealed credential a device registered (see creds.ts) and a kind. */
@@ -34,6 +39,8 @@ export type Proof = { challenge: string } | { revoke: string };
 
 export interface Registering {
   proof: Proof;
+  platform: Platform;
+  /** The proven push token: an APNs token, or with `platform: "fcm"` an FCM registration token. */
   apns: string;
   voip: string | null;
   topic: string;
@@ -46,7 +53,7 @@ export type Parsed = { ok: true; wake: Wake } | { ok: true; credentialWake: Cred
 export type ParsedRegister = { ok: true; registering: Registering } | Refused;
 export type ParsedRevoke = { ok: true; revoke: string } | Refused;
 /** `/v1/challenge` (no challenge yet) and `/v1/revoke-all` (with one). */
-export type ParsedToken = { ok: true; apns: string; topic: string; proof?: Proof } | Refused;
+export type ParsedToken = { ok: true; platform: Platform; apns: string; topic: string; proof?: Proof } | Refused;
 
 // Sized for the credential shape (a sealed blob of two tokens, a topic and a tag); the raw
 // shape never comes near it.
@@ -63,6 +70,15 @@ const KEYS_CREDENTIAL = ["credential", "kind"];
 const KEYS_REGISTER = ["apns_token", "topic", "voip_token"];
 const KEYS_REGISTER_TAGGED = ["apns_token", "tag", "topic", "voip_token"];
 const KEYS_CHALLENGE = ["apns_token", "topic"];
+// Android: one FCM registration token for both kinds of wake, so no second token.
+const KEYS_FCM = ["fcm_token", "topic"];
+const KEYS_FCM_TAGGED = ["fcm_token", "tag", "topic"];
+// FCM registration tokens are opaque, case-sensitive and ~150-200 characters today; Google
+// documents no length. 32-512 of this alphabet (the server's direct-mode rule too) keeps the
+// sealed credential under CREDENTIAL_RE's 1600 characters and the body under MAX_BODY_BYTES.
+export const FCM_TOKEN_RE = /^[A-Za-z0-9_:-]{32,512}$/;
+// Android package names: segments of [A-Za-z0-9_], dot-separated, at least two.
+const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
 
 const bad = (status: number, error: string): Refused => ({ ok: false, status, error });
 
@@ -95,6 +111,8 @@ async function readCapped(body: ReadableStream<Uint8Array>, max: number): Promis
 
 const sameKeys = (keys: string[], expected: string[]) => keys.length === expected.length && keys.every((k, i) => k === expected[i]);
 const validToken = (t: unknown): t is string => typeof t === "string" && TOKEN_RE.test(t) && t.length % 2 === 0;
+const validFcmToken = (t: unknown): t is string => typeof t === "string" && FCM_TOKEN_RE.test(t);
+const validPackage = (t: unknown): t is string => typeof t === "string" && t.length <= 155 && PACKAGE_RE.test(t);
 
 /** The request body as a JSON object and its sorted keys, or the refusal to answer with. */
 async function readObject(request: Request): Promise<{ ok: true; data: Record<string, unknown>; keys: string[] } | Refused> {
@@ -152,6 +170,18 @@ export async function parseRegister(request: Request): Promise<ParsedRegister> {
   const { data, keys } = body;
   const proof = takeProof(data, keys);
   if (proof === null) return bad(400, "bad_request");
+  if (keys.includes("fcm_token")) {
+    // Exactly the FCM key set: a body naming an APNs or VoIP token as well is refused.
+    const tagged = keys.length === KEYS_FCM_TAGGED.length;
+    if (!sameKeys(keys, tagged ? KEYS_FCM_TAGGED : KEYS_FCM)) return bad(400, "bad_request");
+    const { fcm_token, topic, tag } = data;
+    if (tagged && (typeof tag !== "string" || !TAG_RE.test(tag))) return bad(400, "bad_request");
+    if (!validFcmToken(fcm_token) || !validPackage(topic)) return bad(400, "bad_request");
+    // Case-sensitive: kept exactly as given.
+    const registering: Registering = { proof, platform: "fcm", apns: fcm_token, voip: null, topic };
+    if (typeof tag === "string") registering.tag = tag;
+    return { ok: true, registering };
+  }
   const expected = keys.length === KEYS_REGISTER_TAGGED.length ? KEYS_REGISTER_TAGGED : KEYS_REGISTER;
   if (!sameKeys(keys, expected)) return bad(400, "bad_request");
 
@@ -161,7 +191,7 @@ export async function parseRegister(request: Request): Promise<ParsedRegister> {
   if (voip_token !== null && !validToken(voip_token)) return bad(400, "bad_request");
   if (typeof topic !== "string" || !TOPIC_RE.test(topic)) return bad(400, "bad_request");
 
-  const registering: Registering = { proof, apns: apns_token.toLowerCase(), voip: voip_token === null ? null : voip_token.toLowerCase(), topic };
+  const registering: Registering = { proof, platform: "apns", apns: apns_token.toLowerCase(), voip: voip_token === null ? null : voip_token.toLowerCase(), topic };
   if (typeof tag === "string") registering.tag = tag;
   return { ok: true, registering };
 }
@@ -189,17 +219,24 @@ export async function parseRevoke(request: Request): Promise<ParsedRevoke> {
   return { ok: true, revoke };
 }
 
-/** `{ apns_token, topic }`, plus exactly one proof when `withProof` (the body of `/v1/revoke-all`). */
+/** `{ apns_token, topic }` or `{ fcm_token, topic }`, plus exactly one proof when `withProof` (the body of `/v1/revoke-all`). */
 export async function parseToken(request: Request, withProof: boolean): Promise<ParsedToken> {
   const body = await readObject(request);
   if (!body.ok) return body;
   const proof = withProof ? takeProof(body.data, body.keys) : undefined;
   if (proof === null) return bad(400, "bad_request");
-  if (!sameKeys(body.keys, KEYS_CHALLENGE)) return bad(400, "bad_request");
-  const { apns_token, topic } = body.data;
-  if (!validToken(apns_token)) return bad(400, "bad_request");
-  if (typeof topic !== "string" || !TOPIC_RE.test(topic)) return bad(400, "bad_request");
-  const parsed: ParsedToken = { ok: true, apns: apns_token.toLowerCase(), topic };
+  let parsed: ParsedToken;
+  if (sameKeys(body.keys, KEYS_FCM)) {
+    const { fcm_token, topic } = body.data;
+    if (!validFcmToken(fcm_token) || !validPackage(topic)) return bad(400, "bad_request");
+    parsed = { ok: true, platform: "fcm", apns: fcm_token, topic };
+  } else {
+    if (!sameKeys(body.keys, KEYS_CHALLENGE)) return bad(400, "bad_request");
+    const { apns_token, topic } = body.data;
+    if (!validToken(apns_token)) return bad(400, "bad_request");
+    if (typeof topic !== "string" || !TOPIC_RE.test(topic)) return bad(400, "bad_request");
+    parsed = { ok: true, platform: "apns", apns: apns_token.toLowerCase(), topic };
+  }
   if (proof !== undefined) parsed.proof = proof;
   return parsed;
 }

@@ -35,12 +35,29 @@ object PairingCopy {
     fun failure(detail: String): String {
         val d = detail.lowercase()
         return when {
+            isPairingOff(d) -> PAIRING_OFF
             d.contains("did not match") -> MISMATCH
             d.contains("not approved") || d.contains("expired") -> NOT_APPROVED
             d.startsWith("protocol error:") -> detail.substring("protocol error:".length).trim().replaceFirstChar { it.uppercase() }
             else -> detail
         }
     }
+
+    /** The host has QR pairing off (`SKWOD_QR_PAIRING`): the core turns its 404 into these words. */
+    fun isPairingOff(detail: String): Boolean = detail.lowercase().contains("hasn't turned on adding devices by qr")
+
+    /** The new device, when the host has pairing off: what to ask for, and the other way in. */
+    const val PAIRING_OFF = "Adding a device by code is turned off on this skwod. Ask the host to turn on “Add a device by QR”. Or sign in with your username and password, and approve this device on your other one."
+
+    // Pasting the code (a device with no camera).
+    const val PASTE_CODE = "Paste a code from your other device"
+    const val NOT_A_PAIRING_CODE = "That isn't a code from “Add a device”. On your other device: Profile → Devices → Add a device → Copy."
+    /** Beside the Copy button, on the emoji pick and on the approve step of the device already in use: against a code phished out of someone. */
+    const val NEVER_SEND = "Never send this code to anyone. Only continue if the new device is in your hand."
+    const val COPY_HINT = "No camera on the new device? Copy this code, then choose “Paste a code from your other device” there."
+
+    /** Is [text] (from the clipboard) a pairing code? The same decode a scanned QR goes through follows. */
+    fun looksLikePairingCode(text: String): Boolean = text.trim().startsWith("skwod-pair:")
 
     // The device that shows the QR.
     const val PICK_TITLE = "Which set does the new device show?"

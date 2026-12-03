@@ -14,6 +14,11 @@ sealed interface SendState {
     data object Sending : SendState
     /** The server refused it (or it cannot go out as it is): shown with Retry / Discard. */
     data class Failed(val localId: String, val reason: String) : SendState
+    /**
+     * Build 55: waits for the user to accept [heldFor]'s new security key ([IdentityHold]). Not
+     * a failure: it goes out by itself, in order, once they accept; Discard takes it back.
+     */
+    data class Held(val localId: String, val heldFor: String) : SendState
 }
 
 /**
@@ -26,7 +31,7 @@ sealed interface SendState {
  * the entry is dropped.
  */
 object OutboxPolicy {
-    data class Row(val localId: String, val messageId: String, val kind: String, val state: String, val error: String?)
+    data class Row(val localId: String, val messageId: String, val kind: String, val state: String, val error: String?, val heldFor: String? = null)
     data class View(val byMessage: Map<String, SendState>, val problem: String?, val toDiscard: List<String>)
 
     fun view(rows: List<Row>): View {
@@ -36,7 +41,11 @@ object OutboxPolicy {
         for (r in rows) {
             val failed = r.state == "failed"
             if (r.kind == "send") {
-                states[r.messageId] = if (failed) SendState.Failed(r.localId, r.error?.takeIf { it.isNotBlank() } ?: "This message wasn't sent.") else SendState.Sending
+                states[r.messageId] = when {
+                    failed -> SendState.Failed(r.localId, r.error?.takeIf { it.isNotBlank() } ?: "This message wasn't sent.")
+                    r.state == "held" -> SendState.Held(r.localId, r.heldFor.orEmpty())
+                    else -> SendState.Sending
+                }
             } else if (failed) {
                 if (problem == null) problem = r.error?.takeIf { it.isNotBlank() } ?: "That change could not be made."
                 drop += r.localId
@@ -92,7 +101,7 @@ object Outbox {
         val c = model.client ?: return OutboxPolicy.View(emptyMap(), null, emptyList())
         return withContext(Dispatchers.IO) {
             val rows = try { c.pendingSends(scope) } catch (_: Exception) { emptyList() }
-            val view = OutboxPolicy.view(rows.map { OutboxPolicy.Row(it.localId, it.messageId, it.kind, it.state, it.error) })
+            val view = OutboxPolicy.view(rows.map { OutboxPolicy.Row(it.localId, it.messageId, it.kind, it.state, it.error, it.heldFor) })
             for (id in view.toDiscard) try { c.discardSend(id) } catch (_: Exception) {}
             view
         }

@@ -259,19 +259,21 @@ final class ContactBook: ObservableObject {
 struct TrustBadge: View {
     let badge: ContactTrust.Badge
     var compact = false
+    /// Where it is drawn: the verified mark shows only where it helps (`verifiedShown`).
+    var surface: ContactTrust.VerifiedSurface = .other
 
     var body: some View {
         switch ContactTrust.mark(badge, compact: compact) {
         case .none:
             EmptyView()
         case .shield:
-            Image(systemName: "checkmark.shield.fill").font(.system(size: compact ? 9 : 11)).foregroundStyle(.green)
-                .accessibilityLabel("Verified")
+            // A quiet outlined shield, never green and never round: not the presence dot.
+            if ContactTrust.verifiedShown(on: surface) { VerifiedGlyph(size: compact ? 10 : 12) }
         case .symbol(let name):
             Image(systemName: name).font(.system(size: 10)).foregroundStyle(.white.opacity(0.4))
                 .accessibilityLabel(badge == .unconfirmed ? "Name not confirmed yet" : "Name not verified")
         case .words:
-            Text("unverified").font(.system(size: 9.5, weight: .medium)).foregroundStyle(.white.opacity(0.45))
+            Text("unverified").font(.skMicro.weight(.medium)).foregroundStyle(.white.opacity(0.45))
                 .padding(.horizontal, 4).padding(.vertical, 1)
                 .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
                 .accessibilityLabel("Name not verified")
@@ -296,12 +298,13 @@ struct TrustBadgeButton: View {
     /// The name on screen, which is also the one that was claimed (but for "Unknown contact …").
     let name: String
     let badge: ContactTrust.Badge
+    var surface: ContactTrust.VerifiedSurface = .messageAuthor
     @State private var explaining = false
     @State private var verifying = false
 
     var body: some View {
-        if let text = ContactTrust.explanation(badge) {
-            Button { explaining = true } label: { TrustBadge(badge: badge, compact: true).contentShape(Rectangle()) }
+        if let text = ContactTrust.explanation(badge), badge != .verified || ContactTrust.verifiedShown(on: surface) {
+            Button { explaining = true } label: { TrustBadge(badge: badge, compact: true, surface: surface).contentShape(Rectangle()) }
                 .buttonStyle(.plain)
                 .popover(isPresented: $explaining) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -313,7 +316,7 @@ struct TrustBadgeButton: View {
                             Button("Verify safety number…") { explaining = false; verifying = true }
                         }
                     }
-                    .font(.callout).padding(14).frame(width: 260, alignment: .leading)
+                    .font(.skBody).padding(14).frame(width: 260, alignment: .leading)
                     .presentationCompactAdaptation(.popover)
                 }
                 .sheet(isPresented: $verifying) { DismissableSheet { SafetyNumberView(peerName: name, peerUserId: userId) } }

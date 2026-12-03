@@ -43,6 +43,8 @@ final class StoryClipPlayer: ObservableObject {
     private var endObserver: NSObjectProtocol?
     /// Bumped by every start and stop: an answer for an earlier story is dropped.
     private var generation = 0
+    /// The view that started what plays: only its stop counts (build 55, `PlaybackOwnership`).
+    private var ownership = PlaybackOwnership()
     private var file: URL?
 
     private static var directory: URL { FileManager.default.temporaryDirectory.appendingPathComponent("skwod-story-music", isDirectory: true) }
@@ -50,15 +52,19 @@ final class StoryClipPlayer: ObservableObject {
     /// Start (or restart) `clip` of `track`. Does nothing audible when the song has no usable
     /// preview — `unavailable` says so — and nothing at all during a call (`inCall`): the call
     /// owns the audio session, and a story must never take it.
-    func start(_ track: MusicTrack, clip: MusicClip, inCall: Bool, app: AppState) {
+    func start(_ track: MusicTrack, clip: MusicClip, inCall: Bool, app: AppState, owner: UUID) {
         guard !inCall else { stop(); return }
         // Another song of this app's must not keep playing underneath.
         MusicPreviewPlayer.shared.stop()
         if trackId == track.id, player != nil || loading {
+            // The same song for the next view (the story opened again before the last one's
+            // close was handled): it is the new view's now, so the old view's stop is ignored.
+            ownership.claim(owner)
             setClip(clip)
             return
         }
         stop()
+        ownership.claim(owner)
         guard let url = track.hostPreviewURL, let store = BlobStore(app: app) else {
             problem = "no preview to play"
             unavailable = true
@@ -71,7 +77,7 @@ final class StoryClipPlayer: ObservableObject {
         let mine = generation
         Task { [weak self] in
             let result: Result<Data, Error>
-            do { result = .success(try await store.musicPreview(url)) } catch { result = .failure(error) }
+            do { result = .success(try await MusicPreviewAudio.data(url, store: store)) } catch { result = .failure(error) }
             guard let self, self.generation == mine else { return }
             self.loading = false
             switch result {
@@ -190,6 +196,12 @@ final class StoryClipPlayer: ObservableObject {
 
     func stop() { stop(keepUnavailable: false) }
 
+    /// A view going away stops the song only if it is still the one that started it.
+    func stop(owner: UUID) {
+        guard ownership.release(owner) else { return }
+        stop(keepUnavailable: false)
+    }
+
     private func stop(keepUnavailable: Bool) {
         if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
@@ -231,6 +243,8 @@ struct StoryMusicStrip: View {
     @AppStorage(StoryMusicPolicy.tapToPlayKey) private var tapToPlay = false
     /// The viewer tapped the song (tap-to-play): this story's audio may be fetched.
     @State private var tapped = false
+    /// This strip, as the shared player's owner.
+    @State private var token = UUID()
 
     private var onOpen: StoryMusicPolicy.OnOpen {
         StoryMusicPolicy.onOpen(tapToPlay: tapToPlay, tapped: tapped, inCall: app.activeCall != nil, hasPreview: track.hostPreviewURL != nil)
@@ -238,7 +252,7 @@ struct StoryMusicStrip: View {
 
     private func startIfAllowed() {
         guard onOpen == .fetch else { return }
-        player.start(track, clip: clip ?? .fallback, inCall: app.activeCall != nil, app: app)
+        player.start(track, clip: clip ?? .fallback, inCall: app.activeCall != nil, app: app, owner: token)
         player.setHeld(held)
     }
 
@@ -246,8 +260,8 @@ struct StoryMusicStrip: View {
         HStack(spacing: 10) {
             artwork
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
-                Text(status).font(.caption).foregroundStyle(.white.opacity(0.65)).lineLimit(1)
+                Text(track.title).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                Text(status).font(.skCaption).foregroundStyle(.white.opacity(0.65)).lineLimit(1)
             }
             Spacer(minLength: 0)
             if let url = track.safeAppleMusicURL {
@@ -285,7 +299,7 @@ struct StoryMusicStrip: View {
         // asked for that.
         .onAppear { startIfAllowed() }
         .onChange(of: held) { _, now in player.setHeld(now) }
-        .onDisappear { player.stop() }
+        .onDisappear { player.stop(owner: token) }
     }
 
     private var status: String {
@@ -325,6 +339,10 @@ struct MusicClipTrimmer: View {
     @EnvironmentObject private var app: AppState
     /// Where the window started when the current drag began.
     @State private var dragOrigin: Int?
+    /// This trimmer, as the shared player's owner.
+    @State private var token = UUID()
+    /// What the trimmer is for, in its "can't be played" sentence ("story" / "post").
+    var what = "story"
 
     private var previewMs: Int { player.previewMs ?? MusicClip.assumedPreviewMs }
     private var window: (startMs: Int, endMs: Int) { clip.window(previewMs: previewMs) }
@@ -333,19 +351,19 @@ struct MusicClipTrimmer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "music.note").font(.caption.bold())
-                Text("\(track.title) — \(track.artist)").font(.caption.weight(.semibold)).lineLimit(1)
+                Image(systemName: "music.note").font(.skCaption.bold())
+                Text("\(track.title) — \(track.artist)").font(.skCaption.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 4)
                 Button { player.muted.toggle() } label: {
-                    Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill").font(.caption.bold())
+                    Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill").font(.skCaption.bold())
                 }
                 .buttonStyle(.plain).accessibilityLabel(player.muted ? "Unmute" : "Mute")
-                Button(action: onRemove) { Image(systemName: "xmark").font(.caption2.bold()) }
+                Button(action: onRemove) { Image(systemName: "xmark").font(.skMicro.bold()) }
                     .buttonStyle(.plain).accessibilityLabel("Remove song")
             }
             if player.unavailable {
-                Text("This song can't be played here (\(player.problem)), so it will show on your story without sound.")
-                    .font(.caption2).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
+                Text("This song can't be played here (\(player.problem)), so it will show on your \(what) without sound.")
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
             } else {
                 strip
                 HStack(spacing: 8) {
@@ -354,7 +372,7 @@ struct MusicClipTrimmer: View {
                         Button {
                             clip = MusicClip.chosen(startMs: clip.startMs, durationSeconds: seconds, previewMs: previewMs)
                         } label: {
-                            Text("\(seconds)s").font(.caption.weight(.bold))
+                            Text("\(seconds)s").font(.skCaption.weight(.bold))
                                 .foregroundStyle(on ? .black : .white)
                                 .padding(.horizontal, 12).padding(.vertical, 6)
                                 .background(on ? AnyShapeStyle(.white) : AnyShapeStyle(.white.opacity(0.15)), in: Capsule())
@@ -364,7 +382,7 @@ struct MusicClipTrimmer: View {
                     }
                     Spacer()
                     Text("\(Self.clock(window.startMs)) – \(Self.clock(window.endMs))")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
+                        .font(.skCaption.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
                 }
             }
         }
@@ -372,7 +390,7 @@ struct MusicClipTrimmer: View {
         .padding(12)
         .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         // The author picked this song and is choosing its part: fetched (via the host) at once.
-        .onAppear { player.start(track, clip: clip, inCall: app.activeCall != nil, app: app) }
+        .onAppear { player.start(track, clip: clip, inCall: app.activeCall != nil, app: app, owner: token) }
         .onChange(of: clip) { _, now in player.setClip(now) }
         .onChange(of: player.previewMs) { _, real in
             // The preview turned out shorter than assumed: keep the selection inside it.
@@ -381,7 +399,7 @@ struct MusicClipTrimmer: View {
             let fitted = MusicClip(startMs: w.startMs, durationMs: w.endMs - w.startMs)
             if fitted != clip { clip = fitted }
         }
-        .onDisappear { player.stop() }
+        .onDisappear { player.stop(owner: token) }
     }
 
     private var strip: some View {

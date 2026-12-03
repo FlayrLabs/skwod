@@ -208,12 +208,16 @@ impl Engine {
     }
 
     /// The devices a DM to `peer_user` goes to, with the same refusals as a plain DM: nothing is
-    /// sent to a verified contact whose devices changed until the user has looked.
+    /// sent to a verified contact whose devices changed until the user has looked — nor, since
+    /// build 55, to ANY contact with a key change nobody accepted (`contact_held`): the DM waits
+    /// in the outbox, on hold, and is never encrypted to the new key. That includes a contact
+    /// whose earlier, trusted device is still listed: the conversation is on hold as a whole
+    /// until the user decides, which is what the banner says.
     async fn dm_targets(&mut self, local: &DeviceAddress, peer_user: &str) -> Result<Vec<DeviceAddress>, EngineError> {
         let devices: Vec<DeviceAddress> = self.fetch_devices(peer_user).await?.into_iter().map(|(d, _)| d).collect();
         if peer_user != local.user_id {
             let c = self.contacts.get(peer_user);
-            if self.contact_blocked(peer_user) || (devices.is_empty() && c.is_some_and(|c| !c.unvouched.is_empty())) {
+            if self.contact_held(peer_user) || (devices.is_empty() && c.is_some_and(|c| !c.unvouched.is_empty())) {
                 return Err(EngineError::IdentityChanged(peer_user.to_string()));
             }
         }
@@ -221,6 +225,30 @@ impl Engine {
             return Err(EngineError::Protocol("recipient has no registered device"));
         }
         Ok(devices)
+    }
+
+    /// The devices of each of `peers` (not us) a direct message goes to. In a 1:1 conversation
+    /// a contact whose key change is on hold here fails it with `IdentityChanged` (the outbox
+    /// keeps it, on hold). Build 55: in a GROUP such a member is skipped — they do not get this
+    /// message, now or after an accept — and everyone else gets it; only when nobody is left
+    /// does it fail that way.
+    pub(super) async fn resolve_dm_targets(&mut self, local: &DeviceAddress, peers: &[&String]) -> Result<Vec<Vec<DeviceAddress>>, EngineError> {
+        let group = peers.len() > 1;
+        let mut all = Vec::new();
+        let mut skipped = None;
+        for p in peers {
+            match self.dm_targets(local, p).await {
+                Ok(devices) => all.push(devices),
+                Err(EngineError::IdentityChanged(u)) if group => {
+                    skipped.get_or_insert(EngineError::IdentityChanged(u));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match skipped {
+            Some(e) if all.is_empty() => Err(e),
+            _ => Ok(all),
+        }
     }
 
     /// Seal `content(sync_peer)` to every device of every one of `peers`, then (best-effort) a
@@ -233,10 +261,7 @@ impl Engine {
             return Err(EngineError::Protocol("a direct message needs someone to go to"));
         };
         // Resolve everyone before sending to anyone: a group message must not reach half a group.
-        let mut all = Vec::new();
-        for p in &peers {
-            all.push(self.dm_targets(&local, p).await?);
-        }
+        let all = self.resolve_dm_targets(&local, &peers).await?;
         let outbound = content(None);
         for devices in &all {
             self.send_content(devices, &outbound).await?;
@@ -274,10 +299,7 @@ impl Engine {
             return Err(EngineError::Protocol("that conversation is with someone else"));
         }
         // Resolve everyone before sending to anyone: a group message must not reach half a group.
-        let mut all = Vec::new();
-        for p in &peers {
-            all.push(self.dm_targets(&local, p).await?);
-        }
+        let all = self.resolve_dm_targets(&local, &peers).await?;
         let content = |sync_peer: Option<String>| dm_message(conversation_id, message_id, text, sent_at, reply_to, sync_peer);
         // Kept to send again from (a device that could not decrypt it, one that missed it).
         self.remember_dm(message_id, conversation_id, &first, text, sent_at, reply_to);

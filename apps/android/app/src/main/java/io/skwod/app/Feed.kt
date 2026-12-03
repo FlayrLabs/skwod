@@ -173,8 +173,9 @@ class FeedModel(private val model: AppModel, private val chat: AppChat) {
     }
 
     /** Post to the picked server's feed. Returns true when it went out; otherwise [error] says why. */
-    suspend fun post(text: String, photo: ByteArray?, music: MusicTrack? = null): Boolean =
-        send(FeedDraft(false, text, photo, music, null, targetServer?.first))
+    /** [clip] (build 55): which part of the song plays, as on a story. Older builds ignore it. */
+    suspend fun post(text: String, photo: ByteArray?, music: MusicTrack? = null, clip: MusicClip? = null): Boolean =
+        send(FeedDraft(false, text, photo, music, clip.takeIf { music != null }, targetServer?.first))
     /** [clip]: which part of the song plays (ignored without a song). */
     suspend fun postStory(photo: ByteArray?, music: MusicTrack? = null, clip: MusicClip? = null): Boolean =
         send(FeedDraft(true, "", photo, music, clip.takeIf { music != null }, targetServer?.first))

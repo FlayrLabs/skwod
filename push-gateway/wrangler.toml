@@ -24,6 +24,11 @@ enabled = false
 # main bundle id; ".voip" is appended automatically for call pushes). Empty or
 # missing means every request is refused.
 ALLOWED_TOPICS = "com.skwod.app"
+# CHANGE THIS: comma-separated Android package names (the app's applicationId) this gateway may
+# push to through FCM. Separate from ALLOWED_TOPICS on purpose: the iOS bundle id and the Android
+# package happen to be the same string, but neither list widens the other. Empty or missing
+# means every Android request is refused.
+ALLOWED_FCM_PACKAGES = "com.skwod.app"
 
 # Budgets below apply per wake credential (per registration: one device in one skwod), and
 # separately per raw device token for the legacy shape. Rows are keyed by an HMAC, never by
@@ -79,11 +84,14 @@ CRED_TTL_DAYS = "30"
 # server drop the registration. See docs/PUSH.md "Plan to drop raw tokens", step (3).
 LEGACY_RAW_WAKES = "1"
 
-# APNS_HOST / APNS_SANDBOX_HOST override Apple's endpoints (tests only).
+# APNS_HOST / APNS_SANDBOX_HOST override Apple's endpoints (tests only). FCM_HOST / FCM_OAUTH_URL
+# override Google's only together with FCM_TEST_ENDPOINTS = "1" (tests only; never set it here).
 # Secrets (wrangler secret put): APNS_KEY_P8, APNS_KEY_ID, APNS_TEAM_ID, WAKE_CRED_SECRET
 # (seals wake credentials and signs registration challenges; without it the credential routes
 # answer 503 and only the legacy shape works), and RATE_KEY_SALT (>= 16 characters; keys every
-# stored row — REQUIRED: without it every route but /health answers 503).
+# stored row — REQUIRED: without it every route but /health answers 503), and for Android
+# FCM_SERVICE_ACCOUNT_JSON (the Firebase project's service-account key file, a role that can
+# only send FCM messages; without it Android routes answer 503 and iOS is unaffected).
 
 [[durable_objects.bindings]]
 name = "RATE_LIMITER"

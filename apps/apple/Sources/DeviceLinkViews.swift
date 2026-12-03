@@ -18,9 +18,9 @@ struct DeviceLinkSheet: View {
     var body: some View {
         VStack(spacing: 18) {
             Image(systemName: "link.badge.plus").font(.system(size: 40)).foregroundStyle(.skAccent)
-            Text("Link this device").font(.title2.bold()).foregroundStyle(.white)
+            Text("Link this device").font(.skTitle.bold()).foregroundStyle(.white)
             Text("Your account is already set up on another device. Open Skwod there, go to Profile → Encryption → Devices → “Link a device…”, and scan this — or type the code:")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
             if let code {
                 // The QR carries exactly the code below, nothing else. It is one-time, expires in
                 // 10 minutes, and is useless without a device that is already on the account.
@@ -32,26 +32,26 @@ struct DeviceLinkSheet: View {
                     .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Waiting for the other device…").font(.caption).foregroundStyle(.white.opacity(0.5))
+                    Text("Waiting for the other device…").font(.skCaption).foregroundStyle(.white.opacity(0.5))
                 }
             } else if errorText.isEmpty {
                 ProgressView().tint(.skAccent)
             }
             if !errorText.isEmpty {
                 Label(errorText, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.red.opacity(0.9)).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.red.opacity(0.9)).multilineTextAlignment(.center)
                 Button("Try again") { Task { await start() } }.buttonStyle(.glass).tint(.skAccent)
             }
             Text("The code only works once and never leaves your two devices.")
-                .font(.caption2).foregroundStyle(.white.opacity(0.45))
+                .font(.skMicro).foregroundStyle(.white.opacity(0.45))
             Divider().overlay(.white.opacity(0.1))
             if let onBack {
                 Text("No other device any more? Go back and restore with your recovery key.")
-                    .font(.caption).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
                 Button("Back") { onBack() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
             } else {
                 Button(role: .destructive) { confirmReset = true } label: {
-                    Text("Reset encryption for this account…").font(.caption)
+                    Text("Reset encryption for this account…").font(.skCaption)
                 }
                 .buttonStyle(.plain).foregroundStyle(.red.opacity(0.85)).disabled(busy)
                 Button("Not now") { app.needsDeviceLink = false }
@@ -128,9 +128,9 @@ struct DeviceLinkApproveSheet: View {
     var body: some View {
         VStack(spacing: 18) {
             Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 40)).foregroundStyle(.skAccent)
-            Text("Link a device").font(.title2.bold()).foregroundStyle(.white)
+            Text("Link a device").font(.skTitle.bold()).foregroundStyle(.white)
             Text("1. On the new device, open Skwod and log in to this Skwod with your username and password. 2. It then shows a code. Scan it here, or type it. Only link a device you are holding: it will be able to read your new messages.")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
+                .font(.skSubhead).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             // A p2p skwod gets its share link, which carries the host's home relay (`&r=`) so the
             // new device can dial at once instead of waiting on a lookup.
@@ -140,7 +140,7 @@ struct DeviceLinkApproveSheet: View {
                 DisclosureGroup("Show this Skwod's address for the new device") {
                     QRCodeView(text: address, size: 150).padding(.top, 8)
                 }
-                .font(.caption).foregroundStyle(.white.opacity(0.6))
+                .font(.skCaption).foregroundStyle(.white.opacity(0.6))
             }
             HStack(spacing: 8) {
                 TextField("XXXX-XXXX-XXXX-XXXX", text: $code)
@@ -151,14 +151,15 @@ struct DeviceLinkApproveSheet: View {
                     #endif
                     .onSubmit { Task { await approve() } }
                 #if os(iOS)
-                Button { showScanner = true } label: { Image(systemName: "qrcode.viewfinder").font(.title3) }
+                Button { showScanner = true } label: { Image(systemName: "qrcode.viewfinder").font(.skTitle3) }
                     .buttonStyle(.plain).foregroundStyle(.skAccent)
                 #endif
             }
             .padding(12).glassEffect(.regular, in: .capsule)
+            if !done { PairingWarning() }
             if !message.isEmpty {
                 Label(message, systemImage: done ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(done ? .green : .orange).multilineTextAlignment(.center)
+                    .font(.skCaption).foregroundStyle(done ? .green : .orange).multilineTextAlignment(.center)
             }
             Button {
                 Task { await approve() }

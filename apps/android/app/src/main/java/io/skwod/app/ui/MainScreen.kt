@@ -1,5 +1,8 @@
 package io.skwod.app
 
+import io.skwod.app.AppSettings
+import io.skwod.app.UpdateBannerRule
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -172,6 +175,22 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
     val info = Updater.available ?: return
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val settings = AppSettings.get(ctx)
+    val dismissed by UpdateBannerRule.dismissed
+    LaunchedEffect(Unit) { UpdateBannerRule.dismissed.intValue = settings.updateDismissedBuild }
+    if (!UpdateBannerRule.shows(info.build, maxOf(dismissed, settings.updateDismissedBuild))) return
+    val busy = Updater.phase is Updater.Phase.Downloading || Updater.phase == Updater.Phase.Installing
+    fun dismiss() { settings.updateDismissedBuild = info.build; UpdateBannerRule.dismissed.intValue = info.build }
+    // Swiped to either side: gone until a newer build (Settings → App updates still has this one).
+    androidx.compose.runtime.key(info.build) {
+    val swipe = androidx.compose.material3.rememberSwipeToDismissBoxState(
+        confirmValueChange = { v -> if (v != androidx.compose.material3.SwipeToDismissBoxValue.Settled) dismiss(); true })
+    androidx.compose.material3.SwipeToDismissBox(
+        state = swipe, backgroundContent = {}, gesturesEnabled = !busy,
+        modifier = Modifier.semantics {
+            customActions = listOf(androidx.compose.ui.semantics.CustomAccessibilityAction("Not now") { dismiss(); true })
+        },
+    ) {
     Surface(
         color = Color(0xFF1B1830).copy(alpha = 0.96f),
         shape = RoundedCornerShape(16.dp),
@@ -206,6 +225,8 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
             }
         }
     }
+    }
+    }
 }
 
 /**
@@ -218,7 +239,7 @@ fun HostNewerBanner(modifier: Modifier = Modifier) {
     val model = AppModel.get(LocalContext.current)
     model.hostNewer ?: return
     // The regular banner takes over once the newer build is known.
-    if (Updater.available != null) return
+    if (Updater.available?.let { UpdateBannerRule.shows(it.build, AppSettings.get(LocalContext.current).updateDismissedBuild.coerceAtLeast(UpdateBannerRule.dismissed.intValue)) } == true) return
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var note by remember { mutableStateOf<String?>(null) }

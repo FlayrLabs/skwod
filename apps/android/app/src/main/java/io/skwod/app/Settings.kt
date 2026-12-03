@@ -199,6 +199,10 @@ class AppSettings(ctx: Context) {
     var updateKnownBuild: Int
         get() = prefs.getInt("updateKnownBuild", 0)
         set(v) { prefs.edit().putInt("updateKnownBuild", v).apply() }
+    /** The newest build whose banner was swiped away ([UpdateBannerRule]); a newer one shows again. */
+    var updateDismissedBuild: Int
+        get() = prefs.getInt("updateDismissedBuild", 0)
+        set(v) { prefs.edit().putInt("updateDismissedBuild", v).apply() }
     var updateNotifiedBuild: Int
         get() = prefs.getInt("updateNotifiedBuild", 0)
         set(v) { prefs.edit().putInt("updateNotifiedBuild", v).apply() }

@@ -93,7 +93,8 @@ Unless the Android maintainer asks for it in the task you were given:
     encryption/devices, sign out); a Skwod's own settings stay in its menu. Don't move app
     settings back into Profile or Skwod settings.
   - App updates are announced only by the banner inside Skwod, never a phone notification
-    (`Updater.autoCheck`), and always worded as an app update, not a server update.
+    (`Updater.autoCheck`), and always worded as an app update, not a server update. The banner can be
+    swiped away (`UpdateBannerRule`); the next build shows it again.
   - Notification icons from the logo: plain squid = connection, squid + speech bubble = messages,
     squid + asterisk = app updates (`drawable-*/ic_stat_*.png`).
   - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the

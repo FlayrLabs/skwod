@@ -184,7 +184,11 @@ private fun VideoAttachment(a: ChatAttachment) {
     val cover = frame ?: poster
     // The box takes the video's own shape and the cover fills it edge to edge: no black bars.
     val aspect = cover?.let { MediaPreview.videoAspect(it.width, it.height) } ?: (16f / 9f)
-    LaunchedEffect(a.blobId) { if (MediaPreview.videoAutoLoads(a.size)) fetch(ctx, a, loader) }
+    // Never unasked on mobile data or Data Saver (a tap still plays it); a copy already here costs nothing.
+    LaunchedEffect(a.blobId) {
+        val cached = withContext(Dispatchers.IO) { AttachmentService.cachedFile(ctx, a) != null }
+        if (MediaPreview.videoLoadsOnSight(a.size, cached, AttachmentService.isCostly(ctx))) fetch(ctx, a, loader)
+    }
     Box(Modifier.widthIn(max = MediaPreview.VIDEO_MAX_WIDTH).heightIn(max = MediaPreview.VIDEO_MAX_HEIGHT).aspectRatio(aspect)
         .clip(RoundedCornerShape(2.dp)).background(Color.Black),
         contentAlignment = Alignment.Center) {
@@ -403,6 +407,7 @@ object MediaPreview {
     /** Videos up to this size are fetched on sight, so their cover is a sharp frame of the video itself. */
     const val VIDEO_AUTO_LOAD_BYTES = 30L * 1024 * 1024
     fun videoAutoLoads(size: Long) = size in 1..VIDEO_AUTO_LOAD_BYTES
+    fun videoLoadsOnSight(size: Long, cached: Boolean, costly: Boolean) = cached || (videoAutoLoads(size) && !costly)
     /** Width ÷ height, kept between a tall phone shot (9:16-ish) and a wide panorama. */
     fun aspect(width: Int, height: Int): Float =
         if (width <= 0 || height <= 0) 1f else (width.toFloat() / height).coerceIn(0.56f, 2.4f)

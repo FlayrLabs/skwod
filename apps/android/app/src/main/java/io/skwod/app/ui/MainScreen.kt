@@ -860,7 +860,7 @@ private fun VoiceParticipantRow(p: VoiceParticipant, serverId: String, onOpen: (
 }
 
 /** The floating user pill: avatar + presence, name + status, and a menu. */
-/** My picture, name and status, with the connection bubble at the far end and clear of the name. */
+/** My picture, my name on a line of its own, and below it my status with the connection bubble at the bottom right. */
 @Composable
 internal fun YouBarRow(avatarKey: String?, name: String, status: String, pill: @Composable () -> Unit) {
     Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -869,14 +869,16 @@ internal fun YouBarRow(avatarKey: String?, name: String, status: String, pill: @
             Box(Modifier.align(Alignment.BottomEnd).size(11.dp).clip(RoundedCornerShape(50)).background(presenceColor(status)))
         }
         Spacer(Modifier.width(10.dp))
-        // The name takes the room that is left and shortens before it reaches the bubble.
         Column(Modifier.weight(1f)) {
             Text(name, color = SkInk, fontWeight = FontWeight.SemiBold, maxLines = 1,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            Text(presenceLabel(status), color = presenceColor(status), style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(presenceLabel(status), color = presenceColor(status), style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                pill()
+            }
         }
-        Spacer(Modifier.width(14.dp))
-        pill()
     }
 }
 

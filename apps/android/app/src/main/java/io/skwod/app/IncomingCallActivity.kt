@@ -47,7 +47,7 @@ class IncomingCallActivity : ComponentActivity() {
         ScreenPrivacy.apply(this)
         val answerNow = intent.action == Notifications.ACTION_ANSWER
         setContent {
-            SkwodTheme {
+            ClassicTheme {
                 val ring = model.incomingCall
                 // The ring ended (timed out, declined elsewhere, answered): nothing left to show.
                 LaunchedEffect(ring) { if (ring == null || ring.serverId != serverId) close() }

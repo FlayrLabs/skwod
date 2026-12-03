@@ -20,9 +20,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Warn = Color(0xFFFB923C)
-private val Good = Color(0xFF4ADE80)
-private val Danger = Color(0xFFF87171)
+private val Warn get() = skTone(Color(0xFFFB923C))
+private val Good get() = skTone(Color(0xFF4ADE80))
+private val Danger get() = skTone(Color(0xFFF87171))
 
 /**
  * Profile → Encryption, in the order every platform uses: who and where this device is, Devices,
@@ -44,7 +44,7 @@ fun EncryptionSection() {
         devices = list.devices.size to list.maxDevices.toInt()
     }
 
-    Text("Encryption", color = Color.White, style = MaterialTheme.typography.titleMedium)
+    Text("Encryption", color = SkInk, style = MaterialTheme.typography.titleMedium)
     Spacer(Modifier.height(8.dp))
     InfoRow("User ID", model.current?.userId?.take(8)?.plus("…") ?: "—")
     InfoRow("Device", model.deviceId?.take(8)?.plus("…") ?: "Not set up")
@@ -81,8 +81,8 @@ fun EncryptionSection() {
 @Composable
 private fun InfoRow(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-        Text(label, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(84.dp))
-        Text(value, color = Color.White, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, maxLines = 1)
+        Text(label, color = inkA(0.55f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(84.dp))
+        Text(value, color = SkInk, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, maxLines = 1)
     }
 }
 
@@ -108,7 +108,7 @@ fun SkwodAddressDialog(onClose: () -> Unit) {
                 if (address.isNotEmpty()) QrImage(address, sizeDp = 200)
                 model.current?.nodeId?.let {
                     Spacer(Modifier.height(8.dp))
-                    Text("Host key ${InviteLink.shortKey(it)}", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = Color.White.copy(alpha = 0.6f))
+                    Text("Host key ${InviteLink.shortKey(it)}", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = inkA(0.6f))
                 }
             }
         }
@@ -284,7 +284,7 @@ fun KeyBackupDialog(enabled: Boolean, onClose: () -> Unit) {
                 }, modifier = Modifier.fillMaxWidth()) { Text("Generate a recovery key") }
                 Spacer(Modifier.height(8.dp))
                 if (generated) {
-                    Text(passphrase, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color.White)
+                    Text(passphrase, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SkInk)
                     Text("Write this down or save it in a password manager. It is shown only once.",
                         style = MaterialTheme.typography.labelSmall, color = Warn)
                     TextButton(onClick = { SecureClipboard.copy(ctx, passphrase) }) { Text("Copy (clears after 60 s)") }
@@ -297,7 +297,7 @@ fun KeyBackupDialog(enabled: Boolean, onClose: () -> Unit) {
                 }
                 Spacer(Modifier.height(8.dp))
                 Text("Anyone who can guess this passphrase — including whoever runs the server — can decrypt your keys. There is no reset: a forgotten passphrase means a lost backup.",
-                    style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.6f))
+                    style = MaterialTheme.typography.labelSmall, color = inkA(0.6f))
                 if (remote || enabled) {
                     Spacer(Modifier.height(6.dp))
                     Text("This account already has a backup. Turning backup on here replaces it — the old passphrase (and any keys only that backup held) stops working.",

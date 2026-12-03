@@ -37,23 +37,23 @@ fun LinkPreviewCard(p: LinkPreview, onRemove: (() -> Unit)? = null) {
     // Android maintainer's card: the logo-cyan bar, the site in the pixel font, the picture full width below.
     val shape = RoundedCornerShape(3.dp)
     Column(Modifier.widthIn(max = MediaPreview.MAX_WIDTH + 40.dp)
-        .clip(shape).background(Color.White.copy(alpha = 0.05f), shape)
-        .border(1.dp, Color.White.copy(alpha = 0.10f), shape)
+        .clip(shape).background(SkInk.copy(alpha = 0.05f), shape)
+        .border(1.dp, SkInk.copy(alpha = 0.10f), shape)
         .then(if (onRemove == null) Modifier.clickable { confirm = true } else Modifier)) {
         Row(Modifier.height(IntrinsicSize.Min)) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(SkAccent.copy(alpha = 0.8f)))
             Column(Modifier.weight(1f, fill = false).padding(horizontal = 10.dp, vertical = 8.dp)) {
                 Text(host, color = SkAccent, fontSize = 12.sp, fontFamily = PixelFont, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (p.title.isNotEmpty()) Text(p.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                if (p.title.isNotEmpty()) Text(p.title, color = SkInk, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (p.summary.isNotEmpty()) {
                     Spacer(Modifier.height(2.dp))
-                    Text(p.summary, color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text(p.summary, color = inkA(0.65f), fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (onRemove != null) {
                 IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Filled.Close, "Don't send this preview", tint = Color.White.copy(alpha = 0.5f))
+                    Icon(Icons.Filled.Close, "Don't send this preview", tint = inkA(0.5f))
                 }
             }
         }
@@ -144,7 +144,7 @@ fun ComposerLinkPreviewSlot(state: ComposerLinkPreview, settings: AppSettings) {
     }
     val offered = state.chipLink ?: state.loading ?: return
     Box(Modifier.padding(start = 8.dp, bottom = 6.dp)) {
-        Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(3.dp),
+        Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(3.dp),
             modifier = Modifier.bevel().clickable(enabled = state.loading == null) {
                 if (settings.linkPreviewExplained) fetch() else explain = true
             }.testTag("composer.addPreview")) {
@@ -159,7 +159,7 @@ fun ComposerLinkPreviewSlot(state: ComposerLinkPreview, settings: AppSettings) {
     }
     if (explain) AlertDialog(
         onDismissRequest = { explain = false },
-        text = { Text(LINK_PREVIEW_EXPLAINER, color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.bodyMedium) },
+        text = { Text(LINK_PREVIEW_EXPLAINER, color = inkA(0.8f), style = MaterialTheme.typography.bodyMedium) },
         confirmButton = {
             TextButton(onClick = { explain = false; settings.linkPreviewExplained = true; fetch() }) { Text("Add preview") }
         },

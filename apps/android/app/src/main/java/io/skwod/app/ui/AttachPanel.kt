@@ -139,7 +139,7 @@ fun AttachPanel(picks: List<RecentItem>, onPicks: (List<RecentItem>) -> Unit, on
         if (access == AttachRules.Access.NONE) {
             Column(Modifier.fillMaxSize().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 Text("See your recent photos and videos here. They stay on your phone until you send one.",
-                    color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp, textAlign = TextAlign.Center)
+                    color = inkA(0.7f), fontSize = 13.sp, textAlign = TextAlign.Center)
                 TextButton(onClick = {
                     // Refused for good: Android no longer asks, so this opens the app's settings page.
                     if (refused) ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")))
@@ -149,12 +149,12 @@ fun AttachPanel(picks: List<RecentItem>, onPicks: (List<RecentItem>) -> Unit, on
             return@Column
         }
         if (access == AttachRules.Access.SOME) Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Skwod can only see the photos you chose.", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.weight(1f))
+            Text("Skwod can only see the photos you chose.", color = inkA(0.6f), fontSize = 12.sp, modifier = Modifier.weight(1f))
             TextButton(onClick = { ask.launch(AttachRules.permissions(Build.VERSION.SDK_INT)) }) { Text("Choose more", color = SkAccent, fontSize = 12.sp) }
         }
         val list = items ?: return@Column
         if (list.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No photos or videos yet.", color = Color.White.copy(alpha = 0.5f), fontSize = 13.sp) }
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No photos or videos yet.", color = inkA(0.5f), fontSize = 13.sp) }
             return@Column
         }
         LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize().padding(horizontal = 2.dp),
@@ -165,13 +165,13 @@ fun AttachPanel(picks: List<RecentItem>, onPicks: (List<RecentItem>) -> Unit, on
                     RecentThumb(item, thumbs, Modifier.fillMaxSize())
                     if (item.video) Row(Modifier.align(Alignment.BottomEnd).padding(4.dp).background(Color.Black.copy(alpha = 0.6f)).padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.PlayArrow, "Video", tint = Color.White, modifier = Modifier.size(12.dp))
-                        Text(VideoRules.clock(item.durationMs.toInt()), color = Color.White, fontSize = 10.sp)
+                        Icon(Icons.Filled.PlayArrow, "Video", tint = SkInk, modifier = Modifier.size(12.dp))
+                        Text(VideoRules.clock(item.durationMs.toInt()), color = SkInk, fontSize = 10.sp)
                     }
                     if (at >= 0) {
                         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)).border(3.dp, SkAccent))
                         Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(22.dp).background(SkAccent, CircleShape), contentAlignment = Alignment.Center) {
-                            Text("${at + 1}", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("${at + 1}", color = SkOnAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -182,10 +182,10 @@ fun AttachPanel(picks: List<RecentItem>, onPicks: (List<RecentItem>) -> Unit, on
 
 @Composable
 private fun PanelButton(label: String, icon: ImageVector, modifier: Modifier, onClick: () -> Unit) {
-    Column(modifier.background(Color.White.copy(alpha = 0.06f)).bevel().clickable(onClick = onClick).padding(vertical = 8.dp),
+    Column(modifier.background(SkInk.copy(alpha = 0.06f)).bevel().clickable(onClick = onClick).padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Icon(icon, null, tint = SkAccent, modifier = Modifier.size(20.dp))
-        Text(label, color = Color.White, fontSize = 11.sp)
+        Text(label, color = SkInk, fontSize = 11.sp)
     }
 }
 
@@ -195,7 +195,7 @@ private fun RecentThumb(item: RecentItem, cache: android.util.LruCache<Long, Ima
     val bmp by produceState(cache.get(item.id), item.uri) {
         if (value == null) value = withContext(Dispatchers.IO) { RecentMedia.thumb(ctx, item)?.asImageBitmap() }?.also { cache.put(item.id, it) }
     }
-    Box(modifier.background(Color.White.copy(alpha = 0.06f))) {
+    Box(modifier.background(SkInk.copy(alpha = 0.06f))) {
         bmp?.let { Image(it, if (item.video) "Video" else "Photo", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
     }
 }
@@ -209,10 +209,10 @@ fun PickedStrip(picks: List<RecentItem>, side: Dp = 64.dp, onPicks: (List<Recent
         for (item in picks) androidx.compose.runtime.key(item.uri) {
             Box(Modifier.size(side)) {
                 RecentThumb(item, cache, Modifier.fillMaxSize())
-                if (item.video) Icon(Icons.Filled.PlayArrow, "Video", tint = Color.White, modifier = Modifier.align(Alignment.Center).size(24.dp))
+                if (item.video) Icon(Icons.Filled.PlayArrow, "Video", tint = SkInk, modifier = Modifier.align(Alignment.Center).size(24.dp))
                 Box(Modifier.align(Alignment.TopEnd).clickable { onPicks(picks - item) }.padding(3.dp)
                     .size(20.dp).background(Color.Black.copy(alpha = 0.7f), CircleShape), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Filled.Close, "Remove", tint = Color.White, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Filled.Close, "Remove", tint = SkInk, modifier = Modifier.size(14.dp))
                 }
             }
             Spacer(Modifier.width(6.dp))

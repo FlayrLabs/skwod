@@ -111,7 +111,9 @@ Unless the Android maintainer asks for it in the task you were given:
     encryption/devices, sign out); a Skwod's own settings stay in its menu. Don't move app
     settings back into Profile or Skwod settings.
   - App updates are announced only by the banner inside Skwod, never a phone notification
-    (`Updater.autoCheck`), and always worded as an app update, not a server update.
+    (`Updater.autoCheck`), and always worded as an app update, not a server update. The banner can be
+    swiped away (`UpdateBannerRule`); the next build shows it again. Updates run outside any screen
+    (`Updater.startInstall`).
   - Notification icons from the logo: plain squid = connection, squid + speech bubble = messages,
     squid + asterisk = app updates (`drawable-*/ic_stat_*.png`).
   - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the
@@ -123,6 +125,15 @@ Unless the Android maintainer asks for it in the task you were given:
     (`LinkPolicy.withoutPreviewedLink`). Settings → Link previews turns "Add preview" off.
 
   - Calls: their window fits the screen (`CallWindow`, `callInsets`), so the buttons clear the navigation bar.
+
+  - Skwod '98 and Skwod '98 Dark (`Skwod98.kt`, Settings → Appearance → Theme, `Look`; off by default): grey (or
+    charcoal) windows, navy title bars, teal desktop.
+    Ordinary screens use `SkInk` / `inkA` / `skTone` / `SkOnAccent` instead of fixed white, black and status
+    colours; calls, the story viewer and the photo and story editors stay dark (`ClassicTheme`).
+
+  - Opening a chat, or coming back to it, clears its notification (`Notifications.seen`, `SeenNotices`); other chats' stay.
+
+  - The connection bubble is tight around its words and sits at the bottom right, never beside the name (`ConnectionPillFace`, `YouBarRow`).
 
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.

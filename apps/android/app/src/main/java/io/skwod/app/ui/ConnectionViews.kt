@@ -36,30 +36,36 @@ fun ConnectionPill(modifier: Modifier = Modifier, compact: Boolean = false) {
     P2PManager.quality.value            // observe: recompose when the path changes
     val q = model.connection
     var showDetail by remember { mutableStateOf(false) }
-    Row(modifier.clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = 0.07f))
-        .clickable { showDetail = true }.padding(horizontal = if (compact) 6.dp else 10.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(q.color))
-        if (!compact) {
-            Spacer(Modifier.width(6.dp))
-            Text(q.title, color = Color.White.copy(alpha = 0.75f), fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-        }
-    }
+    ConnectionPillFace(q.title, q.color, modifier, compact) { showDetail = true }
     if (showDetail) {
         AlertDialog(
             onDismissRequest = { showDetail = false },
             confirmButton = { TextButton(onClick = { showDetail = false }) { Text("OK") } },
-            title = { Text(q.title, color = q.color) },
+            title = { Text(q.title, color = if (Skwod98.on) Color.White else q.color) },
             text = {
                 Column {
                     Text(q.detail)
                     if (q.rtt > 0) {
                         Spacer(Modifier.height(8.dp))
-                        Text("Response time: ${q.rtt} ms", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.6f))
+                        Text("Response time: ${q.rtt} ms", style = MaterialTheme.typography.labelSmall, color = inkA(0.6f))
                     }
                 }
             }
         )
+    }
+}
+
+/** The bubble itself, tight around its words (the text's own line height, not the paragraph one). */
+@Composable
+internal fun ConnectionPillFace(title: String, dot: Color, modifier: Modifier = Modifier, compact: Boolean = false, onClick: () -> Unit) {
+    Row(modifier.clip(RoundedCornerShape(50)).background(SkInk.copy(alpha = 0.07f))
+        .clickable(onClick = onClick).padding(horizontal = if (compact) 6.dp else 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(skTone(dot)))
+        if (!compact) {
+            Spacer(Modifier.width(5.dp))
+            Text(title, color = inkA(0.75f), fontSize = 11.sp, lineHeight = 14.sp, letterSpacing = 0.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
     }
 }
 
@@ -77,9 +83,9 @@ internal fun connectionStripShowing(model: AppModel): Boolean {
 @Composable
 private fun DirectOnlyNotice(model: AppModel, modifier: Modifier) {
     var asking by remember { mutableStateOf(false) }
-    Surface(color = Color(0xFF1B1B26), shape = RoundedCornerShape(18.dp), modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+    Surface(color = SkPopupOf(Color(0xFF1B1B26)), shape = RoundedCornerShape(18.dp), modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
-            Text(DirectOnlyRule.text(model.current?.displayName ?: "your host"), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(DirectOnlyRule.text(model.current?.displayName ?: "your host"), color = SkInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Row {
                 TextButton(onClick = { asking = true }) { Text("Turn on", color = SkAccent, fontWeight = FontWeight.SemiBold) }
                 TextButton(onClick = { model.retryConnection() }) { Text("Retry", color = SkAccent, fontWeight = FontWeight.SemiBold) }
@@ -101,14 +107,14 @@ fun ConnectionBanner(modifier: Modifier = Modifier) {
     if (!connectionStripShowing(model)) return
     val q = model.connection
     if (model.cannotReachDirectly) { DirectOnlyNotice(model, modifier); return }
-    Surface(color = Color(0xFF1B1B26), shape = RoundedCornerShape(50), modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+    Surface(color = SkPopupOf(Color(0xFF1B1B26)), shape = RoundedCornerShape(50), modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
         Row(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(9.dp).clip(CircleShape).background(q.color))
             Spacer(Modifier.width(8.dp))
             Column {
-                Text(q.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(q.title, color = SkInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 if (q == ConnectionQuality.Offline) {
-                    Text("Their computer may be off or asleep. Skwod keeps trying.", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
+                    Text("Their computer may be off or asleep. Skwod keeps trying.", color = inkA(0.6f), fontSize = 11.sp)
                 }
             }
             if (q == ConnectionQuality.Offline) {
@@ -123,8 +129,8 @@ fun ConnectionBanner(modifier: Modifier = Modifier) {
 internal fun SettingRow(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(title, color = Color.White)
-            Text(detail, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+            Text(title, color = SkInk)
+            Text(detail, color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         }
         Spacer(Modifier.width(10.dp))
         Switch(checked = checked, onCheckedChange = onChange,
@@ -179,18 +185,18 @@ fun NotificationSettings() {
     if (settings.keepConnected) {
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Battery optimization", color = Color.White)
+                Text("Battery optimization", color = SkInk)
                 Text(if (exempt) "Skwod may stay connected while the phone sleeps."
                     else "Android pauses Skwod's connection when the phone sleeps, so messages and calls can arrive late.",
-                    color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                    color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             }
             if (!exempt) TextButton(onClick = { explainBattery = true }) { Text("Fix", color = SkAccent) }
         }
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("\"Skwod connected\" notification", color = Color.White)
+                Text("\"Skwod connected\" notification", color = SkInk)
                 Text("Android makes Skwod show it to stay connected in the background. You can hide it: turn off this one category, and messages and calls still arrive.",
-                    color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                    color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             }
             TextButton(onClick = { openNotificationSettings(ctx, Notifications.CHANNEL_CONNECTION) }) { Text("Hide it…", color = SkAccent) }
         }
@@ -206,9 +212,9 @@ fun NotificationSettings() {
         settings.soundSent) { settings.soundSent = it }
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Android notification settings", color = Color.White)
+            Text("Android notification settings", color = SkInk)
             Text("Sounds, vibration, pop-ups and badges for each kind of Skwod notification.",
-                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         }
         TextButton(onClick = { openNotificationSettings(ctx, null) }) { Text("Open", color = SkAccent) }
     }
@@ -254,7 +260,7 @@ fun ConnectionSettings() {
     val model = AppModel.get(LocalContext.current)
     val settings = model.settings
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("Connection", color = Color.White, modifier = Modifier.weight(1f))
+        Text("Connection", color = SkInk, modifier = Modifier.weight(1f))
         ConnectionPill()
     }
     SettingRow("Allow relays",

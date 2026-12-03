@@ -22,6 +22,14 @@ class AppSettings(ctx: Context) {
     private val blobEmojiFlag = flag("blobEmoji", true)
     private val squidEmojiFlag = flag("squidEmoji", true)
     private val crtLookFlag = flag("crtLook", true)
+    /** Preferences: the theme. Live; the usual look by default. ("skwod98" is the 0.54.4–7 switch.) */
+    var look: Look
+        get() = Skwod98.look
+        set(v) { Skwod98.look = v; prefs.edit().putString("look", v.name).apply() }
+    init {
+        Skwod98.look = if (prefs.contains("look")) Look.of(prefs.getString("look", null))
+            else if (prefs.getBoolean("skwod98", false)) Look.SKWOD98 else Look.USUAL
+    }
     /** Preferences: draw emoji as Google's old "blob" emoji (Blobmoji). Applies after a restart. */
     var blobEmoji: Boolean
         get() = blobEmojiFlag.value
@@ -199,6 +207,10 @@ class AppSettings(ctx: Context) {
     var updateKnownBuild: Int
         get() = prefs.getInt("updateKnownBuild", 0)
         set(v) { prefs.edit().putInt("updateKnownBuild", v).apply() }
+    /** The newest build whose banner was swiped away ([UpdateBannerRule]); a newer one shows again. */
+    var updateDismissedBuild: Int
+        get() = prefs.getInt("updateDismissedBuild", 0)
+        set(v) { prefs.edit().putInt("updateDismissedBuild", v).apply() }
     var updateNotifiedBuild: Int
         get() = prefs.getInt("updateNotifiedBuild", 0)
         set(v) { prefs.edit().putInt("updateNotifiedBuild", v).apply() }

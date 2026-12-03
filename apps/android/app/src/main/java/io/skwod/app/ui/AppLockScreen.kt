@@ -34,13 +34,13 @@ fun LockScreen() {
     Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Image(rememberAppLogo(), null, Modifier.size(88.dp))
         Spacer(Modifier.height(20.dp))
-        Text("Skwod is locked", color = Color.White, style = MaterialTheme.typography.titleLarge)
+        Text("Skwod is locked", color = SkInk, style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(20.dp))
         Button(onClick = { unlock() }) { Text("Unlock") }
         if (failed && !AppLock.available(ctx)) {
             Spacer(Modifier.height(12.dp))
             Text("This phone has no screen lock any more. Set one in Android's settings to open Skwod.",
-                color = Color(0xFFFB923C), style = MaterialTheme.typography.bodySmall)
+                color = skTone(Color(0xFFFB923C)), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -55,9 +55,9 @@ fun AppLockSetting() {
 
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("App lock", color = Color.White)
+            Text("App lock", color = SkInk)
             Text("Ask for ${AppLock.METHOD} or your device passcode to open Skwod.",
-                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         }
         Switch(checked = settings.appLock, onCheckedChange = { want ->
             message = ""
@@ -76,7 +76,7 @@ fun AppLockSetting() {
     }
     if (settings.appLock) {
         Row(Modifier.fillMaxWidth().clickable { picking = true }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Lock after", color = Color.White, modifier = Modifier.weight(1f))
+            Text("Lock after", color = SkInk, modifier = Modifier.weight(1f))
             Box {
                 Text(AppLockPolicy.label(settings.appLockMinutes), color = SkAccent)
                 DropdownMenu(expanded = picking, onDismissRequest = { picking = false }) {
@@ -96,5 +96,5 @@ fun AppLockSetting() {
             }
         }
     }
-    if (message.isNotEmpty()) Text(message, color = Color(0xFFFB923C), style = MaterialTheme.typography.labelSmall)
+    if (message.isNotEmpty()) Text(message, color = skTone(Color(0xFFFB923C)), style = MaterialTheme.typography.labelSmall)
 }

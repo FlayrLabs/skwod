@@ -29,34 +29,53 @@ import kotlin.math.abs
 private val Bg = Color(0xFF08070F)
 private val SurfaceGlass = Color(0xFF100E1C)
 /** Logo cyan, softened (CRT phosphor rather than neon): buttons, links, the send button. */
-val SkAccent = Color(0xFF52D6E8)
+val SkCyan = Color(0xFF52D6E8)
+/** The accent in the look in use: the cyan, or navy in Skwod '98. */
+val SkAccent: Color get() = if (Skwod98.on) Skwod98.c.accent else SkCyan
 /** Logo blue: the far end of the accent hairline, and quiet depth in the backdrop. */
+/** Accent on a title bar. */
+val SkOnTitle: Color get() = if (Skwod98.on) Color.White else SkCyan
 val SkAccentBlue = Color(0xFF2F62E8)
 /** Links in messages: the accent, so a link never reads as the white text around it. */
-val SkLink = SkAccent
-val SkAccentWash = Color(0.72f, 0.72f, 0.72f)
+val SkLink: Color get() = if (Skwod98.on) Skwod98.c.link else SkCyan
+val SkAccentWash: Color get() = if (Skwod98.on) Skwod98.c.quiet else Color(0.72f, 0.72f, 0.72f)
 
 // Frosted-glass surface tones (translucent — the backdrop's glow shows through, like iOS material).
 /** Cards / rows floating on the backdrop. */
-val GlassCardTone = Color(0xD9120F22)
+val GlassCardDark = Color(0xD9120F22)
+val GlassCardTone: Color get() = if (Skwod98.on) Skwod98.Face else GlassCardDark
 /** Dialogs / popups — denser so text stays crisp, still lets the glow bleed through. */
-val GlassDialogTone = Color(0xF70D0B19)
+private val GlassDialogDark = Color(0xF70D0B19)
+val GlassDialogTone: Color get() = if (Skwod98.on) Skwod98.Face else GlassDialogDark
 
 private val SkwodColors = darkColorScheme(
-    primary = SkAccent,
+    primary = SkCyan,
     onPrimary = Color.Black,
     background = Bg,
     surface = SurfaceGlass,
     onSurface = Color.White,
     onBackground = Color.White,
-    secondary = SkAccentWash,
+    secondary = Color(0.72f, 0.72f, 0.72f),
     // AlertDialogs, menus, and sheets draw from the container roles — glass tones so every popup
     // reads as frosted glass over the backdrop instead of an opaque Material panel.
-    surfaceContainer = GlassDialogTone,
-    surfaceContainerHigh = GlassDialogTone,
-    surfaceContainerHighest = GlassDialogTone,
-    surfaceContainerLow = GlassCardTone,
+    surfaceContainer = GlassDialogDark,
+    surfaceContainerHigh = GlassDialogDark,
+    surfaceContainerHighest = GlassDialogDark,
+    surfaceContainerLow = GlassCardDark,
 )
+
+private fun scheme98(dark: Boolean) = Skwod98.palette(dark).let { c ->
+    (if (dark) darkColorScheme() else lightColorScheme()).copy(
+        primary = c.accent, onPrimary = c.onAccent, primaryContainer = c.accent, onPrimaryContainer = c.onAccent,
+        secondary = c.quiet, onSecondary = c.onAccent, secondaryContainer = c.accent, onSecondaryContainer = c.onAccent,
+        tertiary = c.desktop, background = c.face, onBackground = c.ink, surface = c.face, onSurface = c.ink,
+        surfaceVariant = c.inset, onSurfaceVariant = if (dark) c.ink else Color(0xFF202020), surfaceTint = c.face,
+        outline = if (dark) Color(0xFFA0A0A0) else Color(0xFF505050), outlineVariant = if (dark) c.light2 else c.shadow, error = c.danger,
+        surfaceContainerLowest = c.page, surfaceContainerLow = c.face, surfaceContainer = c.face,
+        surfaceContainerHigh = c.face, surfaceContainerHighest = c.inset)
+}
+private val Day98 = scheme98(false)
+private val Dark98 = scheme98(true)
 
 /** Square corners everywhere Material draws a shape (dialogs, menus, cards, fields): '90s windows. */
 private val SkwodShapes = Shapes(
@@ -84,7 +103,7 @@ private val SkwodType = Typography().let { t ->
 }
 
 /** A Windows-95-style bevel: light top/left and dark bottom/right edges (raised), or the reverse (pressed in). */
-fun Modifier.bevel(raised: Boolean = true, width: androidx.compose.ui.unit.Dp = 1.dp): Modifier = this.drawBehind {
+fun Modifier.bevel(raised: Boolean = true, width: androidx.compose.ui.unit.Dp = 1.dp): Modifier = if (Skwod98.on) edge98(raised) else this.drawBehind {
     val w = width.toPx()
     val light = Color.White.copy(alpha = 0.18f); val dark = Color.Black.copy(alpha = 0.6f)
     val tl = if (raised) light else dark; val br = if (raised) dark else light
@@ -95,13 +114,31 @@ fun Modifier.bevel(raised: Boolean = true, width: androidx.compose.ui.unit.Dp = 
 }
 
 /** An old-OS window title bar in the logo's blue, fading out, with a raised bevel. */
-fun Modifier.titleBar(): Modifier = this
+fun Modifier.titleBar(): Modifier = if (Skwod98.on) this.padding(3.dp)
+    .background(Brush.horizontalGradient(listOf(Skwod98.Navy, Skwod98.TitleEnd)))
+else this
     .background(Brush.horizontalGradient(listOf(SkAccentBlue.copy(alpha = 0.38f), SkAccentBlue.copy(alpha = 0.12f), Color.Transparent)))
     .bevel(raised = true)
 
 @Composable
 fun SkwodTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = SkwodColors, typography = SkwodType, shapes = SkwodShapes, content = content)
+    AppSettings.get(androidx.compose.ui.platform.LocalContext.current)   // loads the chosen look
+    if (Skwod98.on) MaterialTheme(colorScheme = if (Skwod98.dark) Dark98 else Day98, typography = Type98, shapes = Shapes98, content = content)
+    else MaterialTheme(colorScheme = SkwodColors, typography = SkwodType, shapes = SkwodShapes, content = content)
+}
+
+/** The usual dark look, whatever the theme: calls and the photo and story editors. */
+@Composable
+fun ClassicTheme(content: @Composable () -> Unit) {
+    androidx.compose.runtime.CompositionLocalProvider(LocalClassic provides true, LocalContentColor provides Color.White) {
+        MaterialTheme(colorScheme = SkwodColors, typography = SkwodType, shapes = SkwodShapes, content = content)
+    }
+}
+
+private val Shapes98 = RoundedCornerShape(0.dp).let { Shapes(it, it, it, it, it) }
+private val Type98 = Typography().let { t ->
+    t.copy(headlineSmall = t.headlineSmall.copy(fontWeight = FontWeight.Bold, fontSize = 18.sp),
+        titleLarge = t.titleLarge.copy(fontWeight = FontWeight.Bold, fontSize = 18.sp), titleMedium = t.titleMedium.copy(fontWeight = FontWeight.Bold))
 }
 
 /**
@@ -112,6 +149,7 @@ fun SkwodTheme(content: @Composable () -> Unit) {
  */
 @Composable
 fun SkwodBackground(modifier: Modifier = Modifier) {
+    if (Skwod98.on) { Box(modifier.fillMaxSize().background(Skwod98.Desktop)); return }
     val crt = AppSettings.get(androidx.compose.ui.platform.LocalContext.current).crtLook
     Box(
         modifier.fillMaxSize().background(Bg)
@@ -151,6 +189,12 @@ fun SkwodBackground(modifier: Modifier = Modifier) {
 /** A 1 px hairline in the logo's cyan → blue, under a screen's header. */
 @Composable
 fun AccentHairline(modifier: Modifier = Modifier) {
+    if (Skwod98.on) {
+        Column(modifier.fillMaxWidth()) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Skwod98.c.shadow)); Box(Modifier.fillMaxWidth().height(1.dp).background(Skwod98.c.light))
+        }
+        return
+    }
     Box(modifier.fillMaxWidth().height(1.dp).background(
         Brush.horizontalGradient(listOf(SkAccent.copy(alpha = 0.55f), SkAccentBlue.copy(alpha = 0.35f), Color.Transparent))))
 }
@@ -181,8 +225,8 @@ fun seededColor(seed: String): Color {
 fun GlassCard(content: @Composable ColumnScope.() -> Unit) {
     Surface(
         color = GlassCardTone,
-        shape = RoundedCornerShape(8.dp),
-        modifier = Modifier.fillMaxWidth()
+        shape = RoundedCornerShape(if (Skwod98.on) 0.dp else 8.dp),
+        modifier = if (Skwod98.on) Modifier.fillMaxWidth().window98() else Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(16.dp), content = content)
     }
@@ -192,8 +236,8 @@ fun GlassCard(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 fun ScreenTitle(text: String, subtitle: String? = null) {
     Column {
-        Text(text, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = PixelFont)
-        if (subtitle != null) Text(subtitle, color = Color.White.copy(alpha = 0.55f), fontSize = 14.sp)
+        Text(text, color = SkInk, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = PixelFont)
+        if (subtitle != null) Text(subtitle, color = inkA(0.55f), fontSize = 14.sp)
     }
 }
 
@@ -216,10 +260,10 @@ fun rememberAppLogo(): androidx.compose.ui.graphics.ImageBitmap {
  *  Green = available, yellow = away, red = Do Not Disturb only; grey = offline, or not known now
  *  (the dot is always shown). */
 fun presenceColor(status: String): Color = when (status) {
-    "online" -> Color(0xFF4ADE80)
-    "idle" -> Color(0xFFFACC15)
-    "dnd" -> Color(0xFFF87171)
-    else -> Color(0xFF8E8E93)
+    "online" -> skTone(Color(0xFF4ADE80))
+    "idle" -> skTone(Color(0xFFFACC15))
+    "dnd" -> skTone(Color(0xFFF87171))
+    else -> if (Skwod98.on) Skwod98.c.quiet else Color(0xFF8E8E93)
 }
 
 fun presenceLabel(status: String): String = when (status) {

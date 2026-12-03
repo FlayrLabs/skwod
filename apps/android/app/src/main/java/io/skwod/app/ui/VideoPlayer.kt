@@ -220,7 +220,7 @@ private fun BoxScope.ControlBar(positionMs: Int, durationMs: Int, muted: Boolean
             if (layout != VideoRules.Bar.BUTTONS) {
                 Slider(value = VideoRules.fraction(positionMs, durationMs), onValueChange = onSeekDrag, onValueChangeFinished = onSeekDone,
                     enabled = durationMs > 0, modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = SkAccent, inactiveTrackColor = Color.White.copy(alpha = 0.3f)))
+                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = SkCyan, inactiveTrackColor = Color.White.copy(alpha = 0.3f)))
             } else Spacer(Modifier.weight(1f))
             if (layout == VideoRules.Bar.FULL) {
                 Text(VideoRules.clock(durationMs), color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 6.dp))

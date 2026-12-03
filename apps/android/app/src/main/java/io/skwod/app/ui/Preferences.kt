@@ -97,17 +97,39 @@ private fun AppearanceSettings() {
     EmojiStyleRow(settings)
     if (EmojiRestartRule.needed(EmojiStyle.applied, settings.blobEmoji)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Restart Skwod to switch emoji.", color = Color.White.copy(alpha = 0.6f),
+            Text("Restart Skwod to switch emoji.", color = inkA(0.6f),
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
             TextButton(onClick = { EmojiStyle.restartApp(ctx) }) { Text("Restart now", color = SkAccent) }
         }
     }
+    ThemeRow(settings)
     SettingRow("CRT screen effect",
         "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
         settings.crtLook) { settings.crtLook = it }
     SettingRow("Link previews",
         "When your message has a link, you can tap “Add preview”: only then does this phone load the page's title and picture, and send them inside your encrypted message, so the people you send it to never contact that site. The site sees this phone's internet address. Off: no “Add preview”, and nothing is loaded.",
         settings.linkPreviews) { settings.linkPreviews = it }
+}
+
+/** Settings → Appearance → Theme ([Look]). */
+@Composable
+private fun ThemeRow(settings: AppSettings) {
+    var open by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Theme", color = SkInk)
+            Text(settings.look.detail + " Calls, videos and photo editing are always dark.",
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
+        }
+        Box {
+            TextButton(onClick = { open = true }) { Text("${settings.look.label} ▾", color = SkAccent) }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                for (l in Look.entries) DropdownMenuItem(
+                    text = { Text(l.label + if (l == settings.look) "  ✓" else "") },
+                    onClick = { open = false; settings.look = l })
+            }
+        }
+    }
 }
 
 /**
@@ -120,13 +142,13 @@ private fun EmojiStyleRow(settings: AppSettings) {
     val choice = settings.emojiChoice
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Emoji", color = Color.White)
+            Text("Emoji", color = SkInk)
             Text(when (choice) {
                 EmojiChoice.SQUID -> "Faces are drawn as the Skwod squid; every other emoji is a classic blob."
                 EmojiChoice.BLOB -> "Google's classic blobs. Emoji newer than 2022 stay in the phone's style."
                 EmojiChoice.PHONE -> "Your phone's own emoji."
             } + " Only on this phone — everyone else sees their own emoji.",
-                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         }
         Box {
             TextButton(onClick = { open = true }) { Text("${choice.label} ▾", color = SkAccent) }
@@ -148,18 +170,20 @@ private fun AppUpdateSettings() {
     val info = Updater.available
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Skwod app ${BuildConfig.VERSION_NAME}", color = Color.White)
+            Text("Skwod app ${BuildConfig.VERSION_NAME}", color = SkInk)
             Text("Android app build ${BuildConfig.VERSION_CODE}. App updates only — your Skwod server updates separately.",
-                color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         }
         TextButton(
             onClick = {
-                if (info != null) scope.launch { Updater.install(ctx) }
+                if (info != null) Updater.startInstall(ctx)
                 else scope.launch { Updater.check(manual = true) }
             },
-            enabled = Updater.phase !is Updater.Phase.Checking,
+            enabled = Updater.phase !is Updater.Phase.Checking && Updater.phase !is Updater.Phase.Downloading && Updater.phase != Updater.Phase.Installing,
         ) {
             Text(when {
+                Updater.phase is Updater.Phase.Downloading -> "Downloading… ${(Updater.phase as Updater.Phase.Downloading).pct}%"
+                Updater.phase == Updater.Phase.Installing -> "Opening installer…"
                 info != null -> "Update to ${info.version}"
                 Updater.phase is Updater.Phase.Checking -> "Checking…"
                 Updater.lastCheckManual -> "Up to date"
@@ -168,7 +192,7 @@ private fun AppUpdateSettings() {
         }
     }
     (Updater.phase as? Updater.Phase.Failed)?.let {
-        Text(it.msg, color = Color(0xFFF87171), style = MaterialTheme.typography.labelSmall)
+        Text(it.msg, color = skTone(Color(0xFFF87171)), style = MaterialTheme.typography.labelSmall)
     }
 }
 
@@ -177,12 +201,12 @@ private fun AboutSettings() {
     var showLicenses by remember { mutableStateOf(false) }
     TextButton(onClick = { showLicenses = true }) { Text("Licenses & acknowledgements", color = SkAccent) }
     if (showLicenses) LicensesDialog { showLicenses = false }
-    Text("Where your data lives", color = Color.White, modifier = Modifier.padding(top = 6.dp))
+    Text("Where your data lives", color = SkInk, modifier = Modifier.padding(top = 6.dp))
     Text("Everything on this device — your keys, messages, and cached files — is stored in Skwod's private " +
         "app storage, encrypted at rest. No other app can read it, and it never leaves the device except as " +
         "end-to-end-encrypted ciphertext to your host.",
-        color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
-    Text("Skwod ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-        color = Color.White.copy(alpha = 0.4f), style = MaterialTheme.typography.labelSmall,
+        color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
+    Text("${if (Skwod98.on) Skwod98.NAME else "Skwod"} ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        color = inkA(0.4f), style = MaterialTheme.typography.labelSmall,
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp), textAlign = TextAlign.Center)
 }

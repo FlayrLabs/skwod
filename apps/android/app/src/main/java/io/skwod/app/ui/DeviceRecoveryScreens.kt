@@ -32,9 +32,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Warn = Color(0xFFFB923C)
-private val Good = Color(0xFF4ADE80)
-private val Danger = Color(0xFFF87171)
+private val Warn get() = skTone(Color(0xFFFB923C))
+private val Good get() = skTone(Color(0xFF4ADE80))
+private val Danger get() = skTone(Color(0xFFF87171))
 
 /**
  * Build 44a's account screens — devices, the recovery key, restoring, the states an install can
@@ -99,8 +99,8 @@ fun DevicesDialog(onClose: () -> Unit) {
     Dialog(onDismissRequest = onClose) {
         Surface(color = GlassDialogTone, shape = RoundedCornerShape(20.dp)) {
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState())) {
-                Text("Devices", color = Color.White, style = MaterialTheme.typography.titleLarge)
-                if (max > 0) Text(DeviceRows.countLine(rows.size, max), color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+                Text("Devices", color = SkInk, style = MaterialTheme.typography.titleLarge)
+                if (max > 0) Text(DeviceRows.countLine(rows.size, max), color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
                 if (DeviceRows.atLimit(rows.size, max)) {
                     Spacer(Modifier.height(4.dp))
                     Text(DeviceRows.limitLine(max), color = Warn, style = MaterialTheme.typography.bodySmall)
@@ -110,20 +110,20 @@ fun DevicesDialog(onClose: () -> Unit) {
                 val now = System.currentTimeMillis()
                 rows.forEach { row ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                        .background(Color.White.copy(alpha = 0.05f), RoundedCornerShape(12.dp))
+                        .background(SkInk.copy(alpha = 0.05f), RoundedCornerShape(12.dp))
                         .then(if (!row.verified) Modifier.border(1.dp, Warn.copy(alpha = 0.5f), RoundedCornerShape(12.dp)) else Modifier)
                         .padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Devices, null, tint = if (row.verified) Color.White.copy(alpha = 0.7f) else Warn, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Filled.Devices, null, tint = if (row.verified) inkA(0.7f) else Warn, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text(DeviceLabel.shown(row.name), color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
+                            Text(DeviceLabel.shown(row.name), color = SkInk, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
                             if (row.isThisDevice) {
                                 Spacer(Modifier.width(8.dp))
-                                Text("This device", color = Color.Black, fontSize = 11.sp,
+                                Text("This device", color = SkOnAccent, fontSize = 11.sp,
                                     modifier = Modifier.background(SkAccent, RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 2.dp))
                             }
                         }
-                        Text(DeviceRows.secondLine(row, now), color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                        Text(DeviceRows.secondLine(row, now), color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
                         if (row.deviceId in unconfirmed) {
                             // Restored from a backup that may be older than the account (audit
                             // M2): it gets nothing until the user, or a device they confirmed, says so.
@@ -139,10 +139,10 @@ fun DevicesDialog(onClose: () -> Unit) {
                 }
                 if (erased.isNotEmpty()) {
                     Spacer(Modifier.height(12.dp))
-                    Text("Erased devices", color = Color.White, style = MaterialTheme.typography.titleSmall)
+                    Text("Erased devices", color = SkInk, style = MaterialTheme.typography.titleSmall)
                     erased.forEach { e ->
                         Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Erased ${AccountDates.day(e.erasedAt)}", color = Color.White.copy(alpha = 0.7f), modifier = Modifier.weight(1f))
+                            Text("Erased ${AccountDates.day(e.erasedAt)}", color = inkA(0.7f), modifier = Modifier.weight(1f))
                             TextButton(enabled = !busy, onClick = { markingLost = e }) { Text("It was lost or stolen…", color = Danger) }
                         }
                     }
@@ -289,7 +289,7 @@ fun RecoveryKeyDialog(reason: RecoveryKeyReason, onClose: () -> Unit) {
                         Text("Your recovery key brings your account back if you lose this device: your identity, your skwods and your direct messages. Skwod can't recover it for you — nobody can.",
                             style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(12.dp))
-                        SelectionContainer { Text(key, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color.White) }
+                        SelectionContainer { Text(key, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = SkInk) }
                         Spacer(Modifier.height(6.dp))
                         Row {
                             TextButton(onClick = { SecureClipboard.copy(ctx, key) }) { Text("Copy") }
@@ -340,7 +340,7 @@ fun RecoveryKeyRow() {
 
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Recovery key", color = Color.White, modifier = Modifier.weight(1f))
+            Text("Recovery key", color = SkInk, modifier = Modifier.weight(1f))
             when (on) {
                 true -> Text("On", color = Good, fontWeight = FontWeight.SemiBold)
                 false -> Text("Not set", color = Warn)
@@ -348,13 +348,13 @@ fun RecoveryKeyRow() {
             }
         }
         if (on == true) {
-            Text(RecoveryPrompt.rowStatus(instantFrom, System.currentTimeMillis(), AccountDates::day), color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+            Text(RecoveryPrompt.rowStatus(instantFrom, System.currentTimeMillis(), AccountDates::day), color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             Row {
                 TextButton(onClick = { model.account.recoveryKeyPrompt = RecoveryKeyReason.MANUAL }) { Text("Replace…") }
                 TextButton(onClick = { confirmCompromised = true }) { Text("My recovery key is compromised…", color = Danger) }
             }
         } else if (on == false) {
-            Text("Without one, losing every device means losing your messages.", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+            Text("Without one, losing every device means losing your messages.", color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             TextButton(onClick = { model.account.recoveryKeyPrompt = RecoveryKeyReason.MANUAL }) { Text("Save a recovery key…") }
         }
         if (message.isNotEmpty()) Text(message, color = Warn, style = MaterialTheme.typography.labelSmall)
@@ -387,14 +387,14 @@ fun RecoveryKeyRow() {
 // ---- Setting up an install: link / restore / reset ----
 
 @Composable
-private fun ChoiceCard(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, caption: String, tint: Color = Color.White, onClick: () -> Unit) {
+private fun ChoiceCard(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, caption: String, tint: Color = SkInk, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(12.dp))
-        .background(Color.White.copy(alpha = 0.06f)).clickable(onClick = onClick).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        .background(SkInk.copy(alpha = 0.06f)).clickable(onClick = onClick).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, null, tint = tint, modifier = Modifier.size(24.dp))
         Spacer(Modifier.width(12.dp))
         Column {
             Text(title, color = tint, fontWeight = FontWeight.SemiBold)
-            Text(caption, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall)
+            Text(caption, color = inkA(0.6f), style = MaterialTheme.typography.labelSmall)
         }
     }
 }
@@ -547,7 +547,7 @@ fun RecoveryWaitingDialog(onClose: () -> Unit) {
             Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("This restore needs one more check. Approve it on another of your devices — it will show this code:", style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(12.dp))
-                Text(code.ifEmpty { "…" }, fontFamily = FontFamily.Monospace, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Text(code.ifEmpty { "…" }, fontFamily = FontFamily.Monospace, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = SkInk)
                 Spacer(Modifier.height(12.dp))
                 // Omitted until the server has said when the hold ends; a contested request
                 // waits for an approval instead.
@@ -578,11 +578,11 @@ fun DeviceStoppedScreen(screen: InstallRoute.Screen, onSignedOut: () -> Unit) {
         Icon(if (removed) Icons.Filled.PhonelinkErase else Icons.Filled.SyncProblem, null, tint = Warn, modifier = Modifier.size(56.dp))
         Spacer(Modifier.height(18.dp))
         Text(if (removed) "This device was removed" else "Your account was restored on another device",
-            color = Color.White, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+            color = SkInk, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         Spacer(Modifier.height(10.dp))
         Text(if (removed) "Another of your devices removed this one from your account. Nothing here can be read by it any more."
              else "This copy has stopped. If that wasn't you, restore here with your recovery key and change your password.",
-            color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+            color = inkA(0.7f), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(24.dp))
         Button(enabled = !busy, onClick = {
             busy = true
@@ -638,7 +638,7 @@ fun RecoveryRequestDialog(request: RecoveryRequest) {
                 Text("Someone signed in to your account is restoring it on a new device without your recovery key. Only approve if that is you, right now, and the new device shows this code:",
                     style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(12.dp))
-                Text(request.fingerprint.ifEmpty { "—" }, fontFamily = FontFamily.Monospace, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Text(request.fingerprint.ifEmpty { "—" }, fontFamily = FontFamily.Monospace, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = SkInk)
             }
         }
     )
@@ -763,11 +763,11 @@ fun EraseDeviceDialog(onClose: () -> Unit, onErased: (anotherSkwod: Boolean) -> 
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(EraseCopy.BODY, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(10.dp))
-                if (safe == null) Text("Checking what this account has to come back with…", color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall)
+                if (safe == null) Text("Checking what this account has to come back with…", color = inkA(0.6f), style = MaterialTheme.typography.labelSmall)
                 if (safe == false && !confirmedUnsafe) {
                     Column(Modifier.fillMaxWidth().background(Warn.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
                         .border(1.dp, Warn.copy(alpha = 0.4f), RoundedCornerShape(12.dp)).padding(12.dp)) {
-                        Text(EraseCopy.UNSAFE, color = Color.White.copy(alpha = 0.9f), style = MaterialTheme.typography.bodySmall)
+                        Text(EraseCopy.UNSAFE, color = inkA(0.9f), style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(6.dp))
                         Button(onClick = { model.account.recoveryKeyPrompt = RecoveryKeyReason.MANUAL }, modifier = Modifier.fillMaxWidth()) { Text("Save a recovery key") }
                         OutlinedButton(onClick = { linking = true }, modifier = Modifier.fillMaxWidth()) { Text("Link another device") }
@@ -779,7 +779,7 @@ fun EraseDeviceDialog(onClose: () -> Unit, onErased: (anotherSkwod: Boolean) -> 
                     Checkbox(asLost, onCheckedChange = { asLost = it }, enabled = !busy)
                     Text(EraseCopy.LOST_TOGGLE)
                 }
-                Text(EraseCopy.LOST_CAPTION, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                Text(EraseCopy.LOST_CAPTION, color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
                 if (message.isNotEmpty()) { Spacer(Modifier.height(8.dp)); Text(message, color = Warn, style = MaterialTheme.typography.labelSmall) }
                 if (offerOffline) TextButton(enabled = !busy, onClick = { erase(true) }) { Text("Erase anyway (offline)", color = Danger) }
             }
@@ -813,14 +813,14 @@ fun SecurityActivityDialog(onClose: () -> Unit) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (events.isEmpty()) Text("Nothing yet. Changes to your devices, your recovery key and your contacts' devices are listed here.",
-                    color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+                    color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
                 events.forEach { e ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-                        Text(e.title, color = Color.White, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                        Text(e.message, color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
-                        Text(AccountDates.ago(e.atMs, now), color = Color.White.copy(alpha = 0.4f), style = MaterialTheme.typography.labelSmall)
+                        Text(e.title, color = SkInk, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                        Text(e.message, color = inkA(0.7f), style = MaterialTheme.typography.bodySmall)
+                        Text(AccountDates.ago(e.atMs, now), color = inkA(0.4f), style = MaterialTheme.typography.labelSmall)
                     }
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                    HorizontalDivider(color = SkInk.copy(alpha = 0.06f))
                 }
             }
         }

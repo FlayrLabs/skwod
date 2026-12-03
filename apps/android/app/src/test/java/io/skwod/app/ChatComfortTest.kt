@@ -70,6 +70,11 @@ class ChatComfortTest {
 
     // --- pinch-to-zoom text ---
 
+    @Test fun aSizeFromTheWiderOldRangeMovesToTheNearestEnd() {
+        assertEquals(ChatComfort.MAX_TEXT_SCALE, ChatComfort.sanitize(2.9f), 0.0001f)
+        assertEquals(ChatComfort.MIN_TEXT_SCALE, ChatComfort.sanitize(0.7f), 0.0001f)
+    }
+
     @Test fun pinchingOutMakesTheTextBiggerAndInMakesItSmaller() {
         // Twice as responsive as the fingers: spreading them 20 % grows the text 44 %.
         assertEquals(1.44f, ChatComfort.scaled(1f, 1.2f), 0.0001f)
@@ -77,8 +82,8 @@ class ChatComfortTest {
     }
 
     @Test fun theTextSizeStaysWithinItsLimits() {
-        assertEquals(ChatComfort.MAX_TEXT_SCALE, ChatComfort.scaled(2.8f, 3f), 0.0001f)
-        assertEquals(ChatComfort.MIN_TEXT_SCALE, ChatComfort.scaled(0.8f, 0.2f), 0.0001f)
+        assertEquals(ChatComfort.MAX_TEXT_SCALE, ChatComfort.scaled(2.2f, 3f), 0.0001f)
+        assertEquals(ChatComfort.MIN_TEXT_SCALE, ChatComfort.scaled(0.9f, 0.2f), 0.0001f)
     }
 
     @Test fun manySmallPinchStepsAddUp() {
@@ -90,7 +95,7 @@ class ChatComfortTest {
     @Test fun aBrokenOrOutOfRangeStoredSizeReadsAsTheSystemSize() {
         assertEquals(1f, ChatComfort.sanitize(Float.NaN), 0f)
         assertEquals(1f, ChatComfort.sanitize(0.1f), 0f)
-        assertEquals(2.5f, ChatComfort.sanitize(2.5f), 0f)
+        assertEquals(2.2f, ChatComfort.sanitize(2.2f), 0f)
         assertEquals(1f, ChatComfort.sanitize(9f), 0f)
         assertEquals(1.3f, ChatComfort.sanitize(1.3f), 0f)
     }

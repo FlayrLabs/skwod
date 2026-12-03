@@ -13,7 +13,7 @@ import androidx.compose.ui.unit.dp
 fun Splash() {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("Skwod", color = Color.White, fontSize = androidx.compose.ui.unit.TextUnit(40f, androidx.compose.ui.unit.TextUnitType.Sp))
+            Text(if (Skwod98.on) Skwod98.NAME else "Skwod", color = SkInk, fontSize = androidx.compose.ui.unit.TextUnit(40f, androidx.compose.ui.unit.TextUnitType.Sp))
             Spacer(Modifier.height(20.dp))
             CircularProgressIndicator(color = SkAccent)
         }

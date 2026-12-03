@@ -58,7 +58,7 @@ fun TypingLine(topic: String, accept: (String) -> Boolean, nameOf: (String) -> S
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         TypingDots()
         Spacer(Modifier.width(6.dp))
-        Text(text, color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp, maxLines = 1)
+        Text(text, color = inkA(0.55f), fontSize = 12.sp, maxLines = 1)
     }
 }
 
@@ -68,7 +68,7 @@ private fun TypingDots() {
     Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
         for (i in 0 until 3) {
             val a by t.animateFloat(0.25f, 1f, infiniteRepeatable(tween(500, delayMillis = i * 150), RepeatMode.Reverse), label = "dot$i")
-            Box(Modifier.size(5.dp).alpha(a).background(Color.White, CircleShape))
+            Box(Modifier.size(5.dp).alpha(a).background(SkInk, CircleShape))
         }
     }
 }

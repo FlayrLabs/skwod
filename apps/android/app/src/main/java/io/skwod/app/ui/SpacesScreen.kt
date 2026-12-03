@@ -1,7 +1,6 @@
 package io.skwod.app
 
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -205,7 +204,11 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         }
     }
 
-    var attachMenu by remember { mutableStateOf(false) }
+    var attachMenu by remember(space.channelId) { mutableStateOf(false) }
+    // Swiping to the sidebar closes it (picks stay), so Back there works as always.
+    LaunchedEffect(inFront) { if (!inFront) attachMenu = false }
+    // Recent photos and videos picked in the + panel: they go with the next Send, in this channel only.
+    var picks by remember(space.channelId) { mutableStateOf<List<RecentItem>>(emptyList()) }
     // A picture pasted from the clipboard: previewed (and removable) until Send.
     // It belongs to this channel only ([StagingRule]).
     var pasted by remember(space.channelId) { mutableStateOf<PastedImage?>(null) }
@@ -241,39 +244,44 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
 
     var showMusic by remember { mutableStateOf(false) }
 
-    fun sendAttachment(make: suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared) {
-        if (!Landing.maySend(composedIn, model.chat.conversationKey(space))) return
-        val from = Compose.sender(model.bound, home) ?: run { sendError = Compose.OPENING; return }
+    fun sendAttachments(makes: List<suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared>): Boolean {
+        if (!Landing.maySend(composedIn, model.chat.conversationKey(space))) return false
+        val from = Compose.sender(model.bound, home) ?: run { sendError = Compose.OPENING; return false }
         uploading = true; sendError = null
         model.launchJob {
-            var prepared: Uploads.Prepared? = null
-            try {
-                // Encrypted file-to-file by the core — nothing is read into memory and nothing
-                // is uploaded yet. The message is queued WITH the upload: at the next flush the
-                // core uploads it (resuming after a dropped connection or a restart), links the
-                // blob to the message — which is what lets everyone else in the channel open it —
-                // and sends the message once.
-                val up = make(from)
-                prepared = up
-                from.client.queueChannelMessage(space.channelId, up.body, null, emptyList(), listOf(up.uploadId))
-                prepared = null
-                withContext(Dispatchers.Main) { try { reloadLocal() } catch (_: Exception) {} }
-                Uploads.watch(model)
-                Outbox.kick(model, composed = true)
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    sendError = when (e) {
-                        is AttachmentException -> e.message
-                        is uniffi.skwod_core.CoreException.Invalid -> HistoryWindow.sendError(e.detail, "Couldn't send the file.")
-                        else -> "Couldn't send the file."
+            // Several go one after another, in the order they were picked.
+            for (make in makes) {
+                var prepared: Uploads.Prepared? = null
+                try {
+                    // Encrypted file-to-file by the core — nothing is read into memory and nothing
+                    // is uploaded yet. The message is queued WITH the upload: at the next flush the
+                    // core uploads it (resuming after a dropped connection or a restart), links the
+                    // blob to the message — which is what lets everyone else in the channel open it —
+                    // and sends the message once.
+                    val up = make(from)
+                    prepared = up
+                    from.client.queueChannelMessage(space.channelId, up.body, null, emptyList(), listOf(up.uploadId))
+                    prepared = null
+                    withContext(Dispatchers.Main) { try { reloadLocal() } catch (_: Exception) {} }
+                    Uploads.watch(model)
+                    Outbox.kick(model, composed = true)
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        sendError = when (e) {
+                            is AttachmentException -> e.message
+                            is uniffi.skwod_core.CoreException.Invalid -> HistoryWindow.sendError(e.detail, "Couldn't send the file.")
+                            else -> "Couldn't send the file."
+                        }
                     }
                 }
+                // Prepared but never queued: drop it again.
+                prepared?.let { Uploads.release(from.client, it.uploadId) }
             }
-            // Prepared but never queued: drop it again.
-            prepared?.let { Uploads.release(from.client, it.uploadId) }
             withContext(Dispatchers.Main) { uploading = false }
         }
+        return true
     }
+    fun sendAttachment(make: suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared) { sendAttachments(listOf(make)) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) sendAttachment { from -> Uploads.prepare(ctx, model, from, uri, forDm = false) }
@@ -668,6 +676,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         // Only this server's members (as listed) can show as typing here.
         TypingLine("channel:${space.channelId}", accept = { it.isNotEmpty() && it in memberNames },
             nameOf = { MemberLabel.of(model.contacts.shown(it, memberNames[it]), it) })
+        if (editing == null) PickedStrip(picks) { picks = it }
         pasted?.let { p -> PastedImagePreview(p, onRemove = { pasted = null }) }
             ?: run { if (clipHasImage && !uploading && editing == null) PasteImageChip {
                 // Tagged with the channel it started in: a picture read after a switch is dropped.
@@ -680,27 +689,9 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             } }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box {
-                IconButton(onClick = { attachMenu = true }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
+                IconButton(onClick = { attachMenu = !attachMenu }, enabled = !uploading, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) {
                     if (uploading) CircularProgressIndicator(Modifier.size(22.dp), color = SkAccent)
-                    else Icon(Icons.Filled.AddCircle, "Attach", tint = SkAccent)
-                }
-                DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
-                    DropdownMenuItem(text = { Text("Take Photo") }, onClick = {
-                        attachMenu = false
-                        if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA) ==
-                            android.content.pm.PackageManager.PERMISSION_GRANTED) takePhoto()
-                        else cameraPermission.launch(android.Manifest.permission.CAMERA)
-                    },
-                        leadingIcon = { Icon(Icons.Filled.PhotoCamera, null) })
-                    // Photos AND videos in one gallery, like the phone's own messaging app.
-                    DropdownMenuItem(text = { Text("Photos & videos") }, onClick = {
-                        attachMenu = false
-                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                    }, leadingIcon = { Icon(Icons.Filled.Image, null) })
-                    DropdownMenuItem(text = { Text("Upload a file") }, onClick = { attachMenu = false; picker.launch("*/*") },
-                        leadingIcon = { Icon(Icons.Filled.AttachFile, null) })
-                    DropdownMenuItem(text = { Text("Share a song") }, onClick = { attachMenu = false; showMusic = true },
-                        leadingIcon = { Icon(Icons.Filled.MusicNote, null) })
+                    else Icon(if (attachMenu) Icons.Filled.Close else Icons.Filled.AddCircle, if (attachMenu) "Close attachments" else "Attach", tint = SkAccent)
                 }
             }
             SlimMessageField(draft, { draft = it; announceTyping(it) }, "Message #${space.channelName}…", Modifier.weight(1f))
@@ -710,9 +701,13 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 // (Nothing is taken from the composer unless it can be handed over now.)
                 val c = Compose.sender(model.bound, home)?.client ?: run { sendError = Compose.OPENING; return@FilledIconButton }
                 // A pasted picture goes exactly like one picked with + (stripped, encrypted, queued).
-                pasted?.takeIf { editing == null }?.let { pic ->
-                    pasted = null
-                    sendAttachment { from -> Uploads.prepareImage(ctx, from, pic.bytes, forDm = false) }
+                // Photos picked in the + panel follow it, in the order they were picked.
+                val pic = pasted; val going = picks
+                if (editing == null && !uploading && (pic != null || going.isNotEmpty())) {
+                    val makes = ArrayList<suspend (BoundClient<uniffi.skwod_core.SkwodClient>) -> Uploads.Prepared>()
+                    if (pic != null) makes += { from -> Uploads.prepareImage(ctx, from, pic.bytes, forDm = false) }
+                    for (item in going) makes += { from -> Uploads.prepare(ctx, model, from, item.uri, forDm = false) }
+                    if (sendAttachments(makes)) { pasted = null; picks = emptyList(); attachMenu = false }
                 }
                 val text = draft.trim(); if (text.isEmpty()) return@FilledIconButton
                 lastTyping = 0L
@@ -742,10 +737,21 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         }
                     }
                 }
-            }, enabled = !sending && (draft.isNotBlank() || (pasted != null && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
+            }, enabled = !sending && (draft.isNotBlank() || ((pasted != null || picks.isNotEmpty()) && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
                 Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
             }
         }
+        if (attachMenu) AttachPanel(picks, { picks = it }, onClose = { attachMenu = false },
+            onCamera = {
+                attachMenu = false
+                if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED) takePhoto()
+                else cameraPermission.launch(android.Manifest.permission.CAMERA)
+            },
+            // Photos AND videos in one gallery, like the phone's own messaging app.
+            onGallery = { attachMenu = false; photoPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+            onFile = { attachMenu = false; picker.launch("*/*") },
+            onSong = { attachMenu = false; showMusic = true })
     }
 
     blocking?.let { BlockDialog(model, it) { blocking = null } }

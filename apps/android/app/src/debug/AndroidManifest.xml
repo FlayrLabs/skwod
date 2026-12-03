@@ -13,5 +13,10 @@
             android:name="io.skwod.app.VideoLabActivity"
             android:exported="true"
             android:theme="@style/Theme.Skwod" />
+        <activity
+            android:name="io.skwod.app.AttachLabActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Skwod" />
     </application>
 </manifest>

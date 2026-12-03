@@ -902,8 +902,8 @@ private fun DrawerChat(chat: AppChat, inFront: Boolean) {
         // Keyed by conversation: switching chats starts a fresh composition, so nothing waiting
         // in one composer (a pasted picture, a paste still being read) follows into the next.
         is SidebarItem.Space -> key("channel:" + chat.conversationKey(sel.space)) { ChannelView(sel.space, onBack = { chat.requestPage(0) }, inFront = inFront) }
-        is SidebarItem.Dm -> key("dm:" + chat.directKey(sel.dm.conversationId)) { DmChatView(sel.dm, onBack = { chat.requestPage(0) }) }
-        is SidebarItem.Group -> key("group:" + chat.directKey(sel.group.conversationId)) { GroupChatView(sel.group, onBack = { chat.requestPage(0) }) }
+        is SidebarItem.Dm -> key("dm:" + chat.directKey(sel.dm.conversationId)) { DmChatView(sel.dm, onBack = { chat.requestPage(0) }, inFront = inFront) }
+        is SidebarItem.Group -> key("group:" + chat.directKey(sel.group.conversationId)) { GroupChatView(sel.group, onBack = { chat.requestPage(0) }, inFront = inFront) }
         null -> if (chat.homeMode) DmHomeView(chat) else LandingPane(chat)
     }
 }

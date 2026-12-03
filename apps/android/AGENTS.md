@@ -52,6 +52,10 @@ Unless the Android maintainer asks for it in the task you were given:
   - Full-resolution camera photos (`CameraCapture`), and a zoomable full-screen photo viewer (`ZoomableImage`).
   - Narrow side margins in conversations, with a gap above the message box (`ChatComfort.BOTTOM_GAP`).
   - Photos and videos together in the attach picker (channels and DMs).
+  - The + button opens a panel in the keyboard's place (`AttachPanel`, `RecentMedia`): Camera / Gallery /
+    Files / Song, then the phone's newest photos and videos. Taps pick several (numbered, up to 10), shown
+    above the message box (`PickedStrip`), sent in order with Send. The photo permission is asked for only
+    there, and everything but the recents works without it.
   - New messages are followed (auto-jump to the newest) unless the reader has scrolled up so the
     newest message is mostly out of view (`ChatComfort.showsNewest`, `ChatScrollRule`).
   - The in-chat video player with controls: tap to show/hide, play/pause, seek bar, mute and

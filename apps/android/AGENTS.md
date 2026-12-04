@@ -147,6 +147,10 @@ Unless the Android maintainer asks for it in the task you were given:
     returns to it or hangs up (`CallState.minimized`, `CallBar`). The call's window stays, hidden and
     untouchable, so the call itself is never torn down; calls open at the top of `MainScreen` for that reason.
 
+  - Chess follows the full rules and the version 2 format shared with the Apple app (`ChessRules.kt`, `ChessWire.kt`,
+    docs/GAMES.md): legal-move dots, check and mate, castling, en passant, promotion, a numbered move list to step
+    through, optional clocks, resign, and the result on both sides. The board keeps the Android squares and glyphs.
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

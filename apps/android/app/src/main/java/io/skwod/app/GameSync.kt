@@ -19,39 +19,7 @@ const val GAME_TAG = "skwod/game|"
 
 fun isGameContent(body: String): Boolean = body.startsWith(GAME_TAG)
 
-/** A full board snapshot for chess (cross-platform wire model, matches iOS `ChessSnapshot`). */
-data class ChessSnapshot(
-    val seq: Int,
-    val cells: List<String>,   // 64 entries row-major, "" empty or e.g. "wp","bk"
-    val turn: String,          // "white" | "black"
-    val white: String?,        // user id in the white seat (null = open)
-    val black: String?,        // user id in the black seat (null = open)
-    val by: String?,           // mover's user id — device-consistent tiebreak
-) {
-    fun toJson(): String = JSONObject().apply {
-        put("seq", seq)
-        put("cells", JSONArray(cells))
-        put("turn", turn)
-        put("white", white ?: JSONObject.NULL)
-        put("black", black ?: JSONObject.NULL)
-        put("by", by ?: JSONObject.NULL)
-    }.toString()
-
-    companion object {
-        fun fromJson(s: String): ChessSnapshot? = try {
-            val o = JSONObject(s)
-            val arr = o.getJSONArray("cells")
-            ChessSnapshot(
-                o.getInt("seq"),
-                (0 until arr.length()).map { arr.getString(it) },
-                o.getString("turn"),
-                o.optString("white").ifEmpty { null }.takeUnless { o.isNull("white") },
-                o.optString("black").ifEmpty { null }.takeUnless { o.isNull("black") },
-                o.optString("by").ifEmpty { null }.takeUnless { o.isNull("by") },
-            )
-        } catch (_: Exception) { null }
-    }
-}
+/* The chess snapshot (v1 + v2 fields) is in ChessWire.kt. */
 
 /** A whiteboard event: an appended stroke or a clear (matches iOS `WhiteboardEvent`). */
 data class WhiteboardEvent(

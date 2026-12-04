@@ -298,7 +298,7 @@ object ClipboardImage {
  */
 object ServerMenu {
     /** [COPY_LINK]: the skwod's link with no invite code — signs a member in on their own devices. */
-    enum class Item { MUTE, INVITE, COPY_LINK, RENAME, ICON, PERMISSIONS, LEAVE, DELETE }
+    enum class Item { MUTE, INVITE, NEW_CHANNEL, COPY_LINK, RENAME, ICON, PERMISSIONS, LEAVE, DELETE }
 
     /** Who owns a server, as far as THIS device can tell. */
     enum class Ownership {
@@ -327,7 +327,8 @@ object ServerMenu {
      * warning ([warns]); the host enforces both anyway.
      */
     fun items(ownership: Ownership, hostSaysOwner: Boolean = false): List<Item> = buildList {
-        add(Item.MUTE); add(Item.INVITE); add(Item.COPY_LINK)
+        // New channel for everyone, like the iPhone: the host decides who may (Manage Channels).
+        add(Item.MUTE); add(Item.INVITE); add(Item.NEW_CHANNEL); add(Item.COPY_LINK)
         val owner = ownership == Ownership.OWNER
         if (owner) { add(Item.RENAME); add(Item.ICON); add(Item.PERMISSIONS) }
         add(when (ownership) {
@@ -662,4 +663,10 @@ object HostNameChars {
         }
         return out
     }
+}
+
+/** A new channel's name: trimmed, inner spaces become dashes, at most 64 characters; null when empty. */
+object ChannelName {
+    const val MAX = 64
+    fun cleaned(raw: String): String? = raw.trim().removePrefix("#").trim().replace(Regex("\\s+"), "-").take(MAX).ifEmpty { null }
 }

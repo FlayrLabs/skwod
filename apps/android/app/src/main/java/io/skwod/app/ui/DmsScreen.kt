@@ -288,7 +288,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         // A reaction counts only if I made it or someone this conversation is WITH did: the one
         // peer, or a member of the group's stored set — never any account that knows a message id.
         val grouped = rows.filter { ReactionRules.counts(it.userId, me, peers) }.groupBy { it.messageId }.mapValues { (_, list) ->
-            list.filter { it.emoji != null }.groupBy { it.emoji!! }.map { (emoji, who) -> ReactionPill(emoji, who.size, who.any { it.userId == me }) }.sortedBy { it.emoji }
+            list.filter { it.emoji != null }.groupBy { it.emoji!! }.map { (emoji, who) -> ReactionPill(emoji, who.size, who.any { it.userId == me }, who.map { it.userId }.distinct()) }.sortedBy { it.emoji }
         }
         reactionsByMsg.clear(); reactionsByMsg.putAll(grouped)
         val view = Outbox.states(model, scopeName)
@@ -678,6 +678,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                         onDiscard = { Outbox.discard(model, it, scopeName, m.messageId) },
                         heldName = { uid -> if (group != null) shownAuthor(uid).name else peerName },
                         onKeyNote = authorId?.takeIf { group != null && !mine && it in keyHeld }?.let { id -> { keyNoteFor = id } },
+                        whoName = { id -> if (id == me) "You" else shownAuthor(id).name },
                     )
                     // A reply quotes only what this conversation's two participants wrote: never a
                     // system row, never a row some other account got filed under this conversation id.

@@ -9,7 +9,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.filled.AddReaction
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.GppMaybe
 import androidx.compose.material.icons.filled.HourglassTop
@@ -65,7 +68,7 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.unit.sp
 
 /** One reaction group on a message (emoji, count, whether I added it). Matches iOS ReactionPill. */
-data class ReactionPill(val emoji: String, val count: Int, val mine: Boolean)
+data class ReactionPill(val emoji: String, val count: Int, val mine: Boolean, val who: List<String> = emptyList())
 
 /** The default quick-react set, shown in the long-press menu. */
 val quickReactions = listOf("👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "🙏")
@@ -93,6 +96,8 @@ data class MessageActions(
     val heldName: ((String) -> String)? = null,
     /** Build 55: this author's new key is on hold for me (channels, groups): the note and its tap. */
     val onKeyNote: (() -> Unit)? = null,
+    /** Who a reaction is from, by user id (the contact book's name; "You" for me). */
+    val whoName: ((String) -> String)? = null,
 )
 
 /**
@@ -175,6 +180,8 @@ fun MessageRow(
     val parsed = remember(body) { ChatTags.parse(body) }
     var menu by remember { mutableStateOf(false) }
     var picker by remember { mutableStateOf(false) }
+    var reactorsOf by remember { mutableStateOf<String?>(null) }
+    var selecting by remember { mutableStateOf(false) }
     Column(
         Modifier.fillMaxWidth()
             .then(if (mentionsMe) Modifier.background(skTone(Color(0xFFFFA726)).copy(alpha = 0.08f)) else Modifier)
@@ -218,7 +225,7 @@ fun MessageRow(
                         Row(
                             Modifier.background(bg, RoundedCornerShape(1.dp))
                                 .border(1.dp, if (r.mine) SkAccent.copy(alpha = 0.6f) else SkInk.copy(alpha = 0.12f), RoundedCornerShape(1.dp))
-                                .combinedClickable(onClick = { actions.onReact(r.emoji) }, onLongClick = {})
+                                .combinedClickable(onClick = { actions.onReact(r.emoji) }, onLongClick = { reactorsOf = r.emoji })
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -229,6 +236,8 @@ fun MessageRow(
                 }
             }
         }
+        if (actions != null && reactorsOf != null) ReactorsDialog(reactions, reactorsOf!!, actions.whoName ?: { it.take(6) }) { reactorsOf = null }
+        if (selecting) SelectTextDialog(parsed.text) { selecting = false }
         if (actions != null && picker) EmojiPickerSheet(onPick = { actions.onReact(it) }, onDismiss = { picker = false })
         if (actions != null) {
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -243,10 +252,18 @@ fun MessageRow(
                         .combinedClickable(onClick = { menu = false; picker = true }, onLongClick = {})
                         .padding(4.dp))
                 }
+                DropdownMenuItem(text = { Text("Add a reaction") }, onClick = { menu = false; picker = true },
+                    leadingIcon = { Icon(Icons.Filled.AddReaction, null) })
+                if (reactions.isNotEmpty()) {
+                    DropdownMenuItem(text = { Text("See reactions") }, onClick = { menu = false; reactorsOf = ReactorRule.ALL },
+                        leadingIcon = { Icon(Icons.Filled.People, null) })
+                }
                 if (parsed.text.isNotBlank()) {
                     DropdownMenuItem(text = { Text("Copy Text") }, onClick = {
                         menu = false; clipboard.setText(AnnotatedString(parsed.text))
                     }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
+                    DropdownMenuItem(text = { Text("Select Text…") }, onClick = { menu = false; selecting = true },
+                        leadingIcon = { Icon(Icons.Filled.TextFields, null) })
                 }
                 DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; actions.onReply() },
                     leadingIcon = { Icon(Icons.Filled.Reply, null) })

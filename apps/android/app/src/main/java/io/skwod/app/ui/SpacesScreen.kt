@@ -93,16 +93,16 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     suspend fun refreshReactions() {
         val c = model.client ?: return
         val rows = try { withContext(Dispatchers.IO) { c.channelReactions(space.channelId) } } catch (_: Exception) { return }
-        val counts = HashMap<String, LinkedHashMap<String, Pair<Int, Boolean>>>()
+        val counts = HashMap<String, LinkedHashMap<String, MutableList<String>>>()
         // `emoji` is null when this device could not open the sealed emoji (no space key yet):
         // nothing to show for that row, so it is skipped rather than rendered as a hash.
         for (r in rows) {
             val emoji = r.emoji ?: continue
             val perMessage = counts.getOrPut(r.messageId) { LinkedHashMap() }
-            val (n, mineB) = perMessage[emoji] ?: (0 to false)
-            perMessage[emoji] = (n + 1) to (mineB || r.userId == me)
+            val who = perMessage.getOrPut(emoji) { mutableListOf() }
+            if (r.userId !in who) who.add(r.userId)
         }
-        val out = counts.mapValues { (_, v) -> v.map { ReactionPill(it.key, it.value.first, it.value.second) }.sortedBy { it.emoji } }
+        val out = counts.mapValues { (_, v) -> v.map { ReactionPill(it.key, it.value.size, me in it.value, it.value.toList()) }.sortedBy { it.emoji } }
         reactionsByMsg.clear(); reactionsByMsg.putAll(out)
     }
 
@@ -451,6 +451,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         marker = next
         val c = model.client ?: return@LaunchedEffect
         if (readKey != null) try { withContext(Dispatchers.IO) { c.kvWrite(readKey, next.encode()) } } catch (_: Exception) {}
+        model.unreads.counts[space.channelId] = 0
     }
     val newBelow = if (atBottom) 0 else io.skwod.app.UnreadRule.newBelow(unreadItems, lastSeenId)
     // The bar stands on what was unread AT OPEN until its first message has been seen, it is used
@@ -597,6 +598,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         onRetry = { Outbox.retry(model, it) },
                         onDiscard = { Outbox.discard(model, it, "channel:${space.channelId}", m.messageId) },
                         onKeyNote = m.authorId?.takeIf { !mine && it in keyHeld }?.let { id -> { keyNoteFor = id } },
+                        whoName = { id -> if (id == me || id == "__me__") "You" else model.contacts.shown(id, memberNames[id] ?: id.take(6)).name },
                     )
                     val myId = model.session?.userId ?: ""
                     val replyToMine = m.replyToId?.let { id -> visible.firstOrNull { it.messageId == id }?.authorId }?.let { it == "__me__" || it == myId } == true

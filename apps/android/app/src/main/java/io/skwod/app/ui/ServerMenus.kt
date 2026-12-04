@@ -8,6 +8,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.launch
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.foundation.layout.padding
 
 /**
  * The long-press menu of a server (rail tile, overview row). What it offers is [ServerMenu.items]:
@@ -32,6 +38,8 @@ fun ServerActionsMenu(
     var muting by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
+    var newChannel by remember { mutableStateOf(false) }
+    var channelText by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf<ServerMenu.Item?>(null) }
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
@@ -46,6 +54,8 @@ fun ServerActionsMenu(
                 leadingIcon = { Icon(if (muted) Icons.Filled.Notifications else Icons.Filled.NotificationsOff, null) })
             ServerMenu.Item.INVITE -> DropdownMenuItem(text = { Text("Invite people") }, onClick = { onDismiss(); onInvite() },
                 leadingIcon = { Icon(Icons.Filled.PersonAdd, null) })
+            ServerMenu.Item.NEW_CHANNEL -> DropdownMenuItem(text = { Text("New channel") }, onClick = { onDismiss(); channelText = ""; problem = null; newChannel = true },
+                leadingIcon = { Icon(Icons.Filled.Add, null) })
             ServerMenu.Item.COPY_LINK -> model.skwodLink()?.let { link ->
                 DropdownMenuItem(text = { Text(InviteRule.COPY_LINK) }, onClick = {
                     onDismiss()
@@ -68,6 +78,26 @@ fun ServerActionsMenu(
                 onClick = { onDismiss(); confirm = item }, leadingIcon = { Icon(Icons.Filled.DeleteForever, null, tint = skTone(Color(0xFFF87171))) })
         }
     }
+
+    if (newChannel) AlertDialog(
+        onDismissRequest = { if (!busy) newChannel = false },
+        title = { Text("New channel in ${group.name}") },
+        text = {
+            Column {
+                OutlinedTextField(channelText, { channelText = it.take(ChannelName.MAX) }, singleLine = true, enabled = !busy,
+                    placeholder = { Text("channel-name") }, prefix = { Text("#") })
+                problem?.let { Text(it, color = skTone(Color(0xFFF87171)), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 6.dp)) }
+            }
+        },
+        confirmButton = { TextButton(enabled = !busy && ChannelName.cleaned(channelText) != null, onClick = {
+            busy = true; problem = null
+            scope.launch {
+                problem = model.createChannel(group.serverId, group.name, channelText)
+                busy = false
+                if (problem == null) newChannel = false
+            }
+        }) { Text(if (busy) "Creating…" else "Create") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = { newChannel = false }) { Text("Cancel") } })
 
     if (muting) AlertDialog(
         onDismissRequest = { muting = false },

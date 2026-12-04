@@ -133,6 +133,12 @@ Unless the Android maintainer asks for it in the task you were given:
 
   - The CRT effect is off for new installs (`CrtDefault`); an install that already had it on keeps it.
 
+  - Hold a reaction, or "See reactions" in a message's menu, to see who reacted (`ReactorsDialog`, `ReactorRule`).
+    The menu also has "Add a reaction" and "Select Text…".
+  - "New channel" in a server's menu, for every member; the host decides who may (`ServerMenu.Item.NEW_CHANNEL`).
+  - Each channel shows its unread count, and no channel is highlighted for being the last one open
+    (`ChannelUnreads`, `ChannelUnreadRule`).
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

@@ -1493,6 +1493,8 @@ class AppModel private constructor(private val ctx: Context) {
 
     /** Local, on-device message notifications (decrypted here, never by a push service). */
     val notifier: MessageNotifier by lazy { MessageNotifier(this, ctx) }
+    /** Unread messages per channel, for the channel list ([ChannelUnreads]). */
+    val unreads: ChannelUnreads by lazy { ChannelUnreads(this, ctx) }
 
     /** Check the mobile subscription via Play Billing (on-device). The chat server never sees payment. */
     fun entitlement(): Boolean = !BuildConfig.SKWOD_PAYWALL || PaywallGate.entitled(ctx)
@@ -2497,6 +2499,21 @@ class AppModel private constructor(private val ctx: Context) {
 
     /** Build 49: rename a server for everyone in it (the host checks MANAGE_SERVER). The core seals
      *  the name under the space key. Returns a sentence when it failed. */
+    /** A new text channel in [serverId] (the host checks Manage Channels). Opens it; returns a sentence when it failed. */
+    suspend fun createChannel(serverId: String, serverName: String, raw: String): String? {
+        val name = ChannelName.cleaned(raw) ?: return "Give the channel a name."
+        val c = client ?: return "Not connected — try again."
+        val wid = current?.localId
+        val id = try { withContext(Dispatchers.IO) { c.createChannel(serverId, name) } }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            routeIfDeviceError(e)
+            return if ("status 403" in e.toString()) "You don't have permission to add channels here." else "Couldn't create the channel — check your connection and try again."
+        }
+        if (current?.localId == wid) withContext(Dispatchers.Main) { chat.addSpace(RealSpace(serverName, name, serverId, id)) }
+        return null
+    }
+
     suspend fun renameServer(serverId: String, raw: String): String? {
         ServerName.problem(raw)?.let { return it }
         val c = client ?: return "Not connected — try again."

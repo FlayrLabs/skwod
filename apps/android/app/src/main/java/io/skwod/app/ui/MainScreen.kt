@@ -624,11 +624,13 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                         style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                     val q = query.trim()
+                    // Unread messages per channel (no channel is highlighted for being the last one open).
+                    LaunchedEffect(group.serverId, group.channels.map { it.channelId }) { model.unreads.watch(group.channels.map { it.channelId }) }
                     val channels = if (q.isEmpty()) group.channels
                         else group.channels.filter { it.channelName.contains(q, ignoreCase = true) }
                     channels.forEach { s ->
                         ChannelRow(model, "channel:${s.channelId}", s.channelName,
-                            selected = chat.highlightedChannelId == s.channelId,
+                            unread = model.unreads.counts[s.channelId] ?: 0,
                             onClick = { chat.openChannel(s) },
                             onRemove = { chat.removeSpace(s) },
                             onClear = {
@@ -744,7 +746,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun ChannelRow(model: AppModel, muteKey: String, name: String, selected: Boolean, onClick: () -> Unit, onRemove: () -> Unit, onClear: () -> Unit) {
+private fun ChannelRow(model: AppModel, muteKey: String, name: String, unread: Int, onClick: () -> Unit, onRemove: () -> Unit, onClear: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var muting by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
@@ -752,17 +754,26 @@ private fun ChannelRow(model: AppModel, muteKey: String, name: String, selected:
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .background(if (selected) SkInk.copy(alpha = 0.11f) else SkInk.copy(alpha = 0.045f))
+                .background(SkInk.copy(alpha = 0.045f))
                 .combinedClickable(onClick = onClick, onLongClick = { menu = true })
                 .padding(horizontal = 14.dp, vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Filled.Tag, null, tint = if (selected) SkInk else inkA(0.5f))
+            model.muteRevision.intValue
+            val muted = model.muteHolds(muteKey)
+            val fresh = unread > 0 && !muted
+            Icon(Icons.Filled.Tag, null, tint = if (fresh) SkInk else inkA(0.5f))
             Spacer(Modifier.width(12.dp))
-            Text(name, color = if (selected) SkInk else inkA(0.8f),
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+            Text(name, color = if (fresh) SkInk else inkA(0.8f),
+                fontWeight = if (fresh) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.weight(1f, fill = false))
             Spacer(Modifier.weight(1f))
             MentionBadge(model.mentionCount(listOf(muteKey)))
+            if (fresh) ChannelUnreadRule.label(unread)?.let { n ->
+                Spacer(Modifier.width(6.dp))
+                Text(n, color = SkOnAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.background(SkAccent, RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 1.dp)
+                        .semantics { contentDescription = "$unread unread" })
+            }
             MutedMark(model, muteKey)
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {

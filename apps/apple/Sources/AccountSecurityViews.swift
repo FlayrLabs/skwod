@@ -5,7 +5,7 @@ import SwiftUI
 func coreErrorText(_ error: Error, fallback: String = "Something went wrong — check your connection.") -> String {
     switch error {
     case CoreError.UpdateRequired(let detail): return detail.isEmpty ? "This Skwod needs a newer version of the app." : detail
-    case CoreError.LinkRequired: return "This account already has a device. Link this one from it."
+    case CoreError.LinkRequired: return AddDeviceCopy.alreadyHasDevice
     case CoreError.ResetPending(let detail): return detail.prefix(1).uppercased() + detail.dropFirst() + "."
     case CoreError.IdentityChanged: return "A verified contact's safety number changed. Check it before sending."
     case CoreError.PinRequired: return "This account is protected by a PIN."
@@ -142,7 +142,7 @@ struct ResetPendingSheet: View {
             Text(detail)
                 .font(.skSubhead).foregroundStyle(.white.opacity(0.75)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Why the wait: a password alone must not be enough to take over an account. For 7 days, any device still signed in to this account stops the reset and warns its owner. If that's you on another device, link this one from there instead.")
+            Text("Why the wait: a password alone must not be enough to take over an account. For 7 days, any device still signed in to this account stops the reset and warns its owner. If that's you on another device, add this one from there instead (Profile → Devices → Add a device).")
                 .font(.skCaption).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -167,7 +167,7 @@ struct ResetPendingSheet: View {
 
             Button("Check again") { Task { await retry(usingPin: false) } }
                 .buttonStyle(.glass).tint(.skAccent).disabled(busy)
-            Button("Link from another device instead") {
+            Button(AddDeviceCopy.useOtherDeviceInstead) {
                 app.resetPending = nil
                 app.needsDeviceLink = true
             }

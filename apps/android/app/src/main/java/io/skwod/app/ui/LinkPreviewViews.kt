@@ -68,85 +68,163 @@ fun LinkPreviewCard(p: LinkPreview, onRemove: (() -> Unit)? = null) {
 }
 
 /**
- * The composer's preview (build 54 review): nothing is fetched while the person types or
- * pastes. When the draft holds an https link and "Link previews" is on, an "Add preview" chip
- * is offered ([chipLink]); only a tap on it fetches ([add]), and the card then shows with its ×.
- * Nothing is fetched at send time: [text] carries a preview only if one was already added.
+ * The composer's preview (0.55, owner's call: made automatically where it is safe to).
+ *
+ * Automatic when all of these hold: "Link previews" is on and the message is not an edit; the
+ * person typed or pasted the link ([typed]): a draft the app set (kept from before, given back
+ * after a failed send) is only noted ([draftChanged]) and never fetched for until the person
+ * edits it; the link has no query string, or a big site's provider rebuilds its requests from the
+ * post's id without the query ([autoFetchAllowed]): a query can carry a one-time token (sign-in
+ * links, password resets, private shares); the link looks finished (something typed after it,
+ * or it arrived in one paste); then [DEBOUNCE_MS] with no further edit ([pending], [tick],
+ * [autoFetch]).
+ *
+ * Any other link with a query gets the "Add preview" chip ([chipLink]); only a tap fetches it
+ * ([add]). The card shows with its ×; a removed card's link, or one that gave no preview, is not
+ * fetched again for this draft. Nothing is fetched at send time: [text] carries a preview only if
+ * one is already there.
  */
 class ComposerLinkPreview {
     var preview by mutableStateOf<LinkPreview?>(null)
         internal set
-    /** The link a fetch is running for (the chip shows a spinner). */
+    /** The link a fetch is running for. */
     var loading by mutableStateOf<String?>(null)
         internal set
     /** The first https link in the draft, when previews are on (else null). */
     var link by mutableStateOf<String?>(null)
         private set
-    /** Links whose card was removed, or that gave no preview: no chip for them again. */
+    /** The link an automatic fetch is scheduled for (after the person's edit); null: none. */
+    var pending by mutableStateOf<String?>(null)
+        private set
+    /** Bumped by each edit while [pending] waits: the wait starts over. */
+    var tick by mutableStateOf(0)
+        private set
+    /** A link with a query, fetched only on a tap of "Add preview". */
+    var offered by mutableStateOf<String?>(null)
+        private set
+    /** Links whose card was removed, or that gave no preview: not fetched again. */
     internal var dismissed = mutableStateListOf<String>()
+    /** The link (== [link]) whose fetch already started in this draft. */
+    private var attempted: String? = null
+    private var lastDraft = ""
 
-    /** The draft changed: never fetches. A card for a link no longer in the draft goes. */
-    fun draftChanged(draft: String, enabled: Boolean) {
+    /** Any draft change (the app's own included): never schedules a fetch. A card for a link no longer in the draft goes. */
+    fun draftChanged(draft: String, enabled: Boolean) = observe(draft, enabled, byUser = false)
+
+    /** The person edited the draft (typing, pasting): its first link may be scheduled. */
+    fun typed(draft: String, enabled: Boolean) = observe(draft, enabled, byUser = true)
+
+    private fun observe(draft: String, enabled: Boolean, byUser: Boolean) {
+        val previous = lastDraft
+        lastDraft = draft
         val now = if (enabled) LinkPreviewWire.firstLink(draft) else null
-        if (now == link) return
-        link = now
-        if (preview?.url != now) preview = null
-        if (loading != now) loading = null
+        if (now != link) {
+            link = now
+            pending = null; offered = null; attempted = null
+            if (preview?.url != now) preview = null
+            if (loading != now) loading = null
+        }
+        val l = link ?: return
+        if (preview != null || loading != null || l in dismissed || attempted == l) return
+        if (!autoFetchAllowed(l)) { offered = l; return }
+        if (!byUser) return
+        val pasted = !previous.contains(l) && draft.length - previous.length >= PASTE_MIN
+        if (!pasted && !linkFinished(l, draft)) { pending = null; return }   // still being typed
+        pending = l; tick++
     }
 
     /** The link to offer "Add preview" for, or null. */
     val chipLink: String?
-        get() = link?.takeIf { preview == null && loading == null && it !in dismissed }
+        get() = offered?.takeIf { it == link && preview == null && loading == null && it !in dismissed }
 
     /** The person tapped "Add preview": the one fetch, for the link in the draft. */
     suspend fun add(fetch: suspend (String) -> LinkPreview?) {
         val l = chipLink ?: return
+        run(l, fetch)
+    }
+
+    /** The scheduled fetch: after [debounceMs] with [l] still scheduled, fetch it (once). */
+    suspend fun autoFetch(l: String, debounceMs: Long, fetch: suspend (String) -> LinkPreview?) {
+        kotlinx.coroutines.delay(debounceMs)
+        if (pending != l || link != l || preview != null || l in dismissed || attempted == l) return
+        run(l, fetch)
+    }
+
+    private suspend fun run(l: String, fetch: suspend (String) -> LinkPreview?) {
+        attempted = l
         loading = l
         val p = try { fetch(l) } finally { if (loading == l) loading = null }
         if (link != l || l in dismissed) return
         if (p == null) dismissed.add(l) else preview = p
     }
 
-    fun dismiss() { (preview?.url ?: link)?.let { dismissed.add(it) }; preview = null; loading = null }
+    fun dismiss() { (preview?.url ?: link)?.let { dismissed.add(it) }; preview = null; loading = null; pending = null; offered = null }
 
-    /** The text to send: [draft] with the preview inside it, if one was added for a link still in it. */
+    /** The text to send: [draft] with the preview inside it, if one is there for a link still in it. */
     fun text(draft: String, enabled: Boolean): String {
         val p = preview ?: return draft
         return if (enabled && draft.contains(p.url)) LinkPreviewWire.attach(draft, p) else draft
     }
 
-    fun reset() { preview = null; loading = null; link = null; dismissed.clear() }
+    fun reset() {
+        preview = null; loading = null; link = null; pending = null; offered = null
+        attempted = null; lastDraft = ""; dismissed.clear()
+    }
+
+    companion object {
+        /** How long the draft has to stay unedited before the link is fetched. */
+        const val DEBOUNCE_MS = 700L
+        /** An edit that adds at least this many characters, the link among them, is a paste. */
+        const val PASTE_MIN = 8
+
+        /**
+         * May [link] be fetched without a tap? No query string (the fragment is never sent), or a
+         * provider link, whose requests are rebuilt from the post's id without the query. Pure.
+         */
+        fun autoFetchAllowed(link: String): Boolean =
+            !link.substringBefore('#').contains('?') || LinkPreviewProviders.match(link) != null
+
+        /** Does the link look finished: is anything typed after it? Pure. */
+        fun linkFinished(link: String, draft: String): Boolean {
+            val at = draft.indexOf(link)
+            return at >= 0 && at + link.length < draft.length
+        }
+    }
 }
 
 @Composable
 fun rememberComposerLinkPreview(draft: String, enabled: Boolean, conversation: String): ComposerLinkPreview {
     val state = remember(conversation) { ComposerLinkPreview() }
-    // Only notes the link; a fetch happens on a tap of "Add preview" alone.
+    val on by rememberUpdatedState(enabled)
+    // Only notes the link; a fetch is scheduled by the person's own edit ([ComposerLinkPreview.typed]).
     SideEffect { state.draftChanged(draft, enabled) }
+    // A new scheduled link, or another edit while it waits, starts the wait over (cancelling it).
+    LaunchedEffect(state, state.pending, state.tick) {
+        val l = state.pending ?: return@LaunchedEffect
+        state.autoFetch(l, ComposerLinkPreview.DEBOUNCE_MS) { LinkPreviewFetcher.preview(it, on) }
+    }
     return state
 }
 
-/** What a site sees when a preview is added: shown once, before the first fetch ever. */
+/** What a site sees when a preview is made: stated under Settings → Link previews. */
 const val LINK_PREVIEW_EXPLAINER = "Adding a preview loads the page from this device, so that site (or, for some big sites, its preview service) sees your IP address. The people you send it to never load it."
 
 /**
- * Above the composer: the added card with its ×, or the "Add preview" chip. The first tap ever
- * explains what adding a preview means ([LINK_PREVIEW_EXPLAINER]) before anything is fetched.
+ * Above the composer: the card with its ×, or, for a link with a query, the "Add preview" chip
+ * (a tap fetches; no explanation first). Nothing shows while an automatic fetch runs.
  */
 @Composable
 fun ComposerLinkPreviewSlot(state: ComposerLinkPreview, settings: AppSettings) {
     val scope = rememberCoroutineScope()
-    var explain by remember { mutableStateOf(false) }
-    fun fetch() { scope.launch { state.add { LinkPreviewFetcher.preview(it, settings.linkPreviews) } } }
     state.preview?.let { p ->
         Box(Modifier.padding(start = 8.dp, bottom = 6.dp)) { LinkPreviewCard(p, onRemove = { state.dismiss() }) }
         return
     }
-    val offered = state.chipLink ?: state.loading ?: return
+    val offered = state.chipLink ?: state.loading?.takeIf { it == state.offered } ?: return
     Box(Modifier.padding(start = 8.dp, bottom = 6.dp)) {
         Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(3.dp),
             modifier = Modifier.bevel().clickable(enabled = state.loading == null) {
-                if (settings.linkPreviewExplained) fetch() else explain = true
+                scope.launch { state.add { LinkPreviewFetcher.preview(it, settings.linkPreviews) } }
             }.testTag("composer.addPreview")) {
             Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (state.loading == offered) {
@@ -157,12 +235,4 @@ fun ComposerLinkPreviewSlot(state: ComposerLinkPreview, settings: AppSettings) {
             }
         }
     }
-    if (explain) AlertDialog(
-        onDismissRequest = { explain = false },
-        text = { Text(LINK_PREVIEW_EXPLAINER, color = inkA(0.8f), style = MaterialTheme.typography.bodyMedium) },
-        confirmButton = {
-            TextButton(onClick = { explain = false; settings.linkPreviewExplained = true; fetch() }) { Text("Add preview") }
-        },
-        dismissButton = { TextButton(onClick = { explain = false }) { Text("Not now") } },
-    )
 }

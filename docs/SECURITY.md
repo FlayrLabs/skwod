@@ -311,11 +311,20 @@ What still goes straight to Apple, from the device of the person doing it:
 ## Link previews (what a site, and which services, learn)
 
 A link preview (the card under a message with a link: title, a line of text, a small picture) is
-made on the **sender's** device, and only when the sender taps "Add preview" in the composer
-(per-device setting "Link previews", on by default; the first tap explains what it does). The
-card travels **inside the end-to-end encrypted message**: recipients never fetch the page, the
-picture or anything else, and the host never sees the link or the card. Typing, pasting or
-sending a link fetches nothing.
+made on the **sender's** device (per-device setting "Link previews", on by default; its
+description says that the site, or its preview service, sees the device's IP address). Since 0.55
+(owner's call) it is made automatically: when the sender types or pastes a link into a new
+message, the first link is fetched once it looks finished (something typed after it, or it
+arrived in one paste) and a short pause in typing passes (about 700 ms), and the card's × removes
+it (that link is then not fetched again for the draft). A link with a query string (`?…`, which
+can carry a one-time sign-in or reset token) is fetched automatically only when a big site's
+provider rebuilds the requests from the post's id, so the query is never sent; any other link with
+a query is fetched only when the sender taps "Add preview". A
+draft the app loads (kept from before, given back after a failed send) is never fetched for until
+the sender edits it; an edit of a sent message fetches nothing; nothing is fetched with the
+setting off or while a proxy is configured. Sending never waits for a fetch. The card travels
+**inside the end-to-end encrypted message**: recipients never fetch the page, the picture or
+anything else, and the host never sees the link or the card.
 
 **How the sender's device fetches** (Apple `LinkPreviewFetcher`, Android `LinkPreviewFetcher`):
 

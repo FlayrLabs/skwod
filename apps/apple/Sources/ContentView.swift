@@ -413,7 +413,7 @@ struct AuthView: View {
                           systemImage: notice.byUser ? "person.crop.circle.badge.checkmark" : "person.crop.circle.badge.exclamationmark")
                         .font(.skSubhead.weight(.semibold)).foregroundStyle(.white)
                     Text(notice.byUser
-                         ? "Your messages and keys are still on this device, locked. Sign in again to carry on where you left off — no relinking."
+                         ? "Your messages and keys are still on this device, locked. Sign in again to carry on where you left off — this device doesn't need to be added again."
                          : "Your session there ended — it expired, or it was closed from another device. Sign in again to carry on; your messages and keys on this device are still here.")
                         .font(.skCaption).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
                     ForEach(app.workspaces.filter { !$0.isSignedOut && $0.id != notice.workspaceId }) { other in

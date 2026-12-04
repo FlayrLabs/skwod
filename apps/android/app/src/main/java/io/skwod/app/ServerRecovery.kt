@@ -18,7 +18,7 @@ data class ServerRecovery(
     /** What an empty server list says. */
     enum class State(val title: String, val detail: String) {
         /** This device is not one of the account's yet. */
-        NOT_SET_UP("This device isn't set up yet", "Link it from another device, or restore your account, to see your servers."),
+        NOT_SET_UP("This device isn't set up yet", "Add it from your other device, or restore your account, to see your servers."),
         LOADING("Loading your servers…", ""),
         /** A member, but nobody has handed this device the keys yet. */
         WAITING_FOR_KEYS("Waiting for keys from your other device or a member who is online", "Your servers appear here by themselves as soon as the keys arrive."),

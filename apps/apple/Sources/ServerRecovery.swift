@@ -91,7 +91,7 @@ extension ServerRecovery.State {
     }
     var detail: String {
         switch self {
-        case .notSetUp: return "Link it from another device, or restore your account, to see your servers."
+        case .notSetUp: return "Add it from your other device, or restore your account, to see your servers."
         case .loading, .failed: return ""
         case .waitingForKeys: return "Your servers appear here by themselves as soon as the keys arrive."
         case .noChannels: return "Your servers here have no text channel you can read."

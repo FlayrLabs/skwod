@@ -232,7 +232,7 @@ class Build44AccountTest {
         assertEquals("Rename", DeviceRows.action(rows[1])); assertEquals("Remove", DeviceRows.action(rows[0]))
         assertEquals("2 of 5 devices", DeviceRows.countLine(2, 5)); assertEquals("2 of 5", DeviceRows.count(2, 5))
         assertTrue(DeviceRows.atLimit(5, 5)); assertFalse(DeviceRows.atLimit(4, 5)); assertFalse(DeviceRows.atLimit(0, 0))
-        assertEquals("You've reached the 5-device limit. Remove one to link another.", DeviceRows.limitLine(5))
+        assertEquals("You've reached the 5-device limit. Remove one to add another.", DeviceRows.limitLine(5))
         assertEquals("Added X · Active now", DeviceRows.secondLine(rows[0], now + 60_000) { "X" })
         assertEquals("Added X · Not active yet", DeviceRows.secondLine(rows[2], now) { "X" })
         assertEquals("d-old", DeviceRows.find(rows, "pixel")?.deviceId)

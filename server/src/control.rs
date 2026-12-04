@@ -43,8 +43,6 @@ pub struct Status {
     pub local_discovery: bool,
     /// The one-time owner setup code, while this process knows it (it is stored only as a hash).
     pub setup_code: Option<String>,
-    /// A friend invite minted from the admin page: (code, expires_at).
-    pub friend_invite: Option<(String, i64)>,
 }
 
 #[derive(Default)]
@@ -84,7 +82,7 @@ async fn put_secret(state: &AppState, name: &str, value: &str) {
 
 impl HostControl {
     pub fn new(state: AppState, router: Router, data: PathBuf, p2p: Option<P2pOptions>) -> Self {
-        let status = Status { phase: Phase::Stopped, problem: None, p2p: false, local_discovery: false, setup_code: None, friend_invite: None };
+        let status = Status { phase: Phase::Stopped, problem: None, p2p: false, local_discovery: false, setup_code: None };
         Self { state, router, data, p2p, running: Default::default(), status: Mutex::new(status), quit: tokio::sync::Notify::new() }
     }
 
@@ -305,35 +303,34 @@ impl HostControl {
         Ok(code)
     }
 
-    /// Mint a friend invite on the owner's behalf for the instance's first space: a 7-day code
-    /// that REQUIRES THE OWNER'S APPROVAL in the app. The admin page can therefore hand out a
-    /// way to ask, never a way in.
-    pub async fn friend_invite(&self) -> Result<(String, i64), &'static str> {
+    /// The owner and the instance's first space: what the admin page's invite link is for.
+    async fn owner_space(&self) -> Result<(String, String), &'static str> {
         let owner = secret(&self.state, "owner_user_id").await.ok_or("sign up as the owner first")?;
         let space: Option<String> = sqlx::query_scalar("SELECT id FROM servers ORDER BY created_at LIMIT 1").fetch_optional(&self.state.db).await.map_err(|_| "database error")?;
-        let space = space.ok_or("create a space in the app first")?;
+        Ok((owner, space.ok_or("create a space in the app first")?))
+    }
+
+    /// The first space's standing invite link code, on the owner's behalf (made on first ask):
+    /// never expires, but REQUIRES THE OWNER'S APPROVAL in the app for everyone it brings, and the
+    /// pending cap holds. The admin page can therefore hand out a way to ask, never a way in.
+    /// `Ok(None)`: it is turned off.
+    pub async fn standing_invite(&self) -> Result<Option<String>, &'static str> {
+        let (owner, space) = self.owner_space().await?;
+        let live = crate::structure::standing_code(&self.state, &space, &owner).await.map_err(|_| "could not read the invite link")?;
+        Ok(live.map(|(code, _)| code))
+    }
+
+    /// Reset (or turn back on) the standing link: the old code stops working, a new one is made.
+    pub async fn reset_standing_invite(&self) -> Result<String, &'static str> {
+        let (owner, space) = self.owner_space().await?;
         self.state.limiter.check("admin_invite", 30, crate::limiter::HOUR).map_err(|_| "too many invites — try again later")?;
-        let now = now_ms();
-        let expires_at = now + crate::join::DEFAULT_INVITE_TTL_MS;
-        for _ in 0..5 {
-            let code = crate::structure::generate_code();
-            let insert = sqlx::query(
-                "INSERT INTO invites (id, server_id, inviter_id, code, kind, requires_approval, expires_at, status, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, 'code', 1, $5, 'active', $6, $6)",
-            )
-            .bind(crate::state::new_id())
-            .bind(&space)
-            .bind(&owner)
-            .bind(&code)
-            .bind(expires_at)
-            .bind(now)
-            .execute(&self.state.db)
-            .await;
-            if insert.is_ok() {
-                self.set(|s| s.friend_invite = Some((code.clone(), expires_at)));
-                return Ok((code, expires_at));
-            }
-        }
-        Err("could not create an invite")
+        let (code, _) = crate::structure::reset_standing_code(&self.state, &space, &owner).await.map_err(|_| "could not create an invite")?;
+        Ok(code)
+    }
+
+    /// Turn the standing link off: its code stops working and none is made until a reset.
+    pub async fn turn_off_standing_invite(&self) -> Result<(), &'static str> {
+        let (_, space) = self.owner_space().await?;
+        crate::structure::turn_off_standing_code(&self.state, &space).await.map_err(|_| "could not turn the invite link off")
     }
 }

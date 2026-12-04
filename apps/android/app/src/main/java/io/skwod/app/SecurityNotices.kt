@@ -66,10 +66,10 @@ object SecurityNotices {
                 "Someone signed in to your account tried to reset its encryption and remove your devices. This device cancelled it. If that wasn't you, change your password now.")
             "unverified_device" -> SecurityAlert("Unrecognised device on your account",
                 "The server lists ${device(deviceId)} on your account that none of your devices approved. Skwod is ignoring it: nothing is sent to it and nothing from it is trusted. If you did not try to add a device, change your password.")
-            "device_linked" -> SecurityAlert("New device linked",
-                "${device(deviceId).replaceFirstChar { it.uppercase() }} was linked to your account and can now read your new messages. If that wasn't you, remove it and change your password.")
+            "device_linked" -> SecurityAlert("New device added",
+                "${device(deviceId).replaceFirstChar { it.uppercase() }} was added to your account and can now read your new messages. If that wasn't you, remove it and change your password.")
             "new_device" -> SecurityAlert("${nameOf(userId)} added a device",
-                "${nameOf(userId)} linked ${device(deviceId)}, vouched for by a device of theirs you already trust. Their messages may now come from it, and yours reach it too.")
+                "${nameOf(userId)} added ${device(deviceId)}, vouched for by a device of theirs you already trust. Their messages may now come from it, and yours reach it too.")
             "unverified_contact_device" -> SecurityAlert("Unverified device for ${nameOf(userId)}",
                 "The server lists ${device(deviceId)} for ${nameOf(userId)}, but none of their devices vouched for it. Skwod sends it nothing and is holding anything it sends." +
                     (if (wasVerified) " You had verified ${nameOf(userId)}: nothing at all is sent to them until you decide." else "") +

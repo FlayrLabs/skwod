@@ -24,10 +24,12 @@ function problem(text) {
   $("problem").textContent = text || "";
 }
 
+// [title, help, what the second button says (null: hidden), whether "Turn off" shows, whether the link shows]
 const INVITE_TEXT = {
-  owner: ["Your owner setup link (not an invite)", "Open this on your own phone or computer first: the first person to join with it becomes the owner, and then it stops working. It is not an invite, so don't send it to friends. After that, make invites for friends here or in the app."],
-  friend: ["Invite a friend", "Send this to a friend. They ask to join, and you approve them in the app."],
-  address: ["Server address", "This is your server's address. Press New invite to make a link a friend can ask to join with."],
+  owner: ["Your owner setup link (not an invite)", "Open this on your own phone or computer first: the first person to join with it becomes the owner, and then it stops working. It is not an invite, so don't send it to friends. After that, your invite link for friends shows here.", "New owner link", false, true],
+  friend: ["Invite link", "Send this to your friends. It never expires: each person asks to join, and you approve them in the app. Reset link makes a new one and the old one stops working; Turn off stops it altogether.", "Reset link", true, true],
+  off: ["Invite link is off", "Nobody can join with the old link. Turn it on to make a new one.", "Turn on", false, false],
+  address: ["Server address", "Create a server in the Skwod app first: its invite link then shows here.", null, false, true],
 };
 
 // What to say for each reason the call server is not running. Fixed sentences: nothing the
@@ -61,7 +63,7 @@ function render(st) {
   // where the host looks, instead of leaving friends with a refusal nobody can explain.
   const full = st.invites_full > 0
     ? (st.invites_full === 1 ? "One invite has " : st.invites_full + " invites each have ") + st.invite_waiting_cap +
-      " people waiting to be let in, so nobody else can join with it. Open the Skwod app to approve them, or revoke the invite and share a new one."
+      " people waiting to be let in, so nobody else can join with it. Open the Skwod app to approve them, or reset the link and share the new one."
     : "";
   problem(st.problem || full);
   if (st.phase !== "running") { show("stopped"); $("start").disabled = st.phase === "starting" || busy; return; }
@@ -75,21 +77,25 @@ function render(st) {
   const inv = st.invite;
   $("invite-block").hidden = !inv && !st.needs_new_code && !st.setup_code_hidden;
   if (inv) {
-    const [title, help] = INVITE_TEXT[inv.kind];
+    const [title, help, button, offShown, linkShown] = INVITE_TEXT[inv.kind];
     $("invite-title").textContent = title;
     $("invite-help").textContent = help;
     $("invite").textContent = inv.link;
     $("invite-expiry").textContent = inv.expires_at ? "Expires " + new Date(inv.expires_at).toLocaleDateString() + "." : "";
-    if (inv.link !== lastInvite) { $("qr").src = "/admin/api/qr.svg?" + Date.now(); lastInvite = inv.link; }
-    $("qr").hidden = false; $("copy").hidden = false; $("invite").hidden = false;
+    if (linkShown && inv.link !== lastInvite) { $("qr").src = "/admin/api/qr.svg?" + Date.now(); lastInvite = inv.link; }
+    $("qr").hidden = !linkShown; $("copy").hidden = !linkShown; $("invite").hidden = !linkShown;
+    $("new-invite").hidden = !button; $("new-invite").textContent = button || "";
+    $("invite-off").hidden = !offShown;
   } else if (st.setup_code_hidden) {
     $("invite-title").textContent = "Your owner setup link (not an invite)";
     $("invite-help").textContent = "Nobody has claimed this server yet. The owner setup link is only shown on the computer that runs the server, because this page is not encrypted: open http://127.0.0.1:3477 there (or through an SSH tunnel).";
     $("qr").hidden = true; $("copy").hidden = true; $("invite").hidden = true; $("invite-expiry").textContent = "";
+    $("new-invite").hidden = false; $("new-invite").textContent = "New owner link"; $("invite-off").hidden = true;
   } else if (st.needs_new_code) {
     $("invite-title").textContent = "Your owner setup link (not an invite)";
-    $("invite-help").textContent = "Nobody has claimed this server yet, and the owner setup link is only shown once. Press New invite to make another.";
+    $("invite-help").textContent = "Nobody has claimed this server yet, and the owner setup link is only shown once. Press New owner link to make another.";
     $("qr").hidden = true; $("copy").hidden = true; $("invite").hidden = true; $("invite-expiry").textContent = "";
+    $("new-invite").hidden = false; $("new-invite").textContent = "New owner link"; $("invite-off").hidden = true;
   }
 }
 
@@ -118,7 +124,13 @@ async function signIn(token) {
 $("login-form").addEventListener("submit", async (e) => { e.preventDefault(); if (await signIn($("token").value)) $("token").value = ""; });
 $("start").addEventListener("click", () => act($("start"), "/admin/api/start"));
 $("restart").addEventListener("click", () => act($("restart"), "/admin/api/restart"));
-$("new-invite").addEventListener("click", () => act($("new-invite"), "/admin/api/invite"));
+$("new-invite").addEventListener("click", () => {
+  if ($("new-invite").textContent === "Reset link" && !confirm("Make a new invite link? The current one stops working for anyone who has not used it yet.")) return;
+  act($("new-invite"), "/admin/api/invite");
+});
+$("invite-off").addEventListener("click", () => {
+  if (confirm("Turn off the invite link? Nobody can join with it until you turn it on again (which makes a new link).")) act($("invite-off"), "/admin/api/invite/off");
+});
 $("stop").addEventListener("click", () => { if (confirm("Stop the server? Everyone will be disconnected until you start it again.")) act($("stop"), "/admin/api/stop"); });
 $("lan").addEventListener("change", async () => {
   busy = true; $("lan").disabled = true;
@@ -137,7 +149,7 @@ $("copy").addEventListener("click", async () => {
     const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range);
     try { document.execCommand("copy"); } catch (_e) { /* user copies by hand */ }
   }
-  $("copy").textContent = "Copied"; setTimeout(() => { $("copy").textContent = "Copy invite"; }, 1500);
+  $("copy").textContent = "Copied"; setTimeout(() => { $("copy").textContent = "Copy link"; }, 1500);
 });
 
 (async () => {

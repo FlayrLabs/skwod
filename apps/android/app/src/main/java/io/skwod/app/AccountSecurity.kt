@@ -502,7 +502,7 @@ object DeviceRows {
     fun count(n: Int, max: Int): String = "$n of $max"
     fun countLine(n: Int, max: Int): String = "$n of $max devices"
     fun atLimit(n: Int, max: Int): Boolean = max > 0 && n >= max
-    fun limitLine(max: Int): String = "You've reached the $max-device limit. Remove one to link another."
+    fun limitLine(max: Int): String = "You've reached the $max-device limit. Remove one to add another."
 
     /** "Added ‹date› · Active ‹relative time›". */
     fun secondLine(row: Row, nowMs: Long, date: (Long) -> String = AccountDates::day): String =

@@ -124,8 +124,9 @@ struct ChatSurface: View {
             // stacked: rows never show through under the composer or by the home indicator (the
             // design as it was). The composer is pinned to the bottom of this surface and, on iOS,
             // lifted onto the keyboard by `keyboardLift` (measured, see `KeyboardFrame`).
-            messageRegion
-            bottomBar
+            // The account's text size, font and spacing (`TextLook`): the list and the composer.
+            messageRegion.modifier(ChatTextLook(sizes: false))
+            bottomBar.modifier(ChatTextLook())
         }
         .background(ChatBackground())
         #if os(iOS)
@@ -215,6 +216,7 @@ struct ChatSurface: View {
             VStack(spacing: 0) {
                 if let accessory {
                     accessory
+                        .appTextLook()
                         .padding(.top, stripReserved)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
@@ -608,6 +610,7 @@ private struct MessageRow: View {
     var onDelete: ((ChatMessage) -> Void)? = nil
     var onForward: ((ChatMessage) -> Void)? = nil
     @Environment(\.messageExtras) private var extras
+    @Environment(\.chatTextScale) private var textScale
     /// The full text in a sheet where any part of it can be selected ("Select Text…").
     @State private var selecting = false
     /// A mention in this message was tapped: that person's card.
@@ -735,7 +738,7 @@ private struct MessageRow: View {
                 if !grouped {
                     HStack(spacing: 8) {
                         Text(message.mine ? "You" : message.author)
-                            .font(.skName).foregroundStyle(.white)
+                            .font(.skChatName(textScale)).foregroundStyle(.white)
                         // The plain name above; its trust as a small badge (build 49).
                         if !message.mine, let id = message.authorId, let badge = extras.authorBadge?(id), badge != .none {
                             TrustBadgeButton(userId: id, name: message.author, badge: badge)
@@ -860,22 +863,22 @@ private struct MessageRow: View {
     /// else renders with inline markdown (bold/italic/`code`/links), links tinted with the accent.
     @ViewBuilder private var messageBody: some View {
         if message.isDeleted {
-            Text("message deleted").font(.skBody).italic().foregroundStyle(.white.opacity(0.35))
+            Text("message deleted").font(.skChatBody(textScale)).italic().foregroundStyle(.white.opacity(0.35))
         } else if let attachment = message.attachment {
             // Still uploading (the descriptor names a placeholder, not a blob): progress, not a
             // download button.
             if StreamedUpload.uploadId(forPlaceholder: attachment.blobId) != nil {
-                UploadingAttachmentView(attachment: attachment)
+                UploadingAttachmentView(attachment: attachment).appTextLook()
             } else {
-                AttachmentView(attachment: attachment)
+                AttachmentView(attachment: attachment).appTextLook()
             }
             if !message.body.isEmpty {
-                Text(MessageText.attributed(message.body)).font(.skBody).foregroundStyle(.white.opacity(0.92))
+                Text(MessageText.attributed(message.body)).font(.skChatBody(textScale)).foregroundStyle(.white.opacity(0.92))
                     .tint(LinkSafety.linkColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else if let track = message.music {
-            MusicCard(track: track).frame(maxWidth: 380)
+            MusicCard(track: track).frame(maxWidth: 380).appTextLook()
         } else if isEmojiOnly(message.body) {
             Text(message.body).font(.system(size: 44))
                 .fixedSize(horizontal: false, vertical: true)
@@ -884,7 +887,7 @@ private struct MessageRow: View {
             // own whose click-tracking hit-tests the whole text on the main thread (the build-44
             // hang: 1.4 s in NSTextSelectionNavigation), and on iOS it takes the long press the
             // message menu needs. "Copy Text" and "Select Text…" are in that menu instead.
-            Text(renderedBody).font(.skBody).foregroundStyle(.white.opacity(0.92))
+            Text(renderedBody).font(.skChatBody(textScale)).foregroundStyle(.white.opacity(0.92))
                 .tint(LinkSafety.linkColor)
                 .fixedSize(horizontal: false, vertical: true)
                 .environment(\.openURL, OpenURLAction { url in
@@ -893,7 +896,7 @@ private struct MessageRow: View {
                     return .handled
                 })
             // Build 54: the sender's preview of a link in it (drawn from the message alone).
-            if let p = message.linkPreview { LinkPreviewCard(preview: p).padding(.top, 4) }
+            if let p = message.linkPreview { LinkPreviewCard(preview: p).appTextLook().padding(.top, 4) }
         }
     }
 
@@ -1022,6 +1025,8 @@ struct ChatComposer: View {
     var onIntake: ([Result<StagedAttachment, ComposerIntake.Problem>]) -> Void = { _ in }
     @State private var showEmoji = false
     @FocusState private var fieldFocused: Bool
+    /// The account's text size on the Mac (`TextLook`; iPhone and iPad move Dynamic Type).
+    @Environment(\.chatTextScale) private var textScale
     #if os(macOS)
     @State private var pasteMonitor = ComposerPasteMonitor()
     #endif
@@ -1176,6 +1181,8 @@ struct ChatComposer: View {
         #else
         TextField(placeholder, text: $draft, axis: .vertical)
             .textFieldStyle(.plain).foregroundStyle(.white).lineLimit(1...6)
+            // The app's own type unless the account chose another size.
+            .transformEnvironment(\.font) { if textScale != 1 { $0 = .system(size: NSFont.systemFontSize * textScale) } }
             .focused($fieldFocused)
             .onKeyPress(keys: [.upArrow, .downArrow, .tab, .return]) { press in
                 mentionKey(press.key) ? .handled : .ignored

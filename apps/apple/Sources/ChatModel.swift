@@ -164,6 +164,9 @@ final class ChatModel: ObservableObject {
     /// enforces it either way).
     @Published private(set) var inviteCreators: Set<String> = []
     @Published private(set) var inviteRightsKnown: Set<String> = []
+    /// Servers where this account may manage roles (owner, Manage Roles, Administrator:
+    /// `RoleRule`). Unlike invites, role management stays hidden until the server has said so.
+    @Published private(set) var roleManagers: Set<String> = []
     /// Unsent text by conversation (memory only), and what was left in the one that went away.
     private var drafts: [String: String] = [:]
     @Published private(set) var closedDraft: String?
@@ -240,7 +243,7 @@ final class ChatModel: ObservableObject {
     private func resetLanding() {
         memory = ChannelMemory(); memoryRead = false; memoryWrite = nil
         listsReady = false; overview = false
-        refused = []; channelCreators = []; inviteCreators = []; inviteRightsKnown = []; drafts = [:]; closedDraft = nil
+        refused = []; channelCreators = []; inviteCreators = []; inviteRightsKnown = []; roleManagers = []; drafts = [:]; closedDraft = nil
         backStack = []; forwardStack = []
         landing.asked(.init(reveal: landing.want?.reveal == true))
     }
@@ -346,6 +349,15 @@ final class ChatModel: ObservableObject {
     var spacesWorkspaceId: String? { loadedFor }
     private var loadedTurn: Int?     // …and the bind turn of the client they were loaded through
     private var spacesRead = false   // `spaces` was read from this workspace's (open) cache
+    private var loadsRunning = 0
+    /// A load of the lists is on its way.
+    var isLoadingLists: Bool { loadsRunning > 0 }
+
+    /// The lists on screen were read — both the sidebar's and the conversation stores — through the
+    /// client of `turn` for `workspaceId` (`ForegroundRecovery`).
+    func listsRead(workspaceId: String, turn: Int) -> Bool {
+        loadedFor == workspaceId && loadedTurn == turn && spacesRead && store.ready
+    }
 
     func bind(_ app: AppState) {
         self.app = app
@@ -372,8 +384,12 @@ final class ChatModel: ObservableObject {
 
     /// Load the persisted lists for the active workspace (called when it changes) and land in a
     /// channel. `openLastChannel` (app launch): on iPhone, slide to it.
-    func loadIfNeeded(openLastChannel: Bool = false) async {
+    func loadIfNeeded(openLastChannel: Bool = false, retry: Bool = false) async {
         guard let app, let wid = app.current?.id else { return }
+        // Counted until both lists are read (not through the network catch-up after that).
+        loadsRunning += 1
+        var counted = true
+        defer { if counted { loadsRunning -= 1 } }
         if openLastChannel, selection == nil, !homeMode { landing.asked(.init(reveal: true)) }
         // Only through the client that has THIS workspace's cache open. While switching,
         // `current` is already the new workspace before its client exists (and the previous
@@ -397,7 +413,9 @@ final class ChatModel: ObservableObject {
         // Loaded once per BIND, not once per workspace: a client that came up without the cache
         // (no key yet, the notification extension held the lock, the file would not open) read
         // nothing, and the client of the next bind — the one with the cache — has to be read.
-        guard loadedFor != wid || loadedTurn != bound.turn else {
+        // `retry` (`ForegroundRecovery`): read through this client did not get the lists (a read
+        // of the cache that failed is not tried again by itself) — read them again.
+        guard loadedFor != wid || loadedTurn != bound.turn || (retry && !listsRead(workspaceId: wid, turn: bound.turn)) else {
             land()   // already loaded through this client
             return
         }
@@ -438,6 +456,7 @@ final class ChatModel: ObservableObject {
         // returns true every server-driven path below does nothing (`ConversationStore.ready`)
         // — and without the cache open it does not return true.
         await store.load()
+        loadsRunning -= 1; counted = false
         await app.contacts.loadIfNeeded()
         app.contacts.retrySave()
         // (The titles written while the book was not read yet were the generic ones.)
@@ -877,6 +896,38 @@ final class ChatModel: ObservableObject {
         return serverRoles[serverId] ?? .member
     }
 
+    /// May this account manage roles in this server (Permissions, New role, assign)? The pinned
+    /// owner always; others once the server's answer says so (`roleManagers`).
+    func mayManageRoles(in serverId: String) -> Bool {
+        ownership(of: serverId) == .me || roleManagers.contains(serverId)
+    }
+
+    /// The server's standing invite link: read it (made on first ask), reset it, or turn it off.
+    /// nil when the host refused (403 for anyone without Manage Invites) or couldn't be reached.
+    func standingInvite(_ serverId: String, _ action: StandingInvite.Action = .get) async -> StandingInvite.State? {
+        guard let app, let token = app.session?.token, let base = URL(string: app.serverURL), !app.serverURL.isEmpty,
+              let asked = app.bindTicket() else { return nil }
+        let (method, path) = StandingInvite.request(action, serverId: serverId)
+        var req = URLRequest(url: base.appendingPathComponent(path))
+        req.httpMethod = method
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if method == "POST" {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = Data("{}".utf8)
+        }
+        guard let (data, resp) = try? await RawSink.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200,
+              app.holds(asked) else { return nil }
+        return StandingInvite.parse(data)
+    }
+
+    /// The share link for an invite `code` of the skwod on screen (by key, else its https address).
+    func inviteLink(code: String) -> String? {
+        guard let w = app?.current else { return nil }
+        if let nodeId = w.nodeId, let link = InviteLink.shareLink(nodeId: nodeId, joinCode: code, fallbackURL: w.fallbackURL) { return link }
+        if let https = w.fallbackURL ?? (w.server.hasPrefix("https://") ? w.server : nil) { return "\(https)#\(code)" }
+        return nil
+    }
+
     /// Ask each server (at most every 5 minutes) which roles this account holds there.
     private func refreshRoles(_ serverIds: [String]) async {
         guard let app, let client = app.client, let me = app.session?.userId, let token = app.session?.token,
@@ -902,6 +953,8 @@ final class ChatModel: ObservableObject {
             if InviteRule.mayCreateInvites(isOwner: pinned == me, permissions: ServerRoleRule.permissions(myRoleIds: mine, roles: ruleRoles)) { inviteCreators.insert(sid) }
             else { inviteCreators.remove(sid) }
             inviteRightsKnown.insert(sid)
+            if RoleRule.mayManageRoles(isOwner: pinned == me, permissions: ServerRoleRule.permissions(myRoleIds: mine, roles: ruleRoles)) { roleManagers.insert(sid) }
+            else { roleManagers.remove(sid) }
             serverRoles[sid] = ServerRoleRule.role(me: me, ownerId: pinned, myRoleIds: mine, roles: ruleRoles)
             var perms: [String: Int64] = [:]
             for m in members.prefix(5000) {

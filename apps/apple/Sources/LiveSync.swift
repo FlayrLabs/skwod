@@ -505,11 +505,9 @@ extension AppState {
     /// Another device asked to be linked to this account.
     private func linkRequested() {
         linkRequests += 1
-        enqueueNotice(SecurityAlert(
-            title: "A device wants to join your account",
-            message: "Someone signed in to your account on a new device and is asking to be linked. If that is you, open Profile → Encryption → Devices → Link a device and enter the code shown on the new device. If it isn't, change your password."))
+        enqueueNotice(SecurityAlert(title: AddDeviceCopy.requestTitle, message: AddDeviceCopy.requestMessage))
         if !appActive {
-            realtime.notify(title: "Link a device?", body: "A new device is asking to join your account.",
+            realtime.notify(title: AddDeviceCopy.requestNotificationTitle, body: "A new device is asking to join your account.",
                             privacy: .fixed, thread: "account", id: "link-request")
         }
     }

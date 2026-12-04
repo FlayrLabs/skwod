@@ -21,6 +21,9 @@ enum LinkPreviewRules {
         var summary = ""
         var site = ""
         var image: String?
+        /// Other pictures of the same post, tried in order when `image` can't be fetched or
+        /// made small enough (a provider's later answer, a post's other media, its author).
+        var fallbacks: [String] = []
     }
 
     // MARK: addresses
@@ -227,27 +230,18 @@ enum LinkPreviewRules {
     }
 }
 
-/// "Link previews" (per device, on by default). On: a link in the composer offers an "Add
-/// preview" chip, and the page is fetched only when that is tapped. Off: no chip, this device
-/// never fetches a page for a preview and sends none. Received previews still show (they were
-/// made by the sender).
+/// "Link previews" (per device, on by default). On: a link in a message being composed gets a
+/// preview automatically (`ComposerLinkPreview`: fetched after a short pause in typing; the
+/// card's × removes it). Off: this device never fetches a page for a preview and sends none.
+/// Received previews still show (they were made by the sender).
 enum LinkPreviewSetting {
     static let key = "privacy.linkPreviews"
-    /// The one-time explanation was accepted ("Add preview" in it).
-    static let explainedKey = "privacy.linkPreviews.explained"
 
+    /// What a preview costs, stated under the setting (Settings → Link previews).
     static let explanation = "Adding a preview loads the page from this device, so that site (or, for some big sites, its preview service) sees your IP address. The people you send it to never load it."
 
     static func isOn(_ defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: key) as? Bool ?? true
-    }
-
-    static func explained(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: explainedKey)
-    }
-
-    static func markExplained(_ defaults: UserDefaults = .standard) {
-        defaults.set(true, forKey: explainedKey)
     }
 }
 

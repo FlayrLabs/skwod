@@ -162,7 +162,7 @@ object LinkPreviewProviders {
     /** What one provider answer says. Strings tidied; the picture only on the provider's own image hosts. */
     fun parse(kind: Kind, body: ByteArray, url: String, provider: Provider?): LinkPreviewRules.Page {
         val text = String(body, Charsets.UTF_8)
-        var title = ""; var summary = ""; var site = ""; var image: String? = null
+        var title = ""; var summary = ""; var site = ""; var image: String? = null; var fallbacks = emptyList<String>()
         when (kind) {
             Kind.PAGE -> {
                 val p = LinkPreviewRules.page(text, url, metaOnly = provider != null || hostOf(url)?.let(::isProviderHost) == true)
@@ -180,7 +180,9 @@ object LinkPreviewProviders {
                 val photo = media?.optJSONArray("photos")?.optJSONObject(0)?.let { str(it.opt("url")) }
                 val video = media?.optJSONArray("videos")?.optJSONObject(0)?.let { str(it.opt("thumbnail_url")) }
                 val any = media?.optJSONArray("all")?.optJSONObject(0)?.let { str(it.opt("thumbnail_url")).ifEmpty { str(it.opt("url")) } }
-                image = listOfNotNull(photo, video, any, str(author?.opt("avatar_url"))).firstNotNullOfOrNull { imageFor(smallTwitterImage(it), Provider.X) }
+                val pictures = listOfNotNull(photo, video, any, str(author?.opt("avatar_url"))).mapNotNull { imageFor(smallTwitterImage(it), Provider.X) }.distinct()
+                image = pictures.firstOrNull()
+                fallbacks = pictures.drop(1)
             }
             Kind.X_OEMBED -> {
                 val o = obj(text) ?: return LinkPreviewRules.Page()
@@ -216,13 +218,36 @@ object LinkPreviewProviders {
         title = LinkPreviewRules.tidy(title); summary = LinkPreviewRules.tidy(summary); site = LinkPreviewRules.tidy(site)
         // A site's name alone says nothing about the post.
         if (title.isEmpty() && summary.isEmpty()) site = ""
-        return LinkPreviewRules.Page(title, summary, site, image)
+        return LinkPreviewRules.Page(title, summary, site, image, fallbacks)
     }
 
     /** [into] with its empty parts filled from [from] (the earlier answer wins). */
-    fun merge(into: LinkPreviewRules.Page, from: LinkPreviewRules.Page) = LinkPreviewRules.Page(
-        into.title.ifEmpty { from.title }, into.summary.ifEmpty { from.summary }, into.site.ifEmpty { from.site }, into.image ?: from.image,
-    )
+    fun merge(into: LinkPreviewRules.Page, from: LinkPreviewRules.Page): LinkPreviewRules.Page {
+        // Every other picture is kept, in order, as a fallback ([pictureCandidates]).
+        val all = (listOfNotNull(into.image) + into.fallbacks + listOfNotNull(from.image) + from.fallbacks).distinct()
+        return LinkPreviewRules.Page(
+            into.title.ifEmpty { from.title }, into.summary.ifEmpty { from.summary }, into.site.ifEmpty { from.site },
+            all.firstOrNull(), all.drop(1),
+        )
+    }
+
+    /**
+     * The pictures to try, in order: the page's picture then its fallbacks, an X picture first as
+     * its small rendition and then as given. The first that can be fetched and made small is used;
+     * a failed one never ends the preview.
+     */
+    fun pictureCandidates(p: LinkPreviewRules.Page, provider: Provider?): List<String> =
+        (listOfNotNull(p.image) + p.fallbacks).flatMap { if (provider == Provider.X) listOf(smallTwitterImage(it), it) else listOf(it) }.distinct()
+
+    /**
+     * May a provider's picture be fetched from [url] — the picture itself AND every redirect it
+     * gives: only that provider's image hosts (as the Apple app, audit L36). [provider] null (a
+     * plain link's own page) means any host the usual checks allow.
+     */
+    fun pictureHopAllowed(url: String, provider: Provider?): Boolean {
+        if (provider == null) return true
+        return hostOf(url)?.let { imageHostAllowed(it, provider) } ?: false
+    }
 
     /** Text and a picture: nothing more to ask for. */
     fun complete(p: LinkPreviewRules.Page) = (p.title.isNotEmpty() || p.summary.isNotEmpty()) && p.image != null
@@ -238,7 +263,9 @@ object LinkPreviewProviders {
     /** X's original-size picture can be megabytes: its small rendition (≤ 680 px) is asked. */
     fun smallTwitterImage(s: String): String {
         val u = try { URI(s) } catch (_: Exception) { return s }
-        if (u.host != "pbs.twimg.com" || u.rawPath?.startsWith("/media/") != true) return s
+        // A post's photo, and a video's or GIF's cover: their large renditions can pass the 1 MB cap.
+        val renditions = listOf("/media/", "/ext_tw_video_thumb/", "/amplify_video_thumb/", "/tweet_video_thumb/")
+        if (u.host != "pbs.twimg.com" || renditions.none { u.rawPath?.startsWith(it) == true }) return s
         val items = (u.rawQuery ?: "").split('&').filter { it.isNotEmpty() && !it.startsWith("name=") && it != "name" } + "name=small"
         return "https://pbs.twimg.com${u.rawPath}?${items.joinToString("&")}"
     }

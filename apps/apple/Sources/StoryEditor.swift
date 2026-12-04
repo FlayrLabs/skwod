@@ -329,6 +329,10 @@ struct StoryEditorView: View {
                     Button { showAdjust = true } label: { chromeIcon("crop.rotate") }
                         .accessibilityLabel("Crop and rotate")
                         .accessibilityIdentifier("story.crop")
+                    // Flip the photo left to right, in its pixels (0.55 hotfix).
+                    Button { mirrorPhoto() } label: { chromeIcon("arrow.left.and.right.righttriangle.left.righttriangle.right") }
+                        .accessibilityLabel("Mirror")
+                        .accessibilityIdentifier("story.mirror")
                 }
                 Button { newTextLayer() } label: {
                     Text("Aa").font(.system(size: 17, weight: .heavy)).foregroundStyle(.white)
@@ -452,6 +456,22 @@ struct StoryEditorView: View {
     private static let thumbCache = NSCache<NSNumber, NSData>()
 
     private func renderKey(_ data: Data, _ f: StoryFilter) -> String { "\(data.hashValue):\(f.rawValue)" }
+
+    /// Flip the photo left to right, in its pixels (`PhotoEdit`, metadata-free JPEG); the canvas
+    /// filter and the text stay. A render that fails leaves the photo as it was.
+    private func mirrorPhoto() {
+        guard let data = imageData else { return }
+        var flip = PhotoEditState()
+        flip.mirrored = true
+        Task.detached(priority: .userInitiated) {
+            let out = PhotoEdit.render(data, flip)
+            await MainActor.run {
+                guard let out, imageData == data else { return }
+                imageData = out
+                refilter()
+            }
+        }
+    }
 
     private func refilter() {
         guard let data = imageData else { filteredImage = nil; filteredKey = ""; return }

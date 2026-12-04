@@ -19,15 +19,29 @@ struct AddDeviceSheet: View {
     @State private var done = false
     @State private var busy = false
     @State private var now = Date()
+    /// The other way in: the new device signs in with its password and shows a code, scanned here.
+    /// Chosen ("Scan the new device's code instead"), or the only way (`noQR`).
+    @State private var scanning = false
+    @State private var noQR = false
 
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        if noQR {
+            DeviceLinkApproveSheet(intro: AddDeviceCopy.noQR)
+        } else if scanning {
+            DeviceLinkApproveSheet(onBack: { scanning = false })
+        } else {
+            qrBody
+        }
+    }
+
+    private var qrBody: some View {
         VStack(spacing: 16) {
             Image(systemName: "qrcode").font(.system(size: 36)).foregroundStyle(.skAccent)
-            Text("Add a device").font(.skTitle.bold()).foregroundStyle(.white)
+            Text(AddDeviceCopy.title).font(.skTitle.bold()).foregroundStyle(.white)
             if done {
-                Label("Linked. The new device is setting itself up.", systemImage: "checkmark.circle.fill")
+                Label(AddDeviceCopy.added, systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                 Button("Done") { dismiss() }.buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
             } else if let candidate {
@@ -76,6 +90,9 @@ struct AddDeviceSheet: View {
                 }
                 Text("No password is needed on the new device: you approve it here. The code works once, for five minutes.")
                     .font(.skMicro).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
+                Button(AddDeviceCopy.scanInstead) { scanning = true }
+                    .buttonStyle(.plain).foregroundStyle(.skAccent).font(.skCaption)
+                    .accessibilityIdentifier("pair.scanInstead")
             } else if errorText.isEmpty {
                 ProgressView().tint(.skAccent)
             }
@@ -112,12 +129,9 @@ struct AddDeviceSheet: View {
             errorText = "Couldn't reach your Skwod. Check your connection and try again."
             return
         }
-        guard let info else {
-            errorText = "This Skwod isn't reachable by its key, so adding a device by QR isn't available. Use “Link a device…” instead."
-            return
-        }
-        guard info.qrPairing else {
-            errorText = "This Skwod's host hasn't turned on adding devices by QR. Use “Link a device…” instead."
+        // No QR here (not reachable by its key, or the host hasn't turned it on): the other way only.
+        guard let info, info.qrPairing else {
+            noQR = true
             return
         }
         guard let username = await currentUsername() else {

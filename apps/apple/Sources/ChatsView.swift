@@ -257,7 +257,7 @@ struct SpaceChannelView: View {
         .sheet(isPresented: $showWhiteboard) { DismissableSheet { WhiteboardView(channelId: space.channelId) } }
         // MembersSheetView brings its own NavigationStack + Done; don't wrap it in DismissableSheet
         // (that added a SECOND NavigationStack and a second Done button).
-        .sheet(isPresented: $showMembersSheet) { MembersSheetView(serverId: space.serverId, serverName: space.name) }
+        .sheet(isPresented: $showMembersSheet) { MembersSheetView(serverId: space.serverId, serverName: space.name, canManageRoles: chat.mayManageRoles(in: space.serverId)) }
         .sheet(item: $forwarding) { msg in
             ForwardPicker(message: msg, chat: chat) { target in forward(msg, to: target) }
         }
@@ -340,7 +340,7 @@ struct SpaceChannelView: View {
         HStack(spacing: 0) {
             chatSurface
             if showMembers {
-                MembersColumn(serverId: space.serverId)
+                MembersColumn(serverId: space.serverId, canManageRoles: chat.mayManageRoles(in: space.serverId))
                     .transition(.move(edge: .trailing))
             }
         }
@@ -890,6 +890,8 @@ struct ForwardPicker: View {
 /// only the instance owner may do either).
 private struct MembersColumn: View {
     let serverId: String
+    /// Owner, Manage Roles or Administrator (`RoleRule`): only then the Roles menu.
+    var canManageRoles = false
     @EnvironmentObject private var app: AppState
     @State private var members: [PresenceMember] = []
     @State private var roles: [RoleInfo] = []
@@ -1013,7 +1015,7 @@ private struct MembersColumn: View {
         return MemberRow(username: isMe ? m.username : shown.label(for: .memberRow), userId: m.userId, status: app.realtime.dot(userId: m.userId),
                          badge: isMe ? nil : shown.badge)
             .contextMenu {
-                if !roles.isEmpty {
+                if canManageRoles && !roles.isEmpty {
                     Menu("Roles") {
                         ForEach(roles.filter { !$0.isDefault }, id: \.roleId) { r in
                             let has = m.roleIds.contains(r.roleId)
@@ -1163,6 +1165,8 @@ struct PresenceMemberList: Decodable {
 struct MembersSheetView: View {
     let serverId: String
     let serverName: String
+    /// Owner, Manage Roles or Administrator (`RoleRule`): only then the role toggles.
+    var canManageRoles = false
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var members: [PresenceMember] = []
@@ -1252,7 +1256,7 @@ struct MembersSheetView: View {
 
     private func row(_ m: PresenceMember) -> some View {
         Menu {
-            if !roles.filter({ !$0.isDefault }).isEmpty {
+            if canManageRoles && !roles.filter({ !$0.isDefault }).isEmpty {
                 ForEach(roles.filter { !$0.isDefault }, id: \.roleId) { r in
                     let has = m.roleIds.contains(r.roleId)
                     Button { Task { await toggleRole(m, r, grant: !has) } } label: {

@@ -75,6 +75,8 @@ struct ChatTextPinch: ViewModifier {
     var scrollToBottom: () -> Void = {}
     @AppStorage(ChatTextZoom.defaultsKey) private var stored = ChatTextZoom.followSystem
     @Environment(\.dynamicTypeSize) private var system
+    /// The account's own size step, on top of the pinch (or of the system's size).
+    @Environment(\.textLook) private var look
     /// While the fingers are down: the size shown, and where the pinch began.
     @State private var live: Int?
     @State private var base: Int?
@@ -89,7 +91,7 @@ struct ChatTextPinch: ViewModifier {
     func body(content: Content) -> some View {
         let chosen = live ?? ChatTextZoom.sanitize(stored)
         content
-            .environment(\.dynamicTypeSize, chosen.map { ChatTextZoom.sizes[$0] } ?? system)
+            .environment(\.dynamicTypeSize, chosen.map { ChatTextZoom.sizes[look.shifted($0)] } ?? look.shifted(system))
             .simultaneousGesture(
                 MagnifyGesture()
                     .onChanged { value in
@@ -151,31 +153,26 @@ private struct ChatTextExtent: Equatable {
 }
 
 /// Settings: back to the system's text size after a pinch (iPhone and iPad, where the pinch is).
-/// Shown only once a size was pinched.
+/// Shown only once a size was pinched, inside Appearance (`AppearanceSettings`).
 struct ChatTextSizeSettings: View {
     @AppStorage(ChatTextZoom.defaultsKey) private var stored = ChatTextZoom.followSystem
 
     var body: some View {
         if ChatTextZoom.sanitize(stored) != nil {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionHeader(title: "Appearance", systemImage: "textformat.size")
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Chat text size").foregroundStyle(.white)
-                        Text("Set by pinching a conversation. Reset to follow the system's text size again.")
-                            .font(.skMicro).foregroundStyle(.white.opacity(0.45))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer()
-                    Button("Reset text size") { stored = ChatTextZoom.followSystem }
-                        .font(.skSubhead)
-                        .buttonStyle(.glass).controlSize(.small).tint(.skAccent)
-                        .accessibilityIdentifier("appearance.resetTextSize")
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Chat text size").foregroundStyle(.white)
+                    Text("Set by pinching a conversation, on top of the text size above. Reset to follow the system's text size again.")
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.skSubhead)
+                Spacer()
+                Button("Reset text size") { stored = ChatTextZoom.followSystem }
+                    .font(.skSubhead)
+                    .buttonStyle(.glass).controlSize(.small).tint(.skAccent)
+                    .accessibilityIdentifier("appearance.resetTextSize")
             }
-            .padding(16)
-            .glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
+            .font(.skSubhead)
         }
     }
 }

@@ -201,7 +201,7 @@ class JoinFlow(private val model: AppModel) {
         val c = model.client
         if (c == null || model.deviceId == null || model.baseUrl == null) {
             status = JoinStatus(
-                if (model.needsDeviceLink) "Your invite is saved. Link this device to your account first — Skwod joins right after."
+                if (model.needsDeviceLink) "Your invite is saved. Add this device to your account from your other device first — Skwod joins right after."
                 else "Your invite is saved, but your host can't be reached yet. Skwod joins as soon as it can.", problem = true)
             return                                   // the record stays: resumed on reconnect / next launch
         }

@@ -1198,7 +1198,7 @@ class AppModel private constructor(private val ctx: Context) {
     private fun askToLogInAgain(w: Workspace) {
         signedOutOf = w.id
         enqueueNotice(SecurityAlert("Signed out of ${w.displayName}",
-            if (w.signedOutByUser) "You signed out of ${w.displayName} on this phone. Your messages and keys are still here, locked. Log in again with your password to carry on where you left off — no relinking."
+            if (w.signedOutByUser) "You signed out of ${w.displayName} on this phone. Your messages and keys are still here, locked. Log in again with your password to carry on where you left off — this device doesn't need to be added again."
             else "Your session on ${w.displayName} has ended — it expired, or it was signed out from another device. Log in again to keep chatting. The messages already on this phone are still here."))
         // Opens the connect form in Log in mode, prefilled with this skwod's address (and the
         // username). The cache, its key and the device stay: logging in again is the same device.
@@ -2331,6 +2331,34 @@ class AppModel private constructor(private val ctx: Context) {
         } catch (_: Exception) { null }
     }
 
+    /**
+     * The server's standing invite link: read it (made on first ask), reset it, or turn it off
+     * ([StandingInvite]). null when the host refused (403 without Manage Invites) or is unreachable.
+     */
+    suspend fun standingInvite(serverId: String, action: StandingInvite.Action = StandingInvite.Action.GET): StandingInvite.State? = withContext(Dispatchers.IO) {
+        val e = endpoint() ?: return@withContext null
+        val (method, path) = StandingInvite.request(action, serverId)
+        try {
+            val c = java.net.URL("${e.base.trimEnd('/')}/$path").openConnection() as java.net.HttpURLConnection
+            c.requestMethod = method
+            c.setRequestProperty("Authorization", "Bearer ${e.token}")
+            c.connectTimeout = 10000; c.readTimeout = 10000
+            if (method == "POST") {
+                c.setRequestProperty("Content-Type", "application/json")
+                c.doOutput = true
+                c.outputStream.use { it.write("{}".toByteArray()) }
+            }
+            if (c.responseCode != 200) null else StandingInvite.parse(c.inputStream.bufferedReader().use { it.readText() })
+        } catch (_: Exception) { null }
+    }
+
+    /** The share link for an invite [code] of the open skwod (by key, else its https address). */
+    fun inviteLinkFor(code: String): String? {
+        val w = current ?: return null
+        w.nodeId?.let { node -> InviteLink.shareLink(node, code, w.fallbackUrl)?.let { return it } }
+        return w.server.takeIf { it.startsWith("https://") }?.let { InviteBeacon.appended("$it#$code", w.beaconPubkey, w.beaconContentKey) }
+    }
+
     /** Send a body-less request (PUT/DELETE), returning the HTTP status code (0 on failure). */
     suspend fun httpSend(path: String, method: String, jsonBody: String? = null): Int = withContext(Dispatchers.IO) {
         val e = endpoint() ?: return@withContext 0
@@ -2584,6 +2612,21 @@ class AppModel private constructor(private val ctx: Context) {
         val roles = try { withContext(Dispatchers.IO) { c.listRoles(serverId) } } catch (_: Exception) { return null }
         val perms = roles.filter { it.isDefault || it.roleId in mine.roleIds }.fold(0L) { acc, r -> acc or r.permissions }
         return InviteRule.mayCreateInvites(isOwner = false, permissions = perms)
+    }
+
+    /**
+     * May this account manage roles in [serverId] (the pinned owner, Manage Roles, Administrator)?
+     * From the roles the host lists, as [mayCreateInvites]. null when it couldn't be told: then the
+     * role tools stay hidden (the host refuses them either way, [RoleRule]).
+     */
+    suspend fun mayManageRoles(serverId: String): Boolean? {
+        val c = client ?: return null
+        val me = session?.userId ?: return null
+        if (pinnedServerOwner(serverId) == me) return true
+        val mine = listPresenceMembers(serverId).firstOrNull { it.userId == me } ?: return null
+        val roles = try { withContext(Dispatchers.IO) { c.listRoles(serverId) } } catch (_: Exception) { return null }
+        val perms = roles.filter { it.isDefault || it.roleId in mine.roleIds }.fold(0L) { acc, r -> acc or r.permissions }
+        return RoleRule.mayManageRoles(isOwner = false, permissions = perms)
     }
 
     /** server id → whose @everyone counts there ([Mentions.everyoneSenders]), for the open skwod. */

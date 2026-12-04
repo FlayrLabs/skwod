@@ -22,7 +22,8 @@ import UniformTypeIdentifiers
 ///   the same way; the picture too.
 /// - With any system proxy configured, nothing is fetched (neither around nor through it).
 /// - 8 seconds in all; at most 512 KB of HTML (cut), 128 KB of JSON and 1 MB of picture (refused). The picture
-///   is redrawn here as a small JPEG with no metadata (`thumbnail`).
+///   is redrawn here as a small JPEG with no metadata (`thumbnail`). A picture that fails is
+///   followed by the post's next one (`run`); past the deadline the text alone is sent.
 enum LinkPreviewFetcher {
     enum Failure: Error { case refused, tooLarge, notHTML, timeout }
 
@@ -33,35 +34,90 @@ enum LinkPreviewFetcher {
     static func preview(for link: String) async -> LinkPreview? {
         guard LinkPreviewSetting.isOn(), !systemProxyConfigured(), let url = URL(string: link), LinkPreviewRules.fetchable(url) else { return nil }
         let dialer = NWPreviewDialer()
-        return try? await withDeadline(LinkPreviewRules.timeout) {
-            var match = LinkPreviewProviders.match(url)
-            var steps = match?.steps ?? [.init(kind: .page, url: url)]
-            var got = LinkPreviewRules.Page()
-            var i = 0
-            while i < steps.count, !LinkPreviewProviders.complete(got) {
-                let step = steps[i]; i += 1
-                // A provider's steps go only to the allowlisted hosts (a plain link: its own page).
-                if let m = match {
-                    guard LinkPreviewProviders.stepAllowed(step) else { continue }
-                    if step.kind == .resolve {
-                        guard let location = try? await redirect(step.url, dialer: dialer),
-                              let next = LinkPreviewProviders.resolved(location, provider: m.provider) else { return nil }
-                        match = next; steps = next.steps; i = 0
-                        continue
+        return await run(url, link: link, timeout: LinkPreviewRules.timeout, network: Network(
+            fetch: { step, onlyHosts in try await fetch(step, dialer: dialer, onlyHosts: onlyHosts) },
+            redirect: { try await redirect($0, dialer: dialer) },
+            picture: { url, provider in
+                let picture = try await get(url, cap: LinkPreviewRules.maxImageBytes, truncate: false, accept: "image/*", dialer: dialer, pictureOf: provider)
+                let type = picture.response.contentType
+                guard type.isEmpty || type.hasPrefix("image/") else { throw Failure.notHTML }
+                return picture.response.body
+            }))
+    }
+
+    /// The requests a preview makes, apart from how they are made (`preview` passes the pinned
+    /// fetches above; the logic tests pass canned answers).
+    struct Network: Sendable {
+        var fetch: @Sendable (LinkPreviewProviders.Step, Set<String>?) async throws -> (body: Data, url: URL)
+        var redirect: @Sendable (URL) async throws -> URL
+        var picture: @Sendable (URL, LinkPreviewProviders.Provider?) async throws -> Data
+    }
+
+    /// What a preview has so far: kept outside the deadline so a slow picture costs only the
+    /// picture, never the text already read.
+    private final class Progress: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: LinkPreview?
+        func set(_ p: LinkPreview?) { lock.withLock { value = p } }
+        func get() -> LinkPreview? { lock.withLock { value } }
+    }
+
+    /// The steps of one preview. Text first: the steps run until text and a picture address are
+    /// known. Then the picture: every candidate is tried in order (`pictureCandidates`: a post's
+    /// small rendition, then as given, then its other media and its author), and when all of them
+    /// fail, the next step not yet asked is asked for more. A picture that can't be fetched, is too
+    /// large or can't be made into a thumbnail never ends the preview. On the deadline, the text
+    /// read so far is the preview (without a picture); nothing at all if no text was read.
+    static func run(_ url: URL, link: String, timeout: TimeInterval, network: Network) async -> LinkPreview? {
+        let progress = Progress()
+        do {
+            return try await withDeadline(timeout) {
+                var match = LinkPreviewProviders.match(url)
+                var steps = match?.steps ?? [.init(kind: .page, url: url)]
+                var got = LinkPreviewRules.Page()
+                var i = 0
+                /// Asks the next step; false when the preview must stop (a short link that leads nowhere).
+                func next() async -> Bool {
+                    let step = steps[i]; i += 1
+                    // A provider's steps go only to the allowlisted hosts (a plain link: its own page).
+                    if let m = match {
+                        guard LinkPreviewProviders.stepAllowed(step) else { return true }
+                        if step.kind == .resolve {
+                            guard let location = try? await network.redirect(step.url),
+                                  let resolved = LinkPreviewProviders.resolved(location, provider: m.provider) else { return false }
+                            match = resolved; steps = resolved.steps; i = 0
+                            return true
+                        }
                     }
+                    guard let answer = try? await network.fetch(step, match == nil ? nil : LinkPreviewProviders.endpointHosts) else { return true }
+                    got = LinkPreviewProviders.merge(got, LinkPreviewProviders.parse(step.kind, body: answer.body, url: answer.url, provider: match?.provider))
+                    if !got.title.isEmpty || !got.summary.isEmpty {
+                        progress.set(LinkPreview(url: link, title: got.title, summary: got.summary, site: got.site))
+                    }
+                    return true
                 }
-                guard let answer = try? await fetch(step, dialer: dialer, onlyHosts: match == nil ? nil : LinkPreviewProviders.endpointHosts) else { continue }
-                got = LinkPreviewProviders.merge(got, LinkPreviewProviders.parse(step.kind, body: answer.body, url: answer.url, provider: match?.provider))
+                while i < steps.count, !LinkPreviewProviders.complete(got) {
+                    guard await next() else { return nil }
+                }
+                var p = LinkPreview(url: link, title: got.title, summary: got.summary, site: got.site)
+                guard !p.title.isEmpty || !p.summary.isEmpty else { return nil }
+                var tried: Set<String> = []
+                pictures: while true {
+                    for candidate in LinkPreviewProviders.pictureCandidates(got, provider: match?.provider) where !tried.contains(candidate) {
+                        tried.insert(candidate)
+                        guard let pictureURL = URL(string: candidate),
+                              let bytes = try? await network.picture(pictureURL, match?.provider),
+                              let small = thumbnail(bytes) else { continue }
+                        p.image = small
+                        break pictures
+                    }
+                    // Every picture known so far failed: the next step may know another.
+                    guard i < steps.count, await next() else { break }
+                }
+                return p
             }
-            var p = LinkPreview(url: link, title: got.title, summary: got.summary, site: got.site)
-            if let img = got.image, let imageURL = URL(string: img),
-               let picture = try? await get(imageURL, cap: LinkPreviewRules.maxImageBytes, truncate: false, accept: "image/*", dialer: dialer,
-                                            pictureOf: match?.provider),
-               picture.response.contentType.isEmpty || picture.response.contentType.hasPrefix("image/") {
-                p.image = thumbnail(picture.response.body)
-            }
-            guard !p.title.isEmpty || !p.summary.isEmpty else { return nil }
-            return p
+        } catch {
+            return progress.get()
         }
     }
 
@@ -83,9 +139,9 @@ enum LinkPreviewFetcher {
     static func redirect(_ url: URL, dialer: PreviewDialer) async throws -> URL {
         guard LinkPreviewRules.fetchable(url), let host = url.host(percentEncoded: true),
               !host.contains(":"), LinkPreviewRules.ipv4(host) == nil,
-              let address = await vettedAddress(host),
+              let addresses = await vettedAddresses(host),
               let request = LinkPreviewHTTP.request(url, accept: "text/html,application/xhtml+xml") else { throw Failure.refused }
-        let response = try await exchange(request, host: host, address: address, cap: 64 * 1024, truncate: true, dialer: dialer)
+        let response = try await exchange(request, host: host, addresses: addresses, cap: 64 * 1024, truncate: true, dialer: dialer)
         guard let next = LinkPreviewHTTP.redirectTarget(response, from: url, hop: 0) else { throw Failure.refused }
         return next
     }
@@ -110,9 +166,9 @@ enum LinkPreviewFetcher {
             guard LinkPreviewRules.fetchable(url), let host = url.host(percentEncoded: true),
                   // An address written as the host is not fetched: the name is what TLS checks.
                   !host.contains(":"), LinkPreviewRules.ipv4(host) == nil,
-                  let address = await vettedAddress(host),
+                  let addresses = await vettedAddresses(host),
                   let request = LinkPreviewHTTP.request(url, accept: accept) else { throw Failure.refused }
-            let response = try await exchange(request, host: host, address: address, cap: cap, truncate: truncate, dialer: dialer)
+            let response = try await exchange(request, host: host, addresses: addresses, cap: cap, truncate: truncate, dialer: dialer)
             if response.isRedirect {
                 guard let next = LinkPreviewHTTP.redirectTarget(response, from: url, hop: hop) else { throw Failure.refused }
                 url = next
@@ -128,8 +184,58 @@ enum LinkPreviewFetcher {
     /// that vetted, public address before anything is sent; otherwise nothing is.
     static func exchange(_ request: Data, host: String, address: [UInt8], cap: Int, truncate: Bool,
                          dialer: PreviewDialer) async throws -> LinkPreviewHTTP.Response {
-        guard LinkPreviewRules.publicAddress(address) else { throw Failure.refused }
-        let channel = try await dialer.dial(host: host, address: address)
+        try await exchange(request, host: host, addresses: [address], cap: cap, truncate: truncate, dialer: dialer)
+    }
+
+    /// The same, dialing the host's vetted addresses in turn until one connects (at most
+    /// `maxAddresses`). A host with both kinds of address (X's picture host answers with an IPv6
+    /// address too) can't then be lost to the one kind this network can't reach. Every address
+    /// must be public; once one is connected, its answer is the answer (no retry elsewhere).
+    static func exchange(_ request: Data, host: String, addresses: [[UInt8]], cap: Int, truncate: Bool,
+                         dialer: PreviewDialer) async throws -> LinkPreviewHTTP.Response {
+        guard !addresses.isEmpty, addresses.allSatisfy(LinkPreviewRules.publicAddress) else { throw Failure.refused }
+        var lastError: Error = Failure.refused
+        let tried = Array(addresses.prefix(maxAddresses))
+        for (n, address) in tried.enumerated() {
+            let channel: PreviewChannel
+            // An address that never answers must not use up the whole preview while another waits.
+            let limit: TimeInterval? = n < tried.count - 1 ? dialCap : nil
+            do { channel = try await dial(dialer, host: host, address: address, within: limit) } catch {
+                try Task.checkCancellation()
+                lastError = error
+                continue
+            }
+            return try await exchange(request, on: channel, address: address, cap: cap, truncate: truncate)
+        }
+        throw lastError
+    }
+
+    /// At most this many of a host's addresses are dialed.
+    static let maxAddresses = 4
+    /// How long one address may take to connect while another of the host's is still to try.
+    static let dialCap: TimeInterval = 2.5
+
+    private struct Dialed: @unchecked Sendable { let channel: PreviewChannel }
+
+    /// `dialer.dial`, given up after `within` seconds (nil: no limit of its own). A connection
+    /// that is made after it was given up is closed at once.
+    private static func dial(_ dialer: PreviewDialer, host: String, address: [UInt8], within: TimeInterval?) async throws -> PreviewChannel {
+        guard let within else { return try await dialer.dial(host: host, address: address) }
+        return try await withThrowingTaskGroup(of: Dialed?.self) { group in
+            group.addTask { Dialed(channel: try await dialer.dial(host: host, address: address)) }
+            group.addTask { try await Task.sleep(for: .seconds(within)); return nil }
+            defer { group.cancelAll() }
+            let first = try await group.next() ?? nil
+            group.cancelAll()
+            // Whatever finishes after the first answer: a late connection is not kept.
+            while let late = try? await group.next() { if let late, late.channel !== first?.channel { late.channel.cancel() } }
+            guard let first else { throw Failure.timeout }
+            return first.channel
+        }
+    }
+
+    private static func exchange(_ request: Data, on channel: PreviewChannel, address: [UInt8], cap: Int,
+                                 truncate: Bool) async throws -> LinkPreviewHTTP.Response {
         defer { channel.cancel() }
         guard let remote = channel.remoteAddress, remote == address, LinkPreviewRules.publicAddress(remote) else {
             throw Failure.refused
@@ -146,10 +252,15 @@ enum LinkPreviewFetcher {
 
     /// The first of the host's addresses, if EVERY address it resolves to is public.
     static func vettedAddress(_ host: String) async -> [UInt8]? {
+        await vettedAddresses(host)?.first
+    }
+
+    /// All of the host's addresses, if EVERY one is public (and there is at least one).
+    static func vettedAddresses(_ host: String) async -> [[UInt8]]? {
         guard LinkPreviewRules.hostAllowed(host) else { return nil }
         let all = await resolve(host)
-        guard let first = all.first, all.allSatisfy(LinkPreviewRules.publicAddress) else { return nil }
-        return first
+        guard !all.isEmpty, all.allSatisfy(LinkPreviewRules.publicAddress) else { return nil }
+        return all
     }
 
     /// Every address the host resolves to is public (and there is at least one).

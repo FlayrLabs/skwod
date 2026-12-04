@@ -104,6 +104,8 @@ object LinkPreviewFetcher {
      */
     suspend fun preview(link: String, enabled: Boolean): LinkPreview? {
         if (!enabled || !LinkPreviewRules.fetchable(link) || systemProxyConfigured(link)) return null
+        // The text read so far: a slow picture costs only the picture, never the text.
+        var textOnly: LinkPreview? = null
         return withTimeoutOrNull(LinkPreviewRules.TIMEOUT_MS.toLong()) {
             withContext(Dispatchers.IO) {
                 // One budget for everything: each request may use only what is left of it.
@@ -114,30 +116,51 @@ object LinkPreviewFetcher {
                     var steps = match?.steps ?: listOf(LinkPreviewProviders.Step(LinkPreviewProviders.Kind.PAGE, link))
                     var got = LinkPreviewRules.Page()
                     var i = 0
-                    while (i < steps.size && !LinkPreviewProviders.complete(got)) {
+                    var stop = false
+                    /** Asks the next step; sets [stop] when a short link leads nowhere. */
+                    fun next() {
                         val step = steps[i++]
                         val m = match
                         // A provider's steps go only to the allowlisted hosts (a plain link: its own page).
                         if (m != null) {
-                            if (!LinkPreviewProviders.stepAllowed(step)) continue
+                            if (!LinkPreviewProviders.stepAllowed(step)) return
                             if (step.kind == LinkPreviewProviders.Kind.RESOLVE) {
-                                val location = redirect(client, step.url, deadline) ?: return@runCatching null
-                                val next = LinkPreviewProviders.resolved(location, m.provider) ?: return@runCatching null
-                                match = next; steps = next.steps; i = 0
-                                continue
+                                val location = redirect(client, step.url, deadline)
+                                val resolved = location?.let { LinkPreviewProviders.resolved(it, m.provider) }
+                                if (resolved == null) { stop = true; return }
+                                match = resolved; steps = resolved.steps; i = 0
+                                return
                             }
                         }
                         val only = if (m == null) null else LinkPreviewProviders.ENDPOINT_HOSTS
-                        val answer = if (step.kind.isJson) get(client, step.url, LinkPreviewRules.MAX_JSON_BYTES, Want.JSON, deadline, only)
+                        val answer = runCatching {
+                            if (step.kind.isJson) get(client, step.url, LinkPreviewRules.MAX_JSON_BYTES, Want.JSON, deadline, only)
                             else get(client, step.url, LinkPreviewRules.MAX_HTML_BYTES, Want.HTML, deadline, only)
+                        }.getOrNull()
                         if (answer != null) got = LinkPreviewProviders.merge(got, LinkPreviewProviders.parse(step.kind, answer.first, answer.second, m?.provider))
+                        if (got.title.isNotEmpty() || got.summary.isNotEmpty()) textOnly = LinkPreview(link, got.title, got.summary, got.site, null)
                     }
-                    val image = got.image?.let { get(client, it, LinkPreviewRules.MAX_IMAGE_BYTES, Want.IMAGE, deadline, null)?.first }?.let(::thumbnail)
+                    while (i < steps.size && !stop && !LinkPreviewProviders.complete(got)) next()
+                    if (stop || (got.title.isEmpty() && got.summary.isEmpty())) return@runCatching null
+                    // The picture: every candidate in order (the post's small rendition, then as given, then
+                    // its other media and its author); when all fail, the next step not yet asked may know another.
+                    var image: ByteArray? = null
+                    val tried = HashSet<String>()
+                    while (image == null) {
+                        for (c in LinkPreviewProviders.pictureCandidates(got, match?.provider)) {
+                            if (!tried.add(c)) continue
+                            image = runCatching { get(client, c, LinkPreviewRules.MAX_IMAGE_BYTES, Want.IMAGE, deadline, null, pictureOf = match?.provider)?.first }
+                                .getOrNull()?.let(::thumbnail)
+                            if (image != null) break
+                        }
+                        if (image != null || i >= steps.size) break
+                        next()
+                        if (stop) break
+                    }
                     LinkPreview(link, got.title, got.summary, got.site, image)
-                        .takeIf { it.title.isNotEmpty() || it.summary.isNotEmpty() }
                 }.getOrNull()
             }
-        }
+        } ?: textOnly
     }
 
     /**
@@ -160,11 +183,14 @@ object LinkPreviewFetcher {
      * HTML is cut at its cap; JSON and pictures past theirs are refused. [onlyHosts]: a provider's
      * endpoint, whose redirects may lead only to another of them.
      */
-    private fun get(client: OkHttpClient, start: String, cap: Int, want: Want, deadline: Long, onlyHosts: Set<String>?): Pair<ByteArray, String>? {
+    private fun get(client: OkHttpClient, start: String, cap: Int, want: Want, deadline: Long, onlyHosts: Set<String>?,
+                    pictureOf: LinkPreviewProviders.Provider? = null): Pair<ByteArray, String>? {
         var url = start
         repeat(4) { hop ->
             if (!LinkPreviewRules.fetchable(url)) return null
             if (!LinkPreviewProviders.hostListed(url, onlyHosts)) return null
+            // A provider's picture: it and every redirect only on that provider's image hosts.
+            if (!LinkPreviewProviders.pictureHopAllowed(url, pictureOf)) return null
             val req = request(url, want.accept)
             val left = (deadline - System.nanoTime()) / 1_000_000L
             if (left <= 0) return null

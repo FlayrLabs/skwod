@@ -191,7 +191,9 @@ object LinkPreviewRules {
     const val MAX_JSON_BYTES = 128 * 1024
     const val USER_AGENT = "Mozilla/5.0 (compatible; LinkPreview)"
 
-    data class Page(val title: String = "", val summary: String = "", val site: String = "", val image: String? = null)
+    /** [fallbacks]: the post's other pictures, tried in order when [image] fails (a later answer's, the author's). */
+    data class Page(val title: String = "", val summary: String = "", val site: String = "", val image: String? = null,
+                    val fallbacks: List<String> = emptyList())
 
     /**
      * May the device ask this host at all (before DNS)? Fails closed: a local name, a zone id,

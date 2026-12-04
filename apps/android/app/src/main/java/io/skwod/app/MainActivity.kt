@@ -96,24 +96,24 @@ class MainActivity : ComponentActivity() {
                     // protocol upgrade, "update required".
                     model.securityNotice?.let { (title, message) ->
                         val action = model.noticeAction
-                        androidx.compose.material3.AlertDialog(
+                        AlertDialog(
                             // Dismissing shows the NEXT queued notice: none is ever dropped.
                             onDismissRequest = { model.dismissNotice() },
                             confirmButton = {
-                                if (action != null) androidx.compose.material3.TextButton(onClick = { model.performNoticeAction() }) { androidx.compose.material3.Text(action.label) }
-                                else androidx.compose.material3.TextButton(onClick = { model.dismissNotice() }) { androidx.compose.material3.Text("OK") }
+                                if (action != null) TextButton(onClick = { model.performNoticeAction() }) { androidx.compose.material3.Text(action.label) }
+                                else TextButton(onClick = { model.dismissNotice() }) { androidx.compose.material3.Text("OK") }
                             },
-                            dismissButton = if (action != null) ({ androidx.compose.material3.TextButton(onClick = { model.dismissNotice() }) { androidx.compose.material3.Text("Not now") } }) else null,
+                            dismissButton = if (action != null) ({ TextButton(onClick = { model.dismissNotice() }) { androidx.compose.material3.Text("Not now") } }) else null,
                             title = { androidx.compose.material3.Text(title) },
                             text = { androidx.compose.material3.Text(message) },
                         )
                     }
                     // A tapped invite for a skwod we are already in: ask before joining anything.
                     model.confirmJoin?.let { join ->
-                        androidx.compose.material3.AlertDialog(
+                        AlertDialog(
                             onDismissRequest = { model.confirmJoin = null },
-                            confirmButton = { androidx.compose.material3.TextButton(onClick = { model.acceptPendingJoin() }) { androidx.compose.material3.Text("Join") } },
-                            dismissButton = { androidx.compose.material3.TextButton(onClick = { model.confirmJoin = null }) { androidx.compose.material3.Text("Not now") } },
+                            confirmButton = { TextButton(onClick = { model.acceptPendingJoin() }) { androidx.compose.material3.Text("Join") } },
+                            dismissButton = { TextButton(onClick = { model.confirmJoin = null }) { androidx.compose.material3.Text("Not now") } },
                             title = { androidx.compose.material3.Text("Join a server in ${join.skwodName}?") },
                             text = { androidx.compose.material3.Text("The link you opened is an invite to a server in ${join.skwodName}, a skwod you are already signed in to. Joining asks its members for that server's keys with your account there. Only join if you trust where the link came from.") },
                         )

@@ -173,6 +173,17 @@ fun FilledIconButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled
         contentAlignment = Alignment.Center) { Box(Modifier.alpha(if (enabled) 1f else 0.35f)) { content() } }
 }
 
+private val LocalDialogRow = staticCompositionLocalOf { false }
+
+/** In '98 a dialog's OK and Cancel are raised boxes; anywhere else a text button stays text. */
+@Composable
+fun TextButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, shape: Shape = ButtonDefaults.textShape,
+               colors: ButtonColors = ButtonDefaults.textButtonColors(), contentPadding: PaddingValues = ButtonDefaults.TextButtonContentPadding,
+               content: @Composable RowScope.() -> Unit) {
+    if (is98 && LocalDialogRow.current) Button(onClick, modifier, enabled, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), content = content)
+    else androidx.compose.material3.TextButton(onClick, modifier, enabled, shape, colors, contentPadding = contentPadding, content = content)
+}
+
 /** In '98 a switch is a check box. */
 @Composable
 fun Switch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, modifier: Modifier = Modifier, enabled: Boolean = true,
@@ -201,7 +212,9 @@ fun AlertDialog(onDismissRequest: () -> Unit, confirmButton: @Composable () -> U
             Box(Modifier.fillMaxWidth().background(Brush.horizontalGradient(listOf(Skwod98.Navy, Skwod98.TitleEnd))).padding(horizontal = 8.dp, vertical = 6.dp)) { title() }
         }
     })
-    androidx.compose.material3.AlertDialog(onDismissRequest, confirmButton, m, dismissButton, icon, bar, text, shape, containerColor, properties = properties)
+    // Only the bottom row's buttons get the raised box; links in the text stay plain.
+    fun boxed(b: @Composable () -> Unit): @Composable () -> Unit = { CompositionLocalProvider(LocalDialogRow provides true, content = b) }
+    androidx.compose.material3.AlertDialog(onDismissRequest, boxed(confirmButton), m, dismissButton?.let { boxed(it) }, icon, bar, text, shape, containerColor, properties = properties)
 }
 
 /** The raised edge drawn over the content, for panels that paint their own background. */

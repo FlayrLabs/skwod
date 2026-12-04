@@ -40,10 +40,9 @@
 //! routing metadata only; it cannot read what it fans out.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -55,26 +54,6 @@ use crate::rt::{server_topic, user_topic};
 use crate::state::{now_ms, AppState};
 use crate::structure::{channel_server, effective_permissions};
 
-#[derive(Deserialize)]
-pub struct WsQuery {
-    pub token: Option<String>,
-}
-
-/// Upgrade handler. Native clients pass the bearer token either as a header or `?token=`.
-///
-/// SECURITY / OPS: the `?token=` fallback exists because some native WebSocket clients can't set
-/// request headers on the upgrade. It puts a long-lived bearer token in the request URL, so it can
-/// leak into reverse-proxy / access logs and browser history. Two mitigations are in force:
-///   1. The `Authorization` header is preferred here in code order — a client that CAN set the
-///      header never puts its token in the query string.
-///   2. Operators MUST scrub `token` (and any query string on the WS upgrade path) from proxy and
-///      access logs. The bundled Caddy config does not log query strings for the WS route; any
-///      custom reverse proxy in front of this server must do the same.
-///
-/// If a short-lived single-use WS ticket is added later (a REST endpoint minting a ~30s one-time
-/// ticket the upgrade accepts instead of the long-lived token), it should slot in alongside the
-/// header path here without removing it — but that requires a coordinated client change to be
-/// useful, so it's intentionally deferred rather than shipped as unused, unexercised surface.
 /// Open sockets one account may have at once.
 pub(crate) const MAX_SOCKETS_PER_USER: u32 = 16;
 /// Text frames one connection may send per [`FRAME_WINDOW`]. A client subscribes to every
@@ -85,6 +64,16 @@ pub(crate) const FRAMES_PER_WINDOW: u32 = 600;
 pub(crate) const FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// Topics one connection may be subscribed to.
 pub(crate) const MAX_TOPICS: usize = 4096;
+/// Largest frame and message a client may send. Every client frame is a few hundred bytes of
+/// JSON (a subscribe names one topic id); this is far above that and far below axum's defaults
+/// (16 MiB a frame, 64 MiB a message), which let any signed-in account make the server buffer
+/// and parse 64 MiB at a time (audit 2026-12-03, M4). A frame whose header declares more is
+/// refused from its header, before its payload is read, and the socket is closed. Read side
+/// only: events the server writes (a 256 KiB ciphertext) are not limited by this.
+pub(crate) const MAX_CLIENT_FRAME: usize = 64 * 1024;
+/// The same for an account still in the waiting room (`admission.rs`): it may only subscribe
+/// to its own `user:` topic, to hear `join_approved`.
+pub(crate) const MAX_WAITING_FRAME: usize = 4 * 1024;
 /// Presence changes are written to the database and broadcast to every server the user is in:
 /// at most this many per [`FRAME_WINDOW`] per connection. (A real client changes status a
 /// handful of times an hour; the allowance covers "online, then straight to offline".) Extra
@@ -112,21 +101,26 @@ impl FrameBudget {
     }
 }
 
+/// Upgrade handler. The bearer token comes in the `Authorization` header, as on every REST route,
+/// and nowhere else.
+///
+/// SECURITY: a `?token=` query parameter is NOT accepted (it was until the next version, for
+/// WebSocket clients that could not set a header). A token in the URL lands in reverse-proxy and
+/// access logs, and a long-lived bearer token at rest in a log is a session for whoever reads it.
+/// Every client has sent the header since July 2026 (the Apple and Android apps, the core's
+/// realtime client), and builds older than `oldbuilds::MIN_BUILD` cannot use this server anyway.
+/// A token in the query string is ignored: without the header the upgrade is refused (401).
 pub async fn ws_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    Query(q): Query<WsQuery>,
     peer: Option<axum::Extension<crate::client_key::P2pPeer>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    // Prefer the Authorization header; fall back to `?token=` only when it's absent (see the
-    // SECURITY note above on why the query fallback is a last resort).
+    // The Authorization header only (see the SECURITY note above).
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
-        .or(q.token)
         .ok_or(ApiError::Unauthorized)?;
     let hash = Sha256::digest(token.as_bytes()).to_vec();
     // Opening the socket is a use of the session: it slides (auth.rs).
@@ -141,7 +135,10 @@ pub async fn ws_handler(
     if state.ws_conns.lock().await.get(&user_id).copied().unwrap_or(0) >= MAX_SOCKETS_PER_USER {
         return Err(ApiError::RateLimited);
     }
-    Ok(ws.on_upgrade(move |socket| connection(state, user_id, hash, socket)))
+    // The waiting room keeps its socket (it is how an app hears `join_approved`), with a
+    // smaller frame cap. Decided at the upgrade: an approval later does not need more.
+    let cap = if crate::admission::is_admitted(&state, &user_id).await? { MAX_CLIENT_FRAME } else { MAX_WAITING_FRAME };
+    Ok(ws.max_frame_size(cap).max_message_size(cap).on_upgrade(move |socket| connection(state, user_id, hash, socket)))
 }
 
 /// May `user_id` subscribe to `topic`?
@@ -813,4 +810,14 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
             broadcast_presence(&state, &user_id, "offline").await;
         }
     }
+}
+
+/// Tests: the upgrade request a client sends to `url`, the token in the `Authorization` header
+/// (the only place the server takes it from).
+#[cfg(test)]
+pub(crate) fn authed(url: &str, token: &str) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = url.into_client_request().expect("a websocket url");
+    req.headers_mut().insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().expect("a header value"));
+    req
 }

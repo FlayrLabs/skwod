@@ -1,6 +1,7 @@
 import SwiftUI
 import CryptoKit
 import AVKit
+import Combine
 import ImageIO
 import UniformTypeIdentifiers
 import Network
@@ -22,8 +23,34 @@ enum ChatTags {
     static let attach = "\u{2}skwod/attach|"
     static let music = "\u{2}skwod/music|"
 
+    /// What a body yields, kept by the body itself: every catch-up maps the whole window of
+    /// rows again (reply previews parse each row a second time), and the parts of a body never
+    /// change. Bounded, evicted under memory pressure; NSCache is thread-safe and each entry is
+    /// immutable.
+    private final class Box<T>: @unchecked Sendable { let value: T; init(_ v: T) { value = v } }
+    private static func cache<T>() -> NSCache<NSString, Box<T>> {
+        let c = NSCache<NSString, Box<T>>()
+        c.countLimit = 4000
+        c.totalCostLimit = 16 * 1024 * 1024   // keyed by the whole body: bounded by size too
+        return c
+    }
+    private static let parsedCache: NSCache<NSString, Box<(text: String, attachment: ChatAttachment?, music: MusicTrack?)>> = cache()
+    private static let mentionsCache: NSCache<NSString, Box<MentionPayload>> = cache()
+    private static let previewCache: NSCache<NSString, Box<LinkPreview?>> = cache()
+    private static func cached<T>(_ c: NSCache<NSString, Box<T>>, _ raw: String, _ make: (String) -> T) -> T {
+        let key = raw as NSString
+        if let hit = c.object(forKey: key) { return hit.value }
+        let value = make(raw)
+        c.setObject(Box(value), forKey: key, cost: raw.utf8.count)
+        return value
+    }
+
     /// Split a raw decrypted body into its renderable parts.
     static func parse(_ raw: String) -> (text: String, attachment: ChatAttachment?, music: MusicTrack?) {
+        cached(parsedCache, raw, parseUncached)
+    }
+
+    private static func parseUncached(_ raw: String) -> (text: String, attachment: ChatAttachment?, music: MusicTrack?) {
         // The mentions trailer never shows (`MentionCodec`).
         let body = MentionCodec.visible(raw)
         if body.hasPrefix(attach), let data = String(body.dropFirst(attach.count)).data(using: .utf8),
@@ -41,10 +68,12 @@ enum ChatTags {
     /// Who the message mentions, decoded from exactly the text `parse` returns: the body's
     /// trailer for a plain message, the caption's own for an attachment (offsets into the whole
     /// body would point at the wrong characters of a caption), none for a song.
-    static func mentions(_ raw: String) -> MentionPayload { MessageMentions.payload(raw) }
+    static func mentions(_ raw: String) -> MentionPayload { cached(mentionsCache, raw, MessageMentions.payload) }
 
     /// Build 54: the link preview inside a plain text message (`LinkPreviewWire`), if any.
-    static func linkPreview(_ raw: String) -> LinkPreview? {
+    static func linkPreview(_ raw: String) -> LinkPreview? { cached(previewCache, raw, linkPreviewUncached) }
+
+    private static func linkPreviewUncached(_ raw: String) -> LinkPreview? {
         let (rest, preview) = LinkPreviewWire.separate(raw)
         let body = MentionCodec.decode(rest).visible
         guard !body.hasPrefix(attach), !body.hasPrefix(music) else { return nil }
@@ -156,7 +185,7 @@ struct BlobStore {
             let piece = data.subdata(in: offset..<end)
             let meter = progress.map { UploadMeter(base: offset, total: data.count, report: $0) }
             let pbody: Data, presp: URLResponse
-            do { (pbody, presp) = try await URLSession.shared.upload(for: patch, from: piece, delegate: meter) } catch { throw AttachmentError.upload }
+            do { (pbody, presp) = try await URLSession.shared.upload(for: patch, from: piece, delegate: meter ?? NoRedirects.shared) } catch { throw AttachmentError.upload }
             let pstatus = (presp as? HTTPURLResponse)?.statusCode ?? 0
             guard pstatus == 204 else { throw Self.uploadError(status: pstatus, body: pbody) }
             offset = end
@@ -175,6 +204,11 @@ struct BlobStore {
     private final class UploadMeter: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         let base: Int, total: Int, report: Progress
         init(base: Int, total: Int, report: @escaping Progress) { self.base = base; self.total = total; self.report = report }
+        /// Like every request to the host: no redirect is followed (`NoRedirects`).
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            NoRedirects.follow(response, to: request)
+        }
         func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                         totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
             // Bytes the system has written — on a p2p skwod, to the local proxy, not yet to
@@ -194,7 +228,7 @@ struct BlobStore {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["url": url.absoluteString])
         let stream: URLSession.AsyncBytes, resp: URLResponse
-        do { (stream, resp) = try await URLSession.shared.bytes(for: req) } catch { throw MusicPreviewError.failed }
+        do { (stream, resp) = try await URLSession.shared.bytes(for: req, delegate: NoRedirects.shared) } catch { throw MusicPreviewError.failed }
         switch (resp as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200: break
         case 404, 405: stream.task.cancel(); throw MusicPreviewError.hostTooOld   // a host older than build 45
@@ -213,7 +247,7 @@ struct BlobStore {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["url": url.absoluteString])
         let stream: URLSession.AsyncBytes, resp: URLResponse
-        do { (stream, resp) = try await URLSession.shared.bytes(for: req) } catch { throw MusicPreviewError.failed }
+        do { (stream, resp) = try await URLSession.shared.bytes(for: req, delegate: NoRedirects.shared) } catch { throw MusicPreviewError.failed }
         guard (resp as? HTTPURLResponse)?.statusCode == 200, (resp.mimeType ?? "").lowercased().hasPrefix("image/") else {
             stream.task.cancel()
             throw MusicPreviewError.failed
@@ -275,7 +309,7 @@ struct BlobStore {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         let stream: URLSession.AsyncBytes, resp: URLResponse
-        do { (stream, resp) = try await URLSession.shared.bytes(for: req) } catch { throw AttachmentError.download }
+        do { (stream, resp) = try await URLSession.shared.bytes(for: req, delegate: NoRedirects.shared) } catch { throw AttachmentError.download }
         switch (resp as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200: break
         case 403, 404: stream.task.cancel(); throw AttachmentError.unavailable
@@ -311,7 +345,7 @@ struct BlobStore {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         let stream: URLSession.AsyncBytes, resp: URLResponse
-        do { (stream, resp) = try await URLSession.shared.bytes(for: req) } catch { throw AttachmentError.download }
+        do { (stream, resp) = try await URLSession.shared.bytes(for: req, delegate: NoRedirects.shared) } catch { throw AttachmentError.download }
         switch (resp as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200: break
         case 403, 404: stream.task.cancel(); throw AttachmentError.unavailable
@@ -838,6 +872,9 @@ private struct ImageAttachmentView: View {
     static let inlineEdge = 1024
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfProbe.hit(.media)
+        #endif
         Group {
             if let img = inline ?? AttachmentThumb.image(for: a) {
                 Button {
@@ -926,54 +963,163 @@ private struct FullImageView: View {
     }
 }
 
-/// An encrypted video: poster frame + play. A tap downloads and decrypts it, then opens it full
-/// screen with the system's playback controls (build 55; it used to play only in the row, with
-/// no way to make it bigger). Inside the app's own window, so app lock and screen security still
+/// The one player for chat videos played in their bubble (`InlineVideoRule`: one at a time, only
+/// while seen, only after a tap). Made when a video is first tapped and let go when it stops: rows
+/// never hold an `AVPlayer` of their own. Read only by `VideoAttachmentView`, so a video starting
+/// or stopping redraws video bubbles, never the message list or the composer.
+@MainActor @Observable
+final class InlineVideoCenter {
+    static let shared = InlineVideoCenter()
+
+    private var rule = InlineVideoRule<UUID>()
+    /// The row whose video holds the player.
+    var activeId: UUID? { rule.active }
+    private(set) var player: AVPlayer?
+    private(set) var playing = false
+    /// In the bubble a video starts muted; the speaker chip (or full screen) turns the sound on.
+    private(set) var muted = true
+    @ObservationIgnored private var status: AnyCancellable?
+
+    /// Play `id`'s decrypted file in its bubble, stopping whichever other video held the player.
+    func play(_ id: UUID, url: URL, muted startMuted: Bool = true) {
+        if rule.play(id) != nil || player == nil {
+            release()
+            let p = AVPlayer(url: url)
+            p.isMuted = startMuted
+            muted = startMuted
+            p.actionAtItemEnd = .pause
+            status = p.publisher(for: \.timeControlStatus)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] s in self?.playing = s != .paused }
+            player = p
+        }
+        guard let player else { return }
+        // At the end, again from the start.
+        if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0,
+           player.currentTime().seconds >= d - 0.1 {
+            player.seek(to: .zero)
+        }
+        player.play()
+    }
+
+    func setMuted(_ on: Bool) {
+        muted = on
+        player?.isMuted = on
+    }
+
+    /// `id` stops and the player goes (a stale stop from a replaced row changes nothing).
+    func stop(_ id: UUID) {
+        guard rule.stop(id) else { return }
+        release()
+    }
+
+    private func release() {
+        status = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        playing = false
+    }
+}
+
+/// An encrypted video: poster frame + play. A tap downloads and decrypts it (never before: videos
+/// are never fetched on their own, `AttachmentLimits.mayAutoDownload`) and plays it right in the
+/// bubble, muted, with a speaker chip to turn the sound on. One video plays at a time, and it stops
+/// when its row scrolls off or the conversation is left (`InlineVideoRule`). A tap on a playing
+/// video, or the expand chip, opens it full screen with sound (`ZoomableVideo`: zoom, controls),
+/// the same player carrying on; closing it goes back to the poster. Inside the app's own window, so app lock and screen security still
 /// cover it. Share (iPhone) / Show in Finder (Mac), the same as a full-size picture.
 private struct VideoAttachmentView: View {
     let a: ChatAttachment
     @EnvironmentObject private var app: AppState
     @StateObject private var loader = AttachmentLoader()
-    @State private var player: AVPlayer?
+    @Environment(\.chatOnScreen) private var chatOnScreen
+    @Environment(\.scenePhase) private var scenePhase
+    /// This bubble, for the one-at-a-time rule (the same video can be in two messages).
+    @State private var token = UUID()
+    /// Some of the bubble is in the visible part of the list.
+    @State private var visible = true
+    /// The player the full-screen view shows: kept while it is up, whatever the bubble does.
+    @State private var fullPlayer: AVPlayer?
     @State private var showFull = false
 
+    private var center: InlineVideoCenter { .shared }
+    private var inlinePlayer: AVPlayer? { center.activeId == token ? center.player : nil }
+    private var playingHere: Bool { inlinePlayer != nil && center.playing }
+
     var body: some View {
-        Button { Task { await open() } } label: {
+        Button { Task { await tapped() } } label: {
             ZStack {
-                poster
+                // Not while full screen is up: of two layers on one player only the newest shows
+                // the picture, so the bubble gives its layer up and shows the poster.
+                if let player = inlinePlayer, !showFull {
+                    PlayerSurface(player: player, scale: 1, offset: .zero, gravity: .resizeAspectFill)
+                        .frame(width: 340, height: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    poster
+                }
                 if loader.busy {
                     ProgressView().tint(.white)
-                } else {
+                } else if !playingHere {
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 44)).foregroundStyle(.white.opacity(0.9))
                         .shadow(radius: 6)
                 }
             }
-            .overlay(alignment: .topTrailing) {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
-                    .padding(6).background(.black.opacity(0.45), in: Circle()).padding(8)
-                    .accessibilityHidden(true)
-            }
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Play video \(a.name) full screen")
+        .accessibilityLabel(playingHere ? "Open video \(a.name) full screen" : "Play video \(a.name)")
+        .overlay(alignment: .topTrailing) {
+            Button { Task { await openFullScreen() } } label: {
+                chip("arrow.up.left.and.arrow.down.right")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open video \(a.name) full screen")
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if inlinePlayer != nil {
+                Button { center.setMuted(!center.muted) } label: {
+                    chip(center.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(center.muted ? "Unmute" : "Mute")
+            }
+        }
         .overlay(alignment: .bottomLeading) {
             if let error = loader.error {
                 Text(error).font(.skMicro).foregroundStyle(.orange).padding(6)
             }
         }
+        // Stops when it can't be seen: scrolled off, the conversation switched or hidden, the
+        // app in the background — never under its own full-screen view.
+        .onScrollVisibilityChange(threshold: 0.2) { now in visible = now; check() }
+        .onAppear { visible = true }
+        .onDisappear { visible = false; check() }
+        .onChange(of: chatOnScreen) { _, _ in check() }
+        .onChange(of: scenePhase) { _, _ in check() }
         #if os(iOS)
-        .fullScreenCover(isPresented: $showFull, onDismiss: { player?.pause() }) { fullScreen }
+        .fullScreenCover(isPresented: $showFull, onDismiss: closedFullScreen) {
+            // Clear: the chat shows through as the video is swiped down.
+            fullScreen.presentationBackground(.clear)
+        }
         #else
-        .sheet(isPresented: $showFull, onDismiss: { player?.pause() }) { fullScreen }
+        .sheet(isPresented: $showFull, onDismiss: closedFullScreen) { fullScreen }
         #endif
     }
 
     @ViewBuilder private var fullScreen: some View {
-        if let player, let url = loader.localURL {
-            FullVideoView(player: player, url: url, name: a.name)
+        if let fullPlayer, let url = loader.localURL {
+            FullVideoView(player: fullPlayer, url: url, name: a.name)
         }
+    }
+
+    /// The small dark round chip the bubble's controls use (the expand chip's look, as before).
+    private func chip(_ systemImage: String) -> some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+            .padding(6).background(.black.opacity(0.45), in: Circle()).padding(8)
     }
 
     @ViewBuilder private var poster: some View {
@@ -989,16 +1135,51 @@ private struct VideoAttachmentView: View {
         }
     }
 
-    private func open() async {
+    private func tapped() async {
+        switch InlineVideoRule<UUID>.tap(isActive: inlinePlayer != nil, playing: center.playing) {
+        case .openFullScreen:
+            await openFullScreen()
+        case .playInline:
+            // The download happens here, on the tap, and nowhere else.
+            await loader.fetch(a, app: app)
+            // Scrolled away or left while it downloaded: it waits for the next tap.
+            guard let url = loader.localURL, visible, chatOnScreen else { return }
+            center.play(token, url: url)
+        }
+    }
+
+    private func openFullScreen() async {
         await loader.fetch(a, app: app)
         guard let url = loader.localURL else { return }
-        if player == nil { player = AVPlayer(url: url) }
+        // Full screen plays with sound, as it always has (its own chip mutes it).
+        center.play(token, url: url, muted: false)
+        center.setMuted(false)
+        guard let player = inlinePlayer else { return }
+        fullPlayer = player
         showFull = true
-        player?.play()
+    }
+
+    private func closedFullScreen() {
+        // Back to the poster: the player is let go (a layer on it made now might not show the
+        // picture while the full-screen one is still going away). A tap plays it again.
+        fullPlayer?.pause()
+        fullPlayer = nil
+        center.stop(token)
+    }
+
+    /// Stop this bubble's video if it may not keep playing now (`InlineVideoRule.keeps`).
+    private func check() {
+        guard inlinePlayer != nil else { return }
+        if !InlineVideoRule<UUID>.keeps(visible: visible, chatOnScreen: chatOnScreen,
+                                        inBackground: scenePhase == .background, fullScreen: showFull) {
+            center.stop(token)
+        }
     }
 }
 
-/// A chat video, full screen: the system player (play, pause, scrub, volume) and a way out.
+/// A chat video, full screen: zoomable like a picture (`ZoomableVideo`: pinch 1×–4×, double tap,
+/// drag or scroll around while zoomed), play / pause / scrub / mute, and a way out. On iPhone a
+/// swipe down closes it too, at 1× only.
 private struct FullVideoView: View {
     let player: AVPlayer
     let url: URL
@@ -1006,11 +1187,9 @@ private struct FullVideoView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
-            VideoPlayer(player: player).ignoresSafeArea(edges: .bottom)
+        ZoomableVideo(player: player, onDismiss: close) {
             HStack(spacing: 12) {
-                Button { player.pause(); dismiss() } label: {
+                Button(action: close) {
                     Image(systemName: "xmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                         .frame(width: 36, height: 36).background(.black.opacity(0.5), in: Circle())
                 }
@@ -1039,9 +1218,9 @@ private struct FullVideoView: View {
         #if os(macOS)
         .frame(minWidth: 720, minHeight: 480)
         #endif
-        .onAppear { player.play() }
-        .onDisappear { player.pause() }
     }
+
+    private func close() { player.pause(); dismiss() }
 }
 
 /// An encrypted audio file: name + play/pause with elapsed progress, decrypted then played locally.

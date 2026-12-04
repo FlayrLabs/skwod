@@ -20,7 +20,7 @@ fn b64(v: &[u8]) -> String {
 
 /// A request with arbitrary headers and a binary body; `token` is optional (the capability
 /// download path sends none).
-async fn raw(app: &Router, method: &str, path: &str, token: Option<&str>, headers: &[(&str, &str)], body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+pub(crate) async fn raw(app: &Router, method: &str, path: &str, token: Option<&str>, headers: &[(&str, &str)], body: Vec<u8>) -> (StatusCode, Vec<u8>) {
     let mut req = Request::builder().method(method).uri(path);
     if let Some(t) = token {
         req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -900,7 +900,7 @@ async fn a_socket_that_stops_answering_pings_is_closed_and_the_device_becomes_wa
     let hash = crate::auth::token_hash(&token);
 
     // A healthy client (it reads, so it answers pings) stays connected well past the deadline.
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={token}")).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &token)).await.unwrap();
     let quiet = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
         while let Some(Ok(m)) = ws.next().await {
             if m.is_close() {
@@ -928,7 +928,7 @@ async fn a_device_that_announced_offline_is_wakeable_while_its_socket_lingers() 
     let addr = serve(&state).await;
     let (_, token) = signup(&app, "backgrounder").await;
     let hash = crate::auth::token_hash(&token);
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={token}")).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &token)).await.unwrap();
     ws.send(Message::Text(json!({"type":"presence","status":"online"}).to_string())).await.unwrap();
     ws.send(Message::Text(json!({"type":"ping"}).to_string())).await.unwrap();
     ws.next().await;

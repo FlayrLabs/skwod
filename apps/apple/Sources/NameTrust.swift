@@ -133,6 +133,14 @@ enum ContactTrust {
         return roster.contains { id, other in id != userId && WaitingTrust.skeleton(other) == shape }
     }
 
+    /// The same question asked of `shapes` (made from that book and roster): no name but this
+    /// one is reduced to its shape.
+    static func collides(userId: String, name: String, shapes: NameShapes) -> Bool {
+        let shape = WaitingTrust.skeleton(name)
+        guard !shape.isEmpty else { return false }
+        return shapes.isWorn(shape, byOtherThan: userId)
+    }
+
     /// What to show for `userId`, given the name the server (or a stored conversation) offers.
     ///
     /// - `roster`: accepted members of the servers the user shares (user id → name).
@@ -142,8 +150,12 @@ enum ContactTrust {
     ///   anything else is flagged. A lookup never raises a name above UNVERIFIED.
     /// - `overdue`: the lookup has gone unanswered too long (`lookupOverdue`): the name keeps
     ///   its place but gets the loud flag, not the quiet "not answered yet" one (build 52).
+    /// - `shapes`: `NameShapes(book:roster:)` of the same book and roster, when the caller keeps
+    ///   one (the contact book does): the answer is the same, without reducing every name in
+    ///   the book and the roster to its shape again on each call.
     static func display(userId: String, claimedName: String?, book: [String: Contact],
-                        roster: [String: String] = [:], lookup: Bool? = nil, overdue: Bool = false) -> Display {
+                        roster: [String: String] = [:], lookup: Bool? = nil, overdue: Bool = false,
+                        shapes: NameShapes? = nil) -> Display {
         if let mine = book[userId], mine.level >= .known, !mine.name.isEmpty {
             return Display(text: mine.name, badge: mine.level == .verified ? .verified : .none)
         }
@@ -151,7 +163,8 @@ enum ContactTrust {
         guard !WaitingTrust.normalize(name).isEmpty else { return Display(text: unknownName(userId), badge: .unconfirmed) }
         // A look-alike of someone the user would recognise gets the strong warning — and is
         // never shown under that name.
-        if collides(userId: userId, name: name, book: book, roster: roster) { return Display(text: unknownName(userId), badge: .impersonation) }
+        let lookalike = shapes.map { collides(userId: userId, name: name, shapes: $0) } ?? collides(userId: userId, name: name, book: book, roster: roster)
+        if lookalike { return Display(text: unknownName(userId), badge: .impersonation) }
         // So does a name no Skwod server issues (other scripts, invisible characters): on its own.
         if WaitingTrust.hasUnusualCharacters(name) { return Display(text: unknownName(userId), badge: .impersonation) }
         if lookup == false { return Display(text: unknownName(userId), badge: .mismatch) }
@@ -178,9 +191,11 @@ enum ContactTrust {
     /// a name at all. So a server that swaps two members' names in its list changes nothing
     /// for people the user knows, and cannot pass anyone off as them.
     static func authorLabel(userId: String?, claimedName: String?, book: [String: Contact],
-                            roster: [String: String] = [:], lookup: Bool? = nil, overdue: Bool = false) -> String {
+                            roster: [String: String] = [:], lookup: Bool? = nil, overdue: Bool = false,
+                            shapes: NameShapes? = nil) -> String {
         guard let userId, !userId.isEmpty else { return "Unknown member" }
-        return display(userId: userId, claimedName: claimedName, book: book, roster: roster, lookup: lookup, overdue: overdue).spoken
+        return display(userId: userId, claimedName: claimedName, book: book, roster: roster, lookup: lookup, overdue: overdue,
+                       shapes: shapes).spoken
     }
 
     /// Record a name at a level. Server-claimed data (`.unverified`) never renames, re-levels or
@@ -426,3 +441,24 @@ enum CallLabel {
     }
 }
 
+
+/// The look-alike shapes (`WaitingTrust.skeleton`) of every name the user would recognise: the
+/// KNOWN and VERIFIED contacts in the book and the accepted members in the roster — what
+/// `ContactTrust.collides` compares a name against. Each shape costs several Unicode passes,
+/// and a conversation asks for a name per row, per catch-up: worked out once per book and
+/// roster (the contact book keeps one until either changes), not once per name per call.
+struct NameShapes: Equatable {
+    /// shape → the user ids wearing a name of that shape.
+    private var owners: [String: Set<String>] = [:]
+
+    init(book: [String: Contact], roster: [String: String]) {
+        for (id, c) in book where c.level >= .known { owners[WaitingTrust.skeleton(c.name), default: []].insert(id) }
+        for (id, name) in roster { owners[WaitingTrust.skeleton(name), default: []].insert(id) }
+    }
+
+    /// Does someone other than `userId` wear a name of this shape?
+    func isWorn(_ shape: String, byOtherThan userId: String) -> Bool {
+        guard let ids = owners[shape] else { return false }
+        return ids.contains { $0 != userId }
+    }
+}

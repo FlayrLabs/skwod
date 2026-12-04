@@ -1,0 +1,199 @@
+# Publish and sign the server image: the second half of image.yml, ALWAYS run from `main`.
+#
+# image.yml (on a `skwod-v<n>` tag) builds and smoke-tests the image, then calls this file as
+#   uses: FlayrLabs/skwod/.github/workflows/image-publish.yml@main
+# Why a separate file at `@main` (audit 2026-12-03, M11): a tag runs the workflow files of the
+# commit it points at, so any check inside image.yml can be deleted by whoever tags a commit
+# that changes image.yml. This file is read from `main`, which only reviewed pull requests
+# change, and so are the guard scripts it runs (it checks out `main`, not the tagged commit).
+# The cosign certificate names THIS file at refs/heads/main as the signer (keyless signing
+# certifies the called workflow), and deploy/verify-image.sh accepts only that identity for new
+# builds. A tag whose image.yml skips this file can still sign something, but under its own
+# identity, which verify-image.sh refuses.
+#
+# Rules for this file (CODEOWNERS covers .github/):
+#   - Only `workflow_call`. Never pull_request / pull_request_target.
+#   - Everything that decides is read from `main`: deploy/image-release-guard.sh,
+#     deploy/verify-image.sh. From the tagged commit it reads only apps/apple/project.yml (the
+#     build number), as data.
+#   - It refuses unless: the caller is image.yml of FlayrLabs/skwod; the ref is a `skwod-v<n>`
+#     tag whose <n> equals CURRENT_PROJECT_VERSION at the tagged commit and the build job's
+#     number; the tagged commit is on `main`.
+#   - The job runs behind the `release` environment (required reviewers, tag rule `skwod-v*`;
+#     Settings, docs/GOING-PUBLIC.md). `packages: write` and `id-token: write` exist only here.
+#   - Fails closed: a registry read that fails stops the run; it is never read as "nothing
+#     published yet". `<n>` is never overwritten and `latest` only moves forward.
+#   - No `secrets.*` other than the automatic GITHUB_TOKEN. Actions are pinned to commit SHAs.
+name: image-publish
+
+on:
+  workflow_call:
+    inputs:
+      build:
+        description: the build number the build job computed (checked again here)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/flayrlabs/skwod-server
+
+jobs:
+  publish:
+    if: github.repository == 'FlayrLabs/skwod'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # A maintainer approves each publish (Settings → Environments → release → Required
+    # reviewers; docs/GOING-PUBLIC.md). Without that setting the environment only names the run.
+    environment: release
+    permissions:
+      contents: read
+      packages: write   # push to ghcr.io/flayrlabs/skwod-server
+      id-token: write   # cosign keyless: the OIDC token Fulcio certifies
+    env:
+      BUILD_IN: ${{ inputs.build }}
+    steps:
+      # The guard scripts and verify-image.sh come from main, never from the tagged commit.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0   # the whole history of main, to check the tagged commit is on it
+
+      - name: Release guard, from main (caller, tag = build number, tagged commit on main)
+        id: guard
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          CALLER: ${{ github.workflow_ref }}
+        run: |
+          deploy/test-image-release-guard.sh >/dev/null
+          case "$CALLER" in
+            "FlayrLabs/skwod/.github/workflows/image.yml@refs/tags/skwod-v"*) ;;
+            *) echo "::error::called by '$CALLER', not by image.yml on a skwod-v tag"; exit 1 ;;
+          esac
+          git cat-file -e "$GITHUB_SHA^{commit}" 2>/dev/null \
+            || { echo "::error::the tagged commit $GITHUB_SHA is not in main's history"; exit 1; }
+          deploy/image-release-guard.sh on-main "$GITHUB_SHA" HEAD
+          git show "$GITHUB_SHA:apps/apple/project.yml" > "$RUNNER_TEMP/project.yml"
+          n="$(deploy/image-release-guard.sh build-number "$REF_NAME" "$RUNNER_TEMP/project.yml")"
+          [ "$n" = "$BUILD_IN" ] || { echo "::error::the build job says build '$BUILD_IN', the tag says $n"; exit 1; }
+          echo "build=$n" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: skwod-server-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+
+      # Before anything is pushed: never overwrite a published build, never move latest back.
+      # Fails closed: the package exists, so a failed read is an error, not "first publish".
+      - name: Publish guard (build is new, and newer than latest)
+        env:
+          BUILD: ${{ steps.guard.outputs.build }}
+        run: |
+          command -v skopeo >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          tags="$(skopeo list-tags --authfile "$HOME/.docker/config.json" "docker://$IMAGE")" \
+            || { echo "::error::could not list $IMAGE's tags; refusing to publish blind"; exit 1; }
+          if jq -e --arg t "$BUILD" '.Tags | index($t)' <<<"$tags" >/dev/null; then
+            echo "::error::$IMAGE:$BUILD is already published; builds are never overwritten"; exit 1
+          fi
+          current=""
+          if jq -e '.Tags | index("latest")' <<<"$tags" >/dev/null; then
+            current="$(skopeo inspect --authfile "$HOME/.docker/config.json" --override-os linux --override-arch amd64 \
+              "docker://$IMAGE:latest" | jq -r '.Labels["org.opencontainers.image.version"] // ""')" \
+              || { echo "::error::could not read the build latest carries"; exit 1; }
+            [ -n "$current" ] || { echo "::error::latest carries no org.opencontainers.image.version"; exit 1; }
+          fi
+          deploy/image-release-guard.sh newer "$BUILD" "$current"
+
+      # --all keeps the attestation manifests; --preserve-digests refuses to push anything but
+      # the exact tested bytes.
+      - name: Push the tested images (per architecture)
+        env:
+          BUILD: ${{ steps.guard.outputs.build }}
+          DIR: ${{ runner.temp }}/images
+        run: |
+          for arch in amd64 arm64; do
+            skopeo copy --all --preserve-digests --retry-times 3 \
+              --authfile "$HOME/.docker/config.json" \
+              --digestfile "$DIR/$arch.digest" \
+              "oci-archive:$DIR/skwod-server-$arch.tar" "docker://$IMAGE:$BUILD-$arch"
+            echo "$arch: $IMAGE@$(cat "$DIR/$arch.digest")"
+          done
+
+      # `<n>` and `latest` appear only once the merged image is signed and the signature
+      # verified, so a failed run can simply be re-run on the same tag.
+      - name: Merge into one multi-arch image (candidate)
+        id: merge
+        env:
+          BUILD: ${{ steps.guard.outputs.build }}
+          DIR: ${{ runner.temp }}/images
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$BUILD-candidate" \
+            "$IMAGE@$(cat "$DIR/amd64.digest")" "$IMAGE@$(cat "$DIR/arm64.digest")"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$BUILD-candidate" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::could not read the merged digest"; exit 1; }
+          docker buildx imagetools inspect "$IMAGE@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Sign (cosign keyless; the certificate names this file at refs/heads/main)
+        env:
+          DIGEST: ${{ steps.merge.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+      - name: Verify the way hosts do (deploy/verify-image.sh, from main)
+        env:
+          DIGEST: ${{ steps.merge.outputs.digest }}
+        run: deploy/verify-image.sh "$IMAGE@$DIGEST"
+
+      - name: Tag the signed image with its build number
+        env:
+          BUILD: ${{ steps.guard.outputs.build }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
+        run: docker buildx imagetools create -t "$IMAGE:$BUILD" "$IMAGE@$DIGEST"
+
+      - name: Move latest to the signed image (re-checked, forward only, fails closed)
+        env:
+          BUILD: ${{ steps.guard.outputs.build }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
+        run: |
+          tags="$(skopeo list-tags --authfile "$HOME/.docker/config.json" "docker://$IMAGE")" \
+            || { echo "::error::could not list $IMAGE's tags; latest stays where it is"; exit 1; }
+          current=""
+          if jq -e '.Tags | index("latest")' <<<"$tags" >/dev/null; then
+            current="$(skopeo inspect --authfile "$HOME/.docker/config.json" --override-os linux --override-arch amd64 \
+              "docker://$IMAGE:latest" | jq -r '.Labels["org.opencontainers.image.version"] // ""')" \
+              || { echo "::error::could not read the build latest carries; latest stays where it is"; exit 1; }
+            [ -n "$current" ] || { echo "::error::latest carries no org.opencontainers.image.version"; exit 1; }
+          fi
+          deploy/image-release-guard.sh newer "$BUILD" "$current"
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE@$DIGEST"
+
+      - name: Summary
+        env:
+          BUILD: ${{ steps.guard.outputs.build }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
+        run: |
+          {
+            echo "## skwod-server build $BUILD"
+            echo
+            echo "Tags: \`$IMAGE:$BUILD\`, \`$IMAGE:latest\` (linux/amd64, linux/arm64)"
+            echo
+            echo "Digest (put it in deploy/image.lock and docs/UNRAID.md, and in the release notes):"
+            echo
+            echo "    $IMAGE@$DIGEST"
+            echo
+            echo "Verify: \`deploy/verify-image.sh $IMAGE@$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"

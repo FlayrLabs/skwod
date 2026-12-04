@@ -43,20 +43,27 @@ enum UpdateManifest {
         case invalid
     }
 
+    /// What the Mac reads from the same statement (audit M13): when it was issued, whether it
+    /// has expired, and the macOS build the release names (`macos.build`; nil in a statement
+    /// from before it was added).
+    struct Statement: Equatable {
+        let issued: Int
+        let expired: Bool
+        let macBuild: Int?
+    }
+
+    /// Verify and read the statement's freshness facts (the same checks as `read`).
+    static func statement(_ manifest: Data, publisherKeyB64: String = publisherKeyB64, now: Date = Date()) -> Statement? {
+        guard let checked = verified(manifest, publisherKeyB64: publisherKeyB64, now: now) else { return nil }
+        let (statement, issued, expires) = checked
+        let mac = (statement["macos"] as? [String: Any]).flatMap { int($0["build"]) }
+        return Statement(issued: issued, expired: now.timeIntervalSince1970 >= TimeInterval(expires), macBuild: mac)
+    }
+
     /// Verify and read a manifest. Parsing happens after the signature check, never before.
     static func read(_ manifest: Data, publisherKeyB64: String = publisherKeyB64, now: Date = Date()) -> Outcome {
-        guard let root = try? JSONSerialization.jsonObject(with: manifest) as? [String: Any],
-              let signedB64 = root["signed"] as? String, let sigB64 = root["signed_sig"] as? String,
-              let raw = Data(base64Encoded: signedB64), let sig = Data(base64Encoded: sigB64),
-              !raw.isEmpty, raw.count <= maxStatementBytes, sig.count == 64,
-              let keyBytes = Data(base64Encoded: publisherKeyB64),
-              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
-              key.isValidSignature(sig, for: Data(label.utf8) + raw),
-              let statement = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-              int(statement["v"]) == 1,
-              let issued = int(statement["issued"]), let expires = int(statement["expires"]), issued < expires,
-              TimeInterval(issued) <= now.timeIntervalSince1970 + maxSkew
-        else { return .invalid }
+        guard let checked = verified(manifest, publisherKeyB64: publisherKeyB64, now: now) else { return .invalid }
+        let (statement, _, expires) = checked
         let expired = now.timeIntervalSince1970 >= TimeInterval(expires)
         guard let entry = statement["ios"] as? [String: Any], let build = int(entry["build"]) else {
             return .valid(ios: nil, expired: expired)
@@ -69,6 +76,24 @@ enum UpdateManifest {
             expired: expired
         )
         return .valid(ios: release, expired: expired)
+    }
+
+    /// The statement, its `issued` and its `expires`, once the signature over exactly the bytes
+    /// that arrived has verified. Nothing is parsed before that.
+    private static func verified(_ manifest: Data, publisherKeyB64: String, now: Date) -> ([String: Any], Int, Int)? {
+        guard let root = try? JSONSerialization.jsonObject(with: manifest) as? [String: Any],
+              let signedB64 = root["signed"] as? String, let sigB64 = root["signed_sig"] as? String,
+              let raw = Data(base64Encoded: signedB64), let sig = Data(base64Encoded: sigB64),
+              !raw.isEmpty, raw.count <= maxStatementBytes, sig.count == 64,
+              let keyBytes = Data(base64Encoded: publisherKeyB64),
+              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
+              key.isValidSignature(sig, for: Data(label.utf8) + raw),
+              let statement = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              int(statement["v"]) == 1,
+              let issued = int(statement["issued"]), let expires = int(statement["expires"]), issued < expires,
+              TimeInterval(issued) <= now.timeIntervalSince1970 + maxSkew
+        else { return nil }
+        return (statement, issued, expires)
     }
 
     /// The only places an "update" button may lead: https on Apple's two hosts, default port,
@@ -87,5 +112,47 @@ enum UpdateManifest {
         let d = n.doubleValue
         guard d == d.rounded(), abs(d) < 9e15 else { return nil }
         return n.intValue
+    }
+}
+
+/// Is the Mac being held on an older build (audit M13)? Sparkle's feed is signed but carries no
+/// date, so an old, validly signed feed can be served again and the Mac would never hear of
+/// the newer build. The Mac therefore also reads the signed release statement (`manifest.json`,
+/// the same file and key as iOS and Android) and remembers the newest one it has seen. It is
+/// "stale" — told to the user, on automatic checks too — when the statement:
+///
+/// - does not verify (a manifest was served, but not the publisher's),
+/// - has expired (120 days by default: nothing proves it is still the latest),
+/// - was issued before one this Mac already saw, or names an older macOS build than one it
+///   already saw (a replayed statement), or
+/// - names a newer macOS build that Sparkle's feed then does not offer (`SparkleUpdater`).
+///
+/// A network failure is none of these: nothing is said, as before.
+enum UpdateFreshness {
+    /// The newest statement this Mac has seen: when it was issued, and its macOS build.
+    struct Seen: Codable, Equatable {
+        var issued: Int = 0
+        var macBuild: Int = 0
+    }
+
+    enum Verdict: Equatable {
+        /// Nothing newer than this build, and the statement is fresh.
+        case current
+        /// The statement names a newer macOS build: Sparkle's feed must offer it.
+        case newer(build: Int)
+        /// See the type's rules.
+        case stale
+    }
+
+    static func judge(_ statement: UpdateManifest.Statement?, currentBuild: Int, seen: Seen) -> (Verdict, Seen) {
+        guard let statement else { return (.stale, seen) }
+        if statement.issued < seen.issued { return (.stale, seen) }
+        if let mac = statement.macBuild, mac < seen.macBuild { return (.stale, seen) }
+        var next = seen
+        next.issued = statement.issued
+        if let mac = statement.macBuild { next.macBuild = max(seen.macBuild, mac) }
+        if statement.expired { return (.stale, next) }
+        if next.macBuild > currentBuild { return (.newer(build: next.macBuild), next) }
+        return (.current, next)
     }
 }

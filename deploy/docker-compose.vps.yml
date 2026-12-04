@@ -48,7 +48,16 @@ services:
       start_period: 15s
 
   caddy:
-    image: caddy:2-alpine
+    # Pinned by digest (the multi-arch index): a tag can be moved by whoever can push to it, and
+    # this container holds the TLS keys. The tag is kept for reading only; the digest decides.
+    # To refresh (2026-12-03 was the last time), take the new index digest from either of:
+    #   docker buildx imagetools inspect caddy:2-alpine        (the "Digest:" line)
+    #   T=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/caddy:pull" | jq -r .token)
+    #   curl -sI -H "Authorization: Bearer $T" \
+    #     -H "Accept: application/vnd.oci.image.index.v1+json" \
+    #     -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+    #     https://registry-1.docker.io/v2/library/caddy/manifests/2-alpine | grep -i docker-content-digest
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     depends_on:
       - skwod

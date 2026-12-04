@@ -3,7 +3,7 @@
 //! Invariant #4 (SECURITY.md): notifications carry NO plaintext, and no scope or message id
 //! either — a wake says "sync", nothing more; the device fetches and decrypts on receipt.
 //! Three registration shapes end here (docs/PUSH.md): a gateway wake credential (current
-//! apps), raw tokens for the gateway (builds <= 45), and a direct token for an operator with
+//! apps), raw tokens for the gateway (builds <= 44), and a direct token for an operator with
 //! its own APNs/FCM keys. This module also decides WHO is woken for a message
 //! ([`channel_recipients`], [`without_blockers`]).
 
@@ -27,7 +27,7 @@ pub fn routes() -> Router<AppState> {
 ///
 /// - **direct** (operators with their own APNs/FCM keys): `{ "token", "platform" }`;
 /// - **blind gateway** (everyone else on iOS): `{ "provider": "gateway", "gateway": "<url>",
-///   "wake_credential": "w1.…" }` (builds <= 45: `"apns_token": "<hex>", "voip_token":
+///   "wake_credential": "w1.…" }` (builds <= 44: `"apns_token": "<hex>", "voip_token":
 ///   "<hex or null>", "topic": "<bundle id>"` in its place), plus an optional `"device_id"`
 ///   so removing that device removes exactly this registration. A session that is bound to a
 ///   device (`AuthUser::device_id`) registers as that device whatever the body says.
@@ -44,9 +44,10 @@ pub struct RegisterToken {
     /// Gateway shape only, optional: 16–32 chars of `[A-Za-z0-9_-]` the device made up for THIS
     /// skwod. Sent back with every wake (see `gateway.rs`).
     pub wake_tag: Option<String>,
-    /// Gateway shape, build >= 46: the capability the device got from the gateway
-    /// (`POST <gateway>/v1/register`, docs/PUSH.md). Sent INSTEAD of `apns_token`, `voip_token`,
-    /// `topic` and `wake_tag` — with it, this server never learns the device's push tokens.
+    /// Gateway shape, build >= 45 (the server and the Apple app both, from tag `skwod-v45`):
+    /// the capability the device got from the gateway (`POST <gateway>/v1/register`,
+    /// docs/PUSH.md). Sent INSTEAD of `apns_token`, `voip_token`, `topic` and `wake_tag` —
+    /// with it, this server never learns the device's push tokens.
     pub wake_credential: Option<String>,
 }
 
@@ -253,7 +254,7 @@ async fn register_gateway(state: &AppState, auth: &AuthUser, headers: &axum::htt
         return Err(ApiError::BadRequest("device_id"));
     }
     // The device the SESSION speaks for is the registration's device, whatever the body says
-    // (and when it says nothing — the raw shape of builds <= 45 never did): removing a device
+    // (and when it says nothing — the raw shape of builds <= 44 never did): removing a device
     // then removes exactly its registrations.
     let mut req = req;
     if auth.device_id.is_some() {

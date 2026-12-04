@@ -132,16 +132,22 @@ trusted as the server itself. Two safe choices:
   ```
 
   `verify-image.sh` runs `cosign verify` (cosign 3 or newer). It pins the signer to the source
-  repository's image workflow, run on a `skwod-v<n>` release tag (keyless
-  Sigstore; the signature is in the public Rekor log). Each release's notes carry the digest, and
-  so does the image workflow's run summary. The publishing and signing procedure is in
+  repository's publish workflow as it is on `main` (`image-publish.yml@refs/heads/main`, which
+  the image workflow calls on a `skwod-v<n>` release tag), or, for the builds published before
+  that change (45 to 56), to the image workflow on that build's own tag together with the exact
+  commit it was built from (keyless Sigstore; the signature is in the public Rekor log).
+  Where to find a digest: the image workflow's run summary, the release notes (from build 57,
+  `publish-release.sh` adds it), and for the build the Unraid template names,
+  [`deploy/image.lock`](../deploy/image.lock) in this repository. `verify-image.sh` accepts any
+  signed build, older ones included: check that the digest is the build you meant. The publishing and signing procedure is in
   `RELEASE-SIGNING.md`, under *The Docker image*. To update, change the digest on purpose; nothing
   updates behind your back.
-- **`:latest`, for Unraid's "check for updates".** The Unraid template uses
-  `ghcr.io/flayrlabs/skwod-server:latest`. The image workflow moves that tag only after the new
-  build has passed its smoke test on both architectures and its signature has been verified. You
-  still trust whoever can run that workflow, so if you want to decide each update yourself, pin a
-  digest in the template instead ([UNRAID.md](UNRAID.md#updating)).
+- **A build number, on Unraid.** The Unraid template names one build number (for example
+  `ghcr.io/flayrlabs/skwod-server:56`): it changes only when you change it, and
+  [UNRAID.md](UNRAID.md#check-that-the-image-is-the-signed-one) shows how to check that exact
+  image's signature. `:latest` also exists, for Unraid's "check for updates"; the image workflow
+  moves it only to a smoke-tested, signed build, but Unraid then installs it without checking
+  the signature ([UNRAID.md](UNRAID.md#automatic-updates-with-latest)).
 
 **The admin page is on this machine only.** The compose file publishes port 3477 on
 `127.0.0.1`, not on your LAN. The page is plain HTTP, and until the skwod has an owner it shows
@@ -477,8 +483,8 @@ All optional environment variables of `skwod run`; the defaults suit a group of 
 | `SKWOD_ADMIN_LOCAL_PEERS` | none | Addresses or CIDRs, besides this machine, that the admin page treats as this machine: they may see the **owner setup code**, and password sign-ins from each get their own allowance, outside the network's slowdown. The page is plain HTTP: name only addresses on the host itself, or your own computer. The container's gateway counts by itself only on a Docker default bridge network (172.16.0.0/12, or 192.168.0.0/16 in /20 or larger); other networks need it named here, and macvlan/ipvlan (Unraid br0) is not supported for `local` access. **Locked out in `lan` mode** (the page answers *"busy, try again shortly"* or signs in very slowly because something on the network keeps guessing): add your own computer's address here and restart, or switch to `SKWOD_ADMIN_ACCESS=local`, restart, and sign in through an SSH tunnel with the new one-time token from the log. |
 | `SKWOD_MAX_UPLOAD_MB` | `100` | The largest **single file** a member may send, in megabytes (1 to 1900). The apps read it from the server, refuse a larger file before encrypting it and show this number; the server refuses it too, whatever the app believed. |
 | `SKWOD_BLOB_QUOTA_MB` | `5120` | Attachment storage one account may hold (declared sizes of all its uploads). A member who hits it is told to delete messages with attachments or ask you for more. |
-| `SKWOD_BLOB_FREE_FLOOR_MB` | `1024` | Uploads are refused while the data volume has less free space than this, so attachments cannot fill your disk. |
-| `SKWOD_MESSAGE_QUOTA_MB` | `512` | Message storage one account may hold: the ciphertext of its channel messages, DM rows, reactions and attachment descriptions. `0` = unlimited. One message is at most 256 KiB whatever this says. The same free-space floor applies: below `SKWOD_BLOB_FREE_FLOOR_MB` no new message is stored either. |
+| `SKWOD_BLOB_FREE_FLOOR_MB` | `1024` | Uploads are refused while the data volume has less free space than this, so attachments cannot fill your disk. Checked when an upload starts and again before every chunk is written. |
+| `SKWOD_MESSAGE_QUOTA_MB` | `512` | Message storage one account may hold: the ciphertext of its channel messages, DM rows, reactions and attachment descriptions, and the mention lists stored with its messages (at most 64 ids each; deleted with the message). `0` = unlimited. One message is at most 256 KiB whatever this says. The same free-space floor applies: below `SKWOD_BLOB_FREE_FLOOR_MB` no new message is stored either. |
 | `SKWOD_INVITE_PENDING_SIGNUPS` | `10` | How many accounts created with one invite may be waiting (admitted to no server) at once. Approve the request, or delete the account, to free a place. |
 | `SKWOD_TRUSTED_PROXIES` | none | Reverse proxies whose `X-Forwarded-For` is believed, as IPs/CIDRs. **Nothing is trusted by default, not even loopback** (it was, before build 45): if you run your own reverse proxy on the same machine, set `127.0.0.1,::1`, or every member shares one rate-limit bucket. The bundled VPS compose file already names its Caddy. The address used is the right-most `X-Forwarded-For` entry (over every header line) that is not itself one of these proxies, so a chain of proxies works when each is listed. A header with anything that is not an address is ignored (the peer is used). |
 | `SKWOD_PUSH_GATEWAYS` | the build's | Push-gateway hosts this skwod will call. Official builds carry the publisher's gateway as the default; a build without one lets the instance owner's own app choose the host, and nobody else. |

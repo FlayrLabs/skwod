@@ -96,9 +96,8 @@ enum SharedContainer {
     /// would be a second copy of this one. What brings an account back is the recovery key.
     /// Set on every open — SQLite recreates `-wal` / `-shm`, and the flag is per file.
     static func excludeCacheFromBackup(forWorkspace id: String) {
-        let base = cachePath(forWorkspace: id)
-        for suffix in ["", "-wal", "-shm", "-journal", ".unreadable"] {
-            var url = URL(fileURLWithPath: base + suffix)
+        for path in CacheFiles.all(cachePath: cachePath(forWorkspace: id)) {
+            var url = URL(fileURLWithPath: path)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             var values = URLResourceValues()
             values.isExcludedFromBackup = true

@@ -21,31 +21,73 @@ import UniformTypeIdentifiers
 /// - Redirects (at most 3, https only) are followed here, each hop resolved, vetted and dialed
 ///   the same way; the picture too.
 /// - With any system proxy configured, nothing is fetched (neither around nor through it).
-/// - 5 seconds in all; at most 512 KB of HTML (cut) and 1 MB of picture (refused). The picture
+/// - 8 seconds in all; at most 512 KB of HTML (cut), 128 KB of JSON and 1 MB of picture (refused). The picture
 ///   is redrawn here as a small JPEG with no metadata (`thumbnail`).
 enum LinkPreviewFetcher {
     enum Failure: Error { case refused, tooLarge, notHTML, timeout }
 
     /// The preview for `link`, or nil (setting off, proxy, refused, nothing usable, too slow).
+    /// A link to one of the big sites in `LinkPreviewProviders` is previewed through that site's
+    /// own steps (its page, its oEmbed, its embed page; for X a third party only when X's page
+    /// gives nothing); any other link through its page. Every request goes through `get`.
     static func preview(for link: String) async -> LinkPreview? {
         guard LinkPreviewSetting.isOn(), !systemProxyConfigured(), let url = URL(string: link), LinkPreviewRules.fetchable(url) else { return nil }
         let dialer = NWPreviewDialer()
         return try? await withDeadline(LinkPreviewRules.timeout) {
-            let page = try await get(url, cap: LinkPreviewRules.maxHTMLBytes, truncate: true,
-                                     accept: "text/html,application/xhtml+xml", dialer: dialer)
-            let type = page.response.contentType
-            guard type.isEmpty || type.contains("html") else { throw Failure.notHTML }
-            let html = String(data: page.response.body, encoding: .utf8) ?? String(decoding: page.response.body, as: UTF8.self)
-            let parsed = LinkPreviewRules.page(html: html, base: page.url)
-            var p = LinkPreview(url: link, title: parsed.title, summary: parsed.summary, site: parsed.site)
-            if let img = parsed.image, let imageURL = URL(string: img),
-               let picture = try? await get(imageURL, cap: LinkPreviewRules.maxImageBytes, truncate: false, accept: "image/*", dialer: dialer),
+            var match = LinkPreviewProviders.match(url)
+            var steps = match?.steps ?? [.init(kind: .page, url: url)]
+            var got = LinkPreviewRules.Page()
+            var i = 0
+            while i < steps.count, !LinkPreviewProviders.complete(got) {
+                let step = steps[i]; i += 1
+                // A provider's steps go only to the allowlisted hosts (a plain link: its own page).
+                if let m = match {
+                    guard LinkPreviewProviders.stepAllowed(step) else { continue }
+                    if step.kind == .resolve {
+                        guard let location = try? await redirect(step.url, dialer: dialer),
+                              let next = LinkPreviewProviders.resolved(location, provider: m.provider) else { return nil }
+                        match = next; steps = next.steps; i = 0
+                        continue
+                    }
+                }
+                guard let answer = try? await fetch(step, dialer: dialer, onlyHosts: match == nil ? nil : LinkPreviewProviders.endpointHosts) else { continue }
+                got = LinkPreviewProviders.merge(got, LinkPreviewProviders.parse(step.kind, body: answer.body, url: answer.url, provider: match?.provider))
+            }
+            var p = LinkPreview(url: link, title: got.title, summary: got.summary, site: got.site)
+            if let img = got.image, let imageURL = URL(string: img),
+               let picture = try? await get(imageURL, cap: LinkPreviewRules.maxImageBytes, truncate: false, accept: "image/*", dialer: dialer,
+                                            pictureOf: match?.provider),
                picture.response.contentType.isEmpty || picture.response.contentType.hasPrefix("image/") {
                 p.image = thumbnail(picture.response.body)
             }
             guard !p.title.isEmpty || !p.summary.isEmpty else { return nil }
             return p
         }
+    }
+
+    /// One step's answer: HTML (cut at 512 KB) or JSON (refused past 128 KB, and only as JSON).
+    static func fetch(_ step: LinkPreviewProviders.Step, dialer: PreviewDialer, onlyHosts: Set<String>?) async throws -> (body: Data, url: URL) {
+        if step.kind.isJSON {
+            let r = try await get(step.url, cap: LinkPreviewRules.maxJSONBytes, truncate: false, accept: "application/json", dialer: dialer, onlyHosts: onlyHosts)
+            guard r.response.contentType.contains("json") else { throw Failure.notHTML }
+            return (r.response.body, r.url)
+        }
+        let r = try await get(step.url, cap: LinkPreviewRules.maxHTMLBytes, truncate: true, accept: "text/html,application/xhtml+xml", dialer: dialer, onlyHosts: onlyHosts)
+        let type = r.response.contentType
+        guard type.isEmpty || type.contains("html") else { throw Failure.notHTML }
+        return (r.response.body, r.url)
+    }
+
+    /// A short or share link's target: ONE request (vetted and dialed like any), and only its
+    /// redirect's address is used — nothing of the answer is read, nothing more is followed.
+    static func redirect(_ url: URL, dialer: PreviewDialer) async throws -> URL {
+        guard LinkPreviewRules.fetchable(url), let host = url.host(percentEncoded: true),
+              !host.contains(":"), LinkPreviewRules.ipv4(host) == nil,
+              let address = await vettedAddress(host),
+              let request = LinkPreviewHTTP.request(url, accept: "text/html,application/xhtml+xml") else { throw Failure.refused }
+        let response = try await exchange(request, host: host, address: address, cap: 64 * 1024, truncate: true, dialer: dialer)
+        guard let next = LinkPreviewHTTP.redirectTarget(response, from: url, hop: 0) else { throw Failure.refused }
+        return next
     }
 
     static func systemProxyConfigured() -> Bool {
@@ -56,10 +98,15 @@ enum LinkPreviewFetcher {
     // MARK: one fetch, redirects included
 
     /// GET `start`, following redirects (max 3) — every hop resolved, vetted, dialed and checked.
+    /// `onlyHosts`: a provider's endpoint, whose redirects may lead only to another of them.
+    /// `pictureOf`: a provider's picture, whose every hop must be on its image hosts (audit L36).
     static func get(_ start: URL, cap: Int, truncate: Bool, accept: String,
-                    dialer: PreviewDialer) async throws -> (response: LinkPreviewHTTP.Response, url: URL) {
+                    dialer: PreviewDialer, onlyHosts: Set<String>? = nil,
+                    pictureOf: LinkPreviewProviders.Provider? = nil) async throws -> (response: LinkPreviewHTTP.Response, url: URL) {
         var url = start
         for hop in 0...3 {
+            guard LinkPreviewProviders.hostListed(url, in: onlyHosts),
+                  LinkPreviewProviders.pictureHopAllowed(url, provider: pictureOf) else { throw Failure.refused }
             guard LinkPreviewRules.fetchable(url), let host = url.host(percentEncoded: true),
                   // An address written as the host is not fetched: the name is what TLS checks.
                   !host.contains(":"), LinkPreviewRules.ipv4(host) == nil,

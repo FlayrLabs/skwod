@@ -17,6 +17,16 @@ enum ConnectionQuality: Equatable {
     /// The host could not be reached at all (their machine is off, asleep or offline).
     case offline
 
+    /// The same state with the latency left out: what the app redraws for (`AppState` forwards
+    /// a change of this, not every new round-trip time).
+    var withoutLatency: ConnectionQuality {
+        switch self {
+        case .direct: return .direct(rttMs: 0)
+        case .relayed: return .relayed(rttMs: 0)
+        default: return self
+        }
+    }
+
     var title: String {
         switch self {
         case .server: return "Connected"
@@ -228,6 +238,12 @@ final class P2PManager: ObservableObject {
         }
     }
 
+    #if DEBUG
+    /// The perf harness: what `refresh` writes after each health probe of a direct front (a
+    /// round-trip time, new or not).
+    func perfProbe(key: String) { quality[key] = .direct(rttMs: UInt32.random(in: 20...80)) }
+    #endif
+
     private var probeFailures: [String: Int] = [:]
     private var lastProbeOK: [String: Date] = [:]
     private var probing: Set<String> = []
@@ -408,10 +424,11 @@ enum RawSink {
         return allows(base)
     }
 
-    /// `URLSession.shared.data(for:)`, through the one check (refused: an error, nothing sent).
+    /// `URLSession.shared.data(for:)`, through the one check (refused: an error, nothing sent),
+    /// following no redirect (`NoRedirects`).
     static func data(for req: URLRequest) async throws -> (Data, URLResponse) {
         guard allowsURL(req.url) else { throw URLError(.cancelled) }
-        return try await URLSession.shared.data(for: req)
+        return try await URLSession.shared.data(for: req, delegate: NoRedirects.shared)
     }
 
     /// Cancel every `URLSession.shared` task to `base` (its front moved or closed).
@@ -434,6 +451,8 @@ extension Notification.Name {
 /// explanation. Deliberately free of jargon — "directly" vs "through a relay" is the whole story.
 struct ConnectionPill: View {
     @EnvironmentObject private var app: AppState
+    /// The latency in the detail follows each probe here (the app redraws only for a change of state).
+    @ObservedObject private var p2p = P2PManager.shared
     @State private var showDetail = false
     var compact = false
 

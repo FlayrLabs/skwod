@@ -20,7 +20,104 @@ pub(super) const SECTION_BUILD49: u8 = 0xB9;
 ///   "known" | "verified", "known": Bool?}`.
 /// - `avatars.v1`: a JSON array of `{"key": String, "img": base64 String or absent/empty for a
 ///   clear, "ts": Int}`.
-pub const SIBLING_KINDS: [&str; 2] = ["contacts.v1", "avatars.v1"];
+/// - `reads.v1` (next version): where this account has read each conversation, so a
+///   conversation read on one device is not unread on the others. A JSON object
+///   `{"v": 1, "m": {"<conversation id>": {"id": "<message id>", "at": <unix ms>}}}` — the
+///   conversation id is a channel id or a DM / group conversation id, without a prefix; at most
+///   500 entries (the most recently read); receivers only ever move a marker FORWARD and ignore
+///   one dated in the future. It does NOT travel as a sealed message (that would wake the other
+///   devices for nothing): each device keeps ONE slot on the host, sealed under the account key,
+///   signed by the device's identity key with a counter, and padded (`store_reads`, `fetch_sibling_reads`), which its siblings read on their normal
+///   sync. A newer `reads.v1` from a device replaces the one still waiting from it, and it has
+///   its own write budget, so read markers can never crowd out contacts or avatars. The account
+///   key is replaced whenever a device leaves the account (`accounts::AccountKeyRing`), so a
+///   removed device cannot open a slot written after the remaining devices have the new key;
+///   a slot is opened with the current key or one of the last two it replaced (for 7 days
+///   after it was replaced), and is always written under the current one.
+pub const SIBLING_KINDS: [&str; 3] = ["contacts.v1", "avatars.v1", READS_KIND];
+/// The read-marker kind (see `SIBLING_KINDS`).
+pub const READS_KIND: &str = "reads.v1";
+/// `reads.v1` writes per window (its own budget, apart from `SIBLING_SENDS_PER_WINDOW`).
+const READS_SENDS_PER_WINDOW: u32 = 6;
+/// The sealed read-marker slot is padded to a multiple of this many bytes.
+const READS_BUCKET: usize = 2048;
+/// The slots are looked at no more often than this (a sync may run every few seconds).
+const READS_FETCH_GAP_MS: i64 = 60 * 1000;
+
+/// AAD of a device's read-marker slot: bound to that device, so the host cannot pass one
+/// device's slot off as another's.
+fn reads_aad(device_id: &str) -> Vec<u8> {
+    [b"skwod/reads-v1|".as_slice(), device_id.as_bytes()].concat()
+}
+
+/// `len (4 bytes, big-endian) ‖ body ‖ zeros`, to a multiple of `READS_BUCKET`.
+pub(super) fn pad_reads(body: &[u8]) -> Vec<u8> {
+    let mut out = (body.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(body);
+    out.resize(out.len().div_ceil(READS_BUCKET) * READS_BUCKET, 0);
+    out
+}
+
+/// Tag of the persisted read-slot section (what was last accepted from each sibling, and the
+/// last value this device wrote). An older build skips it.
+pub(super) const SECTION_READS: u8 = 0xBA;
+/// The device-operation name a slot is signed under (`skwod_crypto::link::device_op_message`).
+const READS_OP: &str = "reads-slot";
+/// Siblings whose last accepted slot is remembered, at most.
+const MAX_READS_ACCEPTED: usize = 64;
+
+/// What is kept about read slots across restarts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub(super) struct ReadsState {
+    /// Sibling device → the writer's counter (its own ms) in the last slot accepted from it.
+    pub accepted: BTreeMap<String, u64>,
+    /// The counter in the last slot this device wrote (the next one is above it).
+    pub written: u64,
+}
+
+/// The signed part of a slot: `at (8) ‖ generation (8) ‖ identity fingerprint (64, hex SHA-256)
+/// ‖ body`. Signed by the writing device's identity key with the account, the device id and
+/// `at` in the device-operation message.
+fn reads_inner(at: u64, generation: i64, identity: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut inner = at.to_be_bytes().to_vec();
+    inner.extend_from_slice(&generation.to_be_bytes());
+    inner.extend_from_slice(skwod_crypto::sha256_hex(identity).as_bytes());
+    inner.extend_from_slice(body);
+    inner
+}
+
+/// A device's read slot: `sig_len (2) ‖ signature ‖ inner`, padded, sealed under the account key
+/// with the device's AAD.
+pub(super) fn seal_reads_slot(store: &skwod_crypto::SignalStore, account_key: &[u8; 32], user_id: &str, device_id: &str, generation: i64, at: u64, body: &[u8]) -> Option<Vec<u8>> {
+    let inner = reads_inner(at, generation, &store.identity_key(), body);
+    let sig = store.sign_device_op(READS_OP, user_id, device_id, at, &inner).ok()?;
+    let mut plain = (sig.len() as u16).to_be_bytes().to_vec();
+    plain.extend_from_slice(&sig);
+    plain.extend_from_slice(&inner);
+    Some(aead::seal(account_key, &reads_aad(device_id), &pad_reads(&plain)))
+}
+
+/// Open `sealed` as `device_id`'s slot: under the account key and that device's AAD, signed by
+/// `identity` (the sibling record this device holds) for exactly this account, device, generation
+/// and key. Returns (at, body).
+pub(super) fn open_reads_slot(sealed: &[u8], account_key: &[u8; 32], user_id: &str, device_id: &str, identity: &[u8], generation: i64) -> Option<(u64, Vec<u8>)> {
+    let plain = unpad_reads(&aead::open(account_key, &reads_aad(device_id), sealed)?)?;
+    let sig_len = u16::from_be_bytes(plain.get(..2)?.try_into().ok()?) as usize;
+    let sig = plain.get(2..2 + sig_len)?;
+    let inner = plain.get(2 + sig_len..)?;
+    let at = u64::from_be_bytes(inner.get(..8)?.try_into().ok()?);
+    let gen = i64::from_be_bytes(inner.get(8..16)?.try_into().ok()?);
+    let fp = inner.get(16..80)?;
+    if gen != generation || fp != skwod_crypto::sha256_hex(identity).as_bytes() {
+        return None;
+    }
+    skwod_crypto::link::verify_device_op(identity, READS_OP, user_id, device_id, at, inner, sig).then(|| (at, inner[80..].to_vec()))
+}
+
+pub(super) fn unpad_reads(padded: &[u8]) -> Option<Vec<u8>> {
+    let len = u32::from_be_bytes(padded.get(..4)?.try_into().ok()?) as usize;
+    padded.get(4..4usize.checked_add(len)?).map(<[u8]>::to_vec)
+}
 /// One app payload, at most (it travels in a sealed envelope of its own, under the 256 KiB
 /// receive cap).
 pub const MAX_SIBLING_BODY: usize = 120 * 1024;
@@ -148,6 +245,20 @@ pub(super) struct Build49State {
     /// avatar payload relies on).
     pub last_share: u64,
     pub last_contacts_share: u64,
+    /// `reads.v1` shares in the current window: (window start, count). Memory only — never in
+    /// the persisted state (`#[serde(skip)]` keeps the postcard layout of earlier builds).
+    #[serde(skip)]
+    pub reads_sends: (i64, u32),
+    /// When the siblings' read-marker slots were last looked at, and the newest slot taken per
+    /// device (its `updated_at`). Memory only.
+    #[serde(skip)]
+    pub reads_fetched_at: i64,
+    /// Persisted in a section of its own (`SECTION_READS`), not in this postcard layout.
+    #[serde(skip)]
+    pub reads: ReadsState,
+    /// This device's generation on the server, as `refresh_siblings` last saw it. Memory only.
+    #[serde(skip)]
+    pub own_generation: Option<i64>,
 }
 
 /// (user, identity set) per contact.
@@ -244,6 +355,21 @@ impl Engine {
         true
     }
 
+    /// Count one `reads.v1` share against its own window; false when the window is full.
+    pub(super) fn take_reads_send(&mut self) -> bool {
+        let now = now_ms() as i64;
+        let (start, count) = self.b49.reads_sends;
+        if now - start >= SIBLING_WINDOW_MS {
+            self.b49.reads_sends = (now, 1);
+            return true;
+        }
+        if count >= READS_SENDS_PER_WINDOW {
+            return false;
+        }
+        self.b49.reads_sends = (start, count + 1);
+        true
+    }
+
     /// The contacts this device verified (for exactly the devices they have now, with when),
     /// and every pinned contact's live identity set.
     pub(super) fn trust_snapshot(&self) -> (VerifiedList, IdentityList) {
@@ -273,6 +399,9 @@ impl Engine {
         if body.len() > MAX_SIBLING_BODY {
             return Err(EngineError::TooLarge("That is too much to hand to your other devices at once."));
         }
+        if kind == READS_KIND {
+            return self.store_reads(&body).await;
+        }
         let targets = self.sibling_targets()?;
         if targets.is_empty() {
             return Ok(0);
@@ -300,6 +429,105 @@ impl Engine {
         let content = Content::SiblingState { v: SIBLING_STATE_V1, share, chunk: (0, 0), verified: Vec::new(), identities: Vec::new(), app: vec![(kind.to_string(), body)] };
         let sent = self.send_content(&targets, &content).await?;
         Ok(sent.len() as u32)
+    }
+
+    /// Write this device's read markers (`reads.v1`) to its slot on the host: sealed under the
+    /// account key (which only this account's verified devices hold), bound to this device,
+    /// padded, over the signed-in session. Nothing is published and nobody is woken. A host
+    /// without the slot (before this version) answers 404: read sync is simply off there.
+    /// Returns how many siblings may read it (0: none, or nowhere to write).
+    async fn store_reads(&mut self, body: &[u8]) -> Result<u32, EngineError> {
+        let siblings = self.sibling_targets()?.len() as u32;
+        // Never sealed under a key a departed device kept: a rotation still due happens first.
+        self.rotate_account_key_if_due();
+        let Some(key) = self.acct.account_key else { return Ok(0) };
+        if siblings == 0 {
+            return Ok(0);
+        }
+        // The generation the slot is signed for: this install's, as the server lists it.
+        let _ = self.refresh_siblings(self.b49.own_generation.is_none()).await;
+        let Some(generation) = self.b49.own_generation else { return Ok(0) };
+        if !self.take_reads_send() {
+            return Err(EngineError::TooLarge("Your other devices were just sent this — try again in a few minutes."));
+        }
+        let local = self.local()?;
+        let at = now_ms().max(self.b49.reads.written.saturating_add(1));
+        let Some(sealed) = seal_reads_slot(&self.store, &key, &local.user_id, &local.device_id, generation, at, body) else { return Ok(0) };
+        self.b49.reads.written = at;
+        let path = format!("/api/e2ee/devices/{}/reads", super::enc(&local.device_id));
+        match self.api.put(&path, serde_json::json!({ "ciphertext": B64.encode(sealed) })).await {
+            Ok(_) => Ok(siblings),
+            Err(crate::ClientError::Status { status: 404, .. }) => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Take the read markers our verified siblings left in their slots (at most once a minute).
+    /// A slot counts only if it opens with the account key under ITS device's binding AND is
+    /// signed by that device's identity key as this device holds it (a verified sibling, not
+    /// removed or tombstoned), for its current generation, with a counter above the last one
+    /// accepted from it (persisted): a removed device that kept the account key, even with the
+    /// host's help, cannot write one, and an older slot cannot be served again. Into the inbox
+    /// as a `reads.v1` payload, replacing an older one from that device.
+    pub(super) async fn fetch_sibling_reads(&mut self) {
+        let now = now_ms() as i64;
+        if self.passive || now - self.b49.reads_fetched_at < READS_FETCH_GAP_MS {
+            return;
+        }
+        let Ok(local) = self.local() else { return };
+        // The current key, then the ones it replaced: a sibling that has not got the new key yet
+        // (or has not written since) still sealed its slot under an older one.
+        let keys = self.account_keys_to_open();
+        if keys.is_empty() {
+            return;
+        }
+        if self.siblings.keys().all(|d| *d == local.device_id) {
+            return;
+        }
+        self.b49.reads_fetched_at = now;
+        // The sibling set, removals and generations as the server lists them now.
+        let _ = self.refresh_siblings(false).await;
+        let Ok(v) = self.api.get("/api/e2ee/sibling-reads").await else { return };
+        for row in v["devices"].as_array().into_iter().flatten().take(64) {
+            let Some(device) = row["device_id"].as_str() else { continue };
+            if device == local.device_id {
+                continue;
+            }
+            let Some(identity) = self.siblings.get(device).cloned() else { continue };
+            let Some(&generation) = self.acct.device_generations.get(device) else { continue };
+            let source = Source { device: device.to_string(), identity: identity.clone() };
+            if !self.source_current(&source) {
+                continue;
+            }
+            let Some((at, body)) = row["ciphertext"].as_str().and_then(|c| B64.decode(c).ok())
+                .and_then(|sealed| keys.iter().find_map(|key| open_reads_slot(&sealed, key, &local.user_id, device, &identity, generation)))
+                .filter(|(_, b)| b.len() <= MAX_SIBLING_BODY) else { continue };
+            let last = self.b49.reads.accepted.get(device).copied().unwrap_or(0);
+            if at <= last || at > now as u64 + 10 * 60 * 1000 {
+                continue;
+            }
+            self.b49.reads.accepted.insert(device.to_string(), at);
+            let siblings = &self.siblings;
+            self.b49.reads.accepted.retain(|d, _| siblings.contains_key(d));
+            while self.b49.reads.accepted.len() > MAX_READS_ACCEPTED {
+                self.b49.reads.accepted.pop_first();
+            }
+            let payload = SiblingPayload { from_device: device.to_string(), kind: READS_KIND.into(), body, vouched_users: Vec::new(), mismatched_users: Vec::new() };
+            self.push_sibling_payload(payload, source);
+        }
+    }
+
+    /// Keep `payload` until the app takes it. A device's newer read markers replace its older
+    /// ones; when the inbox is full, the oldest read markers go first, then the oldest of anything.
+    fn push_sibling_payload(&mut self, payload: SiblingPayload, source: Source) {
+        if payload.kind == READS_KIND {
+            self.b49.inbox.retain(|e| !(e.payload.kind == READS_KIND && e.payload.from_device == payload.from_device));
+        }
+        if self.b49.inbox.len() >= MAX_SIBLING_INBOX {
+            let at = self.b49.inbox.iter().position(|e| e.payload.kind == READS_KIND).unwrap_or(0);
+            self.b49.inbox.remove(at);
+        }
+        self.b49.inbox.push(InboxEntry { payload, source });
     }
 
     /// Ask our other devices to send their state (a newly linked device does, once linked).
@@ -401,11 +629,8 @@ impl Engine {
             if !SIBLING_KINDS.contains(&kind.as_str()) || body.len() > MAX_SIBLING_BODY {
                 continue;
             }
-            if self.b49.inbox.len() >= MAX_SIBLING_INBOX {
-                self.b49.inbox.remove(0);
-            }
             let payload = SiblingPayload { from_device: sender.device_id.clone(), kind, body, vouched_users: vouched.clone(), mismatched_users: mismatched.clone() };
-            self.b49.inbox.push(InboxEntry { payload, source: source.clone() });
+            self.push_sibling_payload(payload, source.clone());
         }
     }
 

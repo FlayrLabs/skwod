@@ -199,6 +199,21 @@ const MAX_PEEKED: usize = 1024;
 /// percent-encoded so a hostile identifier can't inject extra path/query structure.
 const SEG: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
+/// The read-once digest an earlier build stored in `peeked`: the wire bytes except the
+/// low nibble of the first one. Only LOOKED UP now, so that state written by such a build still
+/// matches what it matched then; what is recorded is `OpenedEnvelope::replay_digest` (see
+/// `receive_envelope`). Wire bytes are the wrong key: a host can re-encode the outer
+/// sealed-sender layer (field order, unknown or repeated fields, non-minimal varints, that
+/// nibble) without libsignal noticing.
+fn envelope_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new().chain_update(b"skwod/envelope-v1");
+    if let Some((first, rest)) = bytes.split_first() {
+        h = h.chain_update([first >> 4]).chain_update(rest);
+    }
+    h.finalize().into()
+}
+
 /// Percent-encode a user/server-controlled identifier before interpolating it into a REST path or
 /// query string.
 fn enc(s: &str) -> String {
@@ -435,6 +450,21 @@ enum Content {
     /// key(s) there. `fingerprint`: the accept fingerprint of the set decided on, as that
     /// device had it; `keys`: (device id, identity key) of the held devices it covered.
     KeyDecision { user: String, fingerprint: String, keys: Vec<(String, Vec<u8>)>, accept: bool, at: i64 },
+    // ---- next version, appended; 0.54 cannot decode it and drops it (it still takes `AccountSync`) ----
+    /// From one of our own verified devices: the account key at its `epoch`. A device that
+    /// leaves the account keeps the key it had, so every remaining device replaces it at the
+    /// next epoch and sends it to the remaining siblings. Higher epoch wins; at the same epoch
+    /// the smaller key (`accounts::AccountKeyRing`).
+    AccountKeyEpoch { epoch: u64, account_key: [u8; 32] },
+    /// From one of our own verified devices: what a sibling must not miss, in ONE envelope
+    /// (audit M1): the sibling set, the removals and the account key at its epoch. Sent until
+    /// the sibling answers with a `SiblingSyncAck` naming exactly this content; a host that
+    /// delivers only part of a sync burst can no longer end the re-sends. 0.54 drops it (it is
+    /// still sent the old `Siblings` / `Tombstones` / `AccountSync`).
+    SiblingSync { devices: Vec<(String, Vec<u8>)>, tombstones: Vec<Vec<u8>>, epoch: u64, account_key: Option<[u8; 32]> },
+    /// "I have applied this `SiblingSync`": its digest (`accounts::sibling_sync_digest`). Ends
+    /// the re-sends only while it matches what the sender would send now.
+    SiblingSyncAck { digest: [u8; 32] },
 }
 
 impl Content {
@@ -923,9 +953,12 @@ pub struct Engine {
     events: Vec<SystemEvent>,
     /// Inbound payloads from listed-but-unvouched contact devices.
     held_inbound: Vec<trust::HeldInbound>,
-    /// SHA-256 of every envelope whose content is in (or went through) `held_inbound`, oldest
-    /// first. Reading one keeps no session, so libsignal's own replay protection never sees
-    /// it; this is what stops the same envelope being held, and later delivered, twice.
+    /// Every message whose content is in (or went through) `held_inbound`, oldest first, by
+    /// `OpenedEnvelope::replay_digest` (what libsignal authenticates, not the wire bytes;
+    /// entries written by earlier builds are digests of wire bytes, and are still matched as
+    /// such). Reading one for the hold (`sealed_peek`) keeps no session, consumes no prekey and
+    /// leaves no trace in the last-resort replay memory, so libsignal's own replay protection
+    /// never sees it; this is what stops the same message being held, and later delivered, twice.
     peeked: VecDeque<[u8; 32]>,
     /// What the server may not rewrite: conversation bindings, authenticated clears, the newest
     /// backup seen (`guard.rs`).
@@ -1213,10 +1246,14 @@ impl Engine {
         accounts::write_section(&mut out, pacing::SECTION_PACING, &self.pacing_export());
         // Build 55: key-change decisions (written first, same reason).
         accounts::write_section(&mut out, keyhold::SECTION_KEYHOLD, &self.keyhold_export());
+        // Next version: the account key's epoch, the keys it replaced, a rotation still due.
+        accounts::write_section(&mut out, accounts::SECTION_ACCOUNT_KEY, &self.acct.key_ring.export());
+        accounts::write_section(&mut out, accounts::SECTION_NAME_BINDING, &self.acct.names.export());
         let restore_trust = (&self.unconfirmed_siblings, self.restored_install, &self.linked_here);
         accounts::write_section(&mut out, SECTION_UNCONFIRMED, &postcard::to_stdvec(&restore_trust).expect("engine state serialization is infallible"));
         accounts::write_section(&mut out, SECTION_PEEKED, &postcard::to_stdvec(&self.peeked).expect("engine state serialization is infallible"));
         accounts::write_section(&mut out, b49::SECTION_BUILD49, &self.b49_export());
+        accounts::write_section(&mut out, b49::SECTION_READS, &postcard::to_stdvec(&self.b49.reads).expect("engine state serialization is infallible"));
         accounts::write_section(&mut out, guard::SECTION_GUARD, &postcard::to_stdvec(&self.guard).expect("engine state serialization is infallible"));
         accounts::write_section(&mut out, rest::SECTION_DELIVERY, &postcard::to_stdvec(&self.delivery).expect("engine state serialization is infallible"));
         accounts::write_section(&mut out, SECTION_BUILD45, &postcard::to_stdvec(&self.b45_for_export()).expect("engine state serialization is infallible"));
@@ -1277,11 +1314,21 @@ impl Engine {
             self.b45 = section(SECTION_BUILD45).and_then(|body| postcard::from_bytes(body).ok()).unwrap_or_default();
             // Absent (a build ≤ 48 state): no name versions seen, nothing from siblings.
             self.b49 = Self::b49_import(section(b49::SECTION_BUILD49));
+            self.b49.reads = section(b49::SECTION_READS).and_then(|body| postcard::from_bytes(body).ok()).unwrap_or_default();
             // Absent (a build ≤ 53 state): nothing raised yet — each standing notice once more.
             self.ledger = section(accounts::SECTION_NOTICES).and_then(|body| postcard::from_bytes(body).ok()).unwrap_or_default();
             // Absent (a build ≤ 54 state): no key blocked, no sibling accept waiting. The holds
             // themselves follow from the contacts, which every build keeps.
             self.keyhold = keyhold::KeyHoldState::import(section(keyhold::SECTION_KEYHOLD));
+            // Absent (a build ≤ 0.54 state): the key is at epoch 0, nothing kept from before.
+            self.acct.key_ring = accounts::AccountKeyRing::import(section(accounts::SECTION_ACCOUNT_KEY));
+            self.acct.names = accounts::NameBinding::import(section(accounts::SECTION_NAME_BINDING));
+            if section(accounts::SECTION_NAME_BINDING).is_none() {
+                // A state from before names were bound (audit L3): this device's name was put
+                // up in the old form. It goes up again, bound, at the next bind — not only when
+                // someone opens the device list.
+                self.acct.name_uploaded = false;
+            }
             // Absent (a build ≤ 0.53 state) or unreadable: nothing held, nothing backed off.
             self.pacing = pacing::PacingState::import(section(pacing::SECTION_PACING));
             // Absent: no restore is waiting for its siblings to confirm.
@@ -1826,8 +1873,10 @@ impl Engine {
             body["force"] = serde_json::json!(true);
             body["pin"] = serde_json::json!(pin);
             body["forgot_pin"] = serde_json::json!(forgot_pin);
-            // A reset starts the account's device set over; so does its account key.
+            // A reset starts the account's device set over; so does its account key (and its
+            // epoch, and what it replaced).
             self.acct.account_key = None;
+            self.acct.key_ring = accounts::AccountKeyRing::default();
         }
         // A restore whose device row is gone: proof of the recovery key admits it.
         if recovered {
@@ -2377,6 +2426,12 @@ impl Engine {
                 let identities: Vec<Vec<u8>> = self.acct.tombstones.clone();
                 let targets: Vec<DeviceAddress> = self.siblings.keys().map(|d| DeviceAddress::new(user_id.clone(), d.clone())).collect();
                 let _ = self.send_content(&targets, &Content::Tombstones { identities }).await;
+                // The account key it kept was replaced (`device_gone`): the remaining siblings
+                // get the new one now, not only with the next sibling sync.
+                self.send_account_key(&targets).await;
+                // …and all of it in one envelope the siblings acknowledge by digest (audit M1).
+                let bundle = self.sibling_sync_content();
+                let _ = self.send_content(&targets, &bundle).await;
                 // One deposit can be dropped. Every sibling is sent the removals again (with
                 // the sibling set) until it acknowledges.
                 let now = now_ms() as i64;
@@ -2539,6 +2594,12 @@ impl Engine {
         let identities: Vec<Vec<u8>> = self.acct.tombstones.clone();
         let targets: Vec<DeviceAddress> = self.siblings.keys().map(|d| DeviceAddress::new(local.user_id.clone(), d.clone())).collect();
         let _ = self.send_content(&targets, &Content::Tombstones { identities }).await;
+        // One deposit can be dropped: every sibling is sent the removals again until it
+        // acknowledges them (audit M1).
+        let now = now_ms() as i64;
+        for device in self.siblings.keys() {
+            self.acct.sibling_sync.insert(device.clone(), (0, now + accounts::SIBLING_SYNC_INTERVAL_MS));
+        }
         self.tell_contacts_removed(vec![identity_key.to_vec()]).await;
         Ok(())
     }
@@ -2676,10 +2737,11 @@ impl Engine {
         for d in v["devices"].as_array().into_iter().flatten().take(MAX_SERVER_ARRAY) {
             let (Some(device), Some(generation)) = (d["device_id"].as_str(), d["generation"].as_i64()) else { continue };
             if device == local.device_id {
+                // (What this install signs its read slot for: `b49::store_reads`.)
+                self.b49.own_generation = Some(generation);
                 continue;
             }
-            let known = self.acct.device_generations.insert(device.to_string(), generation);
-            if known.is_some_and(|g| generation > g) {
+            if self.note_sibling_generation(device, generation) {
                 self.notices.push(SecurityNotice { kind: "account_restored".into(), user_id: local.user_id.clone(), device_id: device.to_string(), at_ms: now_ms(), was_verified: false });
                 // The install it left keeps what we handed that device: rotate it.
                 self.install_replaced(&DeviceAddress::new(local.user_id.clone(), device));
@@ -3369,12 +3431,24 @@ impl Engine {
     /// replaced, no identity is recorded, no prekey is used, nothing is re-keyed, and the user
     /// is told.
     async fn receive_envelope(&mut self, local: &DeviceAddress, root: &[u8], now: u64, bytes: &[u8], received_at: i64) -> Option<DeviceAddress> {
-        // An envelope already read for the held queue is spent, whoever its sender is by now.
-        let envelope_hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        if self.peeked.contains(&envelope_hash) {
+        // A message already read for the held queue is spent, whoever its sender is by now.
+        // First what earlier builds stored: digests of the wire bytes (all of them; then all but
+        // the version nibble). Looked up only, never recorded any more.
+        let raw_hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        if self.peeked.contains(&raw_hash) || self.peeked.contains(&envelope_digest(bytes)) {
             return None;
         }
+        // Opening the outer layer changes nothing (no session, identity, prekey or notice), so
+        // the real check comes right after it and BEFORE anything else can happen: no directory
+        // look-up, no key-change notice, no hold, no decrypt (so no ratchet step, no session
+        // replacement and its re-sent sender keys, no repair or resend request). It is keyed on
+        // what libsignal authenticates, so a host that re-encodes the envelope's outer layer
+        // still presents the same message.
         let opened = self.store.sealed_open(local, root, now, bytes).ok()?;
+        let replay_digest = opened.replay_digest();
+        if self.peeked.contains(&replay_digest) {
+            return None;
+        }
         let sender = opened.sender.clone();
         let own = sender.user_id == local.user_id;
         let mut pin = self.pinned_identity(&sender);
@@ -3394,12 +3468,12 @@ impl Engine {
             if !own && listed == Some(&opened.identity_key) && !self.blocked.contains(&sender.user_id) && !self.key_rejected(&sender.user_id, &opened.identity_key) {
                 if let Ok(plaintext) = self.store.sealed_peek(local, &opened) {
                     if Content::decode(&plaintext).is_some() {
-                        // Remembered by hash: this envelope is never read again, by this path
-                        // or (once its sender is accepted) by the ordinary one.
+                        // Remembered: this message is never read again, however it is encoded,
+                        // by this path or (once its sender is accepted) by the ordinary one.
                         if self.peeked.len() >= MAX_PEEKED {
                             self.peeked.pop_front();
                         }
-                        self.peeked.push_back(envelope_hash);
+                        self.peeked.push_back(replay_digest);
                         self.hold_inbound(sender, &plaintext, received_at);
                     }
                 }
@@ -3677,14 +3751,39 @@ impl Engine {
             Content::RetryRequest { channel_id, ids } => self.on_retry_request(local, &sender, channel_id, ids).await,
             Content::RetryNone { channel_id, ids, lost } => self.on_retry_none(&sender, channel_id, ids, lost),
             Content::ChannelResend { channel_id, messages } => self.on_channel_resend(&sender, channel_id, messages),
-            Content::SiblingsAck => {
-                if from_own_device {
+            // The old acknowledgement answers the sibling set alone (and a host can deliver that
+            // envelope and drop the rest of the burst): it no longer ends the re-sends (audit M1).
+            Content::SiblingsAck => {}
+            Content::SiblingSyncAck { digest } => {
+                if from_own_device && digest == self.sibling_sync_digest_now() {
                     self.acct.sibling_sync.remove(&sender.device_id);
+                }
+            }
+            Content::SiblingSync { devices, tombstones, epoch, account_key } => {
+                if from_own_device && sender.device_id != local.device_id {
+                    let digest = accounts::sibling_sync_digest(&devices, &tombstones, epoch, account_key.as_ref());
+                    // Removals first: a device it removed is never taken from its set.
+                    self.on_own_tombstones(tombstones);
+                    // (A sibling that removed ITSELF is no sibling any more: nothing else counts.)
+                    if !self.siblings.contains_key(&sender.device_id) {
+                        return;
+                    }
+                    self.on_sibling_set(local, devices);
+                    if let Some(account_key) = account_key {
+                        self.on_account_key_epoch(&sender, epoch, account_key).await;
+                    }
+                    // Only now, with all of it applied: the acknowledgement names what arrived.
+                    let _ = self.send_content(std::slice::from_ref(&sender), &Content::SiblingSyncAck { digest }).await;
                 }
             }
             Content::AccountSync { account_key } => {
                 if from_own_device {
                     self.adopt_account_key(account_key);
+                }
+            }
+            Content::AccountKeyEpoch { epoch, account_key } => {
+                if from_own_device {
+                    self.on_account_key_epoch(&sender, epoch, account_key).await;
                 }
             }
             Content::SelfErased => {
@@ -3700,9 +3799,7 @@ impl Engine {
             Content::Tombstones { identities } => {
                 if from_own_device {
                     // Our own account's removals (from a verified sibling).
-                    for identity in identities.into_iter().take(1024) {
-                        self.tombstone(identity);
-                    }
+                    self.on_own_tombstones(identities);
                 } else {
                     // A contact's device telling us which of THEIR devices they removed: those
                     // identities are never re-admitted here either, whatever they claimed.
@@ -3844,27 +3941,9 @@ impl Engine {
             Content::Siblings { devices } => {
                 // Only an already-verified sibling may extend our sibling set.
                 if from_own_device {
-                    // Tell it the set arrived (it re-sends until it hears so).
+                    // Tell it the set arrived (a 0.54 sibling re-sends until it hears so).
                     let _ = self.send_content(std::slice::from_ref(&sender), &Content::SiblingsAck).await;
-                    for (device_id, identity) in devices.into_iter().take(16) {
-                        // (Never a device that was removed, whoever still lists it.)
-                        if device_id != local.device_id && !self.siblings.contains_key(&device_id) && !self.own_tombstoned(&identity) {
-                            // (A restored sibling still unconfirmed is confirmed by this — the
-                            // set of a verified sibling, audit M2.)
-                            let confirmed = self.unconfirmed_siblings.remove(&device_id).is_some_and(|k| k == identity);
-                            self.siblings.insert(device_id.clone(), identity);
-                            if confirmed {
-                                continue;
-                            }
-                            self.notices.push(SecurityNotice {
-                                kind: "device_linked".into(),
-                                user_id: local.user_id.clone(),
-                                device_id,
-                                at_ms: now_ms(),
-                                was_verified: false,
-                            });
-                        }
-                    }
+                    self.on_sibling_set(local, devices);
                 }
             }
         }
@@ -4858,6 +4937,8 @@ impl Engine {
     pub async fn process_control_inbox(&mut self, _my_user_id: &str) -> Result<u32, EngineError> {
         let outcome = self.sync_inbox().await?;
         let _ = self.maintain_keys().await;
+        // Next version: what our own other devices have read (their read-marker slots).
+        self.fetch_sibling_reads().await;
         Ok(outcome.provisioned)
     }
 
@@ -4882,12 +4963,13 @@ impl Engine {
         self.passive = true;
     }
 
-    /// [`Engine::set_passive`], then the mailbox sync. What the notification extension calls
-    /// instead of [`Engine::process_control_inbox`].
-    pub async fn process_inbox_passive(&mut self) -> Result<(), EngineError> {
+    /// [`Engine::set_passive`], then ONE page of the mailbox. What the notification extension
+    /// calls instead of [`Engine::process_control_inbox`]. Returns whether the mailbox holds more
+    /// than that page (the server's `more`): the caller persists and acknowledges, then asks
+    /// again — a wake that stopped here would not have read the newest mail, which is what woke it.
+    pub async fn process_inbox_passive(&mut self) -> Result<bool, EngineError> {
         self.set_passive();
-        self.sync_inbox().await?;
-        Ok(())
+        Ok(self.sync_inbox().await?.more)
     }
 
     fn refuse_if_passive(&self) -> Result<(), EngineError> {

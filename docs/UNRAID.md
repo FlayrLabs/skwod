@@ -41,7 +41,8 @@ A few words used below:
 12. [Moving to another box](#moving-to-another-box)
     - [Moving your Skwod from a Mac to Unraid](#moving-your-skwod-from-a-mac-to-unraid)
 13. [Troubleshooting](#troubleshooting)
-14. [For the careful: choose each update yourself](#for-the-careful-choose-each-update-yourself)
+14. [Check that the image is the signed one](#check-that-the-image-is-the-signed-one)
+15. [Automatic updates with `latest`](#automatic-updates-with-latest)
 
 ---
 
@@ -89,13 +90,14 @@ right for almost everyone.**
 | Field | Leave it as | What it is |
 |---|---|---|
 | **Name** | `skwod` | The container's name. The commands in this guide assume `skwod`. |
-| **Repository** | `ghcr.io/flayrlabs/skwod-server:latest` | Where Unraid downloads the server from. It's signed by Skwod's public build system, and `latest` only moves to a build that passed its tests. To choose each update yourself, see [the end of this guide](#for-the-careful-choose-each-update-yourself). |
-| **Network Type** | `Bridge` | Keep **Bridge**. Skwod needs no VPN and no other network: see [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call) for what goes wrong on a VPN container's network. |
+| **Repository** | `ghcr.io/flayrlabs/skwod-server:57` | Where Unraid downloads the server from: one exact **build number**, signed by Skwod's public build system. It changes only when you change it (see [Updating](#updating)). Unraid itself never checks the signature: [check it once yourself](#check-that-the-image-is-the-signed-one). If you'd rather have Unraid offer each new release, see [Automatic updates with `latest`](#automatic-updates-with-latest). |
+| **Network Type** | `Bridge` | Keep **Bridge**. Skwod needs no other network: see [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call) for what goes wrong on another container's network. |
 | **Data** | `/mnt/user/appdata/skwod` | Where everything lives: the encrypted messages and attachments, and the keys that *are* your server's address. **Back this folder up** (see [Backups](#backups)). |
 | **Connection port (UDP)** | `47474` | The one port your friends' apps use for chat *and* calls. You don't need to forward it on your router. Forwarding it is optional and can make connections faster (see [step 9](#9-voice-and-video-calls)). |
 | **Admin page access** | `local` | Who can open the admin page. **local**: only the Unraid box itself, through an SSH tunnel (step 6). **lan**: any device on your home network, with the **Admin password**; the **WebUI** button then opens it. See [step 6](#6-open-the-admin-page). |
 | **Admin password** | empty | Optional with `local`, **required** with `lan`. At least 12 characters, and not a common password: a weak one is refused, and the log says why. You sign in with it instead of the one-time token. Only a scrambled (hashed) copy is kept. Change it here and **Apply** to replace it; clear it to turn it off. |
 | **Admin page port** | `127.0.0.1:3477` | With `local`, leave it: the admin page is published on the Unraid box itself only. With `lan`, change it to `3477` (delete the `127.0.0.1:` in front) so devices on your network can reach it. **Never forward this port on your router.** |
+| **Use public relays as a fallback** | `true` | A drop-down, `true` or `false`. If a friend's app can't connect directly (common behind home routers), traffic goes through a public relay. It's still end-to-end encrypted; the relay only sees IP addresses and timing. Setting `false` is more private, but some friends may not be able to connect at all. |
 
 **Under "Show more settings"** (leave all of these alone unless you know you need the change):
 
@@ -105,7 +107,6 @@ right for almost everyone.**
 | **Wait for Start button** | `true` | The server lets nobody in until **you** press **Start server**, so nobody can claim it before you. After that, it starts by itself every time. |
 | **P2P port** | `47474` | Must be the same number as **Connection port (UDP)**, on both its sides (Host Port and Container Port). If you change one, change all three. |
 | **Run as (uid:gid)** | `99:100` | The low-privilege user the server runs as (Unraid's usual `nobody:users`). |
-| **Use public relays as a fallback** (main settings) | `true` | If a friend's app can't connect directly (common behind home routers), traffic goes through a public relay. It's still end-to-end encrypted; the relay only sees IP addresses and timing. Setting `false` is more private, but some friends may not be able to connect at all. |
 | **Find on local network** | `false` | `true` announces the server on your home network so phones there connect a little faster; they connect without it too. The announcement only leaves the container with Network Type **Host** (see [Network Type Host or br0](#network-type-host-or-br0)); the admin page stays local even then. |
 | **Add a device by QR** | `false` | `true` turns on [adding a device by QR code](#optional-turn-on-adding-a-device-by-qr-code). |
 
@@ -158,6 +159,7 @@ log every time it starts.
    token down.
 
 You'll also see `Not serving yet: open the admin page and press "Start server".` That's expected.
+On builds newer than 55 the first line, `[skwod] Skwod server 0.…`, names the server's version.
 
 If the token is used or lost, restart the container (Docker tab → icon → **Restart**). The
 log then shows a new one.
@@ -294,13 +296,13 @@ With this on, a member can sign in on a new phone or computer by scanning a QR c
 they're already signed in on, without typing a password. It's off unless you turn it on.
 
 1. On the **Docker** tab, click the Skwod icon, then **Edit**.
-2. Click **Show more settings** and set **Add a device by QR** to `1`.
+2. Click **Show more settings** and set the **Add a device by QR** drop-down to `true`.
 3. Click **Apply**. The container restarts and the server starts again by itself.
 
 If you don't see that setting (you installed Skwod before it was added to the template), click
 **Add another Path, Port, Variable, Label or Device** instead. Set **Config Type** to `Variable`,
-**Name** to `Add a device by QR`, **Key** to `SKWOD_QR_PAIRING` and **Value** to `1`, then click
-**Add** and **Apply**.
+**Name** to `Add a device by QR`, **Key** to `SKWOD_QR_PAIRING` and **Value** to `true`, then
+click **Add** and **Apply**.
 
 To use it: on a signed-in device, open **Profile → Devices → Manage… → Add a device**. On the new
 device, tap **Scan from your other device**, check the Skwod and username it names, then pick the
@@ -309,7 +311,7 @@ a code from your own device: a code from someone else would add the new device t
 How it works, and what it can't protect against, is in
 [SECURITY.md](SECURITY.md#adding-a-device-by-qr-build-48).
 
-To turn it off again, clear the value and **Apply**.
+To turn it off again, set it back to `false` and **Apply**.
 
 ## 8. Create a server and invite friends
 
@@ -374,14 +376,26 @@ internet. Calls travel through the same encrypted connection as chat, over the o
 
 **Back up first**, every time: make the encrypted backup under [Backups](#backups).
 
-1. On the **Docker** tab, click **Check for Updates** at the bottom. If Skwod has a new version,
-   it shows **update ready**.
-2. Click **apply update**. Unraid downloads the new server and restarts the container. Your data
-   in appdata is kept.
-3. Each new version is built from the public source code. It's tested on both kinds of processor
-   and signed before it becomes `latest`. If an update changes the database, the server
+The template names one build number, so **Check for Updates** never offers a Skwod update: you
+choose each one. The release notes on the
+[releases page](https://github.com/FlayrLabs/skwod-releases/releases) list each build.
+
+1. Edit the container and put the new **build number** in **Repository**, for example
+   `ghcr.io/flayrlabs/skwod-server:<build number>`. The tag is the build number, not the version the apps
+   show: version 0.55 is build 57, and not every number is published (builds that were never
+   released are skipped). Never use the tags ending in `-amd64`, `-arm64` or `-candidate`: those
+   are steps of the build.
+2. Click **Apply**. Unraid downloads the new server and restarts the container. Your data in
+   appdata is kept.
+3. [Check the signature](#check-that-the-image-is-the-signed-one) of what was downloaded.
+4. Each new version is built from the public source code, tested on both kinds of processor and
+   signed before its number appears. If an update changes the database, the server
    automatically keeps a copy of the old one first, in `appdata/skwod/snapshots/` (named
    `pre-migrate-…`), and doesn't change anything if it can't make that copy.
+
+**A published build number never changes.** If Unraid ever shows **update ready** for a numbered
+tag, don't apply it: someone has replaced that image. Report it (see
+[SECURITY.md](../SECURITY.md)).
 
 **Why the backup matters:** updating is
 one-way once the database has changed: an older image then refuses to start, with "was written by
@@ -389,8 +403,7 @@ a NEWER version of Skwod than this one" in the log. Your data isn't damaged. Put
 back and it starts again.
 
 **If you really must go back**, you need the encrypted backup you made **before** the update, and
-the older build's number (see
-[choose each update yourself](#for-the-careful-choose-each-update-yourself)). Everything since that
+the older build's number (see [Updating](#updating)). Everything since that
 backup is gone, and everyone signs in again.
 
 1. **Stop** the container and leave it stopped.
@@ -427,7 +440,7 @@ itself. Two things changed in December 2026:
   Skwod started at boot.
 - The admin page was in **Extra Parameters** as
   `-p 127.0.0.1:3477:3477`. That works with Network Type **Bridge**, but with any **Container**
-  network (for example a VPN container) Docker refuses it with *"conflicting options: port
+  network (for example a tunnel container) Docker refuses it with *"conflicting options: port
   publishing and the container type network mode"*, so **Apply** and **apply update** fail.
   - **On Network Type Bridge** (the default): nothing to do. The old setting keeps working, and
     updates apply normally.
@@ -511,14 +524,14 @@ same members. Nobody has to be invited again.
    - **If you made an encrypted backup:** copy the `.skwodbackup` file to the new box, for
      example to `/mnt/user/backups/skwod/`, and run this in the new box's Terminal. The
      target folder must not hold a Skwod yet (if it does, add `--replace`, which sets it aside).
-     If you use a build number, put it here instead of `:latest`: the restored Skwod must be
-     started by the same version or a newer one:
+     Use the same image as the template's **Repository** (here `:57`): the restored Skwod must
+     be started by the same version or a newer one:
 
      ```sh
      docker run --rm --user 0:0 --network none \
        -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' \
        -v /mnt/user/appdata:/appdata -v /mnt/user/backups/skwod:/backup \
-       ghcr.io/flayrlabs/skwod-server:latest \
+       ghcr.io/flayrlabs/skwod-server:57 \
        skwod restore --in /backup/skwod-2026-11-22.skwodbackup --data /appdata/skwod
      ```
 
@@ -595,7 +608,7 @@ Stop first, then export. That way nothing can be posted after the backup is made
    docker run --rm --user 0:0 --network none \
      -e SKWOD_BACKUP_PASSPHRASE='the passphrase you wrote down' \
      -v /mnt/user/appdata:/appdata -v /mnt/user/backups/skwod:/backup \
-     ghcr.io/flayrlabs/skwod-server:latest \
+     ghcr.io/flayrlabs/skwod-server:57 \
      skwod restore --in /backup/YOUR-FILE.skwodbackup --data /appdata/skwod
    ```
 
@@ -686,7 +699,7 @@ ever makes the owner, once. Make them an invite in the app instead (step 8) and 
   log for `p2p endpoint failed to start`; usually the Unraid box has no internet yet. The
   server keeps retrying by itself.
 - If it says **Yes (direct only)**, **Use public relays as a fallback** is `false`. Friends behind
-  strict routers then can't connect. Set it to `true` (Edit → Show more settings) or forward
+  strict routers then can't connect. Set it to `true` (Edit; it's in the main settings) or forward
   UDP 47474.
 - Make sure **Connection port (UDP)** (its Host Port and its Container Port) and **P2P port** are
   all the same number.
@@ -702,7 +715,7 @@ look:
 | Couldn't reach the host | The app didn't reach your server at all | Same as *Friends can't connect*, above |
 | The host didn't open the call | The app reached your server, and the server said no | See [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call), below |
 | You can't join this channel | That account may not join the voice channel | **Skwod settings** → permissions |
-| Reached the call, but this device's connection blocked its sound and video | The server side works. The last step, inside the phone, fails on some connections (mobile data; a VPN that carries everything) | Join on Wi-Fi; update the app |
+| Reached the call, but this device's connection blocked its sound and video | The server side works. The last step, inside the phone, fails on some connections (mobile data; a tunnel that carries everything) | Join on Wi-Fi; update the app |
 | Reached the call, but sound and video didn't get through | The call server answered, the sound and picture didn't arrive | Forward **UDP 47474** ([step 9](#9-voice-and-video-calls)); run the check below |
 
 An app older than build 51 says only *"Couldn't join the call"* for all of them.
@@ -757,21 +770,21 @@ the person asking isn't signed in as a member any more.
    docker inspect -f '{{.HostConfig.NetworkMode}}' skwod
    ```
 
-   It should print `bridge`. If it prints `container:` and a name (often a VPN container, such
-   as gluetun or a *…vpn* container), Skwod is sharing that container's network. Chat can work
+   It should print `bridge`. If it prints `container:` and a name (often a tunnel or proxy
+   container), Skwod is sharing that container's network. Chat can work
    like that, but:
    - Whenever that other container restarts or updates, Skwod is left **without any network**
      until Skwod itself is restarted, and its health still shows *healthy*. Members then see
      *"Couldn't reach the host"* or calls that fail. Restarting Skwod fixes it until next time.
    - The UDP port `47474` must be published by the **other** container, not by Skwod, and
-     connections through a VPN often can't be direct, so everything goes through public relays.
+     connections through a tunnel often can't be direct, so everything goes through public relays.
    - The admin page isn't at `http://127.0.0.1:3477` through the tunnel any more, and the
      **WebUI** link doesn't work (with `lan` access, it's on the port the other container
      publishes).
    - Older templates can't even be applied or updated there (see
      [Updating from an older template](#updating-from-an-older-template)).
 
-   **Fix: put Skwod back on Bridge.** Skwod doesn't need a VPN: nothing is forwarded, friends
+   **Fix: put Skwod back on Bridge.** Skwod doesn't need another network: nothing is forwarded, friends
    reach it by its key, and messages and calls are end-to-end encrypted. (The only outside
    parties are the public relays, which see IP addresses and timing; *Use public relays* =
    `false` turns them off.) Docker tab → Skwod icon → **Edit** → **Network Type**: **Bridge**.
@@ -831,24 +844,70 @@ you never invited anyone.
 
 **Still stuck?** Open an issue at
 [github.com/FlayrLabs/skwod/issues](https://github.com/FlayrLabs/skwod/issues). Include the log
-lines starting with `[skwod]`, but **remove the admin token and any invite links** first.
+lines starting with `[skwod]`, but **remove the admin token** first (and any `Join code:` line).
 
-## For the careful: choose each update yourself
+What the log holds about getting in: every start writes a new one-time admin token. Until someone
+owns the server, a start that serves (after you pressed **Start server** once) also writes the
+server's link, as `Invite:` and `App link:` lines. Once the server has an owner, builds newer than 55
+write no link at all, only *"This server has an owner, so no invite link is printed here"*: invites
+are made in the app, or with **New invite** on the admin page. **Build 55 and older** still write
+`Invite:` and `App link:` lines on every start: delete those lines too before you share a log.
+They don't let anyone make an account, but they are your server's address, and with **Find on
+local network** on they also carry a key meant only for members.
 
-With `:latest`, Unraid offers each new signed release as an update, and `latest` moves only after
-the new build passed its tests on both kinds of processor and was signed. That's the
-recommended setting.
+## Check that the image is the signed one
 
-If you'd rather decide each update yourself, use a **build number** instead:
+Unraid downloads an image by its name and never checks a signature. A name (a tag) is only a
+label the registry can point anywhere, so whoever could write to the image package could replace
+it. Every published Skwod image is signed by Skwod's public build system with
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) (keyless: the signature
+names the build workflow, and is recorded in a public log). Check it once after each install or
+update:
 
-1. Edit the container and set **Repository** to, for example,
-   `ghcr.io/flayrlabs/skwod-server:54`. Every build number is signed, made for both kinds of
-   processor, and never changes once published. (Don't use the tags ending in `-amd64` or
-   `-arm64`: those are single-processor steps of the build.)
-2. **Apply**.
+1. In the Unraid **Terminal**, print the exact image (its digest) your container runs:
 
-**Check for Updates** then never offers a Skwod update. To update, make a backup, put the next
-number in **Repository**, and **Apply**. The release notes list each build.
+   ```sh
+   docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/flayrlabs/skwod-server:57
+   ```
 
-Going back to an older number only works while the database hasn't changed in between. If it has,
-the older image refuses to start: see [Updating](#updating).
+   For build 57 it must print
+   `ghcr.io/flayrlabs/skwod-server@sha256:f8e33804d51c38db6e64eba59a8de3204225cfea098af275208f54aa31de2e1d`. (The digest of the build this guide names is
+   also in [`deploy/image.lock`](../deploy/image.lock); newer builds list theirs in the release
+   notes.)
+2. On any computer with cosign 3 or newer, check that digest's signature. With the source code:
+   `deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@<digest>`. Without it:
+
+   For build 57 and later (signed by the publish workflow on `main`):
+
+   ```sh
+   cosign verify ghcr.io/flayrlabs/skwod-server@<digest> \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     --certificate-github-workflow-repository FlayrLabs/skwod \
+     --certificate-identity https://github.com/FlayrLabs/skwod/.github/workflows/image-publish.yml@refs/heads/main
+   ```
+
+   For build 56 (signed before that change, by the workflow on its own tag, so the commit is
+   checked too):
+
+   ```sh
+   cosign verify ghcr.io/flayrlabs/skwod-server@<digest> \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     --certificate-github-workflow-repository FlayrLabs/skwod \
+     --certificate-identity https://github.com/FlayrLabs/skwod/.github/workflows/image.yml@refs/tags/skwod-v56 \
+     --certificate-github-workflow-sha 3c17bd862fa25eec1d4312817044cdb8847a5e5e
+   ```
+
+   It must end without an error. If it fails, stop the container and don't use that image.
+
+## Automatic updates with `latest`
+
+If you would rather have Unraid offer each new release, set **Repository** to
+`ghcr.io/flayrlabs/skwod-server:latest`. Then **Check for Updates** shows **update ready** for
+each new release and **apply update** installs it. Skwod's build system moves `latest` only to a
+build that passed its tests on both kinds of processor and was signed.
+
+The trade-off: Unraid installs whatever `latest` points at, without checking the signature, at a
+moment you don't choose. Anyone who could write to the image package (or who took over the
+GitHub organisation) could therefore get code onto your server at your next update, and your
+server holds its keys and database. With a build number, nothing changes until you change it,
+and you can check each image first. That is why the template names a build number.

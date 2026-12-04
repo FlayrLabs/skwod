@@ -56,8 +56,10 @@ struct ChatSurface: View {
     /// The conversation's stable id (channel id, DM or group conversation id). What is staged
     /// in the composer belongs to it, and only to it.
     var conversationId: String = ""
-    /// "● N online" beside the title (nil hides it — DMs, previews).
-    var onlineCount: Int? = nil
+    /// "● N online" beside the title (nil hides it — DMs, previews). Asked for by the header,
+    /// which follows live presence on its own: a presence event redraws the header, not the
+    /// conversation (the owner's body, the rows) around it.
+    var onlineCount: (() -> Int?)? = nil
     /// Build 51: how the last catch-up of this conversation went ("Reconnecting…", or
     /// "Couldn't load new messages · Retry" once the retries ran out) — never a silent stale list.
     var syncStatus: FetchRetryRule.Status = .ok
@@ -66,6 +68,11 @@ struct ChatSurface: View {
     var onRetrySync: (() -> Void)? = nil
     /// Build 51: pull-to-refresh on iPhone (nil: none).
     var onPullToRefresh: (() async -> Void)? = nil
+    /// What sits between the header and the message list (the iPhone's chess board), given the
+    /// height it and the list share — that height already leaves out the header and the composer
+    /// (lifted onto the keyboard), so it shrinks while the keyboard is up. Nil when nothing is
+    /// shown now; a nil closure keeps the surface as it always was.
+    var topAccessory: ((CGFloat) -> AnyView?)? = nil
     /// Optional trailing header actions (e.g. invite, verify).
     @ViewBuilder var headerActions: () -> AnyView
     /// Pasted / dropped files and images waiting to go with the next send.
@@ -76,12 +83,6 @@ struct ChatSurface: View {
     @State private var activeConversation = ""
     @Environment(\.typingCenter) private var typing
     @Environment(\.messageExtras) private var surfaceExtras
-    /// Who the draft mentions so far (ranges into the draft).
-    @State private var mentionPayload = MentionPayload()
-    /// Build 54: the preview for a link in the draft (fetched here, on the sender's device, only
-    /// when the person taps "Add preview").
-    @StateObject private var linkPreview = ComposerLinkPreview()
-    @State private var mentionHighlight = 0
     /// The reader is at the newest message (new ones are followed; read markers advance).
     @State private var atBottom = true
     /// The conversation the list was last put in its opening position for.
@@ -102,6 +103,8 @@ struct ChatSurface: View {
     @State private var followingDown = false
     /// Build 51: where the list is; `scrollTo(edge: .bottom)` reaches the true end.
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    /// The height the top accessory and the message list share (measured; see `topAccessory`).
+    @State private var sharedHeight: CGFloat = 0
     @Environment(ReadMarkerStore.self) private var reads: ReadMarkerStore?
     @Environment(\.chatOnScreen) private var onScreen
     @Environment(\.scenePhase) private var scenePhase
@@ -111,6 +114,9 @@ struct ChatSurface: View {
     #endif
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfProbe.hit(.surface)
+        #endif
         VStack(spacing: 0) {
             ChatHeader(title: title, subtitle: subtitle, onlineCount: onlineCount, onBack: onBack, actions: headerActions)
             Divider().overlay(.white.opacity(0.08))
@@ -118,7 +124,7 @@ struct ChatSurface: View {
             // stacked: rows never show through under the composer or by the home indicator (the
             // design as it was). The composer is pinned to the bottom of this surface and, on iOS,
             // lifted onto the keyboard by `keyboardLift` (measured, see `KeyboardFrame`).
-            messageList
+            messageRegion
             bottomBar
         }
         .background(ChatBackground())
@@ -129,37 +135,18 @@ struct ChatSurface: View {
         // What waits in the composer belongs to THIS conversation: switching conversation
         // (the same surface, new content) never carries it along.
         .onAppear { activeConversation = conversationId }
+        // (What the draft drives — typing, mentions, the link chip — is `ChatComposerArea`'s: this
+        // body never reads the draft, so a keystroke does not redraw the list.)
         .onChange(of: conversationId) { _, now in
             staged = []; intakeError = nil
             activeConversation = now
-            typing?.stoppedTyping()
-            mentionPayload = MentionPayload()
         }
-        // "Typing…" goes out while the user types here (throttled; nothing for an empty draft).
-        .onChange(of: draft) { _, now in
-            typing?.draftChanged(now)
-            // Edited around a mention: keep only the ones still exactly in the text.
-            let names = Dictionary(surfaceExtras.mentionable.map { ($0.userId, MentionAutocomplete.tokenSource(name: $0.name, username: $0.username)) }, uniquingKeysWith: { a, _ in a })
-            mentionPayload = MentionAutocomplete.reconcile(mentionPayload, draft: now, names: names)
-            mentionHighlight = 0
-        }
-        .onDisappear { typing?.stoppedTyping() }
         // Only this conversation's people show as typing in it.
         .onChange(of: TypingAudience(conversationId: conversationId, names: surfaceExtras.typingFrom), initial: true) { _, audience in
             typing?.setAudience(audience)
         }
         // Drop files or images (a Finder drag, the screenshot thumbnail, a picture from another
         // app, iPad drag and drop) anywhere on the chat: they wait in the composer like "Attach".
-        .onChange(of: draft) { _, d in linkPreview.draftChanged(d) }
-        .onChange(of: conversationId) { _, _ in linkPreview.reset() }
-        // The first "Add preview" ever: what it does, before anything is fetched.
-        .alert("Add a link preview?", isPresented: Binding(get: { linkPreview.explaining },
-                                                          set: { if !$0 && linkPreview.explaining { linkPreview.explanationAnswered(add: false) } })) {
-            Button("Add preview") { linkPreview.explanationAnswered(add: true) }
-            Button("Not now", role: .cancel) { linkPreview.explanationAnswered(add: false) }
-        } message: {
-            Text(LinkPreviewSetting.explanation)
-        }
         .onDrop(of: ComposerIntake.dropTypes, isTargeted: $dropTargeted) { providers in
             guard acceptsAttachments else { return false }
             // Tagged with the conversation it was dropped on: a load that finishes after a
@@ -182,49 +169,17 @@ struct ChatSurface: View {
     /// The composer and what sits right above it. On iOS it rides on top of the keyboard: lifted by
     /// exactly the part of this surface the keyboard covers.
     private var bottomBar: some View {
-        VStack(spacing: 0) {
-            if let notice { notice }
-            if !mentionMatches.isEmpty {
-                MentionSuggestions(matches: mentionMatches, highlighted: min(mentionHighlight, mentionMatches.count - 1),
-                                   onPick: pickMention)
-            }
-            if let typing { TypingIndicatorBar(center: typing) }
-            if let banner = composingBanner {
-                ComposeBanner(text: banner.text, isEdit: banner.isEdit, onCancel: { onCancelCompose?() })
-            }
-            if composingBanner?.isEdit != true {
-                if let p = linkPreview.preview {
-                    LinkPreviewCard(preview: p, onRemove: { linkPreview.dismiss() })
-                        .padding(.horizontal, 12).padding(.top, 6)
-                } else if linkPreview.loadingURL != nil {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("Adding preview…").font(.skCaption).foregroundStyle(.white.opacity(0.5))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16).padding(.top, 6)
-                } else if linkPreview.offeredURL != nil {
-                    // Nothing is fetched until this is tapped (the page would see this device's IP).
-                    Button { linkPreview.addTapped() } label: {
-                        Label("Add preview", systemImage: "link")
-                            .font(.skCaption.weight(.semibold)).foregroundStyle(.white.opacity(0.75))
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(.white.opacity(0.06), in: Capsule())
-                            .overlay(Capsule().strokeBorder(.skAccent.opacity(0.25), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14).padding(.top, 6)
-                    .accessibilityIdentifier("composer.addPreview")
-                }
-            }
-            ChatComposer(draft: $draft, sending: sending, sendError: intakeError ?? sendError,
-                         placeholder: placeholder, onSend: sendWithMentions, canSend: canSend,
+        ChatComposerArea(draft: $draft, sending: sending, sendError: intakeError ?? sendError,
+                         placeholder: placeholder, onSend: onSend, canSend: canSend,
                          uploading: uploading, onSendFile: onSendFile, onSendMusic: onSendMusic,
-                         onSendImage: onSendImage, staged: $staged,
-                         mentionKey: mentionKey,
-                         onIntake: { [conversationId] in take($0, startedFor: conversationId) })
-        }
+                         onSendImage: onSendImage, staged: $staged, notice: notice,
+                         composingBanner: composingBanner, onCancelCompose: onCancelCompose,
+                         conversationId: conversationId,
+                         onIntake: { [conversationId] in take($0, startedFor: conversationId) },
+                         onSent: {
+                             justSent = true
+                             scrollToBottomRequest &+= 1
+                         })
         #if os(iOS)
         .keyboardLift(containerBottom: surfaceBottom)
         #endif
@@ -232,47 +187,6 @@ struct ChatSurface: View {
 
     private var acceptsAttachments: Bool { onSendFile != nil || onSendImage != nil }
 
-    /// Members matching the "@…" being typed (nothing when not in one, or none to mention).
-    private var mentionMatches: [MentionCandidate] {
-        guard !surfaceExtras.mentionable.isEmpty, let q = MentionAutocomplete.activeQuery(in: draft) else { return [] }
-        return MentionAutocomplete.matches(q.query, in: surfaceExtras.mentionable)
-    }
-
-    private func pickMention(_ m: MentionCandidate) {
-        guard let q = MentionAutocomplete.activeQuery(in: draft) else { return }
-        draft = MentionComposer.pick(m, draft: draft, at: q.at, payload: &mentionPayload)
-        mentionHighlight = 0
-    }
-
-    /// Arrow keys / Return / Tab while the popup is up (Mac). True = handled.
-    private func mentionKey(_ key: KeyEquivalent) -> Bool {
-        let matches = mentionMatches
-        guard !matches.isEmpty else { return false }
-        switch key {
-        case .upArrow: mentionHighlight = max(0, mentionHighlight - 1)
-        case .downArrow: mentionHighlight = min(matches.count - 1, mentionHighlight + 1)
-        case .return, .tab: pickMention(matches[min(mentionHighlight, matches.count - 1)])
-        default: return false
-        }
-        return true
-    }
-
-    /// The text goes out with who it mentions inside it (`MentionCodec`; end to end).
-    private func sendWithMentions() {
-        typing?.stoppedTyping()
-        let names = Dictionary(surfaceExtras.mentionable.map { ($0.userId, MentionAutocomplete.tokenSource(name: $0.name, username: $0.username)) }, uniquingKeysWith: { a, _ in a })
-        let payload = MentionAutocomplete.reconcile(mentionPayload, draft: draft, names: names)
-        // (Nothing is taken from the composer unless it goes out.)
-        // The link preview (if any) sits before the mentions trailer (`LinkPreviewWire`); an
-        // edit carries none.
-        let text = composingBanner?.isEdit == true ? draft : linkPreview.text(for: draft)
-        guard onSend(payload.isEmpty ? text : MentionCodec.encode(text, payload)) else { return }
-        mentionPayload = MentionPayload()
-        linkPreview.reset()
-        // Sending always goes to the bottom (now, and again when the message shows up).
-        justSent = true
-        scrollToBottomRequest &+= 1
-    }
     @State private var scrollToBottomRequest = 0
 
     /// Add what came in to the waiting list, or say why it couldn't be.
@@ -292,7 +206,31 @@ struct ChatSurface: View {
         }
     }
 
-    private var messageList: some View {
+    /// The message list, and above it the top accessory when there is one.
+    @ViewBuilder private var messageRegion: some View {
+        if let topAccessory {
+            // The connection strip is drawn over the top of the page: while it is up, the
+            // accessory starts below it (and the list, under the accessory, reserves nothing).
+            let accessory = sharedHeight > 0 ? topAccessory(max(0, sharedHeight - stripReserved)) : nil
+            VStack(spacing: 0) {
+                if let accessory {
+                    accessory
+                        .padding(.top, stripReserved)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                messageList(strip: accessory == nil ? stripReserved : 0, followsResize: accessory != nil)
+            }
+            .animation(.snappy(duration: 0.25), value: accessory == nil)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sharedHeight = $0 }
+        } else {
+            messageList(strip: stripReserved)
+        }
+    }
+
+    /// - Parameter followsResize: a top accessory is shown: when the list's height changes under
+    ///   the reader (the accessory came, went or resized), a reader at the newest message stays
+    ///   there.
+    private func messageList(strip stripReserved: CGFloat, followsResize: Bool = false) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -302,18 +240,25 @@ struct ChatSurface: View {
                         if let onLoadOlder {
                             olderControl(onLoadOlder)
                         }
+                        // ONE view per message (the divider rides inside it): a ForEach whose
+                        // element yields a varying number of views (the `if` divider beside the
+                        // row) makes the lazy stack evaluate EVERY row to count them — all 500
+                        // rows on each keystroke, sync and presence tick (measured: 67 ms a
+                        // keystroke, 480 ms a catch-up; `PerfChatHarness`).
                         ForEach(Array(messages.enumerated()), id: \.element.id) { i, m in
-                            if m.id == unreadAtOpen?.firstId { NewMessagesDivider() }
-                            if let system = m.system {
-                                // A security / membership event: a line of its own, never a bubble.
-                                SystemRowView(row: system, text: m.body, createdAt: m.createdAt,
-                                              onAction: onSystemAction.map { act in { act(m) } })
-                                    .id(m.id)
-                            } else {
-                                MessageRow(message: m, grouped: isGrouped(i),
-                                           onReact: onReact, onReply: onReply, onEdit: onEdit,
-                                           onDelete: onDelete, onForward: onForward)
-                                    .id(m.id)
+                            VStack(alignment: .leading, spacing: 0) {
+                                if m.id == unreadAtOpen?.firstId { NewMessagesDivider() }
+                                if let system = m.system {
+                                    // A security / membership event: a line of its own, never a bubble.
+                                    SystemRowView(row: system, text: m.body, createdAt: m.createdAt,
+                                                  onAction: onSystemAction.map { act in { act(m) } })
+                                        .id(m.id)
+                                } else {
+                                    MessageRow(message: m, grouped: isGrouped(i),
+                                               onReact: onReact, onReply: onReply, onEdit: onEdit,
+                                               onDelete: onDelete, onForward: onForward)
+                                        .id(m.id)
+                                }
                             }
                         }
                     }
@@ -324,11 +269,20 @@ struct ChatSurface: View {
             // Build 51: a conversation opens at its newest message, at the bottom.
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollPosition($scrollPosition)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { old, new in
+                guard followsResize, abs(old - new) > 0.5 else { return }
+                keepNewestInView(proxy)
+            }
+            // The accessory came or went (the list grows back when it goes).
+            .onChange(of: followsResize) { _, _ in keepNewestInView(proxy) }
             .confirmingLinks()
             #if os(iOS)
             .modifier(PullToRefresh(action: onPullToRefresh))
             // Two fingers make the conversation's text bigger or smaller (kept across launches).
-            .modifier(ChatTextPinch())
+            .modifier(ChatTextPinch(atBottom: atBottom, scrollToBottom: {
+                guard !messages.isEmpty else { return }
+                followDown(); scrollPosition.scrollTo(edge: .bottom)
+            }))
             #endif
             #if os(iOS)
             // The keyboard goes away the usual ways: drag the list down, or tap the list. The tap
@@ -453,6 +407,21 @@ struct ChatSurface: View {
     }
 
     private var unreadItems: [UnreadItem] { messages.map(\.unreadItem) }
+
+    /// The list changed height under a reader at the newest message: keep it in view. By row:
+    /// the scroll position may already read "bottom", and setting it to the same value moves
+    /// nothing. Once now, and once the accessory's own animation has settled.
+    private func keepNewestInView(_ proxy: ScrollViewProxy) {
+        guard atBottom, let last = messages.last else { return }
+        followDown()
+        Task { @MainActor in
+            for wait in [0.0, 0.35] {
+                try? await Task.sleep(for: .seconds(wait))
+                guard atBottom else { return }
+                proxy.scrollTo(last.id, anchor: .bottom)
+            }
+        }
+    }
 
     /// Put a newly opened conversation at its first unread message, or at its newest one (once its
     /// rows and its read marker are there). What was unread is frozen for the divider and the bar.
@@ -622,6 +591,12 @@ struct SystemRowView: View {
     }
 }
 
+/// "See who reacted" was asked for, opening on `emoji`'s tab (nil: All).
+private struct ReactorsRequest: Identifiable {
+    let id = UUID()
+    let emoji: String?
+}
+
 /// One message row. First-in-run shows avatar + name + timestamp; grouped follow-ups are tight and
 /// show the time only on hover.
 private struct MessageRow: View {
@@ -637,6 +612,8 @@ private struct MessageRow: View {
     @State private var selecting = false
     /// A mention in this message was tapped: that person's card.
     @State private var profileFor: String?
+    /// "See who reacted" is open, on the tab it was asked for.
+    @State private var reactorsFor: ReactorsRequest?
     @Environment(\.openURL) private var confirmedOpenURL
     #if os(macOS)
     /// A long press on the Mac opens the same actions as a right-click.
@@ -646,12 +623,18 @@ private struct MessageRow: View {
     @State private var actionSheet = false
     /// The emoji picker from the reaction row's "+" (iOS).
     @State private var reactionPicker = false
+    /// A reaction pill was held (iOS): its release must not also toggle the reaction, and the
+    /// row's own long press must not open the action sheet over the list.
+    @State private var pillHeld = false
     /// The row is being held (iOS): a pressed highlight until the sheet opens or the finger lifts.
     @State private var pressed = false
     @State private var holding = false
     #endif
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfProbe.hit(.row)
+        #endif
         // Hover lives in `HoverRow`, so moving the pointer over a row re-renders only its
         // highlight — not the row (markdown, images, the menu) as it used to on every hover.
         HoverRow(hoverTime: grouped ? shortTime : nil) { row }
@@ -671,7 +654,7 @@ private struct MessageRow: View {
             // what can be done with it) — one thumb-sized place for everything.
             .background(pressed ? Color.white.opacity(0.07) : .clear)
             .onLongPressGesture(minimumDuration: 0.4, perform: {
-                if !message.isDeleted && hasActions { actionSheet = true }
+                if !message.isDeleted && hasActions && !pillHeld { actionSheet = true }
             }, onPressingChanged: { down in
                 // A finger resting on the row lights it (not a finger passing by in a scroll).
                 holding = down
@@ -679,13 +662,15 @@ private struct MessageRow: View {
                 Task { try? await Task.sleep(for: .milliseconds(110)); if holding { pressed = true } }
             })
             .onChange(of: actionSheet) { _, open in if !open { pressed = false } }
+            .onChange(of: reactorsFor == nil) { _, closed in if closed { pillHeld = false } }
             .sensoryFeedback(.impact(weight: .medium), trigger: actionSheet) { _, now in now }
             .emojiPickerSheet(isPresented: $reactionPicker) { e in onReact?(message, e) }
             .sheet(isPresented: $actionSheet) {
                 MessageActionSheet(message: message, onReact: onReact, onReply: onReply, onEdit: onEdit,
                                    onDelete: onDelete, onForward: onForward,
                                    onReport: extras.onReport, onBlock: extras.onBlock,
-                                   onSelectText: { selecting = true })
+                                   onSelectText: { selecting = true },
+                                   onShowReactions: { showReactors(nil) })
             }
             #else
             .contextMenu { if !message.isDeleted { menuItems } }
@@ -699,6 +684,34 @@ private struct MessageRow: View {
             .sheet(isPresented: $selecting) {
                 DismissableSheet { SelectableTextSheet(text: message.body) }
             }
+            .sheet(item: $reactorsFor) { request in
+                // Re-read from `message` on every redraw of this row: the list follows the pills.
+                DismissableSheet {
+                    ReactorsSheet(pills: message.reactionPills, me: extras.me, initial: request.emoji,
+                                  name: reactorName, badge: { extras.mentionBadge?($0).badge ?? .none })
+                }
+                #if os(iOS)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                #endif
+            }
+    }
+
+    /// Open "who reacted", on `emoji`'s tab (nil: All).
+    private func showReactors(_ emoji: String?) {
+        reactorsFor = ReactorsRequest(emoji: emoji)
+    }
+
+    /// A reactor's name: the contact book's label, as a mention of them shows it.
+    private func reactorName(_ userId: String) -> String {
+        extras.mentionLabel?(userId) ?? "Unknown contact"
+    }
+
+    /// Who reacted with this pill's emoji, in a line (the Mac's tooltip).
+    private func reactorSummary(_ pill: ReactionPill) -> String {
+        let tabs = ReactorRules.tabs([pill], me: extras.me, blocked: BlockList.shared.ids, name: reactorName)
+        guard let tab = tabs.first(where: { $0.emoji == pill.emoji }) else { return "" }
+        return ReactorRules.summary(tab, name: reactorName)
     }
 
     private var row: some View {
@@ -744,7 +757,12 @@ private struct MessageRow: View {
                 if !message.reactionPills.isEmpty {
                     HStack(spacing: 5) {
                         ForEach(message.reactionPills) { r in
-                            Button { onReact?(message, r.emoji) } label: {
+                            Button {
+                                #if os(iOS)
+                                if pillHeld { pillHeld = false; return }
+                                #endif
+                                onReact?(message, r.emoji)
+                            } label: {
                                 HStack(spacing: 3) {
                                     Text(r.emoji).font(.skCaption)
                                     if r.count > 1 { Text("\(r.count)").font(.skMicro).foregroundStyle(.white.opacity(0.7)) }
@@ -754,6 +772,18 @@ private struct MessageRow: View {
                                 .overlay(Capsule().strokeBorder(r.mine ? .skAccent.opacity(0.6) : .white.opacity(0.12), lineWidth: 1))
                             }
                             .buttonStyle(.plain)
+                            #if os(macOS)
+                            // Hover: who reacted with it.
+                            .help(r.reactors.isEmpty ? "" : reactorSummary(r))
+                            #else
+                            // Hold a pill: who reacted with it (before the row's own hold opens its menu).
+                            .simultaneousGesture(LongPressGesture(minimumDuration: 0.3).onEnded { _ in
+                                guard !r.reactors.isEmpty else { return }
+                                pillHeld = true
+                                showReactors(r.emoji)
+                            })
+                            #endif
+                            .accessibilityAction(named: "See who reacted") { showReactors(r.emoji) }
                         }
                         #if os(iOS)
                         // Add another reaction: the full picker (iPhone/iPad).
@@ -792,6 +822,9 @@ private struct MessageRow: View {
                     Button(e) { onReact?(message, e) }
                 }
             }
+        }
+        if message.reactionPills.contains(where: { !$0.reactors.isEmpty }) {
+            Button { showReactors(nil) } label: { Label("See Reactions", systemImage: "face.smiling") }
         }
         if !message.body.isEmpty {
             Button { Clipboard.copy(message.body) } label: { Label("Copy Text", systemImage: "doc.on.doc") }
@@ -899,11 +932,15 @@ private struct MessageRow: View {
 private struct ChatHeader<Actions: View>: View {
     let title: String
     let subtitle: String?
-    var onlineCount: Int? = nil
+    /// "● N online" (see `ChatSurface.onlineCount`): read again on every live presence event.
+    var onlineCount: (() -> Int?)? = nil
     var onBack: (() -> Void)? = nil
     @ViewBuilder let actions: () -> Actions
+    /// Bumped on every live presence event while a count is shown (Realtime is nested state).
+    @State private var presenceTick = 0
 
     var body: some View {
+        let _ = presenceTick
         HStack(spacing: 8) {
             #if os(iOS)
             if let onBack {
@@ -930,7 +967,7 @@ private struct ChatHeader<Actions: View>: View {
                 Text("·").foregroundStyle(.white.opacity(0.3))
                 Text(subtitle).font(.skFootnote).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
             }
-            if let onlineCount {
+            if let onlineCount = onlineCount?() {
                 // Kept whole: the server name truncates first.
                 HStack(spacing: 4) {
                     Circle().fill(Color.green).frame(width: 7, height: 7)
@@ -947,11 +984,29 @@ private struct ChatHeader<Actions: View>: View {
         .padding(.horizontal, 16).padding(.vertical, 12)
         .frame(height: 48)
         .background(.ultraThinMaterial)
+        .modifier(FollowsPresence(active: onlineCount != nil, tick: $presenceTick))
+    }
+}
+
+/// Bumps `tick` on every live presence event — only where `active` (a header showing a count;
+/// DMs and previews follow nothing). The publisher handed to `onReceive` must stay the same
+/// one: a new one each redraw is subscribed again, and its first value redraws again.
+private struct FollowsPresence: ViewModifier {
+    let active: Bool
+    @Binding var tick: Int
+    @EnvironmentObject private var app: AppState
+
+    func body(content: Content) -> some View {
+        if active {
+            content.onReceive(app.realtime.$presence) { _ in tick &+= 1 }
+        } else {
+            content
+        }
     }
 }
 
 /// The message composer: a rounded glass field with attach (file/music) and send affordances.
-private struct ChatComposer: View {
+struct ChatComposer: View {
     @Binding var draft: String
     let sending: Bool
     let sendError: String?
@@ -981,6 +1036,9 @@ private struct ChatComposer: View {
     @State private var preparingPick = false
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfProbe.hit(.composer)
+        #endif
         VStack(spacing: 4) {
             if let sendError = sendError ?? pickError {
                 Text(sendError)
@@ -1159,7 +1217,7 @@ private struct ChatComposer: View {
 
 /// The banner above the composer while replying to or editing a message — shows the target and a
 /// cancel (×) to back out.
-private struct ComposeBanner: View {
+struct ComposeBanner: View {
     let text: String
     let isEdit: Bool
     let onCancel: () -> Void
@@ -1207,6 +1265,7 @@ struct ChatSurfacePreview: View {
             sendError: nil,
             placeholder: "Message #general",
             onSend: { _ in true },
+            topAccessory: chessPreview,
             headerActions: { AnyView(Image(systemName: "person.badge.plus").foregroundStyle(.white.opacity(0.7))) }
         )
         #if os(macOS)
@@ -1221,6 +1280,16 @@ struct ChatSurfacePreview: View {
                                      createdAt: Int64(Date().timeIntervalSince1970 * 1000)))
             }
         }
+        #endif
+    }
+    /// The iPhone's board above the chat, on the local board (`SKWOD_PREVIEW_CHESS=1`).
+    private var chessPreview: ((CGFloat) -> AnyView?)? {
+        #if DEBUG
+        guard E2E.env("SKWOD_PREVIEW_CHESS") == "1" else { return nil }
+        let s = ChessHub.shared.local
+        return { shared in AnyView(ChessSplitPanel(session: s, shared: shared) {}) }
+        #else
+        return nil
         #endif
     }
     private var sample: [ChatMessage] {
@@ -1462,6 +1531,8 @@ private struct MessageActionSheet: View {
     var onReport: ((ChatMessage) -> Void)?
     var onBlock: ((ChatMessage) -> Void)?
     var onSelectText: () -> Void
+    /// "See who reacted" (shown only when the message has reactions).
+    var onShowReactions: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
     @State private var showPicker = false
@@ -1507,6 +1578,9 @@ private struct MessageActionSheet: View {
             }
 
             VStack(spacing: 0) {
+                if message.reactionPills.contains(where: { !$0.reactors.isEmpty }) {
+                    row("See Reactions", "face.smiling") { onShowReactions() }
+                }
                 if let onReply { row("Reply", "arrowshape.turn.up.left") { onReply(message) } }
                 if let onForward { row("Forward", "arrowshape.turn.up.right") { onForward(message) } }
                 if !message.body.isEmpty {

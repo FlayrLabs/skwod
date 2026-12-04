@@ -262,6 +262,14 @@ fn global_only(item: Item) -> Item {
     let keep: Vec<SocketAddr> = info.data.ip_addrs().copied().filter(|a| is_global(a.ip())).collect();
     info.data.clear_ip_addrs();
     info.data.add_ip_addrs(keep);
+    // Relays too: only the allow-listed public relays an invite may name (`invite.rs`). A host
+    // could otherwise sign any relay URL into its record and steer a member's relay connection,
+    // and with it the member's IP address, to a server of its choosing (audit 2026-12-03, L24).
+    let relays: Vec<iroh::RelayUrl> = info.data.relay_urls().filter(|url| crate::invite::is_allowed_relay(url.as_str()).is_some()).cloned().collect();
+    info.data.clear_relay_urls();
+    for url in relays {
+        info.data.add_relay_url(url);
+    }
     Item::new(info, provenance, updated)
 }
 
@@ -449,6 +457,23 @@ mod tests {
         table.add_endpoint_info(addrs.iter().fold(iroh::EndpointAddr::new(id), |a, s| a.with_ip_addr(s.parse().unwrap())));
         let item = GlobalOnlyLookup(table).resolve(id).unwrap().next().await.unwrap().unwrap();
         assert_eq!(item.ip_addrs().map(ToString::to_string).collect::<Vec<_>>(), ["8.8.4.4:4433"]);
+    }
+
+    /// Audit 2026-12-03, L24: a host-signed record could name any relay, and steer a member's
+    /// relay connection (with its IP address) to a server of the host's choosing.
+    #[tokio::test]
+    async fn a_host_signed_record_keeps_only_allow_listed_relays() {
+        let id = SecretKey::generate().public();
+        let table = MemoryLookup::new();
+        let mut addr = iroh::EndpointAddr::new(id);
+        for url in ["https://use1-1.relay.n0.iroh.link./", "https://relay.example.org/", "http://127.0.0.1:3340/"] {
+            addr = addr.with_relay_url(url.parse().unwrap());
+        }
+        table.add_endpoint_info(addr);
+        let item = GlobalOnlyLookup(table).resolve(id).unwrap().next().await.unwrap().unwrap();
+        let relays: Vec<String> = item.relay_urls().map(ToString::to_string).collect();
+        assert_eq!(relays.len(), 1, "{relays:?}");
+        assert!(relays[0].contains(".relay.n0.iroh.link"), "{relays:?}");
     }
 
     /// A record from a pkarr server (as n0's), signed by the host, naming private addresses: only

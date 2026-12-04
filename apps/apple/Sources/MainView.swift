@@ -40,7 +40,14 @@ struct MainView: View {
             .ignoresSafeArea()
         }
         .overlay(alignment: .bottomLeading) {
-            UserPanel().environmentObject(chat)
+            // The foot of the sidebar: the voice panel while in a call, over the user panel.
+            VStack(alignment: .leading, spacing: 0) {
+                VoicePanelHost(style: .full)
+                    .frame(width: 72 + 252 - 16)
+                    .padding(.horizontal, 8)
+                UserPanel()
+            }
+            .environmentObject(chat)
         }
         .navigationTitle(app.current?.displayName ?? "Skwod")
         .toolbar {
@@ -74,10 +81,13 @@ struct MainView: View {
         }
         // Someone is calling: banner + ring sound, in this window only (never a notification).
         .overlay(alignment: .top) { IncomingCallBanner().animation(.snappy, value: app.incomingCall) }
-        .sheet(item: $app.activeCall) { target in
-            DismissableSheet(doneTitle: "Leave") { CallView(serverId: target.serverId) }
-                .environmentObject(chat).environmentObject(app)
+        // A chess game that ended while its board was minimized: the result, over the window.
+        .overlay { ChessCelebrationLayer() }
+        // The full call view; closing it minimizes to the voice panel (the call goes on).
+        .sheet(isPresented: $app.callViewShown) {
+            CallScreen().environmentObject(chat).environmentObject(app)
         }
+        .modifier(VoiceMoveConfirmation())
         .task { await setup() }
         .task(id: app.pendingJoinTick) { await runPendingJoin() }
         .onChange(of: app.current?.id) { _, _ in Task { await chat.loadIfNeeded(); await UploadLimitSync.refresh(app, force: true) } }
@@ -97,6 +107,8 @@ struct MainView: View {
         DrawerPager()
             .environmentObject(chat)
             .tint(.skAccent)
+            // A chess game that ended while its board was minimized: the result, over the screen.
+            .overlay { ChessCelebrationLayer() }
             .overlay(alignment: .top) {
                 VStack(spacing: 6) {
                     UpdateBanner()
@@ -122,11 +134,12 @@ struct MainView: View {
             } message: {
                 Text("More than one of your Skwods reports an incoming call. Pick the one you expect.")
             }
-            // The call: opened from the Voice row, or by answering on the system call screen.
-            .sheet(item: $app.activeCall) { target in
-                DismissableSheet(doneTitle: "Leave") { CallView(serverId: target.serverId) }
-                    .environmentObject(chat).environmentObject(app)
+            // The full call view (the voice bar, or answering on the system call screen). Closing
+            // it minimizes to the voice bar: the call goes on.
+            .sheet(isPresented: $app.callViewShown) {
+                CallScreen().environmentObject(chat).environmentObject(app)
             }
+            .modifier(VoiceMoveConfirmation())
         #endif
     }
 
@@ -405,7 +418,9 @@ private struct ChannelBoxesView: View {
                                 Text(g.name).font(.skTitle3.bold()).foregroundStyle(.white)
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 14)], alignment: .leading, spacing: 14) {
                                     ForEach(g.channels) { s in
-                                        Button { chat.openChannel(s) } label: { ChannelBox(name: s.channelName) }
+                                        Button { chat.openChannel(s) } label: {
+                                            UnreadReader(scope: "channel:\(s.channelId)") { b in ChannelBox(name: s.channelName, badge: b) }
+                                        }
                                             .buttonStyle(.plain)
                                     }
                                 }
@@ -465,6 +480,8 @@ struct ServersEmptyNote: View {
 /// A single channel card in the overview grid.
 private struct ChannelBox: View {
     let name: String
+    /// Next version: what is new in it.
+    var badge: ConversationBadge = .none
     @State private var hovering = false
 
     var body: some View {
@@ -472,9 +489,12 @@ private struct ChannelBox: View {
             HStack(spacing: 6) {
                 Image(systemName: "number").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
                 Text(name).font(.skBody.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                Spacer(minLength: 0)
+                if badge.mentions > 0 { MentionBadgeView(count: badge.mentions) } else if badge.highlighted { UnreadDot(size: 6) }
             }
             Spacer(minLength: 0)
-            Text("Open channel").font(.skCaption).foregroundStyle(.skAccent)
+            Text(badge.highlighted && badge.unread > 0 ? "\(UnreadCount.label(badge.unread) ?? "") new" : "Open channel")
+                .font(.skCaption).foregroundStyle(.skAccent)
         }
         .padding(14).frame(height: 92, alignment: .topLeading).frame(maxWidth: .infinity, alignment: .leading)
         .background(.white.opacity(hovering ? 0.09 : 0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -727,6 +747,7 @@ private func dismissKeyboard() {
 
 private struct DrawerPager: View {
     @EnvironmentObject private var chat: ChatModel
+    @Environment(\.horizontalSizeClass) private var sizeClass
     /// The page currently under the viewport — bound to the scroll so a swipe (not just a tap)
     /// updates it. Selecting a channel drives it to `.chat`. Selection is left intact on swipe-back
     /// so the chat stays loaded behind the list. The rail + you-bar belong to the LIST page only —
@@ -743,13 +764,24 @@ private struct DrawerPager: View {
                         ServerRailView(chat: chat)
                         DrawerList()
                     }
-                    MobileYouBar()
+                    VStack(spacing: 0) {
+                        // In a call: the voice panel (iPad) or bar (iPhone) over the you-bar.
+                        if sizeClass == .regular {
+                            VoicePanelHost(style: .full).padding(.horizontal, 10).padding(.bottom, 6)
+                        } else {
+                            VoicePanelHost(style: .bar)
+                        }
+                        MobileYouBar()
+                    }
                 }
                 .containerRelativeFrame(.horizontal).id(DrawerPage.list)
                 // Each page is the scroll view's own width; the height is whatever the system
                 // gives the pager (no screen-sized frames: the keyboard lift in `ChatSurface`
                 // measures the page as it really is).
-                DrawerChat().containerRelativeFrame(.horizontal).id(DrawerPage.chat)
+                DrawerChat()
+                    // In a call: the voice bar at the top of the chat page (the call goes on while chatting).
+                    .safeAreaInset(edge: .top, spacing: 0) { VoicePanelHost(style: .bar) }
+                    .containerRelativeFrame(.horizontal).id(DrawerPage.chat)
             }
             .scrollTargetLayout()
         }
@@ -914,6 +946,12 @@ private struct DrawerList: View {
     @State private var renameTarget: ServerRef?
     @State private var renameText = ""
     @State private var renameProblem: String?
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    /// Room under the list for the voice panel (iPad) or bar (iPhone) while in a call.
+    private var voiceClearance: CGFloat {
+        guard app.activeCall != nil else { return 0 }
+        return sizeClass == .regular ? VoicePanelHost.fullHeight + 6 : VoicePanelHost.barHeight + 8
+    }
 
     var body: some View {
         Group {
@@ -1058,7 +1096,10 @@ private struct DrawerList: View {
                         .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
                         ForEach(filteredChannels(group)) { s in
                             Button { chat.openChannel(s) } label: {
-                                ChannelCard(name: s.channelName, selected: chat.highlightedChannelId == s.channelId)
+                                UnreadReader(scope: "channel:\(s.channelId)") { b in
+                                    ChannelCard(name: s.channelName, selected: chat.highlightedChannelId == s.channelId,
+                                                unread: b.highlighted && b.mentions == 0)
+                                }
                             }.buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                             .overlay(alignment: .trailing) { MutedMark(key: "channel:\(s.channelId)") }
                             .overlay(alignment: .topTrailing) { TopicMentionBadge(topic: "channel:\(s.channelId)").padding(4) }
@@ -1084,12 +1125,14 @@ private struct DrawerList: View {
                         ForEach(chat.serverGroups) { g in
                             Button { chat.openServer(g) } label: {
                                 ServerCard(name: g.name, channels: g.channels.count,
-                                           inVoice: app.voiceRoster.count(serverId: g.serverId, hidden: BlockList.shared.ids))
+                                           inVoice: app.voiceRoster.count(serverId: g.serverId, hidden: BlockList.shared.ids),
+                                           channelIds: g.channels.map(\.channelId))
                             }.buttonStyle(SkRowButtonStyle(cornerRadius: 12))
                         }
                     }
                 }
-                .padding(.horizontal, 8).padding(.bottom, 90)   // clearance for the floating you-bar
+                // Clearance for the floating you-bar (and the voice panel / bar over it in a call).
+                .padding(.horizontal, 8).padding(.bottom, 90 + voiceClearance)
                 }
             }
         }
@@ -1107,6 +1150,8 @@ private struct DrawerList: View {
 private struct ChannelCard: View {
     let name: String
     let selected: Bool
+    /// Next version: something new in it — bold, white, a dot (mentions keep their "@ n").
+    var unread = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1114,10 +1159,11 @@ private struct ChannelCard: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(selected ? .white : .white.opacity(0.5))
             Text(name)
-                .font(.skBody.weight(selected ? .semibold : .regular))
-                .foregroundStyle(selected ? .white : .white.opacity(0.8))
+                .font(.skBody.weight(selected || unread ? .semibold : .regular))
+                .foregroundStyle(selected || unread ? .white : .white.opacity(0.8))
                 .lineLimit(1)
             Spacer()
+            if unread && !selected { UnreadDot().padding(.trailing, 22) }
         }
         .padding(.horizontal, 14).padding(.vertical, 13)
         .background(
@@ -1194,7 +1240,7 @@ private struct MobileVoiceSection: View {
         do { cfg = try await client.voiceConfig() } catch { note = VoiceFailure(error).message; return }
         guard app.holds(asked) else { return }   // (another skwod meanwhile)
         switch VoiceGate.decide(configured: cfg.configured, status: cfg.status, bundled: cfg.bundled, owner: false) {
-        case .join: app.activeCall = CallTarget(serverId: serverId)
+        case .join: app.joinVoice(serverId: serverId)
         case .setUp: note = VoiceGate.notSetUp
         case .say(let text): note = text
         }
@@ -1208,6 +1254,8 @@ private struct ServerCard: View {
     let channels: Int
     /// People in the server's voice room right now.
     var inVoice: Int = 0
+    /// Next version: its channels, for the "new" mark.
+    var channelIds: [String] = []
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1227,6 +1275,7 @@ private struct ServerCard: View {
                 .foregroundStyle(Color.green.opacity(0.85))
                 .accessibilityLabel(VoiceRoster.countLabel(inVoice) ?? "")
             }
+            if !channelIds.isEmpty { ServerUnreadMark(channelIds: channelIds) }
             Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.35))
         }
         .padding(.horizontal, 14).padding(.vertical, 11)

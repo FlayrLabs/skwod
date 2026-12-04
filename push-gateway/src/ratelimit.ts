@@ -165,8 +165,31 @@ export const pendingKeyInput = (apnsToken: string) => `pending\0${apnsToken}`;
 export const spentKeyInput = (nonce: string) => `spent\0${nonce}`;
 export const cutoffKeyInput = (apnsToken: string) => `revoke-all\0${apnsToken}`;
 export const liveKeyInput = (apnsToken: string) => `live\0${apnsToken}`;
+/**
+ * The dead mark of a token used as a VoIP (PushKit) token. A VoIP token cannot be proven, so a
+ * credential may name ANY token there, another phone's alert token included. Apple's "this
+ * token is dead" for a call push therefore marks only this namespace: it never silences alerts
+ * to the same string (audit L29), and an alert-side mark never stops rings.
+ */
+export const voipDeadKeyInput = (token: string) => `voip-dead\0${token}`;
+/**
+ * The per-caller route classes. `verified`: a wake whose credential opens, or a revoke whose
+ * revoke token opens, under this gateway's secret. Junk (made-up tokens, forged credentials)
+ * is counted under `wake` or `device`, so it cannot use up what the same address needs for
+ * requests that verify (audit L26).
+ */
+export type SourceClass = "wake" | "device" | "verified";
 /** A caller's row: the route class and its source address (see `sourceOf`). Only its HMAC is stored, for a minute. */
-export const sourceKeyInput = (routeClass: "wake" | "device", source: string) => `source\0${routeClass}\0${source}`;
+export const sourceKeyInput = (routeClass: SourceClass, source: string) => `source\0${routeClass}\0${source}`;
+/**
+ * How many limiter objects the per-caller rows are spread over. The per-caller check runs before
+ * anything else on every POST, so it must not live in the one object that holds every
+ * credential's state: one address could then slow every wake for everyone (audit M8). Each
+ * source key (an HMAC) picks one shard by its first bytes. A flood loads only its own shard,
+ * and a request refused there never reaches the main object.
+ */
+export const SOURCE_SHARDS = 64;
+export const sourceShardName = (sourceKey: string) => `source/${parseInt(sourceKey.slice(0, 8), 16) % SOURCE_SHARDS}`;
 
 /**
  * What one caller is counted under: an IPv4 address as given; for IPv6 the /64 (the first four
@@ -226,7 +249,7 @@ export async function limiterKey(token: string, salt: string | undefined): Promi
 }
 
 /**
- * Single instance holding a sliding-window log: one row (key hash, kind,
+ * The main instance ("global") holds a sliding-window log: one row (key hash, kind,
  * timestamp) per wake that was let through AND that APNs did not call dead.
  * Refused wakes write nothing; a wake to a dead token is un-counted again and
  * the token's hash is remembered as dead for DEAD_TTL_MS, so junk tokens cost
@@ -269,6 +292,7 @@ export class RateLimiter extends DurableObject<Env> {
     // token any more except its ring budget.
     sql.exec("DROP TABLE IF EXISTS bind");
     // The per-caller limit: (HMAC of route class + source address, timestamp), kept one minute.
+    // Written only in the `source/<n>` shard instances (SOURCE_SHARDS), never in "global".
     sql.exec("CREATE TABLE IF NOT EXISTS source (h TEXT NOT NULL, ts INTEGER NOT NULL)");
     sql.exec("CREATE INDEX IF NOT EXISTS source_key ON source (h, ts)");
   }
@@ -552,6 +576,19 @@ export class RateLimiter extends DurableObject<Env> {
       sql.exec("DELETE FROM live WHERE c = ?", credentialKey);
     });
     await this.schedule(SLOW_SWEEP_INTERVAL_MS);
+  }
+
+  /**
+   * The provider did not take the wake (unreachable, 5xx, throttled): take it back out of the
+   * counters as if it had never been let through, so the server's one retry is not refused by
+   * the burst slot the failed attempt used (audit L27). Nothing is marked dead.
+   */
+  async refund(keyHash: string, kind: Kind, ts: number, destKey?: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec("DELETE FROM hits WHERE h = ? AND k = ? AND ts = ?", keyHash, kind === "call" ? 1 : 0, ts);
+      if (destKey !== undefined) sql.exec("DELETE FROM dest WHERE h = ? AND k = ? AND ts = ?", destKey, kind === "call" ? 1 : 0, ts);
+    });
   }
 
   /** APNs said this token is dead: take the wake back out of the counters and remember the hash briefly. */

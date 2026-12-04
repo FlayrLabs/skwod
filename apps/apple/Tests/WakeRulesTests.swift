@@ -235,4 +235,22 @@ final class WakeRulesTests: XCTestCase {
             XCTAssertEqual(KeyAccess.accessibility(for: account, settings: .init(appLock: false, previews: true), platform: .macOS), .whenUnlocked)
         }
     }
+
+    /// Audit L33: a banner the extension does not rewrite says the generic line, never the text
+    /// the push carried. The extension sets it on the copy it delivers before doing anything else.
+    func testAnUnrewrittenBannerNeverShowsThePushesOwnText() throws {
+        XCTAssertEqual(GenericBanner.body, "New message")
+        XCTAssertEqual(GenericBanner.title, "")
+        XCTAssertEqual(GenericBanner.subtitle, "")
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("NotificationService/NotificationService.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let copy = try XCTUnwrap(source.range(of: "original = request.content.mutableCopy()"))
+        let after = source[copy.upperBound...]
+        let firstUse = try XCTUnwrap(after.range(of: "work = Task"))
+        let reset = after[..<firstUse.lowerBound]
+        for line in ["original?.title = GenericBanner.title", "original?.subtitle = GenericBanner.subtitle", "original?.body = GenericBanner.body"] {
+            XCTAssertTrue(reset.contains(line), "\(line) before anything else")
+        }
+    }
 }

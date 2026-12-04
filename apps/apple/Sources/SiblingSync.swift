@@ -89,6 +89,11 @@ enum SiblingSync {
             case "avatars.v1":
                 guard let entries = try? JSONDecoder().decode([SiblingRules.AvatarEntry].self, from: p.body) else { continue }
                 app.avatars.mergeFromSibling(entries, workspaceId: wid, vouched: vouched, mismatched: mismatched)
+            case ReadsWire.kind:
+                // Next version: where this account read each conversation on that device —
+                // conversation and message ids only, merged forward (`ReadsSync`).
+                await ReadsSync.merge(app, body: p.body)
+                guard still() else { return }
             default:
                 continue
             }

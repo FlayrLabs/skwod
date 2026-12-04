@@ -31,6 +31,27 @@ making voice/video calls, or would otherwise lose a core Skwod feature. Only the
 
 A server change the current Android app already copes with needs no Android change at all.
 
+## The maintainer runs their own build
+
+The Android maintainer uses an app they build and sign themselves, updated through their own channel.
+The official APK **cannot** be installed over it: it has another signing certificate and a lower
+`versionCode`.
+
+- **Never tell them to uninstall, clear data, or install the official APK.** Uninstalling erases their
+  security key.
+- Changes here reach them when they merge them into their build, not through the official update.
+- **A feature that needs build settings, keys, a gateway or a certificate allow-list is not finished for
+  them until their build can use it.** Say what it needs in the pull request and release notes ("Android
+  maintainer's build: needs X"), send private values privately, and allow their certificate.
+  Their certificate's SHA-256 is
+  `b3524df608989f4ec60397f81b5127ad15cb494566318d3abca801a92879cb29` (not a secret).
+- Their update feed, update key and version numbers live in their own build and are not in this
+  repository's defaults. Say when an app update is needed because of a server update, or the reverse.
+- **Ask first on overlap.** If a change replaces or alters a feature or design choice listed below, get the
+  maintainer's answer before it is merged, also when the project owner asked for it. Listing it afterwards
+  is not asking. An urgent security fix may go first: make it as small as possible, and say so at the top.
+- Keep security fixes separate from visual or feature changes, so the fix can be taken on its own.
+
 ## Do not undo, restyle or "re-sync" their work
 
 Unless the Android maintainer asks for it in the task you were given:
@@ -94,21 +115,21 @@ Unless the Android maintainer asks for it in the task you were given:
     settings back into Profile or Skwod settings.
   - App updates are announced only by the banner inside Skwod, never a phone notification
     (`Updater.autoCheck`), and always worded as an app update, not a server update. The banner can be
-    swiped away (`UpdateBannerRule`); the next build shows it again.
+    swiped away (`UpdateBannerRule`); the next build shows it again. Updates run outside any screen
+    (`Updater.startInstall`).
   - Notification icons from the logo: plain squid = connection, squid + speech bubble = messages,
     squid + asterisk = app updates (`drawable-*/ic_stat_*.png`).
   - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the
     old `skwod.connection` channel is deleted on start).
 
   - Link previews are the sender's (0.54: "Add preview" in the composer, `LinkPreviewWire`), drawn as the
-    maintainer's card (`LinkPreviewCard`: cyan bar, pixel-font site, full-width picture). YouTube and Reddit
-    use their oEmbed endpoints. While a card shows, the address itself is not repeated as text
+    maintainer's card (`LinkPreviewCard`: cyan bar, pixel-font site, full-width picture). Sites whose pages
+    don't describe themselves go through `LinkPreviewProviders` (fixed endpoints, host allowlists). While a card shows, the address itself is not repeated as text
     (`LinkPolicy.withoutPreviewedLink`). Settings → Link previews turns "Add preview" off.
 
   - Calls: their window fits the screen (`CallWindow`, `callInsets`), so the buttons clear the navigation bar.
     The room token goes in the query on the tunnel (`CallSignalAuth`), because the core's front removes
-    Authorization there; keep it until the core is fixed and shipped. Updates run outside any screen
-    (`Updater.startInstall`).
+    Authorization there; keep it until the core is fixed and shipped.
 
   - Skwod '98 and Skwod '98 Dark (`Skwod98.kt`, Settings → Appearance → Theme, `Look`; off by default): grey (or
     charcoal) windows, navy title bars, teal desktop.

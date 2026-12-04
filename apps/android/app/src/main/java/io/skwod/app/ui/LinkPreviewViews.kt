@@ -127,7 +127,7 @@ fun rememberComposerLinkPreview(draft: String, enabled: Boolean, conversation: S
 }
 
 /** What a site sees when a preview is added: shown once, before the first fetch ever. */
-const val LINK_PREVIEW_EXPLAINER = "Adding a preview loads the page from this device, so that site sees your IP address. The people you send it to never load it."
+const val LINK_PREVIEW_EXPLAINER = "Adding a preview loads the page from this device, so that site (or, for some big sites, its preview service) sees your IP address. The people you send it to never load it."
 
 /**
  * Above the composer: the added card with its ×, or the "Add preview" chip. The first tap ever
@@ -144,7 +144,7 @@ fun ComposerLinkPreviewSlot(state: ComposerLinkPreview, settings: AppSettings) {
     }
     val offered = state.chipLink ?: state.loading ?: return
     Box(Modifier.padding(start = 8.dp, bottom = 6.dp)) {
-        Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(3.dp),
+        Surface(color = SkInk.copy(alpha = 0.05f), shape = skCorner(3.dp, 10.dp),
             modifier = Modifier.bevel().clickable(enabled = state.loading == null) {
                 if (settings.linkPreviewExplained) fetch() else explain = true
             }.testTag("composer.addPreview")) {

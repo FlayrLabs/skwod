@@ -54,7 +54,7 @@ enum VoiceFailure: String, CaseIterable {
     /// The media engine gave up: where? This device's own network is only ever suspected when the
     /// call server accepted the signaling socket during THIS attempt, and either nothing the engine
     /// sent reached the tunnel or none of the host's answers could be handed back to it. (A socket on
-    /// a point-to-point interface — cellular, some VPNs — can send to 127.0.0.1 and not be answered.)
+    /// a point-to-point interface — cellular, some tunnels — can send to 127.0.0.1 and not be answered.)
     static func media(before: Counters?, after: Counters?) -> VoiceFailure {
         guard let before, let after else { return .other }
         guard after.accepted >= before.accepted, after.up >= before.up, after.down >= before.down,

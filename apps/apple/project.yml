@@ -18,8 +18,8 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.54.1"
-    CURRENT_PROJECT_VERSION: "56"
+    MARKETING_VERSION: "0.55"
+    CURRENT_PROJECT_VERSION: "57"
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     # --- build-time switches (docs/APPLE.md) -------------------------------------------------
     # Blind push gateway base URL (https://…). Empty = remote push disabled; the app then only
@@ -192,6 +192,8 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - path: Tests
+      # The app's direct requests to a host follow no redirects (Foundation only).
+      - path: Sources/NoRedirects.swift
       - path: Sources/ConversationStore.swift
       # What is stored besides the conversation lists (spaces, contacts, Security activity).
       - path: Sources/StoredModels.swift
@@ -212,6 +214,8 @@ targets:
       - path: Sources/WorkspaceIsolation.swift
       # Whose name is shown and how far it is trusted (contacts, look-alikes, waiting members).
       - path: Sources/NameTrust.swift
+      # "See who reacted": reaction pills, who is in them, and the list's tabs and order.
+      - path: Sources/ReactorRules.swift
       # Build 55: a contact's key change on hold — the banner, the rows, the notification.
       - path: Sources/KeyHold.swift
       # Build 54 review: what a security notice says and what its button does (L2).
@@ -234,6 +238,8 @@ targets:
       - path: Sources/LeaveRules.swift
       # Build 51: what a failed call says, stage by stage.
       - path: Sources/VoiceFailure.swift
+      # Next version: staying in voice while chatting (the call outlives every view).
+      - path: Sources/VoiceCallState.swift
       # Build 48: a p2p connect always ends (deadline that does not wait on a stalled call), and
       # what the log-in screen says when the host can't be reached.
       - path: Sources/ConnectRules.swift
@@ -241,6 +247,9 @@ targets:
       - path: Sources/PairingCopy.swift
       # Build 49: what is unread in a conversation (divider, bar, jump pill, where it opens).
       - path: Sources/UnreadRules.swift
+      # Next version: the "new" indicators, the dock badge and the read markers our own devices
+      # hand each other (`reads.v1`).
+      - path: Sources/UnreadCounts.swift
       # Build 49: what this device takes from its own other devices (contact book, avatars).
       - path: Sources/SiblingRules.swift
       # Build 49: the emoji picker's catalog, search and recents.
@@ -266,6 +275,8 @@ targets:
       - path: Sources/LinkPreviewHTTP.swift
       - path: Sources/LinkPreviewConnection.swift
       - path: Sources/LinkPreviewComposer.swift
+      # 0.55: previews of the big sites (oEmbed, embed pages), from an explicit allowlist.
+      - path: Sources/LinkPreviewProviders.swift
       - path: Sources/MediaRules.swift
       # Build 54: what a photo and a video carry when they leave (real files in the tests).
       - path: Sources/VideoScrub.swift
@@ -275,10 +286,23 @@ targets:
       # Build 55: photo editing (presets, crop, turns, straighten) and why a song went quiet.
       - path: Sources/PhotoEdit.swift
       - path: Sources/MusicPlaybackRules.swift
+      # Next version: song search (explicit editions, latest query wins, debounce, stable ids).
+      - path: Sources/MusicSearch.swift
+      # Next version: one story circle per author, and the order the viewer walks them in.
+      - path: Sources/StoryTray.swift
       # Build 54 parity: the sharper chat preview, the pinched text size, the zoomed picture.
       - path: Sources/ChatPreview.swift
       - path: Sources/ChatTextZoom.swift
       - path: Sources/ZoomableImage.swift
+      # Next version: chat videos play in their bubble, one at a time, only while seen.
+      - path: Sources/InlineVideoRule.swift
+      # Next version: chess — the rules and SAN, the clocks, and the wire (v1/v2) every device
+      # resolves to the same game and result (docs/GAMES.md).
+      - path: Sources/ChessRules.swift
+      - path: Sources/ChessClock.swift
+      - path: Sources/ChessWire.swift
+      # Next version: the iPhone's board above the chat (how big, so the chat stays usable).
+      - path: Sources/ChessSplitLayout.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.skwod.logic-tests

@@ -1,0 +1,36 @@
+{
+ "code": 200,
+ "message": "OK",
+ "tweet": {
+  "url": "https://x.com/BarackObama/status/266031293945503744",
+  "id": "266031293945503744",
+  "text": "Four more years. http://t.co/bAJE6Vom",
+  "author": {
+   "screen_name": "BarackObama",
+   "name": "Barack Obama",
+   "url": "https://x.com/BarackObama",
+   "avatar_url": "https://pbs.twimg.com/profile_images/1329647526807543809/2SGvnHYV_200x200.jpg"
+  },
+  "media": {
+   "all": [
+    {
+     "type": "photo",
+     "id": "266031293949698048",
+     "url": "https://pbs.twimg.com/media/A7EiDWcCYAAZT1D.jpg?name=orig",
+     "width": 800,
+     "height": 532
+    }
+   ],
+   "photos": [
+    {
+     "type": "photo",
+     "id": "266031293949698048",
+     "url": "https://pbs.twimg.com/media/A7EiDWcCYAAZT1D.jpg?name=orig",
+     "width": 800,
+     "height": 532
+    }
+   ]
+  },
+  "created_at": "Wed Nov 07 04:16:18 +0000 2012"
+ }
+}

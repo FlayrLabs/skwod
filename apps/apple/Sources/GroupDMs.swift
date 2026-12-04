@@ -552,7 +552,8 @@ struct GroupChatView: View {
             home = chat.spacesWorkspaceId
             if let draftKey { draft = chat.draft(for: draftKey) }
         }
-        .onChange(of: draft) { _, now in if editing == nil, let draftKey { chat.keepDraft(now, for: draftKey) } }
+        // Observed in a child: this body never reads the draft (`onDraftChange`).
+        .onDraftChange($draft) { now in if editing == nil, let draftKey { chat.keepDraft(now, for: draftKey) } }
         .onChange(of: app.clientTurn) { _, _ in if sendError == Compose.opening { sendError = nil } }
         .onReceive(NotificationCenter.default.publisher(for: .skwodCatchUp)) { _ in Task { await reloadFromCache() } }
         .onReceive(NotificationCenter.default.publisher(for: .skwodOutboxChanged)) { _ in Task { await reloadFromCache() } }
@@ -834,8 +835,10 @@ struct GroupRow: View {
                 .frame(width: 30, height: 30).background(Color.skAccent.opacity(0.25), in: Circle())
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text(chat.title(of: group)).font(.skBody.weight(selected ? .semibold : .regular))
-                    .foregroundStyle(.white).lineLimit(1)
+                UnreadReader(scope: "dm:\(group.conversationId)") { b in
+                    Text(chat.title(of: group)).font(.skBody.weight(selected || b.highlighted ? .semibold : .regular))
+                        .foregroundStyle(.white).lineLimit(1)
+                }
                 Text("\(group.memberUserIds.count + 1) people").font(.skMicro).foregroundStyle(.white.opacity(0.45))
             }
             Spacer(minLength: 0)

@@ -35,9 +35,20 @@ if [ -z "$ACME_EMAIL" ]; then
 fi
 
 # --- Docker -----------------------------------------------------------------------------------
+# From the distribution's own signed packages, never a downloaded script piped to a root shell
+# (audit 2026-12-03, L46). Anything else: install Docker yourself, then run this again.
 if ! docker info >/dev/null 2>&1; then
-  say "Installing Docker…"
-  curl -fsSL https://get.docker.com | sh || die "Docker install failed."
+  if command -v apt-get >/dev/null 2>&1; then
+    say "Installing Docker from the distribution's packages (docker.io, docker-compose-v2)…"
+    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose-v2; } \
+      || die "Docker install failed. Install Docker Engine with Compose v2 (https://docs.docker.com/engine/install/), then run this again."
+  elif command -v dnf >/dev/null 2>&1; then
+    say "Installing Docker from the distribution's packages (moby-engine, docker-compose)…"
+    dnf install -y -q moby-engine docker-compose \
+      || die "Docker install failed. Install Docker Engine with Compose v2 (https://docs.docker.com/engine/install/), then run this again."
+  else
+    die "Docker is not installed. Install Docker Engine with Compose v2 (https://docs.docker.com/engine/install/), then run this again."
+  fi
   systemctl enable --now docker >/dev/null 2>&1 || true
 fi
 docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (comes with modern Docker; try updating Docker)."

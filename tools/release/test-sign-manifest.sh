@@ -66,6 +66,12 @@ a = m["android"]
 assert a["build"] == 46 and a["sha256"] == sys.argv[2] and len(a["sig"]) == 88 and len(a["sig2"]) == 88
 assert m["ios"] == {"build": 46, "version": "0.1.0", "testflight": sys.argv[3]}
 PY
+# The statement names the Mac build too (audit M13: the Mac tells a stale feed by it).
+expect_ok "the statement names the macOS build" /usr/bin/python3 - "$WORK/manifest.json" <<'PY'
+import base64, json, sys
+s = json.loads(base64.b64decode(json.load(open(sys.argv[1]))["signed"]))
+assert s["macos"] == {"build": 46, "version": "0.1.0"}, s
+PY
 
 if [ "${1:-}" = "--write-fixture" ]; then
   mkdir -p "$HERE/fixtures"

@@ -352,6 +352,8 @@ enum WorkspaceItems {
     static let removedDevicePrefix = "skwod.removedDevice."
     /// The host's upload limit as last learned (`UploadLimit`).
     static let uploadLimitPrefix = "skwod.uploadLimit."
+    /// Where this device started counting a skwod's unread messages (`UnreadCount.baselineKey`).
+    static let unreadSincePrefix = "skwod.unread.since."
     /// What the notification extension is told about a skwod (`NotificationState`: names,
     /// senders, the seen mark, the announced-id ledger) — "notif.<workspace>.<what>".
     static func sharedDefaultsPrefix(_ workspaceId: String) -> String { "notif.\(workspaceId)." }
@@ -365,7 +367,7 @@ enum WorkspaceItems {
     static func keychainAccounts(_ workspaceId: String) -> [String] { keychainPrefixes.map { $0 + workspaceId } }
 
     /// The app's own defaults of one skwod.
-    static let defaultsPrefixes = [removedDevicePrefix, uploadLimitPrefix]
+    static let defaultsPrefixes = [removedDevicePrefix, uploadLimitPrefix, unreadSincePrefix]
     static func defaultsKeys(_ workspaceId: String) -> [String] { defaultsPrefixes.map { $0 + workspaceId } }
 
     /// Delete all of it. `deleteSecret` is `Keychain.delete` in the app (a fake in tests);

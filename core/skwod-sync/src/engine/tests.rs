@@ -12,6 +12,10 @@ mod keyhold_tests;
 #[path = "tests_pacing.rs"]
 mod pacing_tests;
 
+/// The 2026-12-03 shipping audit (M1, L2, L3, L4, L5; in a file of their own; uses the helpers below).
+#[path = "tests_shipaudit.rs"]
+mod shipaudit_tests;
+
 fn engine(user: &str, device: &str) -> Engine {
     let mut e = Engine::new(ApiClient::new("http://localhost".to_string()));
     e.user_id = Some(user.to_string());
@@ -2343,6 +2347,183 @@ async fn an_unvouched_devices_message_is_held_without_keeping_a_session() {
     assert!(me.held_inbound.is_empty() && me.store.known_identity(&g).is_none());
 }
 
+/// Append `v` as a protobuf varint, padded with `extra` redundant continuation bytes (a
+/// non-minimal encoding every protobuf parser still reads as `v`).
+fn put_varint(out: &mut Vec<u8>, mut v: u64, extra: usize) {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.push((v & 0x7f) as u8);
+        v >>= 7;
+        if v == 0 {
+            break;
+        }
+    }
+    bytes.extend(std::iter::repeat_n(0, extra));
+    let last = bytes.len() - 1;
+    for (i, b) in bytes.iter().enumerate() {
+        out.push(if i < last { b | 0x80 } else { *b });
+    }
+}
+
+fn put_field(out: &mut Vec<u8>, number: u64, value: &[u8], extra: usize) {
+    put_varint(out, number << 3 | 2, extra);
+    put_varint(out, value.len() as u64, extra);
+    out.extend_from_slice(value);
+}
+
+/// The length-delimited fields of a sealed-sender v1 envelope's outer layer: after the version
+/// byte, libsignal's `UnidentifiedSenderMessage { ephemeralPublic = 1; encryptedStatic = 2;
+/// encryptedMessage = 3; }` (`rust/protocol/src/proto/sealed_sender.proto`).
+fn outer_fields(envelope: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    fn varint(b: &[u8], i: &mut usize) -> u64 {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let byte = b[*i];
+            *i += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                return v;
+            }
+        }
+    }
+    let (body, mut i, mut out) = (&envelope[1..], 0, Vec::new());
+    while i < body.len() {
+        let key = varint(body, &mut i);
+        assert_eq!(key & 7, 2, "the outer layer holds only bytes fields");
+        let len = varint(body, &mut i) as usize;
+        out.push((key >> 3, body[i..i + len].to_vec()));
+        i += len;
+    }
+    assert_eq!(out.iter().map(|f| f.0).collect::<Vec<_>>(), [1, 2, 3]);
+    out
+}
+
+/// Ways a host can rewrite a sealed envelope's outer layer that libsignal does not notice: every
+/// one is the same message from the same sender under bytes never seen before.
+fn reencoded(envelope: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    let fields = outer_fields(envelope);
+    let build = |order: &[usize], extra: usize, before: &[u8], after: &[u8]| {
+        let mut out = vec![envelope[0]];
+        out.extend_from_slice(before);
+        for &i in order {
+            put_field(&mut out, fields[i].0, &fields[i].1, extra);
+        }
+        out.extend_from_slice(after);
+        out
+    };
+    let mut unknown = Vec::new();
+    put_field(&mut unknown, 9, b"not a field libsignal knows", 0);
+    put_varint(&mut unknown, 10 << 3, 0);
+    put_varint(&mut unknown, 1234, 0);
+    let mut duplicate = Vec::new();
+    put_field(&mut duplicate, 2, &[0u8; 48], 0); // the last copy of a field wins
+    let mut nibble = envelope.to_vec();
+    nibble[0] ^= 0x01;
+    vec![
+        ("the version byte's low nibble", nibble),
+        ("fields in another order", build(&[2, 0, 1], 0, &[], &[])),
+        ("an unknown field added", build(&[0, 1, 2], 0, &[], &unknown)),
+        ("a field given twice", build(&[0, 1, 2], 0, &duplicate, &[])),
+        ("non-minimal varints", build(&[0, 1, 2], 2, &[], &[])),
+    ]
+}
+
+/// Audit 2026-12-03 follow-up (automated review of the nibble fix): the read-once memory must
+/// not be keyed on wire bytes at all. A host re-delivers an envelope already held with its outer
+/// layer re-encoded — another field order, an unknown or duplicated field, padded varints, the
+/// version nibble — each one the same message, readable on its own: it stays spent, before the
+/// ghost is accepted and after. A genuinely new message is still held, and the digests an
+/// earlier build stored (raw bytes, then bytes-but-the-nibble) still match their envelopes.
+#[tokio::test]
+async fn a_held_envelope_stays_spent_however_its_outer_layer_is_re_encoded() {
+    let ca = CertAuthority::generate().unwrap();
+    let mut me = sealed_engine(&ca, "me", "m1");
+    let bob_key = SignalStore::generate().identity_key();
+    let mut ghost = SignalStore::generate();
+    let g = addr("bob", "ghost");
+    me.ingest_devices(Some("bob"), &serde_json::json!([dir_row("bob", "b1", &bob_key, None)]));
+    me.ingest_devices(Some("bob"), &serde_json::json!([dir_row("bob", "b1", &bob_key, None), dir_row("bob", "ghost", &ghost.identity_key(), None)]));
+    me.dir_refreshed.insert("bob".into(), Instant::now());
+    let chat = |text: &str| Content::Chat { conversation_id: "conv".into(), message_id: text.into(), text: text.into(), sent_at: 1, sync_peer: None };
+    let envelope = seal_first(&ca, &mut ghost, &g, &mut me, &chat("first"));
+    let before = me.export_state();
+    let fresh = || {
+        let mut e = sealed_engine(&ca, "me", "m1");
+        assert_eq!(e.load_state(&before), LoadOutcome::Restored);
+        e.dir_refreshed.insert("bob".into(), Instant::now());
+        e
+    };
+    let variants = reencoded(&envelope);
+    // Each variant is a valid envelope on its own (so "not held" below means "spent", not
+    // "unreadable"): an engine that never saw the original holds it.
+    for (what, v) in &variants {
+        assert_ne!(v, &envelope, "{what}");
+        let mut e = fresh();
+        assert!(receive(&mut e, v).await.is_none());
+        assert_eq!(e.held_inbound.len(), 1, "{what}: not a readable envelope, so the test below proves nothing");
+    }
+    // (`hold_inbound` also folds identical payloads together, so the held list is emptied —
+    // delivered or dismissed — before each replay: what is counted is what is READ again.)
+    assert!(receive(&mut me, &envelope).await.is_none());
+    assert_eq!(me.held_inbound.len(), 1);
+    me.held_inbound.clear();
+    for (what, v) in &variants {
+        assert!(receive(&mut me, v).await.is_none());
+        assert!(me.held_inbound.is_empty(), "{what}: a re-encoded envelope was read again");
+    }
+    // ...and the other way round: a variant read first spends the original.
+    let mut e = fresh();
+    assert!(receive(&mut e, &variants[1].1).await.is_none());
+    e.held_inbound.clear();
+    assert!(receive(&mut e, &envelope).await.is_none());
+    assert!(e.held_inbound.is_empty(), "the original after a re-encoded copy was read again");
+    // Once the ghost is accepted (and across a restart): no variant is read through the
+    // ordinary path either. Control first: an accepted engine that never read the original
+    // does read a variant that way.
+    let accept = |e: &mut Engine| {
+        let c = e.contacts.get_mut("bob").unwrap();
+        c.unvouched.remove("ghost");
+        c.vouched.insert("ghost".into(), ghost.identity_key());
+        c.live.insert("ghost".into());
+        e.held_inbound.clear();
+        e.dir_refreshed.insert("bob".into(), Instant::now());
+    };
+    let mut control = fresh();
+    accept(&mut control);
+    assert!(receive(&mut control, &variants[1].1).await.is_none());
+    assert!(control.store.known_identity(&g).is_some(), "the accepted path did not read the variant, so the check below proves nothing");
+    let mut me2 = sealed_engine(&ca, "me", "m1");
+    assert_eq!(me2.load_state(&me.export_state()), LoadOutcome::Restored);
+    accept(&mut me2);
+    for (what, v) in std::iter::once(&("the original", envelope.clone())).chain(&variants) {
+        assert!(receive(&mut me2, v).await.is_none());
+        assert!(me2.store.known_identity(&g).is_none() && me2.held_inbound.is_empty(), "{what}: a spent envelope was read again once accepted");
+    }
+    // A genuinely new message from the ghost is not suppressed.
+    let second = seal_first(&ca, &mut ghost, &g, &mut me, &chat("second"));
+    assert!(receive(&mut me, &second).await.is_none());
+    assert_eq!(me.held_inbound.len(), 1, "a new message was taken for a replay");
+    // State an earlier build wrote: only digests of the wire bytes it saw. Still matched, for
+    // exactly what it matched then (the raw digest: the same bytes; the next one: the same
+    // bytes but the nibble), here and after a restart.
+    let mut raw_era = fresh();
+    raw_era.peeked.push_back(sha2::Sha256::digest(&envelope).into());
+    let mut nibble_era = fresh();
+    nibble_era.peeked.push_back(envelope_digest(&envelope));
+    for (mut e, matched) in [(raw_era, 1), (nibble_era, 2)] {
+        let mut e2 = sealed_engine(&ca, "me", "m1");
+        assert_eq!(e2.load_state(&e.export_state()), LoadOutcome::Restored);
+        e2.dir_refreshed.insert("bob".into(), Instant::now());
+        for e in [&mut e, &mut e2] {
+            for v in std::iter::once(&envelope).chain(variants.iter().map(|v| &v.1)).take(matched) {
+                assert!(receive(e, v).await.is_none());
+                assert!(e.held_inbound.is_empty(), "a digest an earlier build stored no longer matches");
+            }
+        }
+    }
+}
+
 // ---- engine H2: a join response cannot move a trust anchor ----
 
 /// Accepting ANY invite on a malicious host: it answers with the id of a space we are already
@@ -3338,6 +3519,75 @@ async fn sibling_state_is_accepted_only_from_a_verified_device_of_our_own() {
 }
 
 #[tokio::test]
+async fn read_markers_reach_only_our_own_devices_and_the_newest_replaces_the_older() {
+    let mut me = engine("me", "m1");
+    let local = me.local().unwrap();
+    me.last_sibling_check = Some(Instant::now());
+    let bob = pin_fresh(&mut me, "bob", "b1");
+    let reads = |at: u64| sibling_state(vec![], vec![], vec![(b49::READS_KIND.into(), format!("{{\"v\":1,\"m\":{{\"c1\":{{\"id\":\"x\",\"at\":{at}}}}}}}").into_bytes())]);
+
+    // Another account, or a device of ours no link vouched for: dropped.
+    for from in [bob, addr("me", "rogue")] {
+        me.handle_content(&local, from, &reads(1), 0).await;
+    }
+    assert!(me.take_sibling_payloads().is_empty(), "read markers from a non-sibling were kept");
+
+    // A verified sibling: kept — and only its newest read markers wait, beside its other state.
+    add_sibling(&mut me, "m2");
+    add_sibling(&mut me, "m3");
+    me.handle_content(&local, addr("me", "m2"), &sibling_state(vec![], vec![], vec![("contacts.v1".into(), b"{}".to_vec())]), 0).await;
+    me.handle_content(&local, addr("me", "m2"), &reads(1), 0).await;
+    me.handle_content(&local, addr("me", "m3"), &reads(5), 0).await;
+    me.handle_content(&local, addr("me", "m2"), &reads(2), 0).await;
+    let got = me.take_sibling_payloads();
+    let kinds: Vec<(&str, &str)> = got.iter().map(|p| (p.kind.as_str(), p.from_device.as_str())).collect();
+    assert_eq!(kinds, vec![("contacts.v1", "m2"), (b49::READS_KIND, "m3"), (b49::READS_KIND, "m2")]);
+    assert!(String::from_utf8_lossy(&got[2].body).contains("\"at\":2"), "the newer read markers replace the older");
+    // Read markers name conversations, never people: they vouch for nobody.
+    assert!(got.iter().filter(|p| p.kind == b49::READS_KIND).all(|p| p.vouched_users.is_empty()));
+}
+
+#[tokio::test]
+async fn read_markers_never_crowd_out_contacts_or_avatars() {
+    let mut me = engine("me", "m1");
+    let local = me.local().unwrap();
+    me.last_sibling_check = Some(Instant::now());
+    add_sibling(&mut me, "m2");
+    // A full inbox of avatars, then read markers: the markers take the place of the oldest
+    // entry; a second batch of markers replaces the first, never another avatar.
+    for _ in 0..64 {
+        me.handle_content(&local, addr("me", "m2"), &sibling_state(vec![], vec![], vec![("avatars.v1".into(), b"[]".to_vec())]), 0).await;
+    }
+    for at in 1..=3 {
+        let body = format!("{{\"v\":1,\"m\":{{\"c\":{{\"id\":\"x\",\"at\":{at}}}}}}}").into_bytes();
+        me.handle_content(&local, addr("me", "m2"), &sibling_state(vec![], vec![], vec![(b49::READS_KIND.into(), body)]), 0).await;
+    }
+    let got = me.take_sibling_payloads();
+    assert_eq!(got.len(), 64);
+    assert_eq!(got.iter().filter(|p| p.kind == "avatars.v1").count(), 63);
+    assert_eq!(got.iter().filter(|p| p.kind == b49::READS_KIND).count(), 1);
+}
+
+#[test]
+fn read_markers_have_their_own_send_budget() {
+    let mut me = engine("me", "m1");
+    // Six read-marker shares per window, and then no more…
+    for _ in 0..6 {
+        assert!(me.take_reads_send());
+    }
+    assert!(!me.take_reads_send(), "the read-marker budget is bounded");
+    // …while contacts and avatars keep the whole of theirs.
+    for _ in 0..24 {
+        assert!(me.take_sibling_send());
+    }
+    assert!(!me.take_sibling_send());
+    // The read-marker budget is memory only: never written into the persisted state.
+    let restored = Engine::b49_import(Some(&me.b49_export()));
+    assert_eq!(restored.reads_sends, (0, 0));
+    assert_eq!(restored.sends.1, 24);
+}
+
+#[tokio::test]
 async fn a_payload_speaks_only_for_users_in_the_senders_snapshot() {
     let mut me = engine("me", "m1");
     let local = me.local().unwrap();
@@ -3968,4 +4218,538 @@ fn refused_asks_from_an_earlier_build_are_read_again_once_the_device_is_accepted
     again.hold_channel_row("c2", "m5", &addr("bob", "b3"), now - 7);
     pin(&mut again, &addr("bob", "b3"), &SignalStore::generate().identity_key());
     assert_eq!(again.channel_rewind("c2"), Some(now - 7));
+}
+
+/// Next version: read markers live in one sealed slot per device on the host, never in the
+/// sealed mailbox (which wakes every device). Written over the signed-in session; a host
+/// without the slot answers 404 and read sync is simply off.
+#[tokio::test]
+async fn read_markers_go_to_this_devices_slot_and_an_old_host_turns_sync_off() {
+    for (status, reached) in [(200u16, 1u32), (404, 0)] {
+        let mock = Mock::start(move |_, path| match path {
+            "/api/e2ee/devices/a1/reads" => (status, serde_json::json!({ "success": status == 200 })),
+            _ => (500, serde_json::json!({})),
+        });
+        let mut me = mock.engine("alice", "a1");
+        me.last_sibling_check = Some(Instant::now());
+        me.acct.account_key = Some([9u8; 32]);
+        me.b49.own_generation = Some(1);
+        add_sibling(&mut me, "a2");
+        assert_eq!(me.share_with_siblings(b49::READS_KIND, b"{}".to_vec()).await.unwrap(), reached);
+        let paths: Vec<(String, String)> = mock.take();
+        assert_eq!(paths, vec![("PUT".to_string(), "/api/e2ee/devices/a1/reads".to_string())], "never the sealed mailbox");
+    }
+    // No sibling, or no account key yet: nothing is written.
+    let mock = Mock::start(|_, _| (200, serde_json::json!({})));
+    let mut me = mock.engine("alice", "a1");
+    me.acct.account_key = Some([9u8; 32]);
+    assert_eq!(me.share_with_siblings(b49::READS_KIND, b"{}".to_vec()).await.unwrap(), 0);
+    assert!(mock.take().is_empty());
+}
+
+/// A verified sibling `device` of `me` whose store (identity key) the test keeps, at `generation`.
+fn sibling_with_store(me: &mut Engine, device: &str, generation: i64) -> SignalStore {
+    let store = SignalStore::generate();
+    me.siblings.insert(device.into(), store.identity_key());
+    me.store.accept_identity(&addr("alice", device), &store.identity_key()).unwrap();
+    me.acct.device_generations.insert(device.into(), generation);
+    store
+}
+
+/// Serves `/api/e2ee/sibling-reads` from whatever the test last put in `slots`.
+fn slot_server() -> (Mock, std::sync::Arc<std::sync::Mutex<serde_json::Value>>) {
+    let slots = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({ "devices": [] })));
+    let served = slots.clone();
+    let mock = Mock::start(move |_, path| match path {
+        "/api/e2ee/sibling-reads" => (200, served.lock().unwrap().clone()),
+        _ => (404, serde_json::json!({})),
+    });
+    (mock, slots)
+}
+
+fn slot_row(device: &str, sealed: Option<Vec<u8>>) -> serde_json::Value {
+    serde_json::json!({ "device_id": device, "ciphertext": B64.encode(sealed.unwrap()), "updated_at": 1 })
+}
+
+/// A reader engine for `alice/a1` that has listed its devices just now (no refresh in the test).
+fn slot_reader(mock: &Mock, key: [u8; 32]) -> Engine {
+    let mut me = mock.engine("alice", "a1");
+    me.acct.account_key = Some(key);
+    me.last_sibling_check = Some(Instant::now());
+    me
+}
+
+#[tokio::test]
+async fn a_read_slot_counts_only_signed_by_the_siblings_own_key_for_its_generation() {
+    let key = [9u8; 32];
+    let body = br#"{"m":{"c1":{"at":1800000000000,"id":"m1"}},"v":1}"#.to_vec();
+    let (mock, slots) = slot_server();
+    let mut me = slot_reader(&mock, key);
+    let a2 = sibling_with_store(&mut me, "a2", 3);
+    let a3 = sibling_with_store(&mut me, "a3", 1);
+    let outsider = SignalStore::generate();
+    let at = now_ms();
+    *slots.lock().unwrap() = serde_json::json!({ "devices": [
+        // My own slot: skipped.
+        slot_row("a1", b49::seal_reads_slot(&me.store, &key, "alice", "a1", 1, at, &body)),
+        // A verified sibling, its own key, its generation: taken.
+        slot_row("a2", b49::seal_reads_slot(&a2, &key, "alice", "a2", 3, at, &body)),
+        // Forged: right account key and binding, but signed by a key that is not a3's
+        // (a removed device that kept the account key, with the host's help).
+        slot_row("a3", b49::seal_reads_slot(&outsider, &key, "alice", "a3", 1, at, &body)),
+        // a2's genuine slot passed off as a3's.
+        slot_row("a3", b49::seal_reads_slot(&a2, &key, "alice", "a2", 3, at, &body)),
+    ] });
+    let _ = a3;
+    me.fetch_sibling_reads().await;
+    let got = me.take_sibling_payloads();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].from_device.as_str(), got[0].kind.as_str(), got[0].body.clone()), ("a2", b49::READS_KIND, body.clone()));
+
+    // A slot signed for an older generation (the install a restore replaced): refused.
+    let (mock, slots) = slot_server();
+    let mut me = slot_reader(&mock, key);
+    let a2 = sibling_with_store(&mut me, "a2", 4);
+    *slots.lock().unwrap() = serde_json::json!({ "devices": [slot_row("a2", b49::seal_reads_slot(&a2, &key, "alice", "a2", 3, at, &body))] });
+    me.fetch_sibling_reads().await;
+    assert!(me.take_sibling_payloads().is_empty(), "wrong generation");
+}
+
+#[tokio::test]
+async fn an_older_or_replayed_read_slot_is_refused_and_the_counter_survives_a_restart() {
+    let key = [9u8; 32];
+    let (mock, slots) = slot_server();
+    let mut me = slot_reader(&mock, key);
+    let a2 = sibling_with_store(&mut me, "a2", 1);
+    let slot = |at: u64, body: &[u8]| serde_json::json!({ "devices": [slot_row("a2", b49::seal_reads_slot(&a2, &key, "alice", "a2", 1, at, body))] });
+    let t = now_ms();
+    *slots.lock().unwrap() = slot(t - 5000, b"new");
+    me.fetch_sibling_reads().await;
+    assert_eq!(me.take_sibling_payloads().len(), 1);
+    // The same slot again, and an older one: refused.
+    for old in [slot(t - 5000, b"new"), slot(t - 9000, b"old")] {
+        *slots.lock().unwrap() = old;
+        me.b49.reads_fetched_at = 0;
+        me.fetch_sibling_reads().await;
+        assert!(me.take_sibling_payloads().is_empty(), "a replay or an older slot was taken");
+    }
+    // After a restart the counter is still there.
+    let mut restarted = slot_reader(&mock, key);
+    let _ = restarted.load_state(&me.export_state());
+    restarted.last_sibling_check = Some(Instant::now());
+    *slots.lock().unwrap() = slot(t - 5000, b"new");
+    restarted.fetch_sibling_reads().await;
+    assert!(restarted.take_sibling_payloads().is_empty(), "replayed after a restart");
+    // Newer: taken. Too far in the future: refused.
+    *slots.lock().unwrap() = slot(t + 60 * 60 * 1000, b"future");
+    restarted.b49.reads_fetched_at = 0;
+    restarted.fetch_sibling_reads().await;
+    assert!(restarted.take_sibling_payloads().is_empty(), "future-dated");
+    *slots.lock().unwrap() = slot(t - 1000, b"newer");
+    restarted.b49.reads_fetched_at = 0;
+    restarted.fetch_sibling_reads().await;
+    assert_eq!(restarted.take_sibling_payloads()[0].body, b"newer".to_vec());
+}
+
+#[tokio::test]
+async fn a_removed_or_tombstoned_devices_read_slot_is_refused() {
+    let key = [9u8; 32];
+    let (mock, slots) = slot_server();
+    let at = now_ms();
+    // Removed: no longer in the verified sibling set.
+    let mut me = slot_reader(&mock, key);
+    let a2 = sibling_with_store(&mut me, "a2", 1);
+    me.siblings.remove("a2");
+    *slots.lock().unwrap() = serde_json::json!({ "devices": [slot_row("a2", b49::seal_reads_slot(&a2, &key, "alice", "a2", 1, at, b"x"))] });
+    me.fetch_sibling_reads().await;
+    assert!(me.take_sibling_payloads().is_empty(), "removed device");
+    // Tombstoned (its identity erased from the account), even if still listed.
+    let mut me = slot_reader(&mock, key);
+    let a2 = sibling_with_store(&mut me, "a2", 1);
+    me.acct.tombstones.push(a2.identity_key());
+    *slots.lock().unwrap() = serde_json::json!({ "devices": [slot_row("a2", b49::seal_reads_slot(&a2, &key, "alice", "a2", 1, at, b"x"))] });
+    me.fetch_sibling_reads().await;
+    assert!(me.take_sibling_payloads().is_empty(), "tombstoned device");
+    // The extension's (passive) engine never looks.
+    let mut ext = slot_reader(&mock, key);
+    let _ = sibling_with_store(&mut ext, "a2", 1);
+    ext.set_passive();
+    ext.fetch_sibling_reads().await;
+    assert!(ext.take_sibling_payloads().is_empty());
+}
+
+#[test]
+fn read_slots_are_padded_to_buckets() {
+    for len in [0usize, 1, 2043, 2044, 5000] {
+        let padded = b49::pad_reads(&vec![7u8; len]);
+        assert_eq!(padded.len() % 2048, 0);
+        assert_eq!(b49::unpad_reads(&padded), Some(vec![7u8; len]));
+    }
+    assert_eq!(b49::unpad_reads(&[0, 0, 0xff, 0xff, 1]), None, "a length past the end is refused");
+}
+
+// ---- next version: the account key is replaced when a device leaves the account ----
+
+/// `alice/<device>` with the account key `key` (epoch 0), no directory refresh in the test.
+fn key_holder(mock: &Mock, device: &str, key: [u8; 32]) -> Engine {
+    let mut e = mock.engine("alice", device);
+    e.acct.account_key = Some(key);
+    e.last_sibling_check = Some(Instant::now());
+    e
+}
+
+/// Make `a` and `b` verified siblings of each other (sessions under each other's keys), at
+/// generation 1.
+fn link_pair(a: &mut Engine, b: &mut Engine) {
+    let (da, db) = (a.device_id.clone().unwrap(), b.device_id.clone().unwrap());
+    let (ka, kb) = (a.store.identity_key(), b.store.identity_key());
+    a.siblings.insert(db.clone(), kb.clone());
+    a.store.accept_identity(&addr("alice", &db), &kb).unwrap();
+    a.acct.device_generations.insert(db, 1);
+    b.siblings.insert(da.clone(), ka.clone());
+    b.store.accept_identity(&addr("alice", &da), &ka).unwrap();
+    b.acct.device_generations.insert(da, 1);
+}
+
+/// `from` hands `to` its account key the new way, as `sync_siblings` would.
+async fn hand_account_key(from: &Engine, to: &mut Engine) {
+    let content = Content::AccountKeyEpoch { epoch: from.acct.key_ring.epoch, account_key: from.acct.account_key.unwrap() };
+    let local = to.local().unwrap();
+    to.handle_content(&local, from.local().unwrap(), &content.encode().unwrap(), 0).await;
+}
+
+fn kept_keys(e: &Engine) -> Vec<[u8; 32]> {
+    e.acct.key_ring.previous.iter().map(|(k, _)| *k).collect()
+}
+
+fn key_state(e: &Engine) -> (u64, [u8; 32]) {
+    (e.acct.key_ring.epoch, e.acct.account_key.unwrap())
+}
+
+#[tokio::test]
+async fn a_removal_replaces_the_account_key_and_the_removed_device_cannot_open_what_follows() {
+    let old = [9u8; 32];
+    let (mock, slots) = slot_server();
+    let mut me = key_holder(&mock, "a1", old);
+    let mut a2 = key_holder(&mock, "a2", old);
+    link_pair(&mut me, &mut a2);
+    // a3: a sibling that holds the key, and is then removed (by a sibling: tombstoned here).
+    let a3 = sibling_with_store(&mut me, "a3", 1);
+    me.acct.name_uploaded = true;
+    me.tombstone(a3.identity_key());
+    assert!(!me.siblings.contains_key("a3"));
+    let (epoch, new) = key_state(&me);
+    assert_eq!(epoch, 1);
+    assert_ne!(new, old);
+    assert_eq!(kept_keys(&me), vec![old], "kept for opening only");
+    assert!(!me.acct.name_uploaded, "the name goes up again under the new key");
+    assert!(me.acct.sibling_sync.contains_key("a2") && !me.acct.sibling_sync.contains_key("a3"), "sent to the remaining siblings only");
+    assert!(!me.acct.key_ring.rotate_due);
+
+    // A slot written now is sealed under the new key: the old one (what a3 kept) does not open it.
+    let at = now_ms();
+    let body = b"{\"v\":1,\"m\":{}}".to_vec();
+    let sealed = b49::seal_reads_slot(&me.store, &new, "alice", "a1", 1, at, &body).unwrap();
+    assert!(b49::open_reads_slot(&sealed, &old, "alice", "a1", &me.store.identity_key(), 1).is_none(), "the removed device cannot open it");
+
+    // The remaining sibling still reads the slot written under the old key (the window)…
+    let before = b49::seal_reads_slot(&me.store, &old, "alice", "a1", 1, at - 5000, b"before").unwrap();
+    *slots.lock().unwrap() = serde_json::json!({ "devices": [slot_row("a1", Some(before))] });
+    a2.fetch_sibling_reads().await;
+    assert_eq!(a2.take_sibling_payloads()[0].body, b"before".to_vec());
+    // …takes the new key from its sibling, and reads what is written under it.
+    hand_account_key(&me, &mut a2).await;
+    assert_eq!(key_state(&a2), (1, new));
+    assert_eq!(kept_keys(&a2), vec![old]);
+    *slots.lock().unwrap() = serde_json::json!({ "devices": [slot_row("a1", Some(sealed))] });
+    a2.b49.reads_fetched_at = 0;
+    a2.fetch_sibling_reads().await;
+    assert_eq!(a2.take_sibling_payloads()[0].body, body);
+    // A key it never held opens nothing.
+    let stranger = b49::seal_reads_slot(&me.store, &[7u8; 32], "alice", "a1", 1, at + 1000, b"x").unwrap();
+    *slots.lock().unwrap() = serde_json::json!({ "devices": [slot_row("a1", Some(stranger))] });
+    a2.b49.reads_fetched_at = 0;
+    a2.fetch_sibling_reads().await;
+    assert!(a2.take_sibling_payloads().is_empty());
+
+    // Only the last two replaced keys are kept.
+    for gone in ["a4", "a5", "a6"] {
+        let _ = sibling_with_store(&mut me, gone, 1);
+        me.siblings.remove(gone);
+        me.device_gone(&addr("alice", gone));
+    }
+    assert_eq!(me.acct.key_ring.epoch, 4);
+    assert_eq!(me.acct.key_ring.previous.len(), accounts::MAX_PREVIOUS_ACCOUNT_KEYS);
+    assert!(!kept_keys(&me).contains(&old));
+}
+
+#[tokio::test]
+async fn a_contacts_departure_does_not_touch_the_account_key_and_the_extension_leaves_it_to_the_app() {
+    let mock = Mock::start(|_, _| (404, serde_json::json!({})));
+    let mut me = key_holder(&mock, "a1", [9u8; 32]);
+    let bob = pin_fresh(&mut me, "bob", "b1");
+    me.device_gone(&bob);
+    assert_eq!(key_state(&me), (0, [9u8; 32]));
+    // The extension rotates nothing, but remembers that it is due; the app does it.
+    let mut ext = key_holder(&mock, "a1", [9u8; 32]);
+    let _ = sibling_with_store(&mut ext, "a2", 1);
+    let _ = sibling_with_store(&mut ext, "a3", 1);
+    ext.set_passive();
+    ext.siblings.remove("a3");
+    ext.device_gone(&addr("alice", "a3"));
+    assert_eq!(key_state(&ext), (0, [9u8; 32]));
+    assert!(ext.acct.key_ring.rotate_due);
+    let mut app = key_holder(&mock, "a1", [0u8; 32]);
+    assert_ne!(app.load_state(&ext.export_state()), LoadOutcome::Unreadable);
+    assert!(app.acct.key_ring.rotate_due, "the due rotation survives a reload");
+    app.last_sibling_check = Some(Instant::now());
+    app.sync_siblings().await;
+    assert_eq!(app.acct.key_ring.epoch, 1);
+    assert_ne!(app.acct.account_key, Some([9u8; 32]));
+    assert!(!app.acct.key_ring.rotate_due);
+    assert!(app.acct.sibling_sync.contains_key("a2"));
+}
+
+#[tokio::test]
+async fn concurrent_rotations_converge() {
+    let mock = Mock::start(|_, _| (404, serde_json::json!({})));
+    let old = [9u8; 32];
+    let mut a = key_holder(&mock, "a1", old);
+    let mut b = key_holder(&mock, "a2", old);
+    link_pair(&mut a, &mut b);
+    // Both learn of a3's removal at the same time and each makes a key at epoch 1.
+    for e in [&mut a, &mut b] {
+        let _ = sibling_with_store(e, "a3", 1);
+        e.siblings.remove("a3");
+        e.device_gone(&addr("alice", "a3"));
+    }
+    let (ka, kb) = (a.acct.account_key.unwrap(), b.acct.account_key.unwrap());
+    assert_ne!(ka, kb);
+    let (a_sent, b_sent) = (Content::AccountKeyEpoch { epoch: 1, account_key: ka }, Content::AccountKeyEpoch { epoch: 1, account_key: kb });
+    let (la, lb) = (a.local().unwrap(), b.local().unwrap());
+    a.handle_content(&la, lb.clone(), &b_sent.encode().unwrap(), 0).await;
+    b.handle_content(&lb, la.clone(), &a_sent.encode().unwrap(), 0).await;
+    assert_eq!(key_state(&a), key_state(&b));
+    assert_eq!(key_state(&a), (1, ka.min(kb)));
+    // The loser keeps its own for opening.
+    let loser = if ka < kb { &b } else { &a };
+    assert!(kept_keys(loser).contains(&ka.max(kb)));
+
+    // A remover one epoch behind ties with a key from before the removal (which the removed
+    // device holds): the sibling that made that key rotates above it when it learns of the
+    // removal, so nobody ends on it.
+    let exposed = [1u8; 32];
+    let mut a = key_holder(&mock, "a1", old);
+    let mut b = key_holder(&mock, "a2", exposed);
+    b.acct.key_ring.epoch = 1;
+    link_pair(&mut a, &mut b);
+    let _ = sibling_with_store(&mut a, "d", 1);
+    let _ = sibling_with_store(&mut b, "d", 1);
+    a.siblings.remove("d");
+    a.device_gone(&addr("alice", "d"));
+    assert_eq!(a.acct.key_ring.epoch, 1);
+    hand_account_key(&a, &mut b).await;
+    assert_eq!(key_state(&b), (1, exposed), "a tie: the smaller key (the exposed one) wins for now");
+    b.siblings.remove("d");
+    b.device_gone(&addr("alice", "d"));
+    hand_account_key(&b, &mut a).await;
+    assert_eq!(key_state(&a), key_state(&b));
+    assert_eq!(a.acct.key_ring.epoch, 2);
+    assert_ne!(a.acct.account_key, Some(exposed));
+    assert_ne!(a.acct.account_key, Some(old));
+}
+
+#[tokio::test]
+async fn a_stale_far_ahead_or_foreign_account_key_is_ignored() {
+    let mock = Mock::start(|_, _| (404, serde_json::json!({})));
+    let mine = [0x80u8; 32];
+    let mut me = key_holder(&mock, "a1", mine);
+    me.acct.key_ring.epoch = 2;
+    let mut sib = key_holder(&mock, "a2", mine);
+    link_pair(&mut me, &mut sib);
+    let local = me.local().unwrap();
+    let send = |epoch: u64, account_key: [u8; 32]| Content::AccountKeyEpoch { epoch, account_key }.encode().unwrap();
+    // Lower epoch (even with a smaller key): ignored, and the sibling is sent ours again.
+    me.acct.sibling_sync.clear();
+    me.handle_content(&local, addr("alice", "a2"), &send(1, [0u8; 32]), 0).await;
+    assert_eq!(key_state(&me), (2, mine));
+    assert!(me.acct.sibling_sync.contains_key("a2"), "a sibling behind gets the current key again");
+    // Same epoch, larger key: ignored.
+    me.handle_content(&local, addr("alice", "a2"), &send(2, [0xffu8; 32]), 0).await;
+    assert_eq!(key_state(&me), (2, mine));
+    // Implausibly far ahead: refused (it would stop later rotations from ever winning).
+    me.handle_content(&local, addr("alice", "a2"), &send(2 + accounts::MAX_ACCOUNT_KEY_EPOCH_JUMP + 1, [0u8; 32]), 0).await;
+    me.handle_content(&local, addr("alice", "a2"), &send(u64::MAX, [0u8; 32]), 0).await;
+    assert_eq!(key_state(&me), (2, mine));
+    // A key without an epoch (`AccountSync`) is ignored once past epoch 0…
+    me.handle_content(&local, addr("alice", "a2"), &Content::AccountSync { account_key: [0u8; 32] }.encode().unwrap(), 0).await;
+    assert_eq!(key_state(&me), (2, mine));
+    // …and still converges by smaller-wins at epoch 0 (a 0.54 sibling, an older account).
+    let mut fresh = key_holder(&mock, "a1", mine);
+    let mut sib0 = key_holder(&mock, "a2", [0u8; 32]);
+    link_pair(&mut fresh, &mut sib0);
+    let fl = fresh.local().unwrap();
+    fresh.handle_content(&fl, addr("alice", "a2"), &Content::AccountSync { account_key: [0u8; 32] }.encode().unwrap(), 0).await;
+    assert_eq!(key_state(&fresh), (0, [0u8; 32]));
+    // From a device of our account nobody vouched for, a removed (tombstoned) one, or a contact:
+    // ignored.
+    let stray = SignalStore::generate();
+    me.store.accept_identity(&addr("alice", "a9"), &stray.identity_key()).unwrap();
+    me.handle_content(&local, addr("alice", "a9"), &send(3, [0u8; 32]), 0).await;
+    assert_eq!(key_state(&me), (2, mine));
+    let removed = sibling_with_store(&mut me, "a3", 1);
+    me.tombstone(removed.identity_key());
+    let after_removal = key_state(&me);
+    assert_eq!(after_removal.0, 3, "the removal itself rotated");
+    me.handle_content(&local, addr("alice", "a3"), &send(9, [0u8; 32]), 0).await;
+    let bob = pin_fresh(&mut me, "bob", "b1");
+    me.handle_content(&local, bob, &send(9, [0u8; 32]), 0).await;
+    assert_eq!(key_state(&me), after_removal);
+}
+
+/// Bytes of the account-key section as it appears in a state or a backup.
+fn key_section(e: &Engine, backup: bool) -> Vec<u8> {
+    let mut ring = e.acct.key_ring.clone();
+    if backup {
+        ring.rotate_due = false;
+    }
+    let mut out = Vec::new();
+    accounts::write_section(&mut out, accounts::SECTION_ACCOUNT_KEY, &ring.export());
+    out
+}
+
+fn without(bytes: &[u8], part: &[u8]) -> Vec<u8> {
+    let at = bytes.windows(part.len()).position(|w| w == part).expect("section present");
+    [&bytes[..at], &bytes[at + part.len()..]].concat()
+}
+
+#[test]
+fn the_account_key_epoch_persists_and_older_states_and_backups_load_at_epoch_0() {
+    let mut me = engine("alice", "a1");
+    me.acct.account_key = Some([5u8; 32]);
+    me.acct.key_ring.epoch = 3;
+    me.acct.key_ring.previous = vec![([4u8; 32], 20), ([3u8; 32], 10)];
+    me.acct.key_ring.rotate_due = true;
+    // State: kept across a reload; without the section (an older build's state): epoch 0.
+    let state = me.export_state();
+    let mut back = engine("x", "y");
+    assert_eq!(back.load_state(&state), LoadOutcome::Restored);
+    assert_eq!(back.acct.key_ring, me.acct.key_ring);
+    assert_eq!(back.acct.account_key, Some([5u8; 32]));
+    let old_state = without(&state, &key_section(&me, false));
+    let mut old = engine("x", "y");
+    assert_eq!(old.load_state(&old_state), LoadOutcome::Restored);
+    assert_eq!(old.acct.account_key, Some([5u8; 32]));
+    assert_eq!(old.acct.key_ring, accounts::AccountKeyRing::default());
+    // Backup: the epoch and the replaced keys travel, a due rotation does not; an older
+    // backup restores the key at epoch 0.
+    let ext = me.backup_ext();
+    let mut restored = engine("alice", "a1");
+    restored.apply_backup_ext(&ext);
+    assert_eq!(restored.acct.account_key, Some([5u8; 32]));
+    assert_eq!((restored.acct.key_ring.epoch, restored.acct.key_ring.previous.clone()), (3, vec![([4u8; 32], 20), ([3u8; 32], 10)]));
+    assert!(!restored.acct.key_ring.rotate_due);
+    let old_ext = without(&ext, &key_section(&me, true));
+    let mut restored = engine("alice", "a1");
+    restored.apply_backup_ext(&old_ext);
+    assert_eq!(restored.acct.account_key, Some([5u8; 32]));
+    assert_eq!(restored.acct.key_ring, accounts::AccountKeyRing::default());
+    // An oversized list in a damaged section is cut to the bound; an unreadable one is epoch 0.
+    let mut big = accounts::AccountKeyRing { epoch: 1, previous: vec![([1u8; 32], 1); 9], ..Default::default() }.export();
+    assert_eq!(accounts::AccountKeyRing::import(Some(&big)).previous.len(), accounts::MAX_PREVIOUS_ACCOUNT_KEYS);
+    big.truncate(3);
+    assert_eq!(accounts::AccountKeyRing::import(Some(&big)), accounts::AccountKeyRing::default());
+}
+
+/// A replaced key opens names and slots only for a grace window (a sibling still on 0.54, or
+/// offline, may go on sealing under it — and the departed device holds it). Past the window, or
+/// replaced "in the future" (a clock set back), it opens nothing; the current key always does.
+#[tokio::test]
+async fn a_replaced_account_key_stops_opening_after_its_grace_window() {
+    let old = [9u8; 32];
+    let (mock, slots) = slot_server();
+    let mut me = key_holder(&mock, "a1", [3u8; 32]);
+    let mut writer = key_holder(&mock, "a2", old);
+    link_pair(&mut me, &mut writer);
+    me.acct.key_ring.epoch = 1;
+    let now = now_ms() as i64;
+    let grace = accounts::PREVIOUS_ACCOUNT_KEY_GRACE_MS;
+    let mut at = now_ms() - 60_000;
+    for (replaced_at, opens) in [(now - 1000, true), (now - grace + 60_000, true), (now - grace - 1, false), (now + 3_600_000, false)] {
+        me.acct.key_ring.previous = vec![(old, replaced_at)];
+        assert_eq!(me.account_keys_to_open().contains(&old), opens, "replaced at {replaced_at}");
+        at += 1;
+        let sealed = b49::seal_reads_slot(&writer.store, &old, "alice", "a2", 1, at, b"old-key").unwrap();
+        *slots.lock().unwrap() = serde_json::json!({ "devices": [slot_row("a2", Some(sealed))] });
+        me.b49.reads_fetched_at = 0;
+        me.fetch_sibling_reads().await;
+        assert_eq!(me.take_sibling_payloads().len(), usize::from(opens), "slot under a key replaced at {replaced_at}");
+    }
+    // The current key is never subject to the window.
+    me.acct.key_ring.previous.clear();
+    assert_eq!(me.account_keys_to_open(), vec![[3u8; 32]]);
+}
+
+/// Audit 2026-12-03 (D11, checked against the shipping core): the old web app sent a DM as
+/// plaintext when the server said the recipient had no devices. Here a DM has no plaintext path:
+/// with no device listed — for a stranger, or for a pinned contact whose devices the server
+/// stopped listing — the send fails and nothing at all is written to the server.
+#[tokio::test]
+async fn a_dm_to_an_account_the_server_lists_no_devices_for_fails_and_sends_nothing() {
+    let mock = Mock::start(|_, path| match path {
+        p if p.starts_with("/api/e2ee/users/") => (200, serde_json::json!({ "devices": [] })),
+        p if p.starts_with("/api/e2ee/sealed/inbox") => (200, serde_json::json!({ "envelopes": [], "more": false })),
+        _ => (200, serde_json::json!({})),
+    });
+    let mut me = mock.engine("me", "d1");
+    me.trust_root = Some(vec![1; 33]);
+    pin_fresh(&mut me, "carol", "c1");
+    for (conversation, peer) in [("dm-bob", "bob"), ("dm-carol", "carol")] {
+        let sent = me.send_dm_as(conversation, &[peer.to_string()], &format!("m-{peer}"), "for your eyes only", None).await;
+        assert!(sent.is_err(), "a DM to {peer} with no device listed was sent: {sent:?}");
+        let writes: Vec<_> = mock.take().into_iter().filter(|(m, _)| m != "GET").collect();
+        assert!(writes.is_empty(), "nothing is written for a DM to {peer}: {writes:?}");
+    }
+}
+
+/// Audit 2026-12-03 follow-up: an envelope read once for the held queue stays spent when the
+/// host re-delivers it with the unauthenticated low nibble of byte 0 changed (the same message
+/// under other bytes); any other change is another envelope. (`receive_envelope` also still
+/// matches the raw-bytes digests earlier builds stored.)
+#[test]
+fn a_held_envelope_stays_spent_whatever_its_unauthenticated_version_nibble_says() {
+    let mut env: Vec<u8> = (0..200u8).map(|i| i.wrapping_mul(37)).collect();
+    env[0] = 0x11;
+    let mut nibble = env.clone();
+    nibble[0] = 0x10;
+    assert_eq!(envelope_digest(&env), envelope_digest(&nibble));
+    for i in 1..env.len() {
+        let mut v = env.clone();
+        v[i] ^= 1;
+        assert_ne!(envelope_digest(&env), envelope_digest(&v), "byte {i} is not counted");
+    }
+    let mut version = env.clone();
+    version[0] = 0x21;
+    assert_ne!(envelope_digest(&env), envelope_digest(&version), "the version itself counts");
+    assert_ne!(envelope_digest(&[]), envelope_digest(&[0x11]));
+}
+
+/// Audit 2026-12-03 (D13, checked against the shipping core): the old web app derived the voice
+/// key from the sender's public signing key and the channel id. Here each call's media key is
+/// fresh randomness: not a function of the identity, the channel or the call id — the same
+/// device in the same channel and call twice, or the same identity on another engine, gets a
+/// different key. (It travels only in sealed `VoiceKey` messages; `voice_sync`.)
+#[test]
+fn a_voice_media_key_is_random_per_call_never_derived_from_public_values() {
+    let mut a = engine("alice", "a1");
+    let first = a.voice_call("ch", "call-1").own_key.clone();
+    assert_eq!(first.len(), 32);
+    assert_eq!(a.voice_call("ch", "call-1").own_key, first, "stable within one call");
+    let other_call = a.voice_call("ch", "call-2").own_key.clone();
+    let mut twin = engine("alice", "a1");
+    twin.store = SignalStore::from_bytes(&a.store.to_bytes()).unwrap(); // the same identity
+    let same_inputs = twin.voice_call("ch", "call-1").own_key.clone();
+    for (what, key) in [("another call", &other_call), ("the same identity, channel and call", &same_inputs)] {
+        assert_ne!(key, &first, "{what} gave the same media key");
+    }
 }

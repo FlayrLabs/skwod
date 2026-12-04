@@ -1,14 +1,18 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>skwod</Name>
-  <!-- The published image, signed by the source repository's image workflow
-       (.github/workflows/image.yml), for amd64 and arm64. `latest` moves only after a new build
-       passed its smoke test on both architectures and was signed, and Unraid's "Check for
-       Updates" offers it. Careful? Use a build number instead, for example
-       ghcr.io/flayrlabs/skwod-server:54 (also multi-arch and signed): it never changes, and you
-       update by typing the next number (docs/UNRAID.md, "Updating"). Never the -amd64/-arm64
-       tags: those are single-architecture build steps. -->
-  <Repository>ghcr.io/flayrlabs/skwod-server:latest</Repository>
+  <!-- One exact published build, multi-arch, cosign-signed by the source repository's release
+       workflow. Unraid never checks a signature, so the template names a build number rather
+       than `latest`: nothing changes until the host changes it, and the host can check that
+       image's signature first (docs/UNRAID.md, "Check that the image is the signed one"; its
+       digest is in deploy/image.lock). To update, type the next published number
+       (docs/UNRAID.md, "Updating"). Hosts who prefer Unraid's "Check for Updates" can use
+       :latest instead ("Automatic updates with latest"), accepting unverified automatic
+       updates. The tag is the build number, not the app version (0.54.1 is build 56), and not
+       every number is published. Never the -amd64/-arm64/-candidate tags: those are build
+       steps. Release step: after the image is published, bump this number and deploy/image.lock
+       together (RELEASE-SIGNING.md). -->
+  <Repository>ghcr.io/flayrlabs/skwod-server:57</Repository>
   <Registry>https://github.com/orgs/FlayrLabs/packages/container/package/skwod-server</Registry>
   <Network>bridge</Network>
   <MyIP/>
@@ -46,13 +50,16 @@
   <License>AGPL-3.0-only</License>
   <ExtraSearchTerms>chat messenger voice video e2ee encrypted private self-hosted p2p</ExtraSearchTerms>
   <Changes>
+### 2026-12-03
+- Repository names one build number (56) instead of latest: Unraid never checks the image signature, so nothing changes until you choose an update and can check it first. Existing containers keep what they have. The guide shows the check, and how to keep latest if you prefer automatic updates.
+
 ### 2026-12-02
 - First run from the form: an optional admin password, and "Admin page access" (local, or lan with the password) so the WebUI button opens the admin page.
 - The admin page is a Port entry, not "-p" in Extra Parameters: the container can be created and updated on another container's network.
 - No restart policy any more: Unraid's Autostart (order and wait) is in charge. Process limit and log rotation added.
 - Public relays, finding on the local network and adding a device by QR are drop-downs.
 </Changes>
-  <Date>2026-12-02</Date>
+  <Date>2026-12-03</Date>
   <Requires>Tested on Unraid 7.2.3 (the minimum tested). Unraid 6.12 to 7.2.2 use the same Docker manager code for everything this template does, but have not been tried. Docker enabled; outbound internet over UDP. Nothing needs forwarding on your router.</Requires>
   <Config Name="Data" Target="/data" Default="/mnt/user/appdata/skwod" Mode="rw" Description="Where the server keeps everything: the encrypted messages and attachments, and the keys that ARE your server's address. Leave the default. Back this folder up (the appdata backup plugin covers it); if it is lost, your skwod is gone and every invite stops working." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/skwod</Config>
   <Config Name="Connection port (UDP)" Target="47474" Default="47474" Mode="udp" Description="UDP port your friends' apps (chat AND voice/video calls) use to reach this server. Leave 47474. Port forwarding is NOT needed; forwarding this one UDP port on your router is optional and makes faster, direct connections more likely. To use another number, its Host Port, its Container Port and 'P2P port' (Show more settings) must all be that same number." Type="Port" Display="always" Required="true" Mask="false">47474</Config>

@@ -7,7 +7,8 @@
 //! - **Free-space floor** (`SKWOD_BLOB_FREE_FLOOR_MB`, the same floor uploads use): while the
 //!   data volume has less free space than that, nothing new is stored.
 //! - **Per-account quota** (`SKWOD_MESSAGE_QUOTA_MB`, default 512 MiB; `0` = unlimited): the
-//!   bytes of ciphertext an account has in messages, DM rows, reactions and attachment metadata.
+//!   bytes of ciphertext an account has in messages, DM rows, reactions and attachment metadata,
+//!   plus the mention lists stored with its messages (audit 2026-12-03, M5).
 //!   The sum is taken from the database at most once an hour per account and counted up in
 //!   memory in between, so a send costs no extra query.
 //!
@@ -46,11 +47,19 @@ const OVER_QUOTA: &str = "you have used all of your message storage on this skwo
 #[derive(Clone, Default)]
 pub struct Usage(Arc<Mutex<HashMap<String, (i64, i64)>>>);
 
+impl Usage {
+    /// Drop every cached sum (tests: "an hour later", so the next charge recounts).
+    #[cfg(test)]
+    pub(crate) fn forget_all(&self) {
+        self.0.lock().expect("usage lock").clear();
+    }
+}
+
 async fn stored_bytes(state: &AppState, user_id: &str) -> Result<i64, ApiError> {
     Ok(sqlx::query_scalar(
         "SELECT CAST(
-             (SELECT COALESCE(SUM(length(ciphertext)), 0) FROM messages WHERE author_id = $1)
-           + (SELECT COALESCE(SUM(length(ciphertext)), 0) FROM dm_messages WHERE author_id = $1)
+             (SELECT COALESCE(SUM(length(ciphertext) + COALESCE(length(mention_user_ids), 0)), 0) FROM messages WHERE author_id = $1)
+           + (SELECT COALESCE(SUM(length(ciphertext) + COALESCE(length(mention_user_ids), 0)), 0) FROM dm_messages WHERE author_id = $1)
            + (SELECT COALESCE(SUM(length(emoji_ciphertext) + length(emoji_hash)), 0) FROM reactions WHERE user_id = $1)
            + (SELECT COALESCE(SUM(length(emoji_ciphertext) + length(emoji_hash)), 0) FROM dm_reactions WHERE user_id = $1)
            + (SELECT COALESCE(SUM(length(a.metadata_ciphertext)), 0) FROM message_attachments a JOIN messages m ON m.id = a.message_id WHERE m.author_id = $1)

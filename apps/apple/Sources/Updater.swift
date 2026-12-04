@@ -21,8 +21,9 @@ import UIKit
 /// a newer build it names is offered, but "nothing newer" from it is reported on a manual
 /// check as "can't confirm you're up to date" rather than as up to date.
 ///
-/// macOS is NOT handled here — it self-updates through `SparkleUpdater` (EdDSA-signed appcast). On
-/// macOS this type stays inert: `check()` returns immediately, so `available` is always nil.
+/// macOS is NOT handled here — it self-updates through `SparkleUpdater` (EdDSA-signed appcast),
+/// which reads the same signed statement for freshness only (`UpdateFreshness`). On macOS this
+/// type stays inert: `check()` returns immediately, so `available` is always nil.
 @MainActor
 final class Updater: ObservableObject {
     struct Available: Equatable {
@@ -124,8 +125,15 @@ final class Updater: ObservableObject {
 struct UpdateBanner: View {
     @EnvironmentObject private var app: AppState
     @EnvironmentObject private var updater: Updater
+    #if os(macOS)
+    @ObservedObject private var sparkle = SparkleUpdater.shared
+    #endif
 
     var body: some View {
+        #if os(macOS)
+        // Audit M13: the signed release statement says this Mac may be held on an older build.
+        if sparkle.staleFeed { StaleUpdateBanner(check: { sparkle.checkForUpdates() }) }
+        #endif
         if let info = updater.available {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.down.circle.fill").foregroundStyle(.skAccent)
@@ -179,6 +187,35 @@ struct UpdateBanner: View {
         }
     }
 }
+
+#if os(macOS)
+/// "Can't confirm Skwod is up to date" (audit M13): the same strip as `HostNewerBanner`.
+struct StaleUpdateBanner: View {
+    let check: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.arrow.circlepath").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Can't confirm Skwod is up to date")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text(Updater.staleMessage)
+                    .font(.skMicro).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Button(action: check) {
+                Text("Check").font(.system(size: 13, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent).tint(.skAccent).controlSize(.small)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(.orange.opacity(0.35)))
+        .padding(.horizontal, 12).padding(.top, 8)
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+    }
+}
+#endif
 
 /// "This Skwod's host is newer — update Skwod": the active skwod refuses what this build sends
 /// (`SessionRefusal.updateApp`). Shown in place of a sign-out; the account, keys and messages

@@ -663,13 +663,20 @@ async fn m6_one_source_cannot_take_a_whole_mailbox() {
     let (user_id, token) = crate::tests::signup(&app, "alice").await;
     let (_store, device) = first_device(&app, &token).await;
     let delivery_key = b64(&[9u8; 32]);
+    // (In chunks, each "a minute later": the per-minute share of one source, shipping audit
+    // L17, is not what this test is about.)
     let deposit = |n: usize, bytes: usize| {
-        let (app, user_id, device, delivery_key) = (app.clone(), user_id.clone(), device.clone(), delivery_key.clone());
+        let (app, state, user_id, device, delivery_key) = (app.clone(), state.clone(), user_id.clone(), device.clone(), delivery_key.clone());
         async move {
-            let messages: Vec<Value> = (0..n).map(|_| json!({ "user_id": user_id, "device_id": device, "delivery_key": delivery_key, "envelope": b64(&vec![5u8; bytes]) })).collect();
-            let (status, body) = send(&app, "POST", "/api/e2ee/sealed/send", None, Some(json!({ "messages": messages }))).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            body["results"].as_array().unwrap().iter().filter(|r| r["status"] == "ok").count()
+            let mut ok = 0;
+            for chunk in (0..n).collect::<Vec<_>>().chunks(100) {
+                state.limiter.forget_prefix("sealed_rx");
+                let messages: Vec<Value> = chunk.iter().map(|_| json!({ "user_id": user_id, "device_id": device, "delivery_key": delivery_key, "envelope": b64(&vec![5u8; bytes]) })).collect();
+                let (status, body) = send(&app, "POST", "/api/e2ee/sealed/send", None, Some(json!({ "messages": messages }))).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                ok += body["results"].as_array().unwrap().iter().filter(|r| r["status"] == "ok").count();
+            }
+            ok
         }
     };
     assert_eq!(deposit(3, 100).await, 3);
@@ -747,9 +754,9 @@ async fn l1_a_flooding_socket_is_closed_and_sockets_per_account_are_capped() {
     let app = crate::api::router(state.clone());
     let addr = crate::basics_tests::serve(&state).await;
     let (user, token) = crate::tests::signup(&app, "alice").await;
-    let url = format!("ws://{addr}/api/ws?token={token}");
+    let url = format!("ws://{addr}/api/ws");
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&url, &token)).await.unwrap();
     for _ in 0..=crate::ws::FRAMES_PER_WINDOW {
         if ws.send(Message::Text(r#"{"type":"ping"}"#.into())).await.is_err() {
             break;
@@ -771,10 +778,10 @@ async fn l1_a_flooding_socket_is_closed_and_sockets_per_account_are_capped() {
 
     // The cap on open sockets: at the limit, the next upgrade is refused.
     state.ws_conns.lock().await.insert(user.clone(), crate::ws::MAX_SOCKETS_PER_USER);
-    let refused = tokio_tungstenite::connect_async(&url).await;
+    let refused = tokio_tungstenite::connect_async(crate::ws::authed(&url, &token)).await;
     assert!(matches!(refused, Err(tokio_tungstenite::tungstenite::Error::Http(ref r)) if r.status() == 429), "{refused:?}");
     state.ws_conns.lock().await.insert(user, crate::ws::MAX_SOCKETS_PER_USER - 1);
-    assert!(tokio_tungstenite::connect_async(&url).await.is_ok());
+    assert!(tokio_tungstenite::connect_async(crate::ws::authed(&url, &token)).await.is_ok());
 }
 
 // ---- L2 ----

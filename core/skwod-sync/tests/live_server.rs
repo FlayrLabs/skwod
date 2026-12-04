@@ -921,3 +921,42 @@ async fn clear_channel_and_server_keep_members_and_channels() {
     assert_eq!(host.list_members(&space.server_id).await.unwrap().len(), 2, "members kept after server clear");
     assert_eq!(host.list_channels(&space.server_id).await.unwrap().iter().filter(|c| c.purpose.as_deref() != Some("feed")).count(), 2, "channels kept after server clear");
 }
+
+/// Next version: one device leaves its read markers in its sealed slot on the real server
+/// (`reads.v1`); nothing is published, so nothing wakes the sibling; the sibling takes them on
+/// its next normal sync.
+#[tokio::test]
+async fn read_markers_reach_a_sibling_without_waking_it() {
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut phone, _) = user(&server.base, "alicereads").await;
+    let (mut mac, _) = device(&server.base, &a_session, &mut phone).await;
+
+    let ws_url = format!("{}/api/ws", server.base.replacen("http", "ws", 1));
+    let (rt, mut events) = RealtimeClient::connect(ws_url, a_session.token.clone());
+    rt.subscribe(format!("user:{}", a_session.user_id));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while events.try_recv().is_ok() {}
+
+    let body = br#"{"m":{"c1":{"at":1800000000000,"id":"m1"}},"v":1}"#.to_vec();
+    assert_eq!(mac.share_with_siblings("reads.v1", body.clone()).await.expect("store reads"), 1);
+    let woke = tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            match events.recv().await {
+                Some(RtEvent::Message { topic, event, .. }) if topic.starts_with("user:") => return Some(event),
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    })
+    .await;
+    assert!(woke.is_err(), "nothing announced on the account's topic: {woke:?}");
+
+    // The phone's ordinary sync picks them up (and nothing else arrived in its mailbox).
+    phone.process_control_inbox(&a_session.user_id).await.unwrap();
+    let got = phone.take_sibling_payloads();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].kind.as_str(), got[0].body.clone()), ("reads.v1", body.clone()));
+    // The mac's own slot is never handed back to it.
+    mac.process_control_inbox(&a_session.user_id).await.unwrap();
+    assert!(mac.take_sibling_payloads().iter().all(|p| p.kind != "reads.v1"));
+}

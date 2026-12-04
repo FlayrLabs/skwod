@@ -114,8 +114,12 @@ const validToken = (t: unknown): t is string => typeof t === "string" && TOKEN_R
 const validFcmToken = (t: unknown): t is string => typeof t === "string" && FCM_TOKEN_RE.test(t);
 const validPackage = (t: unknown): t is string => typeof t === "string" && t.length <= 155 && PACKAGE_RE.test(t);
 
-/** The request body as a JSON object and its sorted keys, or the refusal to answer with. */
-async function readObject(request: Request): Promise<{ ok: true; data: Record<string, unknown>; keys: string[] } | Refused> {
+/**
+ * The refusals that need nothing but the headers: wrong media type, a declared length over the
+ * cap, no body. Checked before any Durable Object is called (index.ts `handle`), so a flood of
+ * body-less or wrongly typed POSTs costs no limiter call at all. Null: go on.
+ */
+export function precheck(request: Request): Refused | null {
   const mediaType = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
   if (mediaType !== "application/json") return bad(415, "unsupported_media_type");
 
@@ -123,6 +127,14 @@ async function readObject(request: Request): Promise<{ ok: true; data: Record<st
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > MAX_BODY_BYTES)) {
     return bad(413, "too_large");
   }
+  if (request.body === null) return bad(400, "bad_request");
+  return null;
+}
+
+/** The request body as a JSON object and its sorted keys, or the refusal to answer with. */
+async function readObject(request: Request): Promise<{ ok: true; data: Record<string, unknown>; keys: string[] } | Refused> {
+  const refused = precheck(request);
+  if (refused !== null) return refused;
   if (request.body === null) return bad(400, "bad_request");
   // content-length can be absent (chunked) or wrong, so the stream is capped too.
   const bytes = await readCapped(request.body, MAX_BODY_BYTES);

@@ -420,7 +420,7 @@ final class HostManager: ObservableObject {
         else { return false }
         var req = URLRequest(url: url); req.timeoutInterval = 3
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await URLSession.shared.data(for: req, delegate: NoRedirects.shared),
               let status = (resp as? HTTPURLResponse)?.statusCode,
               HostReliability.proofAccepted(status: status, body: data, secret: secret, nonce: nonce) else { return false }
         return sp === serverProcess && sp.isRunning && proofSecret == secret
@@ -472,7 +472,7 @@ final class HostManager: ObservableObject {
     private static func healthy(port: Int) async -> Bool {
         guard let url = URL(string: HostReliability.localURL(port: port) + "/health") else { return false }
         var req = URLRequest(url: url); req.timeoutInterval = 2
-        guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return false }
+        guard let (_, resp) = try? await URLSession.shared.data(for: req, delegate: NoRedirects.shared) else { return false }
         return (resp as? HTTPURLResponse)?.statusCode == 200
     }
 
@@ -583,7 +583,7 @@ final class HostManager: ObservableObject {
         req.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["max_upload_mb": mb])
-        guard let (data, resp) = try? await URLSession.shared.data(for: req) else { return "Couldn't reach the server. Try again." }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req, delegate: NoRedirects.shared) else { return "Couldn't reach the server. Try again." }
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if status == 200 { return nil }
         if status == 404 || status == 405 { return "The server bundled with this build is older than this setting. Update Skwod, then try again." }
@@ -622,7 +622,7 @@ final class HostManager: ObservableObject {
         guard let url = URL(string: base + path) else { return nil }
         var req = URLRequest(url: url); req.timeoutInterval = 5
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await URLSession.shared.data(for: req, delegate: NoRedirects.shared),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }

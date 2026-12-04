@@ -25,8 +25,12 @@ import Sparkle
 /// `SUSignedFeedFailureExpirationInterval` is 0, which switches off Sparkle's fallback (by
 /// default, after 20 days of failures it would accept an unsigned feed in a reduced "safe"
 /// mode). What Sparkle does NOT offer is a signed expiry: an old, validly signed feed can be
-/// replayed, so a freeze on an older-but-newer signed build is not detectable on the Mac
-/// (RELEASE-SIGNING.md, "What the feeds do and do not guarantee").
+/// replayed. So the Mac ALSO reads the publisher-signed release statement (`manifest.json`,
+/// the one iOS and Android read) on the same schedule and judges it with `UpdateFreshness`
+/// (audit M13): an expired or replayed statement, or one naming a newer macOS build that the
+/// feed then does not offer, shows "Can't confirm Skwod is up to date" (`staleFeed`) — on
+/// automatic checks too. That bounds a freeze to the statement's 120 days, as on Android and
+/// iOS; it does not prove freshness.
 ///
 /// THE FEED URL IS FIXED (`feedURLString(for:)`): Sparkle also honours an `SUFeedURL` value in
 /// the app's user defaults, which any process running as the user can write. The delegate
@@ -68,6 +72,16 @@ final class SparkleUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     private var promptShown = false
     private var activeObserver: NSObjectProtocol?
 
+    /// The signed release statement says this Mac is held back, or cannot show it is current
+    /// (`UpdateFreshness`, audit M13). Shown in the update banner and in Profile.
+    @Published private(set) var staleFeed = false
+    /// The macOS build the signed statement names when it is newer than this one: Sparkle's
+    /// feed must offer it, or the feed is stale.
+    private var expectedBuild: Int?
+    private var freshnessTimer: Timer?
+    /// Where the newest statement seen is remembered (`UpdateFreshness.Seen`).
+    static let seenKey = "skwod.update.seen.v1"
+
     /// "Check for updates automatically" (Profile). Sparkle keeps the choice in the app's defaults;
     /// the default is on (`SUEnableAutomaticChecks` in Info.plist).
     @Published private(set) var automaticChecks = true
@@ -108,6 +122,38 @@ final class SparkleUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
             let on = updater.automaticallyChecksForUpdates
             DispatchQueue.main.async { self?.automaticChecks = on }
         }
+        // The signed statement, on the same daily schedule as the feed (and only while the
+        // automatic check is on: off means nothing contacts GitHub until the user asks).
+        Task { @MainActor [weak self] in await self?.checkFreshness() }
+        freshnessTimer = Timer.scheduledTimer(withTimeInterval: 24 * 60 * 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.checkFreshness() }
+        }
+    }
+
+    /// Read the signed release statement and judge it (`UpdateFreshness`). A network failure
+    /// says nothing; a statement that is not the publisher's, expired or older than one seen
+    /// before is stale; one naming a newer build asks Sparkle's feed for it.
+    @MainActor
+    func checkFreshness(manual: Bool = false) async {
+        guard Self.enabled, manual || automaticChecks else { return }
+        guard let fetched = try? await URLSession.shared.data(from: Updater.manifestURL),
+              (fetched.1 as? HTTPURLResponse)?.statusCode == 200, fetched.0.count <= 64 * 1024 else { return }
+        let data = fetched.0
+        let defaults = UserDefaults.standard
+        let seen = defaults.data(forKey: Self.seenKey).flatMap { try? JSONDecoder().decode(UpdateFreshness.Seen.self, from: $0) } ?? UpdateFreshness.Seen()
+        let (verdict, next) = UpdateFreshness.judge(UpdateManifest.statement(data), currentBuild: Int(AppVersion.build) ?? 0, seen: seen)
+        if next != seen, let encoded = try? JSONEncoder().encode(next) { defaults.set(encoded, forKey: Self.seenKey) }
+        switch verdict {
+        case .current:
+            expectedBuild = nil
+            staleFeed = false
+        case .stale:
+            staleFeed = true
+        case .newer(let build):
+            expectedBuild = build
+            // The feed must offer it; if it does not (`updaterDidNotFindUpdate`), it is stale.
+            if !controller.updater.sessionInProgress { controller.updater.checkForUpdatesInBackground() }
+        }
     }
 
     var canCheckForUpdates: Bool { Self.enabled && controller.updater.canCheckForUpdates }
@@ -116,6 +162,7 @@ final class SparkleUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     func checkForUpdates() {
         guard Self.enabled else { return }
         controller.updater.checkForUpdates()
+        Task { @MainActor in await checkFreshness(manual: true) }
     }
 
     /// Turn the daily background check on or off. Off = nothing contacts GitHub until the user
@@ -206,6 +253,25 @@ final class SparkleUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
         guard HostReliability.updateNeedsConsent(hosting: hosting, consented: consented) else { return false }
         hold(item, install: installHandler)
         return true
+    }
+
+    /// The feed offered an update: if it is the build the signed statement named (or newer),
+    /// the feed is not holding this Mac back.
+    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        let offered = Int(item.versionString) ?? 0
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let expected = self.expectedBuild, offered >= expected else { return }
+            self.staleFeed = false
+        }
+    }
+
+    /// The feed loaded and offers nothing newer — while the signed statement names a newer
+    /// macOS build: an old feed is being served (audit M13).
+    func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let expected = self.expectedBuild, expected > (Int(AppVersion.build) ?? 0) else { return }
+            self.staleFeed = true
+        }
     }
 
     /// The relaunch is going ahead: the quit that follows is not the user's to confirm again.

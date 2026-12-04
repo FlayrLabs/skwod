@@ -33,12 +33,6 @@ extension Notification.Name {
 enum LiveSync {
     static let safetyInterval: Duration = .seconds(45)
 
-    /// What a notification says about a decrypted body, honouring the "show previews" setting.
-    static func preview(_ body: String) -> String {
-        guard NotificationState.showPreviews else { return "New message" }
-        // The visible text only, whatever the caller passed (`NotificationPreview`, L5).
-        return NotificationPreview.text(body)
-    }
 }
 
 @MainActor
@@ -284,6 +278,7 @@ extension AppState {
             }
             _ = try? await client.processControlInbox(myUserId: me)
             await drainDmEvents()
+            await announceHeldArrivals()
             await surfaceSecurityNotices()
             // Reports sealed to this account (the skwod's owner) arrive with the mailbox.
             await refreshReports()
@@ -370,7 +365,7 @@ extension AppState {
                 let alert = incomingAlert(topic: topic)
                 if alert.inAppSound { SoundPlayer.play(.received) }
                 guard alert.banner else { continue }
-                realtime.notify(title: name ?? "Direct message", body: LiveSync.preview(MentionCodec.visible(e.text)), privacy: .personal, thread: topic,
+                realtime.notify(title: name ?? "Direct message", body: AlertText.body(e.text, previews: NotificationState.showPreviews), privacy: .personal, thread: topic,
                                 sound: alert.bannerSound, target: NotificationTarget(workspaceId: ledger, scope: topic))
             }
         }
@@ -404,6 +399,25 @@ extension AppState {
         return outcome
     }
 
+    /// Build 55 parity (next version): messages held because a contact's security key changed
+    /// make the running app say so too — not only the iPhone's notification extension, which
+    /// the Mac does not have. Never their content (`AlertText.held`): a name this device trusts
+    /// for that person (the same labels the extension reads), or no banner at all.
+    func announceHeldArrivals() async {
+        guard let client, let wid = bound?.workspaceId else { return }
+        let arrived = await client.takeHeldArrivals()
+        guard !arrived.isEmpty, bound?.workspaceId == wid else { return }
+        let names = NotificationState.names(workspaceId: wid)
+        let skwodMuted = MuteCenter.shared.holds(workspaceId: wid, key: MuteList.skwod)
+        for uid in Set(arrived) {
+            guard let line = AlertText.held(name: MentionNotice.senderName(authorId: uid, names: names),
+                                            blocked: BlockList.shared.contains(uid), skwodMuted: skwodMuted) else { continue }
+            let alert = incomingAlert(topic: "held:\(uid)")
+            guard alert.banner else { continue }
+            realtime.notify(title: line.title, body: line.body, privacy: .personal, thread: "held:\(uid)", id: "held-\(uid)", sound: alert.bannerSound)
+        }
+    }
+
     // MARK: Channel notifications
 
     /// A `message` event named a message from someone else in a channel that is not on screen.
@@ -428,6 +442,7 @@ extension AppState {
                     prefetchSynced(rows.filter { ids.contains($0.messageId) }, channelId: channelId, ticket: bind)
                 }
                 await drainDmEvents()
+                await announceHeldArrivals()
                 let serverId = chatModel?.spaces.first(where: { $0.channelId == channelId })?.serverId
                 avatars.ingest(rows, authority: await avatars.authority(serverId: serverId))
                 let fresh = rows.filter { m in
@@ -464,7 +479,7 @@ extension AppState {
                     let place = realtime.chatNames[channelId].map { "#\($0)" } ?? "a channel"
                     let who = contacts.authorLabel(mention.authorId, claimedName: nil)
                     realtime.notify(title: MentionAlertRule.title(sender: who, place: place, previews: NotificationState.showPreviews),
-                                    body: LiveSync.preview(MentionCodec.visible(mention.content ?? "")), privacy: .personal,
+                                    body: AlertText.body(mention.content ?? "", previews: NotificationState.showPreviews), privacy: .personal,
                                     thread: topic, id: "mention-\(channelId)", sound: true,
                                     target: NotificationTarget(workspaceId: asked.workspaceId, scope: topic))
                     continue
@@ -472,12 +487,12 @@ extension AppState {
                 // A post in a server's feed is announced as that, and not at all while the feed
                 // is what the user is looking at.
                 let feedOf = chatModel?.feedChannels.first(where: { $0.value == channelId })?.key
-                if feedOf != nil, appActive, chatModel?.selection == .feed { continue }
+                if feedOf != nil, realtime.appActive, chatModel?.selection == .feed { continue }
                 if alert.inAppSound { SoundPlayer.play(.received) }
                 let feedTitle = feedOf.flatMap { id in chatModel?.spaces.first(where: { $0.serverId == id })?.name }.map { "\($0) · Feed" }
                 let title = realtime.chatNames[channelId].map { "#\($0)" } ?? feedTitle ?? "Skwod"
                 let body = unannounced.count > 1 && NotificationState.showPreviews
-                    ? "\(unannounced.count) new messages" : LiveSync.preview(MentionCodec.visible(newest.content ?? ""))
+                    ? "\(unannounced.count) new messages" : AlertText.body(newest.content ?? "", previews: NotificationState.showPreviews)
                 // One notification per channel: a later one replaces it rather than stacking.
                 realtime.notify(title: title, body: body, privacy: .personal, thread: topic, id: "msg-\(channelId)",
                                 sound: alert.bannerSound, target: NotificationTarget(workspaceId: asked.workspaceId, scope: topic))

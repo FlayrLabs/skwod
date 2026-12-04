@@ -10,7 +10,8 @@
 #
 #   "signed"      base64 of the statement: a small JSON document naming, for each platform, the
 #                 build number, version, download (apk url + SHA-256), release notes and — for
-#                 iOS — the TestFlight / App Store link, plus when it was issued, when it stops
+#                 iOS — the TestFlight / App Store link (macOS: build and version only, which the
+#                 Mac uses to tell a stale feed), plus when it was issued, when it stops
 #                 being fresh, and the source commit it was built from.
 #   "signed_sig"  base64 Ed25519 signature by the update publisher key over
 #                 "skwod-release-manifest-v1\n" followed by exactly those statement bytes.
@@ -70,6 +71,9 @@ out, build, version, apk, url, sha, sig2, notes, testflight, commit, now, days =
 s = {"v": 1, "issued": int(now), "expires": int(now) + int(days) * 86400,
      "android": {"build": int(build), "version": version, "file": apk, "url": url,
                  "sha256": sha, "sig2": sig2, "notes": notes}}
+# Every release has a Mac build under the same number. The Mac reads only this entry (with
+# `issued` / `expires`) from the statement, to tell when its Sparkle feed holds it back (audit M13).
+s["macos"] = {"build": int(build), "version": version}
 if commit:
     s["commit"] = commit
 if testflight:

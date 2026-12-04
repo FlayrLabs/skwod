@@ -1,0 +1,10 @@
+# The server image the Unraid template (deploy/unraid/skwod.xml) and docs/UNRAID.md name: one
+# published build, and the digest its signature was checked on. Published here, in the source
+# repository, so a host can compare what the registry served with what the source says.
+#
+# Bump both lines AFTER the image workflow has published and signed a new build, with the digest
+# from the run summary, and check it first:
+#   deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@<digest>
+# deploy/test-verify-image.sh checks that the template, this file and docs/UNRAID.md agree.
+build=57
+digest=sha256:f8e33804d51c38db6e64eba59a8de3204225cfea098af275208f54aa31de2e1d

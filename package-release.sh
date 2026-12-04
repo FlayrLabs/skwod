@@ -40,7 +40,9 @@
 # Environment:
 #   SKWOD_RELEASE_NOTES   one or two plain sentences; goes in the manifest, the appcast and the release text
 #   SKWOD_TESTFLIGHT_URL  public TestFlight link for the manifest's ios entry
-#   SKWOD_SKIP_CORE=1     don't rebuild the Rust core / host tools (they must already be built; still checked)
+#   SKWOD_SKIP_CORE=1     dry run: don't rebuild the Rust core / host tools (they must already be
+#                         built). Needs SKWOD_UNVERIFIED_SOURCE=1 too: the output is NOT shippable,
+#                         because nothing ties a reused core to this tag.
 #   SKWOD_SKIP_NOTARIZE=1 dry run: sign but don't notarize. The output is NOT shippable and is marked so.
 #   SKWOD_UNVERIFIED_SOURCE=1  dry run: package from a dirty or untagged tree and/or without a
 #                         passing ./check-deps.sh. The output is NOT shippable and is marked so
@@ -118,6 +120,9 @@ if [ "${SKWOD_UNVERIFIED_SOURCE:-0}" != "1" ]; then
 else
   SOURCE_PROBLEMS+=("./check-deps.sh was not run")
 fi
+# Audit L42: a reused core was built from whatever the tree held then, not necessarily this tag.
+[ "${SKWOD_SKIP_CORE:-0}" != "1" ] \
+  || SOURCE_PROBLEMS+=("SKWOD_SKIP_CORE=1 reuses a Rust core and host tools not built from this tag in this run")
 if [ "${#SOURCE_PROBLEMS[@]}" -gt 0 ]; then
   for p in "${SOURCE_PROBLEMS[@]}"; do echo "✗ $p" >&2; done
   [ "${SKWOD_UNVERIFIED_SOURCE:-0}" = "1" ] || die "refusing to package (SKWOD_UNVERIFIED_SOURCE=1 makes an unpublishable dry run)"
@@ -387,6 +392,9 @@ if [ -n "$AAPT" ]; then
     || die "the apk can't install its own updates (no REQUEST_INSTALL_PACKAGES)"
 fi
 cp "$APK_SRC" "$OUT/$APK"
+# Signed by the official certificate, and only by it (audit M12): any keystore makes an apk that
+# installs, and first installs have nothing else to check it against.
+"$HERE/tools/release/check-signers.sh" apk "$OUT/$APK" || die "the apk is not signed by the official certificate (tools/release/official-signers.txt)"
 APK_SHA=$(sha256 "$OUT/$APK")
 # The manifest (tools/release/sign-manifest.sh). Signed with the publisher key:
 #   android.sig   over the 32 RAW digest bytes — what build 45 and older verify.

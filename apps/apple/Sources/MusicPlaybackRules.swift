@@ -79,3 +79,63 @@ enum CardPlayback {
         itemFailed ? .failed("Couldn't play the song") : current
     }
 }
+
+// Next version: story music was silent unless the ringer was on. Story and post songs played in
+// the audio category that follows the ring/silent switch, and nothing could change that. Now a
+// story still follows the switch when it opens, and a press of a volume button while it is open
+// turns the sound on: the song plays even in silent mode, unmuted, for the rest of that viewing
+// (until the viewer closes). The same goes for a post's song card while it plays.
+
+/// The audio category a story or post song asks for (iPhone; the Mac has no silent switch).
+enum SongAudioCategory: Equatable {
+    /// Nothing of ours is active: the session is left alone (or given back).
+    case none
+    /// Watching for a volume press while nothing is heard: mixes with other apps' audio and
+    /// interrupts nothing, so a muted story never stops the music the user is listening to.
+    case ambient
+    /// A song is heard, following the silent switch (other apps' audio pauses for it).
+    case soloAmbient
+    /// A song is heard and the viewer turned the sound on: it plays in silent mode too.
+    case playback
+}
+
+/// Whether the viewer turned the sound on during this viewing, and what that means for the
+/// audio session. Foundation only (the logic tests compile it).
+struct SongSoundState: Equatable {
+    /// A volume press (or an unmute tap) this viewing: the song is heard over the silent switch.
+    private(set) var soundOn = false
+    /// The last volume reading of this watch. The first reading is never a press: it is where
+    /// the volume already was when the session was activated.
+    private var baseline: Float?
+
+    /// A new watch started (the session was just activated): its first reading is the baseline.
+    mutating func startWatching() { baseline = nil }
+
+    /// A reading of the output volume. True when it is a press that turns the sound on: not the
+    /// first reading, an actual change, and never during a call (the call owns the audio).
+    mutating func volumeReading(_ volume: Float, inCall: Bool) -> Bool {
+        guard let before = baseline else { baseline = volume; return false }
+        baseline = volume
+        guard !inCall, before != volume else { return false }
+        soundOn = true
+        return true
+    }
+
+    /// The viewer tapped "unmute": they want to hear it, silent switch or not.
+    mutating func unmutedByTap() { soundOn = true }
+
+    /// The viewing ended: the next one follows the silent switch again.
+    mutating func end() { soundOn = false; baseline = nil }
+
+    /// What the session should be. `audible`: a song is playing and not muted. `watching`: a
+    /// story viewer (or a playing song card) is waiting for a volume press.
+    func category(audible: Bool, watching: Bool) -> SongAudioCategory {
+        if audible { return soundOn ? .playback : .soloAmbient }
+        return watching ? .ambient : .none
+    }
+
+    /// When the viewing ends: put back the category that was there before, but only if the
+    /// session still has the one this code set. Anything else means someone else (a call) took
+    /// the session meanwhile, and it is theirs to keep.
+    static func mayRestore(currentIsOurs: Bool, inCall: Bool) -> Bool { currentIsOurs && !inCall }
+}

@@ -209,6 +209,10 @@ struct SpaceChannelView: View {
     @State private var retryTask: Task<Void, Never>?
     @State private var showInvite = false
     @State private var showChess = false
+    /// iPhone: the full view (move list, new game, resign) opened from the board above the chat.
+    @State private var chessFull: ChessSession?
+    /// iPhone: is the chat in front of the reader (it stays mounted behind the channel list)?
+    @Environment(\.chatOnScreen) private var onScreen
     @State private var showWhiteboard = false
     /// iOS presents the member roster as a sheet (macOS uses the side panel toggle below).
     @State private var showMembersSheet = false
@@ -235,7 +239,21 @@ struct SpaceChannelView: View {
         .navigationTitle("#\(space.channelName)")
         #endif
         .sheet(isPresented: $showInvite) { DismissableSheet { SecureJoinView(space: space) } }
-        .sheet(isPresented: $showChess) { DismissableSheet { ChessView(channelId: space.channelId) } }
+        .sheet(isPresented: $showChess) { DismissableSheet { ChessView(channelId: space.channelId, memberNames: memberNames) } }
+        #if os(iOS)
+        // A minimized game of this channel floats over the chat as a mini board (ChessView.swift).
+        // On iPhone it opens again above the chat; on iPad, as the full board.
+        .overlay { ChessFloatingHost(channelId: space.channelId) { openChess() } }
+        // iPhone: the board above the chat; its full view keeps the game open when it closes.
+        .overlay { ChessSplitCelebration(channelId: space.channelId, hidden: !chessSplits || chessFull != nil) }
+        .sheet(item: $chessFull) { s in DismissableSheet { ChessView(existing: s, keepsOpen: true) } }
+        // The board above the chat is not modal: leaving the conversation (another channel, or
+        // back to the channel list) closes it the way closing the full board does — a game this
+        // device is playing goes on as the mini board.
+        .onChange(of: space.channelId) { old, _ in closeChessSplit(channelId: old) }
+        .onChange(of: onScreen) { _, now in if !now { closeChessSplit(channelId: space.channelId) } }
+        .onDisappear { closeChessSplit(channelId: space.channelId) }
+        #endif
         .sheet(isPresented: $showWhiteboard) { DismissableSheet { WhiteboardView(channelId: space.channelId) } }
         // MembersSheetView brings its own NavigationStack + Done; don't wrap it in DismissableSheet
         // (that added a SECOND NavigationStack and a second Done button).
@@ -255,7 +273,9 @@ struct SpaceChannelView: View {
             home = chat.spacesWorkspaceId
             draft = chat.draft(for: chat.conversationKey(space))
         }
-        .onChange(of: draft) { _, now in if editing == nil, let composedIn { chat.keepDraft(now, for: composedIn) } }
+        // Kept as it changes, observed in a child: this body never reads the draft (a keystroke
+        // would redraw the whole conversation).
+        .onDraftChange($draft) { now in if editing == nil, let composedIn { chat.keepDraft(now, for: composedIn) } }
         .onChange(of: app.clientTurn) { _, _ in if sendError == Compose.opening { sendError = nil } }
         .onReceive(NotificationCenter.default.publisher(for: .skwodCatchUp)) { _ in Task { await refresh() } }
         // Live: the relay says something happened in THIS channel (a message, an edit, a
@@ -270,7 +290,6 @@ struct SpaceChannelView: View {
         .onReceive(NotificationCenter.default.publisher(for: .skwodOutboxChanged)) { _ in
             Task { await reloadLocal() }
         }
-        .onReceive(app.realtime.$presence) { _ in presenceTick &+= 1 }
         .environment(\.messageExtras, MessageExtras(
             onReport: { msg in
                 guard let id = msg.authorId else { return }
@@ -335,7 +354,6 @@ struct SpaceChannelView: View {
     /// mentions, minus anyone still waiting to be let in) whose presence — seeded by the app's
     /// existing presence poll and updated live by the socket — isn't offline. No extra request.
     private var onlineCount: Int? {
-        _ = presenceTick
         guard !memberNames.isEmpty else { return nil }
         let held = Set(app.waiting.waiting(in: space.serverId).map(\.userId))
         let me = app.session?.userId
@@ -380,18 +398,20 @@ struct SpaceChannelView: View {
             composingBanner: composingBanner,
             onCancelCompose: { if editing != nil { draft = "" }; replyingTo = nil; editing = nil },
             conversationId: space.channelId,
-            onlineCount: onlineCount,
+            // Read by the header on each presence event (this body never follows presence).
+            onlineCount: { onlineCount },
             syncStatus: FetchRetryRule.status(failures: fetchFailures, stripShowing: ConnectionBanner.shows(app)),
             stripReserved: ConnectionBanner.reserved(app),
             onRetrySync: { fetchFailures = 0; Task { await refresh() } },
             onPullToRefresh: { await refresh(force: true) },
+            topAccessory: chessAccessory,
             headerActions: {
                 AnyView(
                     HStack(spacing: 16) {
                         Button { showWhiteboard = true } label: {
                             Image(systemName: "scribble.variable").foregroundStyle(.white.opacity(0.7))
                         }.buttonStyle(.plain).help("Whiteboard")
-                        Button { showChess = true } label: {
+                        Button { openChess() } label: {
                             Image(systemName: "gamecontroller").foregroundStyle(.white.opacity(0.7))
                         }.buttonStyle(.plain).help("Chess")
                         Button { showInvite = true } label: {
@@ -416,14 +436,45 @@ struct SpaceChannelView: View {
         )
     }
 
+    /// iPhone: chess opens above the chat (the newest messages and the composer stay under the
+    /// board). iPad and Mac: the full board, as before.
+    private var chessSplits: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
+    private func openChess() {
+        guard chessSplits else { showChess = true; return }
+        let s = ChessHub.shared.session(channelId: space.channelId, app: app)
+        if !memberNames.isEmpty { s.memberNames.merge(memberNames) { _, new in new } }
+        withAnimation(.snappy) { s.open() }
+    }
+
+    /// The board above the chat of `channelId` goes away as the full board's closing does.
+    private func closeChessSplit(channelId: String) {
+        guard chessSplits, let s = ChessHub.shared.existing(channelId: channelId, app: app), s.presented else { return }
+        chessFull = nil
+        s.closed()
+    }
+
+    /// iPhone: the open game of this channel, above the message list.
+    private var chessAccessory: ((CGFloat) -> AnyView?)? {
+        guard chessSplits else { return nil }
+        let channelId = space.channelId
+        return { [app] shared in
+            guard let s = ChessHub.shared.existing(channelId: channelId, app: app), s.presented else { return nil }
+            return AnyView(ChessSplitPanel(session: s, shared: shared) { chessFull = s })
+        }
+    }
+
     /// People waiting to be let into this server (badge on the members button).
     private var waitingCount: Int { app.waiting.count(in: space.serverId) }
 
     /// userId → username, so message authors render as real names instead of id prefixes.
     @State private var memberNames: [String: String] = [:]
-    /// Bumped on every live presence event, so "● N online" follows the socket (Realtime is
-    /// nested state).
-    @State private var presenceTick = 0
 
     private func load() async {
         // No client yet: this runs again when one is up (keyed on `clientTurn`).
@@ -699,16 +750,10 @@ struct SpaceChannelView: View {
         Task { do {
             // The core seals the emoji under the space key; the server only gets a keyed tag.
             try await client.queueReaction(channelId: channelId, messageId: msg.id, emoji: emoji, remove: mineAlready)
-            // Shown at once; the next sync confirms it.
-            var pills = reactionsByMessage[msg.id] ?? []
-            if let i = pills.firstIndex(where: { $0.emoji == emoji }) {
-                pills[i].count += mineAlready ? -1 : 1
-                pills[i].mine = !mineAlready
-                if pills[i].count <= 0 { pills.remove(at: i) }
-            } else if !mineAlready {
-                pills.append(ReactionPill(emoji: emoji, count: 1, mine: true))
+            // Shown at once (who reacted too); the next sync confirms it.
+            if let me = app.session?.userId {
+                reactionsByMessage[msg.id] = ReactorRules.toggled(reactionsByMessage[msg.id] ?? [], emoji: emoji, me: me, remove: mineAlready)
             }
-            reactionsByMessage[msg.id] = pills
             messages = map(allRows)
             await Outbox.flush(app)
             await refresh()
@@ -799,21 +844,10 @@ struct SpaceChannelView: View {
     }
 
     /// Group the channel's reactions (one cache read for the whole channel) into pills per
-    /// message: emoji, count, mine.
+    /// message: emoji, count, mine, and who (`ReactorRules.pills`: one per user per emoji).
     static func pills(_ rows: [MessageReaction], me: String) -> [String: [ReactionPill]] {
-        var counts: [String: [String: (count: Int, mine: Bool)]] = [:]
-        // `emoji` is nil when this device could not open the sealed emoji (no space key yet):
-        // there is nothing to show for that row, so it is skipped rather than rendered as a hash.
-        for r in rows {
-            guard let emoji = r.emoji else { continue }
-            var e = counts[r.messageId]?[emoji] ?? (0, false)
-            e.count += 1
-            if r.userId == me { e.mine = true }
-            counts[r.messageId, default: [:]][emoji] = e
-        }
-        return counts.mapValues { byEmoji in
-            byEmoji.map { ReactionPill(emoji: $0.key, count: $0.value.count, mine: $0.value.mine) }.sorted { $0.emoji < $1.emoji }
-        }
+        ReactorRules.pills(rows.map { ReactorRules.Row(messageId: $0.messageId, userId: $0.userId, emoji: $0.emoji) },
+                           me: me, blocked: BlockList.shared.ids)
     }
 }
 

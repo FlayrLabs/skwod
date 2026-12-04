@@ -1692,6 +1692,11 @@ async fn assign_role(
     // pre-existing ADMINISTRATOR role). Hierarchy: can't assign a role at or above your own rank.
     require_grantable(&state, &server_id, &auth.user_id, role_perms).await?;
     require_outranks_role(&state, &server_id, &auth.user_id, &role_id).await?;
+    // …and, as for removal, not to a member at or above you (audit 2026-12-03, L12): a role
+    // can carry channel denials, so assigning one could lock a senior member out of a channel.
+    if user_id != auth.user_id {
+        require_outranks_member(&state, &server_id, &auth.user_id, &user_id).await?;
+    }
     sqlx::query("INSERT INTO member_roles (id, server_member_id, role_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
         .bind(new_id())
         .bind(&member_id)

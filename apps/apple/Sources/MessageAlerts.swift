@@ -210,3 +210,65 @@ struct NotificationShaper {
 
     mutating func forget(workspaceId: String) { tokens.forget(workspaceId: workspaceId) }
 }
+
+// MARK: - Next version: the Mac's own notifications
+
+/// Is the app "in front" for the alert rules? On the Mac that is the app being active AND one of
+/// its main windows being up — not closed, not minimized. (A window that was closed, with the app
+/// still running in the menu bar, shows no conversation: everything notifies.) On iPhone and iPad
+/// the scene being active is the whole answer (`windowVisible` is always true there).
+enum AppFocus {
+    static func inFront(appActive: Bool, windowVisible: Bool) -> Bool { appActive && windowVisible }
+
+    /// The conversation `topic` is in front of the reader: the app is, and it is the one open.
+    static func onScreen(topic: String, focused: String?, appActive: Bool, windowVisible: Bool) -> Bool {
+        inFront(appActive: appActive, windowVisible: windowVisible) && !topic.isEmpty && topic == focused
+    }
+}
+
+/// The words of a message notification, after the preview rule — the same on every platform and
+/// in the notification extension: with previews on, the visible text (`MentionCodec.visible`,
+/// `NotificationPreview`: what a mention, an attachment or a song shows as); off, "New message".
+/// (App lock and previews-off also take the TITLE away: `NotificationShaper`.)
+enum AlertText {
+    static func body(_ text: String, previews: Bool) -> String {
+        previews ? NotificationPreview.text(MentionCodec.visible(text)) : "New message"
+    }
+
+    /// A message held because its sender's security key changed (build 55): never its content —
+    /// at most "Message held: <Name>'s security key changed", only with a name this device trusts
+    /// for them, and never for someone blocked or in a muted skwod.
+    static func held(name: String?, blocked: Bool, skwodMuted: Bool) -> (title: String, body: String)? {
+        guard !blocked, !skwodMuted else { return nil }
+        return IdentityHold.notification(name: name)
+    }
+}
+
+/// An incoming call on the Mac: the in-app banner rings while the app is in front; otherwise a
+/// notification says who is calling (it opens the app, where the banner answers). A muted skwod
+/// does not ring (`MuteList.callsRing`); a blocked caller never rings at all.
+enum CallAlert {
+    static func notifies(inFront: Bool, callsRing: Bool, callerBlocked: Bool) -> Bool {
+        callsRing && !callerBlocked && !inFront
+    }
+
+    /// `label`: `CallLabel.text` (a trusted caller name and the server, or "Skwod call").
+    static func text(label: String) -> (title: String, body: String) {
+        label == CallLabel.generic ? ("Incoming call", "Open Skwod to answer.") : ("Incoming call", label)
+    }
+
+    /// The notification's identifier: one per ringing room, replaced by the next ring and taken
+    /// away when the ring ends.
+    static func identifier(channelId: String, serverId: String) -> String { "call-\(channelId.isEmpty ? serverId : channelId)" }
+}
+
+/// When the app asks for permission to notify: once, after sign-in, with the app in front — the
+/// moment the user can see why — rather than at the first message, which on the Mac arrived
+/// while they were in another app and put the system's question where nobody looked.
+enum NotificationAsk {
+    enum Status { case notDetermined, denied, allowed }
+
+    static func shouldAsk(status: Status, signedIn: Bool, inFront: Bool) -> Bool {
+        status == .notDetermined && signedIn && inFront
+    }
+}

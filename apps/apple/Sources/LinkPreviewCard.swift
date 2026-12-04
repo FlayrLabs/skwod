@@ -14,6 +14,9 @@ struct LinkPreviewCard: View {
     private var host: String { LinkPreviewWire.originHost(preview.url) ?? preview.url }
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfProbe.hit(.media)
+        #endif
         HStack(alignment: .top, spacing: 10) {
             if let data = preview.image, let image = LinkPreviewCard.decode(data) {
                 image.resizable().scaledToFill()

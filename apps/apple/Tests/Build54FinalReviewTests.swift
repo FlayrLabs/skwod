@@ -108,6 +108,18 @@ final class Build54FinalReviewTests: XCTestCase {
         }
     }
 
+    /// Audit L31: the Mac's avatar leaves with a generic profile, never the source's.
+    func testAnAvatarLeavesWithoutTheSourcesColourProfile() throws {
+        let display = "SKWOD-LCD-77X"
+        let src = encode(picture(try namedDisplaySpace(display)), .jpeg)
+        XCTAssertTrue(contains(src, display))
+        let avatar = try XCTUnwrap(SafeImage.squareJPEG(src, side: 32, quality: 0.8))
+        XCTAssertFalse(contains(avatar, display), "the display's name left with an avatar")
+        let cg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(try XCTUnwrap(CGImageSourceCreateWithData(avatar as CFData, nil)), 0, nil))
+        XCTAssertEqual(cg.width, 32)
+        XCTAssertEqual(cg.height, 32)
+    }
+
     func testNeutralColourKeepsWideGamutAsDisplayP3() throws {
         let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
         let out = try XCTUnwrap(SafeImage.neutralColor(picture(p3)))

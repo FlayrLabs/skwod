@@ -6,10 +6,13 @@ import Foundation
 enum LinkPreviewRules {
     /// Read no more of a page than this.
     static let maxHTMLBytes = 512 * 1024
+    /// Read no larger provider answer (oEmbed, a post's JSON) than this; larger is refused.
+    static let maxJSONBytes = 128 * 1024
     /// Fetch no larger picture than this.
     static let maxImageBytes = 1024 * 1024
-    /// The whole preview (page and picture) gives up after this.
-    static let timeout: TimeInterval = 5
+    /// The whole preview (every request it makes, picture included) gives up after this. (5 s
+    /// until 0.54; a big site's preview may take two small requests before its picture.)
+    static let timeout: TimeInterval = 8
     /// What the device says it is: nothing about this app, this device or its user.
     static let userAgent = "Mozilla/5.0 (compatible; LinkPreview)"
 
@@ -138,13 +141,17 @@ enum LinkPreviewRules {
     static let maxParsedBytes = 64 * 1024
 
     /// Title, description, site and picture address from a page's HTML (`og:` tags first, then
-    /// `twitter:`, then `<title>` / `description`). Entities are decoded; nothing is executed.
+    /// `twitter:`, then `<title>` / `description`, then `<link rel="image_src">`). Entities are
+    /// decoded and a relative picture address is resolved against `base`; nothing is executed.
+    /// `metaOnly` (a big site's page, `LinkPreviewProviders`): only what the page states in its
+    /// `og:`/`twitter:` tags counts — never its `<title>`, which on a login wall or a bot check is
+    /// just the site's name ("Reddit", "TikTok - Make Your Day") and would make a junk card.
     ///
     /// No regular expressions: only forward index searches over the first `maxParsedBytes`
     /// bytes, cut again at `<body`. Every search starts where the last one ended, and an
     /// unclosed tag ends the parse, so the work is linear in the (capped) input whatever the
     /// page holds (thousands of unclosed `<title>` or `<meta` tags included).
-    static func page(html: String, base: URL) -> Page {
+    static func page(html: String, base: URL, metaOnly: Bool = false) -> Page {
         let bytes = Array(html.utf8.prefix(maxParsedBytes))
         let lower = bytes.map { $0 >= 0x41 && $0 <= 0x5A ? $0 | 0x20 : $0 }
         // The head is enough; stop at the body when it is there.
@@ -152,35 +159,57 @@ enum LinkPreviewRules {
         var metas: [String: String] = [:]
         var pos = 0
         while let open = HTMLScan.tagStart("<meta", in: lower, from: pos, to: end) {
-            guard let close = HTMLScan.find(">", in: lower, from: open + 5, to: end) else { break }
+            guard let close = HTMLScan.tagEnd(bytes, from: open + 5, to: end) else { break }
             let attrs = HTMLScan.attributes(bytes, lower, from: open + 5, to: close)
             pos = close + 1
-            guard let key = (attrs["property"] ?? attrs["name"])?.lowercased(), let content = attrs["content"] else { continue }
-            if metas[key] == nil { metas[key] = decodeEntities(content) }
+            guard let content = attrs["content"] else { continue }
+            // `property` (Open Graph) and `name` (Twitter cards, description) — either, in
+            // either order; a tag naming both is read under both.
+            for key in [attrs["property"], attrs["name"]].compactMap({ $0?.lowercased() }) where metas[key] == nil {
+                metas[key] = decodeEntities(content)
+            }
+        }
+        var imageSrc: String?
+        pos = 0
+        while imageSrc == nil, let open = HTMLScan.tagStart("<link", in: lower, from: pos, to: end) {
+            guard let close = HTMLScan.tagEnd(bytes, from: open + 5, to: end) else { break }
+            let attrs = HTMLScan.attributes(bytes, lower, from: open + 5, to: close)
+            pos = close + 1
+            if attrs["rel"]?.lowercased().split(separator: " ").contains("image_src") == true, let href = attrs["href"] {
+                imageSrc = decodeEntities(href)
+            }
         }
         var p = Page()
         func first(_ keys: [String]) -> String { keys.lazy.compactMap { metas[$0] }.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? "" }
         p.title = first(["og:title", "twitter:title"])
-        if p.title.isEmpty, let open = HTMLScan.tagStart("<title", in: lower, from: 0, to: end),
+        if p.title.isEmpty, !metaOnly, let open = HTMLScan.tagStart("<title", in: lower, from: 0, to: end),
            let gt = HTMLScan.find(">", in: lower, from: open + 6, to: end),
            let close = HTMLScan.find("</title", in: lower, from: gt + 1, to: end) {
             p.title = decodeEntities(String(decoding: bytes[(gt + 1)..<close], as: UTF8.self))
         }
-        p.summary = first(["og:description", "twitter:description", "description"])
+        p.summary = first(metaOnly ? ["og:description", "twitter:description"] : ["og:description", "twitter:description", "description"])
         p.site = first(["og:site_name"])
-        let image = first(["og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"])
-        if !image.isEmpty, let u = URL(string: image.trimmingCharacters(in: .whitespaces), relativeTo: base)?.absoluteURL, fetchable(u) {
-            p.image = u.absoluteString
-        }
+        var image = first(["og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"])
+        if image.isEmpty, let imageSrc { image = imageSrc }
+        p.image = resolvedImage(image, base: base)
         func tidy(_ s: String) -> String { s.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
         p.title = tidy(p.title); p.summary = tidy(p.summary); p.site = tidy(p.site)
         return p
     }
 
+    /// A picture address as written on a page, resolved against the page's own address; nil
+    /// unless the result is fetchable (https, a public-looking host, the default port).
+    static func resolvedImage(_ raw: String, base: URL) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, let u = URL(string: s, relativeTo: base)?.absoluteURL, fetchable(u) else { return nil }
+        return u.absoluteString
+    }
+
     static func decodeEntities(_ s: String) -> String {
         guard s.contains("&") else { return s }
         let named = ["amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": " ", "#39": "'",
-                     "ndash": "–", "mdash": "—", "hellip": "…", "rsquo": "’", "lsquo": "‘", "rdquo": "”", "ldquo": "“", "middot": "·"]
+                     "ndash": "–", "mdash": "—", "hellip": "…", "rsquo": "’", "lsquo": "‘", "rdquo": "”", "ldquo": "“", "middot": "·",
+                     "bull": "•", "laquo": "«", "raquo": "»", "copy": "©", "reg": "®", "trade": "™", "#039": "'"]
         var out = ""
         var i = s.startIndex
         while i < s.endIndex {
@@ -207,7 +236,7 @@ enum LinkPreviewSetting {
     /// The one-time explanation was accepted ("Add preview" in it).
     static let explainedKey = "privacy.linkPreviews.explained"
 
-    static let explanation = "Adding a preview loads the page from this device, so that site sees your IP address. The people you send it to never load it."
+    static let explanation = "Adding a preview loads the page from this device, so that site (or, for some big sites, its preview service) sees your IP address. The people you send it to never load it."
 
     static func isOn(_ defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: key) as? Bool ?? true
@@ -236,6 +265,27 @@ enum HTMLScan {
                 while k < n.count && hay[i + k] == n[k] { k += 1 }
                 if k == n.count { return i }
             }
+            i += 1
+        }
+        return nil
+    }
+
+    /// Where the tag whose attributes start at `from` ends: the first `>` that is not inside a
+    /// quoted attribute value (`content="a > b"`). Nil when the tag (or a quote) never closes.
+    static func tagEnd(_ bytes: [UInt8], from: Int, to: Int) -> Int? {
+        var i = from
+        var afterEquals = false
+        while i < to {
+            let c = bytes[i]
+            if c == 0x3E { return i }
+            if c == 0x3D { afterEquals = true; i += 1; continue }
+            if afterEquals && (c == 0x22 || c == 0x27) {
+                var k = i + 1
+                while k < to && bytes[k] != c { k += 1 }
+                guard k < to else { return nil }
+                i = k + 1; afterEquals = false; continue
+            }
+            if !(c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C) { afterEquals = false }
             i += 1
         }
         return nil

@@ -204,7 +204,7 @@ banner), `Sources/PushManager.swift` (`CallManager`: CallKit on iOS), `Sources/R
 |---|---|
 | Keychain | iOS: data-protection keychain, shared group with the extension. macOS: data-protection keychain (`kSecUseDataProtectionKeychain`) when the build is entitled, with a one-time move of older login-keychain items; an unentitled local build falls back to the login keychain and says so in Profile. |
 | Attachments | Decrypted copies only exist while viewed: backup-excluded cache folder, `NSFileProtectionComplete` on iOS, 0700/0600 on macOS; wiped at launch, sign-out, leave, and after 24 h. |
-| Photos | Re-encoded from pixels before encryption: no EXIF, GPS, camera model or capture time is sent (`SafeImage.stripped`). Animated images go as they are; video/audio metadata is NOT stripped. |
+| Photos | Re-encoded from pixels before encryption: no EXIF, GPS, camera model or capture time is sent (`SafeImage.stripped`). GIF and WebP are rewritten frame by frame, other animated images are refused; every video, and audio in a container, leaves scrubbed of its metadata (`MediaGate`, `VideoScrub`). Any other file goes as it is, with its name (docs/SECURITY.md). |
 | Image decoding | Every image from someone else must be JPEG, PNG, HEIC/HEIF, GIF or WebP (no other ImageIO parser is fed), is size-checked from its header (50 MP / 64 MB) and decoded straight to a bounded size. Avatars above 512 kB or 2048 px are not stored. |
 | Downloads (macOS) | Decrypted attachments carry `com.apple.quarantine`, so Gatekeeper checks anything opened from "Show in Finder". |
 | Links | A markdown link whose label is not its address shows the real address beside it; only http/https/mailto are links; opening asks first with the full address. |
@@ -326,7 +326,7 @@ Things this setup taught us:
   member (or the SFU itself) is already on that port. Calls on one machine therefore use the
   loopback address of the server (the "host's own app" path); the p2p tunnel leg is covered by the
   Android run and by `skwod-net`'s tests, not by the Apple run.
-- **A call on cellular (or with a full-tunnel VPN).** The media path of a p2p call is
+- **A call on cellular (or with a tunnel that carries all traffic).** The media path of a p2p call is
   `127.0.0.1:<port>` on this device (the tunnel's forwarder). WebRTC ignores the loopback interface
   by default and binds one UDP socket per OTHER interface the system path monitor lists. On Wi-Fi
   that socket is answered; on a point-to-point interface it is not: its packets do arrive at
@@ -363,7 +363,7 @@ Things this setup taught us:
   generated media; the Simulator has no camera).
 - CallKit's incoming screen, answering from the lock screen, the audio-session hand-over
   (`didActivate`), and the VoIP push — all need a signed build on a device and the gateway.
-- A call over the p2p tunnel from an Apple client on cellular, with a full-tunnel VPN, and moving
+- A call over the p2p tunnel from an Apple client on cellular, through a tunnel that carries all traffic, and moving
   between Wi-Fi and cellular during a call.
 
 ## Release checklist (what only the owner can do)

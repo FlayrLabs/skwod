@@ -46,13 +46,7 @@ struct ChatMessage: Identifiable, Hashable {
     }
 }
 
-/// One reaction group on a message: an emoji, how many reacted, and whether I did (for toggle).
-struct ReactionPill: Identifiable, Hashable {
-    var emoji: String
-    var count: Int
-    var mine: Bool
-    var id: String { emoji }
-}
+/// One reaction group on a message: `ReactionPill`, in `ReactorRules.swift`.
 
 /// The quick-react emoji row shown in a message's long-press menu (the default set).
 let quickReactions = ["👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "🙏"]

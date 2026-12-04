@@ -257,6 +257,7 @@ final class Realtime: NSObject, ObservableObject {
         var req = URLRequest(url: url)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let t = URLSession.shared.webSocketTask(with: req)
+        t.delegate = NoRedirects.shared   // the upgrade follows no redirect either
         task = t
         t.resume()
         receiveLoop(on: t)
@@ -398,6 +399,15 @@ final class Realtime: NSObject, ObservableObject {
             let ids = delivered.filter { threads.contains($0.request.content.threadIdentifier) }.map(\.request.identifier)
             if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
         }
+    }
+
+    /// Take away a delivered (or pending) notification posted with `id` — by its real
+    /// identifier or the stand-in it was posted under (`NotificationShaper`).
+    func removeDelivered(id: String) {
+        let ids = [id, shaper.knownStandIn(for: "id|" + id)].compactMap { $0 }
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 
     /// Post a local notification (asking for permission the first time). `id` makes later ones

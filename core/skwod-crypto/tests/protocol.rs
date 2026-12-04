@@ -110,6 +110,96 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Audit 2026-12-03 follow-up: what a "read once" memory may key on. A host can re-encode a
+/// sealed envelope's outer layer (the version byte, then libsignal's `UnidentifiedSenderMessage`
+/// protobuf: fields 1–3, all bytes) without libsignal noticing. Every such copy opens to the
+/// same sender and the same `replay_digest`; another message from the same sender, or the same
+/// text sealed again, has another one.
+#[test]
+fn a_re_encoded_envelope_has_the_same_replay_digest() {
+    fn varint(out: &mut Vec<u8>, mut v: u64, pad: usize) {
+        let mut b = Vec::new();
+        loop {
+            b.push((v & 0x7f) as u8);
+            v >>= 7;
+            if v == 0 {
+                break;
+            }
+        }
+        b.extend(std::iter::repeat_n(0, pad));
+        let last = b.len() - 1;
+        out.extend(b.iter().enumerate().map(|(i, x)| if i < last { x | 0x80 } else { *x }));
+    }
+    fn field(out: &mut Vec<u8>, n: u64, value: &[u8], pad: usize) {
+        varint(out, n << 3 | 2, pad);
+        varint(out, value.len() as u64, pad);
+        out.extend_from_slice(value);
+    }
+    // The three fields, each one-byte key + one- or two-byte length.
+    fn fields(e: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        let (b, mut i, mut out) = (&e[1..], 0, Vec::new());
+        while i < b.len() {
+            let key = u64::from(b[i]);
+            i += 1;
+            let (mut len, mut shift) = (0usize, 0);
+            loop {
+                let x = b[i];
+                i += 1;
+                len |= usize::from(x & 0x7f) << shift;
+                shift += 7;
+                if x & 0x80 == 0 {
+                    break;
+                }
+            }
+            out.push((key >> 3, b[i..i + len].to_vec()));
+            i += len;
+        }
+        out
+    }
+    let mut w = World::new();
+    let mut alice = w.device("alice", "a1", 3);
+    let bob = w.device("bob", "b1", 3);
+    let bob_addr = bob.addr.clone();
+    let root = w.root().to_vec();
+    let digest = |e: &[u8]| bob.store.sealed_open(&bob_addr, &root, now_ms(), e).map(|o| (o.sender.clone(), o.replay_digest()));
+    for text in [&b"first"[..], b"second"] {
+        let e = w.send(&mut alice, &bob_addr, text);
+        let f = fields(&e);
+        assert_eq!(f.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 3]);
+        let build = |order: [usize; 3], pad: usize, tail: &[u8]| {
+            let mut out = vec![e[0]];
+            for i in order {
+                field(&mut out, f[i].0, &f[i].1, pad);
+            }
+            out.extend_from_slice(tail);
+            out
+        };
+        assert_eq!(build([0, 1, 2], 0, &[]), e, "the re-encoder reproduces the original");
+        let mut unknown = Vec::new();
+        field(&mut unknown, 9, b"unknown", 0);
+        let mut duplicate = Vec::new();
+        field(&mut duplicate, 1, &[7u8; 33], 0);
+        duplicate.extend_from_slice(&build([0, 1, 2], 0, &[])[1..]);
+        let mut nibble = e.clone();
+        nibble[0] ^= 0x01;
+        let want = digest(&e).expect("opens");
+        assert_eq!(want.0, alice.addr);
+        for (what, v) in [
+            ("nibble", nibble),
+            ("reordered", build([2, 1, 0], 0, &[])),
+            ("unknown field", build([0, 1, 2], 0, &unknown)),
+            ("duplicate field", [&e[..1], &duplicate].concat()),
+            ("non-minimal varints", build([0, 1, 2], 3, &[])),
+        ] {
+            assert_ne!(v, e);
+            assert_eq!(digest(&v).unwrap_or_else(|err| panic!("{what}: {err:?}")), want, "{what}");
+        }
+    }
+    let one = w.send(&mut alice, &bob_addr, b"same");
+    let two = w.send(&mut alice, &bob_addr, b"same");
+    assert_ne!(digest(&one).unwrap().1, digest(&two).unwrap().1, "two messages with the same text are two messages");
+}
+
 #[test]
 fn two_users_multiple_devices_exchange_sealed_messages() {
     let mut w = World::new();
@@ -721,4 +811,117 @@ fn a_flood_of_last_resort_setups_from_one_peer_does_not_block_another() {
     let mut carol = w.device("carol", "c1", 0);
     let e = w.send(&mut carol, &bob_addr, b"hello from carol");
     assert_eq!(w.recv(&mut bob, &e).1, b"hello from carol", "one peer's flood blocked another's session setup");
+}
+
+/// Every way `bytes` can be damaged that a hostile sender or host would try: each truncation
+/// (stride `step`), one bit flipped per byte (stride `step`), a few pseudo-random fills, the
+/// empty input and an oversized one. Flips start at byte 1: byte 0 is libsignal's version byte,
+/// whose low nibble ("lowest version that can read this") is not authenticated and carries
+/// nothing of the message — flipping it yields the same, genuine message.
+fn damaged(bytes: &[u8], step: usize) -> Vec<Vec<u8>> {
+    let mut out = vec![Vec::new(), vec![0xff; 70_000]];
+    for n in (0..bytes.len()).step_by(step) {
+        out.push(bytes[..n].to_vec());
+    }
+    for i in (1..bytes.len()).step_by(step) {
+        let mut v = bytes.to_vec();
+        v[i] ^= 1 << (i % 8);
+        out.push(v);
+    }
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for len in [1usize, 2, 33, 64, 200, bytes.len()] {
+        out.push(
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect(),
+        );
+    }
+    out
+}
+
+/// Audit 2026-12-03 (D17, checked against the shipping core): the old in-house ratchet panicked
+/// on a malformed header. The libsignal rewrite parses what a peer or the host sends through
+/// fallible calls; this pins it. Malformed input — a damaged sealed envelope (session setup and
+/// ordinary), sender-key distribution or message, prekey bundle or state blob — is an `Err`,
+/// never a panic, and leaves the session able to read the genuine message afterwards.
+#[test]
+fn malformed_input_from_a_peer_or_the_host_is_an_error_never_a_panic() {
+    let mut w = World::new();
+    let mut alice = w.device("alice", "a1", 3);
+    let mut bob = w.device("bob", "b1", 3);
+    let bob_addr = bob.addr.clone();
+    let alice_addr = alice.addr.clone();
+
+    // A session-setup (PreKey) envelope, then an ordinary one on the established session.
+    let setup = w.send(&mut alice, &bob_addr, b"first");
+    for bad in damaged(&setup, 7) {
+        assert!(w.open(&mut bob, &bad).is_err(), "a damaged setup envelope of {} bytes was accepted", bad.len());
+    }
+    assert_eq!(w.recv(&mut bob, &setup).1, b"first", "the damaged copies changed nothing");
+    let reply = w.send(&mut bob, &alice_addr, b"reply");
+    assert_eq!(w.recv(&mut alice, &reply).1, b"reply");
+    let next = w.send(&mut alice, &bob_addr, b"second");
+    for bad in damaged(&next, 5) {
+        let _ = bob.store.sealed_open(&bob_addr, w.root(), now_ms(), &bad);
+        assert!(w.open(&mut bob, &bad).is_err(), "a damaged envelope of {} bytes was accepted", bad.len());
+    }
+    assert_eq!(w.recv(&mut bob, &next).1, b"second");
+
+    // Byte 0, the one byte left out above: its low nibble is not authenticated. Changing it
+    // gives the SAME message from the same sender (nothing else can be altered there), and
+    // libsignal then refuses the genuine copy as a duplicate on an established session. The
+    // engine's "read once" memory for held envelopes is keyed on `OpenedEnvelope::replay_digest`,
+    // which no outer re-encoding changes (`a_re_encoded_envelope_has_the_same_replay_digest`).
+    let third = w.send(&mut alice, &bob_addr, b"third");
+    let mut variant = third.clone();
+    variant[0] ^= 0x01;
+    let (sender, text) = w.recv(&mut bob, &variant);
+    assert_eq!((sender, text.as_slice()), (alice_addr.clone(), &b"third"[..]));
+    assert!(w.open(&mut bob, &third).is_err(), "the same message is not read twice");
+    for high in [0x10u8, 0x20, 0x40, 0x80] {
+        let mut v = third.clone();
+        v[0] ^= high;
+        assert!(w.open(&mut bob, &v).is_err(), "a changed version (high nibble) was read");
+    }
+
+    // Sender keys: a damaged distribution message, then a damaged group message.
+    let id = skwod_crypto::new_distribution_id();
+    let skdm = alice.store.create_distribution(&alice_addr, id).unwrap();
+    for bad in damaged(&skdm, 3) {
+        let _ = SignalStore::distribution_id_of(&bad);
+        let _ = bob.store.process_distribution(&alice_addr, &bad);
+    }
+    assert_eq!(bob.store.process_distribution(&alice_addr, &skdm).unwrap(), id);
+    let group = alice.store.group_encrypt(&alice_addr, id, b"to the channel").unwrap();
+    for bad in damaged(&group, 3) {
+        let _ = SignalStore::group_message_distribution_id(&bad);
+        let _ = SignalStore::group_message_position(&bad);
+        assert!(bob.store.group_decrypt(&alice_addr, &bad).is_err(), "a damaged group message of {} bytes was accepted", bad.len());
+    }
+    assert_eq!(bob.store.group_decrypt(&alice_addr, &group).unwrap().1, b"to the channel");
+
+    // A bundle the host hands out with a damaged identity key or signed prekey.
+    let carol = w.device("carol", "c1", 1);
+    let good = w.bundle(&carol.addr);
+    for bad in damaged(&good.identity_key, 1).into_iter().chain(damaged(&good.signed_pre_key.public, 1)) {
+        let mut b = good.clone();
+        b.identity_key = bad.clone();
+        let _ = alice.store.process_bundle(&alice_addr, &carol.addr, &b);
+        let mut b = good.clone();
+        b.signed_pre_key.public = bad.clone();
+        b.signed_pre_key.signature = bad;
+        assert!(alice.store.process_bundle(&alice_addr, &carol.addr, &b).is_err(), "a damaged signed prekey was accepted");
+    }
+
+    // A damaged state blob (what the encrypted cache holds) is refused, not a crash.
+    let blob = bob.store.to_bytes();
+    for bad in damaged(&blob, 97) {
+        let _ = SignalStore::from_bytes(&bad);
+    }
+    assert!(SignalStore::from_bytes(&blob).is_ok());
 }

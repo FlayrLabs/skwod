@@ -220,6 +220,28 @@ pub struct OpenedEnvelope {
     contents: Vec<u8>,
 }
 
+impl OpenedEnvelope {
+    /// What identifies this message for a "read once" memory, from what libsignal
+    /// AUTHENTICATES only: the sender the certificate names, the key it carries, the inner
+    /// message's type, and the inner message (PreKeySignalMessage / SignalMessage) bytes. All of
+    /// it was decrypted from the sealed layer's authenticated ciphertext, so it is exactly what
+    /// the sender sealed. The outer wire encoding — the version byte's low nibble, protobuf
+    /// field order, unknown or repeated fields, non-minimal varints — is not part of it: however
+    /// a host re-encodes an envelope, this stays the same, and only the sender (who holds the
+    /// identity key) can make a different one.
+    pub fn replay_digest(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        h.update(b"skwod/opened-envelope-v1");
+        let (user, device) = (self.sender.user_id.as_bytes(), self.sender.device_id.as_bytes());
+        for part in [user, device, &self.identity_key, &[u8::from(self.prekey)], &self.contents] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part);
+        }
+        h.finalize().into()
+    }
+}
+
 /// A decrypted sealed-sender message.
 #[derive(Debug)]
 pub struct SealedMessage {

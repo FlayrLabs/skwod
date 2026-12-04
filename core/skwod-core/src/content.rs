@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use skwod_sync::cache::CachedMessage;
-use skwod_sync::{DmOpKind, Reaction, SELF_AUTHOR};
+use skwod_sync::{DmOp, DmOpKind, Reaction, SELF_AUTHOR};
 
 use crate::{now_ms, BlockInfo, CoreError, DmEvent, Message, MessageReaction, SkwodClient, REACTIONS_PREFIX};
 
@@ -222,12 +222,19 @@ impl SkwodClient {
             let mut engine = self.engine.lock().await;
             (engine.take_dm_ops(), engine.take_reports())
         };
+        self.apply_ops(ops, reports);
+    }
+
+    pub(crate) fn apply_ops(&self, ops: Vec<DmOp>, reports: Vec<skwod_sync::InboundReport>) {
         let me = self.me();
         for op in ops {
             let scope = dm_scope(&op.conversation_id);
             let from_self = op.author_id == SELF_AUTHOR;
             match op.kind {
                 DmOpKind::Reply { text, sent_at, reply_to } => {
+                    // Filed by when it ARRIVED, like a plain DM (audit L7): the sender's time is
+                    // its claim, kept as `sent_at` only, so a reply cannot be backdated into the
+                    // history above messages it never sat among.
                     let row = CachedMessage {
                         message_id: op.message_id.clone(),
                         scope,
@@ -237,12 +244,19 @@ impl SkwodClient {
                         is_edited: false,
                         is_pinned: false,
                         deleted_at: None,
-                        created_at: sent_at,
-                        updated_at: sent_at,
+                        created_at: op.received_at,
+                        updated_at: op.received_at,
                         kind: skwod_sync::cache::KIND_PLAIN,
                     };
-                    if self.with_cache(|c| c.insert_message_if_absent(&row).unwrap_or(false)).unwrap_or(true) {
-                        self.push_dm_event("message", &op.conversation_id, &op.peer_user_id, &op.message_id, from_self, &text, sent_at);
+                    let fresh = self.with_cache(|c| {
+                        let fresh = c.insert_message_if_absent(&row).unwrap_or(false);
+                        if fresh {
+                            let _ = c.set_sent_at(&row.scope, &row.message_id, sent_at);
+                        }
+                        fresh
+                    });
+                    if fresh.unwrap_or(true) {
+                        self.push_dm_event("message", &op.conversation_id, &op.peer_user_id, &op.message_id, from_self, &text, op.received_at);
                     }
                 }
                 DmOpKind::Edit { text } => {

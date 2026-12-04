@@ -42,6 +42,10 @@ struct SidebarView: View {
                 serverHeader
                 serverList         // skwod overview: the list of servers
             }
+            #if os(macOS)
+            // Minimized chess games: a live mini board each (ChessView.swift).
+            ChessSidebarDock(bottomInset: listBottomInset)
+            #endif
         }
         .background { SidebarGlass() }
         // Presence dots (DM rows) live-update: rerender on relay events (nested state).
@@ -88,7 +92,7 @@ struct SidebarView: View {
         let owner = cfg.configured || cfg.bundled ? false : await isInstanceOwner()
         guard app.holds(asked) else { return }   // (another skwod meanwhile)
         switch VoiceGate.decide(configured: cfg.configured, status: cfg.status, bundled: cfg.bundled, owner: owner) {
-        case .join: if let serverId { app.activeCall = CallTarget(serverId: serverId) }
+        case .join: if let serverId { app.joinVoice(serverId: serverId) }
         case .setUp: showVoiceSetup = true
         case .say(let text): voiceNote = text
         }
@@ -222,9 +226,12 @@ struct SidebarView: View {
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     ForEach(group.channels) { s in
                         Button { chat.selection = .space(s) } label: {
-                            ChannelRow(name: s.channelName, selected: chat.selection == .space(s),
-                                       onInvite: { inviteTarget = s },
-                                       onSettings: { settingsTarget = s })
+                            UnreadReader(scope: "channel:\(s.channelId)") { b in
+                                ChannelRow(name: s.channelName, selected: chat.selection == .space(s),
+                                           onInvite: { inviteTarget = s },
+                                           onSettings: { settingsTarget = s },
+                                           unread: b.highlighted, mentions: b.mentions)
+                            }
                         }
                         .buttonStyle(.plain)
                     }
@@ -322,7 +329,8 @@ struct SidebarView: View {
                     ForEach(chat.serverGroups) { g in
                         Button { chat.openServer(g) } label: {
                             ServerListRow(name: g.name, channels: g.channels.count, selected: chat.isServerActive(g),
-                                          inVoice: app.voiceRoster.count(serverId: g.serverId, hidden: BlockList.shared.ids))
+                                          inVoice: app.voiceRoster.count(serverId: g.serverId, hidden: BlockList.shared.ids),
+                                          channelIds: g.channels.map(\.channelId))
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
@@ -352,10 +360,11 @@ struct SidebarView: View {
         .help("Create or join a server")
     }
 
-    /// Clearance for the floating user panel that overlays the sidebar's bottom on macOS.
+    /// Clearance for the floating user panel that overlays the sidebar's bottom on macOS (and the
+    /// voice panel over it while in a call).
     private var listBottomInset: CGFloat {
         #if os(macOS)
-        return 66
+        return 66 + (app.activeCall != nil ? VoicePanelHost.fullHeight : 0)
         #else
         return 12
         #endif
@@ -396,10 +405,12 @@ struct SidebarView: View {
                 } else {
                     ForEach(chat.dms) { d in
                         Button { chat.selection = .dm(d) } label: {
-                            DMRow(name: app.contacts.display(d.peerUserId, claimedName: d.name).label(for: .dmRow), selected: chat.selection == .dm(d),
-                                  badge: app.contacts.display(d.peerUserId, claimedName: d.name).badge,
-                                  status: app.realtime.dot(userId: d.peerUserId),
-                                  peerUserId: d.peerUserId)
+                            UnreadReader(scope: "dm:\(d.conversationId)") { b in
+                                DMRow(name: app.contacts.display(d.peerUserId, claimedName: d.name).label(for: .dmRow), selected: chat.selection == .dm(d),
+                                      badge: app.contacts.display(d.peerUserId, claimedName: d.name).badge,
+                                      status: app.realtime.dot(userId: d.peerUserId),
+                                      peerUserId: d.peerUserId, unread: b.highlighted)
+                            }
                         }
                         .buttonStyle(.plain)
                         .muteMenu(scope: "dm:\(d.conversationId)")
@@ -475,6 +486,9 @@ struct ChannelRow: View {
     let selected: Bool
     var onInvite: (() -> Void)? = nil
     var onSettings: (() -> Void)? = nil
+    /// Next version: something new in it (bold, white, a dot), and its unseen mentions.
+    var unread = false
+    var mentions = 0
     @State private var hovering = false
 
     var body: some View {
@@ -484,10 +498,13 @@ struct ChannelRow: View {
                 .foregroundStyle(selected ? .white : .secondary)
                 .frame(width: 20)
             Text(name)
-                .font(.skBody.weight(selected ? .semibold : .regular))
-                .foregroundStyle(selected ? .white : (hovering ? .white.opacity(0.9) : .white.opacity(0.65)))
+                .font(.skBody.weight(selected || unread ? .semibold : .regular))
+                .foregroundStyle(selected || unread ? .white : (hovering ? .white.opacity(0.9) : .white.opacity(0.65)))
                 .lineLimit(1)
             Spacer()
+            if !hovering {
+                if mentions > 0 { MentionBadgeView(count: mentions) } else if unread && !selected { UnreadDot(size: 6) }
+            }
             if hovering || selected {
                 if let onInvite {
                     Button(action: onInvite) {
@@ -563,6 +580,8 @@ private struct ServerListRow: View {
     var glyph: String? = nil
     /// People in the server's voice room (shown while its channels are folded away).
     var inVoice: Int = 0
+    /// Next version: its channels, for the "new" mark (none: no mark).
+    var channelIds: [String] = []
     @State private var hovering = false
 
     var body: some View {
@@ -590,6 +609,7 @@ private struct ServerListRow: View {
                 .foregroundStyle(Color.green.opacity(0.85))
                 .accessibilityLabel(VoiceRoster.countLabel(inVoice) ?? "")
             }
+            if !channelIds.isEmpty { ServerUnreadMark(channelIds: channelIds) }
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
         .background(
@@ -1008,6 +1028,8 @@ struct DMRow: View {
     var status: String = "offline"
     /// The peer's userId — drives the E2EE avatar lookup.
     var peerUserId: String? = nil
+    /// Next version: something new in the conversation (the count is the row's trailing badge).
+    var unread = false
     @State private var hovering = false
 
     var body: some View {
@@ -1019,8 +1041,8 @@ struct DMRow: View {
                     .offset(x: 1, y: 1)
             }
             Text(name)
-                .font(.skBody.weight(selected ? .semibold : .regular))
-                .foregroundStyle(selected ? .white : (hovering ? .white.opacity(0.9) : .white.opacity(0.7)))
+                .font(.skBody.weight(selected || unread ? .semibold : .regular))
+                .foregroundStyle(selected || unread ? .white : (hovering ? .white.opacity(0.9) : .white.opacity(0.7)))
                 .lineLimit(1)
             if badge != .none { TrustBadge(badge: badge, compact: true, surface: .dmRow) }
             Spacer()

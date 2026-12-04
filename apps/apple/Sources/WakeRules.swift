@@ -89,6 +89,17 @@ enum WakeOrigin: Equatable {
 ///   signed-in skwod is muted as a whole — and only while it runs is a wake quiet.
 ///
 /// Every audible banner is still subject to the burst limit (`SoundBurst`).
+/// What a banner says when the extension decrypts nothing (audit L33): ALWAYS this, set before
+/// anything else happens, whatever text the push itself carried. The gateway sends a constant,
+/// but whoever can send through the publisher's APNs key (the gateway operator, or a thief of
+/// that key) could put any text in a push — and a banner the extension could not rewrite would
+/// show it as if Skwod had said it.
+enum GenericBanner {
+    static let title = ""
+    static let subtitle = ""
+    static let body = "New message"
+}
+
 enum WakeRule {
     struct Skwod: Equatable {
         var id: String

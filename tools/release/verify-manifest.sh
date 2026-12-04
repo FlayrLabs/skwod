@@ -55,6 +55,8 @@ a = s.get("android") or {}
 if build: need(a.get("build") == int(build), "android build differs")
 if sha: need(a.get("sha256") == sha, "apk sha256 differs")
 if url: need(a.get("url") == url, "apk url differs")
+if "macos" in s:
+    need(s["macos"].get("build") == a.get("build"), "macos build differs from android build")
 if testflight:
     need((s.get("ios") or {}).get("testflight") == testflight, "ios link differs")
     need(s["ios"].get("build") == a.get("build"), "ios build differs from android build")

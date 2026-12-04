@@ -351,6 +351,7 @@ struct StoryEditorView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "music.note").font(.skCaption.bold())
                     Text("\(m.title) — \(m.artist)").font(.skCaption.weight(.semibold)).lineLimit(1)
+                    if m.isExplicit { ExplicitBadge() }
                     Button { music = nil } label: { Image(systemName: "xmark").font(.skMicro.bold()) }
                         .buttonStyle(.plain)
                 }

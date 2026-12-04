@@ -22,18 +22,23 @@ struct ServerRailView: View {
     @State private var showSkwodSettings = false
     @State private var showDevices = false
     @State private var confirmSignOut: Workspace?
+    // Next version: the "new" pill beside each tile, and the Home tile's count.
+    @ObservedObject private var unread = UnreadCenter.shared
+    @ObservedObject private var mentions = MentionBadges.shared
+    @ObservedObject private var mutes = MuteCenter.shared
 
     var body: some View {
         VStack(spacing: 8) {
             // Home / DMs — the skwod icon: shows your Direct Messages.
-            RailItem(isActive: chat.homeMode) {
+            RailItem(isActive: chat.homeMode, unread: unread.directTotal > 0) {
                 chat.showHome()
             } content: {
                 SkwodLogoTile(size: 48)
             }
+            .overlay(alignment: .bottomTrailing) { RailHomeBadge().offset(x: -6, y: 0).allowsHitTesting(false) }
 
             // The E2EE Feed (posts + stories) — a first-class destination on the rail.
-            RailItem(isActive: chat.selection == .feed) {
+            RailItem(isActive: chat.selection == .feed, unread: unread.newPosts > 0 || !unread.unseenStories.isEmpty) {
                 chat.homeMode = false
                 chat.selection = .feed
             } content: {
@@ -49,7 +54,7 @@ struct ServerRailView: View {
             // SERVERS (top): one square per server in the CURRENT skwod. Tapping one jumps into it —
             // its channels in the middle column, chat in the main pane (the classic server view).
             ForEach(chat.serverGroups) { g in
-                RailItem(isActive: chat.isServerActive(g)) {
+                RailItem(isActive: chat.isServerActive(g), unread: unread.server(channelIds: g.channels.map(\.channelId)).dot) {
                     chat.openServer(g)
                 } content: {
                     AvatarTile(key: AvatarStore.serverKey(g.serverId), name: g.name, size: 48, cornerRadius: 16)
@@ -210,6 +215,8 @@ struct ServerRailView: View {
 /// overlaid so it never shifts the tile — keeping every item aligned on the same axis.
 private struct RailItem<Content: View>: View {
     let isActive: Bool
+    /// Something new behind this tile: a short pill at the edge (the selection pill's little form).
+    var unread = false
     var tint: Color = .white
     let action: () -> Void
     @ViewBuilder let content: Content
@@ -220,7 +227,7 @@ private struct RailItem<Content: View>: View {
             // Selection pill, pinned to the left edge (doesn't affect the tile's centering).
             Capsule()
                 .fill(.white)
-                .frame(width: 4, height: isActive ? 40 : (hovering ? 20 : 0))
+                .frame(width: 4, height: isActive ? 40 : (hovering ? 20 : (unread ? 8 : 0)))
                 .padding(.leading, 0)
 
             Button(action: action) {
@@ -235,6 +242,7 @@ private struct RailItem<Content: View>: View {
         .onHover { hovering = $0 }
         .animation(.snappy(duration: 0.2), value: isActive)
         .animation(.snappy(duration: 0.2), value: hovering)
+        .animation(.snappy(duration: 0.2), value: unread)
     }
 
     /// Rounded-square tiles on every platform (matches the desktop app and the squircle logo).

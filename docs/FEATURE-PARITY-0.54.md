@@ -87,11 +87,14 @@ These are at parity across Android, iOS and macOS:
 
 - **Apple:**
   - Play videos inside the row, as Android does, before going full screen. Apple goes straight to
-    the system player now.
+    the system player now. *(Done after 0.54: a tap plays it in the bubble, muted, one at a time;
+    a second tap or the expand chip opens the zoomable full-screen player.)*
   - Pinch-to-zoom for feed and story photos. Only the chat viewer zooms today.
   - A way back to "follow the system text size" after a pinch. Today, pinch back to the same size.
+    *(Done after 0.54: "Reset text size" in Settings, shown once a size was pinched.)*
   - Check the new gestures on a device. Pinching while at the newest message changes the content
-    height without a scroll to the end, so the newest row may slip under the composer.
+    height without a scroll to the end, so the newest row may slip under the composer. *(Fixed
+    after 0.54: the list is held at its end while the rows settle; still to check on a device.)*
 - **Android:** the requests in `apps/android/CHANGES-FOR-MAINTAINER-0.54.md`, "Requests from the
   0.54 parity review".
 - **Cross-platform (not parity):** pinned messages, message search, voice messages and screen

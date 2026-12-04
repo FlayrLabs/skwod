@@ -21,7 +21,9 @@ class AppSettings(ctx: Context) {
     private val hideContentFlag = flag("hideMessageContent", false)
     private val blobEmojiFlag = flag("blobEmoji", true)
     private val squidEmojiFlag = flag("squidEmoji", true)
-    private val crtLookFlag = flag("crtLook", true)
+    // The CRT effect is off for new installs. Before 0.54.10 it was on by default without being
+    // saved: an install that had saved any setting keeps it on, unless it was turned off.
+    private val crtLookFlag = flag("crtLook", CrtDefault.of(prefs.contains("crtLook"), prefs.all.isNotEmpty()))
     /** Preferences: the theme. Live; the usual look by default. ("skwod98" is the 0.54.4–7 switch.) */
     var look: Look
         get() = Skwod98.look
@@ -256,4 +258,9 @@ enum class EmojiChoice(val label: String, val blobFont: Boolean, val squidFaces:
             else -> BLOB
         }
     }
+}
+
+/** Unit-tested in CrtDefaultTest. Only used when "crtLook" was never saved. */
+object CrtDefault {
+    fun of(saved: Boolean, existingInstall: Boolean): Boolean = !saved && existingInstall
 }

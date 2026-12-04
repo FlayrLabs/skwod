@@ -90,7 +90,7 @@ right for almost everyone.**
 | Field | Leave it as | What it is |
 |---|---|---|
 | **Name** | `skwod` | The container's name. The commands in this guide assume `skwod`. |
-| **Repository** | `ghcr.io/flayrlabs/skwod-server:56` | Where Unraid downloads the server from: one exact **build number**, signed by Skwod's public build system. It changes only when you change it (see [Updating](#updating)). Unraid itself never checks the signature: [check it once yourself](#check-that-the-image-is-the-signed-one). If you'd rather have Unraid offer each new release, see [Automatic updates with `latest`](#automatic-updates-with-latest). |
+| **Repository** | `ghcr.io/flayrlabs/skwod-server:57` | Where Unraid downloads the server from: one exact **build number**, signed by Skwod's public build system. It changes only when you change it (see [Updating](#updating)). Unraid itself never checks the signature: [check it once yourself](#check-that-the-image-is-the-signed-one). If you'd rather have Unraid offer each new release, see [Automatic updates with `latest`](#automatic-updates-with-latest). |
 | **Network Type** | `Bridge` | Keep **Bridge**. Skwod needs no other network: see [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call) for what goes wrong on another container's network. |
 | **Data** | `/mnt/user/appdata/skwod` | Where everything lives: the encrypted messages and attachments, and the keys that *are* your server's address. **Back this folder up** (see [Backups](#backups)). |
 | **Connection port (UDP)** | `47474` | The one port your friends' apps use for chat *and* calls. You don't need to forward it on your router. Forwarding it is optional and can make connections faster (see [step 9](#9-voice-and-video-calls)). |
@@ -382,7 +382,7 @@ choose each one. The release notes on the
 
 1. Edit the container and put the new **build number** in **Repository**, for example
    `ghcr.io/flayrlabs/skwod-server:<build number>`. The tag is the build number, not the version the apps
-   show: version 0.54.1 is build 56, and not every number is published (builds that were never
+   show: version 0.55 is build 57, and not every number is published (builds that were never
    released are skipped). Never use the tags ending in `-amd64`, `-arm64` or `-candidate`: those
    are steps of the build.
 2. Click **Apply**. Unraid downloads the new server and restarts the container. Your data in
@@ -524,14 +524,14 @@ same members. Nobody has to be invited again.
    - **If you made an encrypted backup:** copy the `.skwodbackup` file to the new box, for
      example to `/mnt/user/backups/skwod/`, and run this in the new box's Terminal. The
      target folder must not hold a Skwod yet (if it does, add `--replace`, which sets it aside).
-     Use the same image as the template's **Repository** (here `:56`): the restored Skwod must
+     Use the same image as the template's **Repository** (here `:57`): the restored Skwod must
      be started by the same version or a newer one:
 
      ```sh
      docker run --rm --user 0:0 --network none \
        -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' \
        -v /mnt/user/appdata:/appdata -v /mnt/user/backups/skwod:/backup \
-       ghcr.io/flayrlabs/skwod-server:56 \
+       ghcr.io/flayrlabs/skwod-server:57 \
        skwod restore --in /backup/skwod-2026-11-22.skwodbackup --data /appdata/skwod
      ```
 
@@ -608,7 +608,7 @@ Stop first, then export. That way nothing can be posted after the backup is made
    docker run --rm --user 0:0 --network none \
      -e SKWOD_BACKUP_PASSPHRASE='the passphrase you wrote down' \
      -v /mnt/user/appdata:/appdata -v /mnt/user/backups/skwod:/backup \
-     ghcr.io/flayrlabs/skwod-server:56 \
+     ghcr.io/flayrlabs/skwod-server:57 \
      skwod restore --in /backup/YOUR-FILE.skwodbackup --data /appdata/skwod
    ```
 
@@ -867,11 +867,11 @@ update:
 1. In the Unraid **Terminal**, print the exact image (its digest) your container runs:
 
    ```sh
-   docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/flayrlabs/skwod-server:56
+   docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/flayrlabs/skwod-server:57
    ```
 
-   For build 56 it must print
-   `ghcr.io/flayrlabs/skwod-server@sha256:68c8a28e573e0f7aa420cc0f56043566446bfdd987110250c6b23587b3f207e4`. (The digest of the build this guide names is
+   For build 57 it must print
+   `ghcr.io/flayrlabs/skwod-server@sha256:f8e33804d51c38db6e64eba59a8de3204225cfea098af275208f54aa31de2e1d`. (The digest of the build this guide names is
    also in [`deploy/image.lock`](../deploy/image.lock); newer builds list theirs in the release
    notes.)
 2. On any computer with cosign 3 or newer, check that digest's signature. With the source code:

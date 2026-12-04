@@ -123,6 +123,8 @@ Unless the Android maintainer asks for it in the task you were given:
   - Settings → Appearance → Songs open in: Apple Music or Spotify (`SongApp`, `SpotifySong`). Sending a song is unchanged; Spotify is only
     given the title and artist, on tap. Asked once after the first server joined (`SongPrompt`).
 
+  - The "N new messages since" bar goes by itself once the first of them has been on screen (`UnreadRule.inView`).
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

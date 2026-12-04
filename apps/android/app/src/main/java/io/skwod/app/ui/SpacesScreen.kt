@@ -1,5 +1,8 @@
 package io.skwod.app
 
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -460,9 +463,26 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         if (readKey != null) try { withContext(Dispatchers.IO) { c.kvWrite(readKey, next.encode()) } } catch (_: Exception) {}
     }
     val newBelow = if (atBottom) 0 else io.skwod.app.UnreadRule.newBelow(unreadItems, lastSeenId)
-    // Opening at the newest reads it all: the bar stands on what was unread AT OPEN until it is
-    // used, dismissed, or the channel is left.
-    val barText = unreadAtOpen?.takeIf { !barDismissed }?.let {
+    // The bar stands on what was unread AT OPEN until its first message has been seen, it is used
+    // or dismissed, or the channel is left. (A catch-up that finds an earlier one brings it back.)
+    var seenFirst by remember(space.channelId) { mutableStateOf<String?>(null) }
+    val barLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val rowsNow by rememberUpdatedState(visible)
+    LaunchedEffect(unreadAtOpen?.first, inFront, barDismissed) {
+        val first = unreadAtOpen?.first ?: return@LaunchedEffect
+        if (!inFront || barDismissed) return@LaunchedEffect
+        barLifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            snapshotFlow {
+                val at = rowsNow.indexOfFirst { it.messageId == first }
+                val l = listState.layoutInfo
+                at >= 0 && l.visibleItemsInfo.any { it.index == rowsNow.lastIndex - at &&
+                    io.skwod.app.UnreadRule.inView(it.offset, it.size, l.viewportStartOffset, l.viewportEndOffset) }
+            }.distinctUntilChanged().collectLatest { shown ->
+                if (shown) { kotlinx.coroutines.delay(io.skwod.app.UnreadRule.SEEN_MS); seenFirst = first }
+            }
+        }
+    }
+    val barText = unreadAtOpen?.takeIf { !barDismissed && it.first != seenFirst }?.let {
         io.skwod.app.UnreadRule.barText(it.second, java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(it.third)))
     }
 

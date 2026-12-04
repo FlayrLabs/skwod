@@ -75,6 +75,14 @@ object UnreadRule {
         return items.subList(at + 1, items.size).count(::counts)
     }
 
+    /** The bar goes once the first new message has been on screen this long (the list opens at the newest). */
+    const val SEEN_MS = 1_500L
+    /** Half of the row, or half of the screen's worth of a tall one, is in view. */
+    fun inView(offset: Int, size: Int, start: Int, end: Int): Boolean {
+        val shown = minOf(offset + size, end) - maxOf(offset, start)
+        return size > 0 && shown > 0 && (shown * 2 >= size || shown * 2 >= end - start)
+    }
+
     fun barText(count: Int, since: String) = "$count ${if (count == 1) "new message" else "new messages"} since $since"
 }
 

@@ -62,6 +62,16 @@ enum PrivacySettings {
 /// Also applies the optional screen-security setting to the platform window.
 struct PrivacyShield: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    /// iOS covers when the app (`AppPhaseCenter`) OR this window is not in front (`ShieldRule`).
+    /// The window's state is UIKit's report for its own scene (`WindowScenePhaseReader`); SwiftUI's
+    /// `scenePhase` stands in only until that is known. A process the system started in the
+    /// background (a call or silent push) can keep a stale `scenePhase` after the app is in front,
+    /// and keyed on it alone the cover stayed over the whole app — the logo on an empty screen —
+    /// until the app was closed.
+    @ObservedObject private var appPhase = AppPhaseCenter.shared
+    @State private var windowScene: AppPhase?
+    #endif
     @AppStorage(PrivacySettings.hideInSwitcherKey) private var hideInSwitcher = true
     @AppStorage(PrivacySettings.screenSecurityKey) private var screenSecurity = false
 
@@ -78,13 +88,17 @@ struct PrivacyShield: ViewModifier {
                 }
             }
             .background(ScreenSecurityApplier(enabled: screenSecurity))
+            #if os(iOS)
+            .background(WindowScenePhaseReader(phase: $windowScene))
+            #endif
     }
 
     private var shouldCover: Bool {
         #if os(iOS)
-        // .inactive covers the app-switcher and the control-centre pull; .background covers the
+        // Inactive covers the app-switcher and the control-centre pull; background covers the
         // snapshot taken as the app is suspended.
-        return scenePhase != .active
+        let scene: AppPhase = scenePhase == .active ? .active : (scenePhase == .background ? .background : .inactive)
+        return ShieldRule.covers(hideInSwitcher: true, appPhase: appPhase.phase, scenePhase: scene, windowScene: windowScene)
         #else
         // On macOS a window that merely lost focus is still in plain view next to other apps;
         // blanking it would make the app unusable side by side. Cover only when hidden/minimised.
@@ -92,6 +106,133 @@ struct PrivacyShield: ViewModifier {
         #endif
     }
 }
+
+#if os(iOS)
+/// The app's phase as UIKit reports it (`UIApplication` notifications), from launch on. SwiftUI's
+/// `scenePhase` is told late, or — in a process the system started in the background — not at
+/// all; what must follow the app in and out of the front (the privacy cover, the app lock, the
+/// cache and the connection) follows this instead (`AppPhase`).
+@MainActor
+final class AppPhaseCenter: ObservableObject {
+    static let shared = AppPhaseCenter()
+
+    @Published private(set) var phase: AppPhase
+    private var relay: PhaseRelay
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let now: AppPhase
+        switch UIApplication.shared.applicationState {
+        case .active: now = .active
+        case .background: now = .background
+        default: now = .inactive
+        }
+        phase = now
+        relay = PhaseRelay(now)
+        let center = NotificationCenter.default
+        let events: [(Notification.Name, AppPhase)] = [
+            (UIApplication.didBecomeActiveNotification, .active),
+            (UIApplication.willResignActiveNotification, .inactive),
+            (UIApplication.didEnterBackgroundNotification, .background),
+            (UIApplication.willEnterForegroundNotification, .inactive),
+        ]
+        observers = events.map { name, reported in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.report(reported) }
+            }
+        }
+    }
+
+    private func report(_ reported: AppPhase) {
+        if let changed = relay.report(reported) { phase = changed }
+    }
+}
+#endif
+
+#if os(iOS)
+/// UIKit's own report for the scene of the window this view is in (`UIScene` notifications with that
+/// scene as their object): this window going inactive or to the background is known the moment UIKit
+/// says so, and so is its being in front — also in a process the system started in the background,
+/// where SwiftUI's `scenePhase` can stay stale. nil until the view is in a window (then SwiftUI's
+/// phase decides, and a window that is not active stays covered).
+private struct WindowScenePhaseReader: UIViewRepresentable {
+    @Binding var phase: AppPhase?
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let binding = $phase
+        context.coordinator.report = { binding.wrappedValue = $0 }
+        return WatchView(coordinator: context.coordinator)
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        let binding = $phase
+        context.coordinator.report = { binding.wrappedValue = $0 }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var report: ((AppPhase?) -> Void)?
+        private weak var scene: UIScene?
+        private var observers: [NSObjectProtocol] = []
+
+        static func phase(_ state: UIScene.ActivationState) -> AppPhase {
+            switch state {
+            case .foregroundActive: return .active
+            case .foregroundInactive: return .inactive
+            default: return .background
+            }
+        }
+
+        func watch(_ next: UIScene?) {
+            guard next !== scene else { return }
+            for o in observers { NotificationCenter.default.removeObserver(o) }
+            observers = []
+            scene = next
+            guard let next else {
+                DispatchQueue.main.async { [weak self] in self?.report?(nil) }
+                return
+            }
+            // Read once the view is in its window (not inside the view update that put it there).
+            DispatchQueue.main.async { [weak self, weak next] in
+                guard let self, let next, next === self.scene else { return }
+                self.report?(Self.phase(next.activationState))
+            }
+            let events: [(Notification.Name, AppPhase?)] = [
+                (UIScene.didActivateNotification, .active),
+                (UIScene.willDeactivateNotification, .inactive),
+                (UIScene.willEnterForegroundNotification, .inactive),
+                (UIScene.didEnterBackgroundNotification, .background),
+                (UIScene.didDisconnectNotification, nil),
+            ]
+            // Delivered synchronously (queue nil: on the main thread, as UIKit posts them), so a
+            // window going inactive is covered before the switcher takes its snapshot.
+            observers = events.map { name, reported in
+                NotificationCenter.default.addObserver(forName: name, object: next, queue: nil) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.report?(reported) }
+                }
+            }
+        }
+
+        deinit { for o in observers { NotificationCenter.default.removeObserver(o) } }
+    }
+
+    final class WatchView: UIView {
+        private let coordinator: Coordinator
+        init(coordinator: Coordinator) {
+            self.coordinator = coordinator
+            super.init(frame: .zero)
+            isUserInteractionEnabled = false
+        }
+        required init?(coder: NSCoder) { fatalError("not used") }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            coordinator.watch(window?.windowScene)
+        }
+    }
+}
+#endif
 
 #if os(macOS)
 /// macOS: `NSWindow.sharingType = .none` keeps the window out of screenshots, screen recording

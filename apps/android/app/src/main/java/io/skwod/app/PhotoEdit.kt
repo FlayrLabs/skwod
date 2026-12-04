@@ -173,6 +173,20 @@ object PhotoEdit {
         return intArrayOf(x, y, cw, ch)
     }
 
+    /**
+     * A picture's pixels (row-major, top row first) flipped left to right: what Mirror bakes into
+     * the photo that is sent (owner's call, 0.55 hotfix). The left edge becomes the right edge.
+     */
+    fun mirrored(px: IntArray, w: Int, h: Int): IntArray {
+        require(px.size == w * h)
+        val out = IntArray(px.size)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) out[row + (w - 1 - x)] = px[row + x]
+        }
+        return out
+    }
+
     /** All that was chosen for one photo. */
     data class Edit(
         val preset: Preset = Preset.NORMAL,
@@ -180,7 +194,12 @@ object PhotoEdit {
         val straighten: Float = 0f,
         val aspect: Aspect = Aspect.FREE,
         val crop: CropRect = CropRect.FULL,
+        /** Flipped left to right, after the quarter turns (so it flips what the screen shows). */
+        val mirrored: Boolean = false,
     ) {
-        val isIdentity: Boolean get() = preset.isIdentity && quarterTurns % 4 == 0 && straighten == 0f && crop == CropRect.FULL
+        val isIdentity: Boolean get() = preset.isIdentity && quarterTurns % 4 == 0 && !mirrored && straighten == 0f && crop == CropRect.FULL
+
+        /** Mirror (or un-mirror), keeping the crop over the same part of the picture. */
+        fun toggledMirror(): Edit = copy(mirrored = !mirrored, crop = crop.copy(x = 1f - crop.x - crop.w))
     }
 }

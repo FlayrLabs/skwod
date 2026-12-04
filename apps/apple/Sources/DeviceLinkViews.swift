@@ -3,9 +3,10 @@ import SwiftUI
 /// Shown on a device that signed in to an account which already has a device.
 ///
 /// A password (or a stolen session) must not be enough to read someone's messages, so a new device
-/// has to be **linked**: it shows a one-time code, the user types that code into a device already on
-/// the account, and that device signs this one's identity key. The server only relays public values
-/// and cannot link a device by itself.
+/// has to be **added from a device already on the account**: it shows a one-time code, the user
+/// scans or types that code there ("Add a device" → "Scan the new device's code instead"), and that
+/// device signs this one's identity key. The server only relays public values and cannot add a
+/// device by itself.
 struct DeviceLinkSheet: View {
     /// Back to "Set up this device" (nil when shown on its own).
     var onBack: (() -> Void)? = nil
@@ -18,8 +19,8 @@ struct DeviceLinkSheet: View {
     var body: some View {
         VStack(spacing: 18) {
             Image(systemName: "link.badge.plus").font(.system(size: 40)).foregroundStyle(.skAccent)
-            Text("Link this device").font(.skTitle.bold()).foregroundStyle(.white)
-            Text("Your account is already set up on another device. Open Skwod there, go to Profile → Encryption → Devices → “Link a device…”, and scan this — or type the code:")
+            Text(AddDeviceCopy.newDeviceTitle).font(.skTitle.bold()).foregroundStyle(.white)
+            Text(AddDeviceCopy.newDeviceInstruction)
                 .font(.skSubhead).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
             if let code {
                 // The QR carries exactly the code below, nothing else. It is one-time, expires in
@@ -115,8 +116,13 @@ struct DeviceLinkSheet: View {
     }
 }
 
-/// On a device already on the account: type the code a new device is showing to link it.
+/// On a device already on the account: scan or type the code a new device is showing to add it.
+/// Part of "Add a device" (`AddDeviceSheet`): its secondary path while a QR is shown, and the only
+/// one when the host doesn't allow adding by QR. `onBack` returns to the QR; `intro` replaces the
+/// first line when there is no QR to go back to.
 struct DeviceLinkApproveSheet: View {
+    var onBack: (() -> Void)? = nil
+    var intro: String? = nil
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
@@ -128,8 +134,12 @@ struct DeviceLinkApproveSheet: View {
     var body: some View {
         VStack(spacing: 18) {
             Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 40)).foregroundStyle(.skAccent)
-            Text("Link a device").font(.skTitle.bold()).foregroundStyle(.white)
-            Text("1. On the new device, open Skwod and log in to this Skwod with your username and password. 2. It then shows a code. Scan it here, or type it. Only link a device you are holding: it will be able to read your new messages.")
+            Text(AddDeviceCopy.title).font(.skTitle.bold()).foregroundStyle(.white)
+            if let intro {
+                Text(intro).font(.skSubhead.weight(.semibold)).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(AddDeviceCopy.scanIntro)
                 .font(.skSubhead).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             // A p2p skwod gets its share link, which carries the host's home relay (`&r=`) so the
@@ -166,12 +176,15 @@ struct DeviceLinkApproveSheet: View {
             } label: {
                 HStack(spacing: 8) {
                     if busy { ProgressView().controlSize(.small) }
-                    Text(done ? "Done" : "Link device").fontWeight(.semibold)
+                    Text(done ? "Done" : AddDeviceCopy.addButton).fontWeight(.semibold)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 6)
             }
             .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
             .disabled(busy || (!done && code.filter(\.isLetter).count + code.filter(\.isNumber).count < 16))
+            if let onBack, !done {
+                Button(AddDeviceCopy.showQRInstead) { onBack() }.buttonStyle(.plain).foregroundStyle(.skAccent).font(.skCaption)
+            }
             Button("Cancel") { dismiss() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
         }
         .padding(28)
@@ -186,7 +199,7 @@ struct DeviceLinkApproveSheet: View {
                     code = c
                     Task { await approve() }
                 } else {
-                    message = "That isn't a Skwod device-link code."
+                    message = AddDeviceCopy.notACode
                 }
             }
         }
@@ -201,9 +214,9 @@ struct DeviceLinkApproveSheet: View {
         do {
             if try await client.approveDeviceLink(code: code) {
                 done = true
-                message = "Linked. The new device will finish setting up in a moment."
+                message = AddDeviceCopy.added
             } else {
-                message = "No device is waiting with that code. Check the code on the new device — it expires after 10 minutes."
+                message = AddDeviceCopy.notWaiting
             }
         } catch {
             message = coreErrorText(error)

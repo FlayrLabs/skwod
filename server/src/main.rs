@@ -62,6 +62,8 @@ mod content_tests;
 #[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
+mod standing_invite_tests;
+#[cfg(test)]
 mod audit2_tests;
 #[cfg(test)]
 mod build46_tests;

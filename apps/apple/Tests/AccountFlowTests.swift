@@ -148,7 +148,7 @@ final class AccountFlowTests: XCTestCase {
         XCTAssertEqual(AccountFlow.offerCreate("Book Club", username: "ann"),
                        "No account with that username and password on Book Club. Create a new account “ann” here? Accounts don't carry over between skwods.")
         XCTAssertEqual(AccountFlow.needsInvite(nil),
-                       "Wrong username or password for this skwod. To create an account here you need an invite link.")
+                       "Wrong username or password for this skwod. To create an account here you need an invite link from its owner or an admin.")
     }
 
     // MARK: pairing by a pasted code

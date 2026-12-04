@@ -147,7 +147,7 @@ struct ServerRailView: View {
                             titleVisibility: .visible) {
             Button("Sign out") { if let w = confirmSignOut { app.signOut(w) }; confirmSignOut = nil }
         } message: {
-            Text("Your messages and keys stay on this device, locked. Log in again with your password to carry on — no relinking.")
+            Text("Your messages and keys stay on this device, locked. Log in again with your password to carry on — this device doesn't need to be added again.")
         }
         .sheet(item: $relogin) { w in
             DismissableSheet { AuthView(onConnected: { relogin = nil }, relogin: w) }

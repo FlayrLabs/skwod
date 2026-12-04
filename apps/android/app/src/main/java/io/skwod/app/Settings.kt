@@ -116,8 +116,9 @@ class AppSettings(ctx: Context) {
     private val linkPreviewsFlag = flag(LinkPreviewFetcher.SETTING_KEY, prefs.getBoolean("linkPreviews", true))   // (an earlier "off" stays off)
 
     /**
-     * "Link previews" (on by default): on = the composer offers "Add preview" for a link, and
-     * only a tap on it fetches; off = no offer, this device fetches nothing and sends no preview.
+     * "Link previews" (on by default): on = a link the person types or pastes in the composer
+     * gets a preview automatically ([ComposerLinkPreview]); off = this device
+     * fetches nothing and sends no preview.
      */
     var linkPreviews: Boolean
         get() = linkPreviewsFlag.value
@@ -133,13 +134,6 @@ class AppSettings(ctx: Context) {
     var fcmPush: Boolean
         get() = fcmPushFlag.value
         set(v) { fcmPushFlag.value = v }
-
-    private val linkPreviewExplainedFlag = flag("linkPreviewExplained", false)
-
-    /** The one-time "Adding a preview loads the page from this device…" was answered with Add preview. */
-    var linkPreviewExplained: Boolean
-        get() = linkPreviewExplainedFlag.value
-        set(v) { linkPreviewExplainedFlag.value = v }
 
     private val storyMusicTapToPlayFlag = flag("storyMusicTapToPlay", false)
 

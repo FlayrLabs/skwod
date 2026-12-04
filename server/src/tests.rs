@@ -4289,6 +4289,55 @@ mod security_batch {
         send(app, "PUT", &format!("/api/servers/{server_id}/members/{user}/roles/{role}"), Some(token), None).await.0
     }
 
+    /// 0.55 hotfix (roles looked creatable by anyone in the apps): a plain member, with only the
+    /// default permissions, is refused every role and permission change; a member the owner made
+    /// an administrator may create, edit, assign and delete roles below them.
+    #[tokio::test]
+    async fn only_role_managers_change_roles() {
+        use crate::perms::{ADMINISTRATOR, MANAGE_SERVER, SEND_MESSAGES};
+        let (app, _db) = test_app().await;
+        let (_, owner) = signup(&app, "rmowner").await;
+        let (admin_id, admin) = signup(&app, "rmadmin").await;
+        let (plain_id, plain) = signup(&app, "rmplain").await;
+        let (helper_id, helper) = signup(&app, "rmhelper").await;
+        let (server_id, channel_id) = server_with(&app, &owner, &[&admin, &plain, &helper]).await;
+        let (status, admin_role) = role(&app, &owner, &server_id, ADMINISTRATOR, 50).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(assign(&app, &owner, &server_id, &admin_id, &admin_role).await, StatusCode::OK);
+        // Manage Server alone (rename the server) is not role management either.
+        let (_, helper_role) = role(&app, &owner, &server_id, MANAGE_SERVER, 40).await;
+        assert_eq!(assign(&app, &owner, &server_id, &helper_id, &helper_role).await, StatusCode::OK);
+        let (_, target) = role(&app, &owner, &server_id, SEND_MESSAGES, 1).await;
+
+        for who in [&plain, &helper] {
+            let (status, _) = role(&app, who, &server_id, SEND_MESSAGES, 0).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "create");
+            let (status, _) = send(&app, "PATCH", &format!("/api/roles/{target}"), Some(who), Some(json!({ "permissions": 0 }))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "update");
+            let (status, _) = send(&app, "DELETE", &format!("/api/roles/{target}"), Some(who), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "delete");
+            assert_eq!(assign(&app, who, &server_id, &plain_id, &target).await, StatusCode::FORBIDDEN, "assign");
+            let (status, _) = send(&app, "DELETE", &format!("/api/servers/{server_id}/members/{plain_id}/roles/{target}"), Some(who), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "remove");
+            let (status, _) = send(&app, "PUT", &format!("/api/channels/{channel_id}/overrides"), Some(who),
+                                   Some(json!({ "role_id": target, "allow": 0, "deny": SEND_MESSAGES }))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "channel override");
+        }
+        // Nothing changed.
+        let (_, body) = send(&app, "GET", &format!("/api/servers/{server_id}/roles"), Some(&plain), None).await;
+        let t = body["roles"].as_array().unwrap().iter().find(|r| r["role_id"] == target.as_str()).expect("role kept").clone();
+        assert_eq!(t["permissions"], SEND_MESSAGES);
+
+        // The administrator can, below their own rank.
+        let (status, made) = role(&app, &admin, &server_id, SEND_MESSAGES, 2).await;
+        assert_eq!(status, StatusCode::OK, "admin creates");
+        let (status, _) = send(&app, "PATCH", &format!("/api/roles/{made}"), Some(&admin), Some(json!({ "permissions": 0 }))).await;
+        assert_eq!(status, StatusCode::OK, "admin updates");
+        assert_eq!(assign(&app, &admin, &server_id, &plain_id, &made).await, StatusCode::OK, "admin assigns");
+        let (status, _) = send(&app, "DELETE", &format!("/api/roles/{made}"), Some(&admin), None).await;
+        assert_eq!(status, StatusCode::OK, "admin deletes");
+    }
+
     /// H5: `position` was unchecked, so a MANAGE_ROLES moderator could create a low role, take
     /// it, and then MOVE it above the admins — or strip roles from members above them, or delete
     /// a role carrying powers they do not hold.

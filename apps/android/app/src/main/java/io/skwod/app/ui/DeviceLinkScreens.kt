@@ -21,7 +21,7 @@ import kotlinx.coroutines.withContext
 
 internal fun linkError(e: Exception): String = when (e) {
     is uniffi.skwod_core.CoreException.ResetPending -> e.detail
-    is uniffi.skwod_core.CoreException.LinkRequired -> e.detail
+    is uniffi.skwod_core.CoreException.LinkRequired -> AddDeviceCopy.ALREADY_HAS_DEVICE
     is uniffi.skwod_core.CoreException.UpdateRequired -> "Update required: this Skwod and this app use different encryption versions. Update the app (or ask your host to update the server)."
     is uniffi.skwod_core.CoreException.IdentityChanged -> e.detail
     is uniffi.skwod_core.CoreException.Engine -> e.detail
@@ -70,10 +70,10 @@ fun DeviceLinkDialog(onBack: () -> Unit) {
         properties = SecretDialog.properties,   // M1: never in a screenshot
         onDismissRequest = {},
         confirmButton = { TextButton(onClick = onBack) { Text("Back") } },
-        title = { Text("Link from another device") },
+        title = { Text(AddDeviceCopy.USE_OTHER_DEVICE) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Open Skwod on a device you're signed in on, go to Profile → Encryption → Devices → “Link a device…”, and scan this — or type the code:",
+                Text(AddDeviceCopy.NEW_DEVICE_INSTRUCTION,
                     style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(14.dp))
                 when {
@@ -99,10 +99,12 @@ fun DeviceLinkDialog(onBack: () -> Unit) {
 }
 
 /**
- * On a device already on the account: scan (or type) the code a new device is showing to link it.
+ * On a device already on the account: scan (or type) the code a new device is showing to add it.
+ * Part of "Add a device" ([AddDeviceDialog]): its secondary path while a QR is shown ([onBack]
+ * returns to it), and the only one when the host doesn't allow adding by QR ([intro] says so).
  */
 @Composable
-fun DeviceLinkApproveDialog(onClose: () -> Unit) {
+fun DeviceLinkApproveDialog(onClose: () -> Unit, onBack: (() -> Unit)? = null, intro: String? = null) {
     val model = AppModel.get(LocalContext.current)
     var code by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
@@ -118,8 +120,7 @@ fun DeviceLinkApproveDialog(onClose: () -> Unit) {
             try {
                 val ok = withContext(Dispatchers.IO) { model.client!!.approveDeviceLink(value) }
                 done = ok
-                message = if (ok) "Linked. The new device will finish setting up in a moment."
-                else "No device is waiting with that code. Check the code on the new device — it expires after 10 minutes."
+                message = if (ok) AddDeviceCopy.ADDED else AddDeviceCopy.NOT_WAITING
             } catch (e: Exception) { message = linkError(e) }
             busy = false
         }
@@ -132,7 +133,7 @@ fun DeviceLinkApproveDialog(onClose: () -> Unit) {
             onResult = { raw ->
                 scanning = false
                 val scanned = Qr.linkCode(raw)
-                if (scanned == null) message = "That isn't a Skwod device-link code."
+                if (scanned == null) message = AddDeviceCopy.NOT_A_CODE
                 else { code = scanned; approve(scanned) }
             },
             onClose = { scanning = false })
@@ -145,14 +146,17 @@ fun DeviceLinkApproveDialog(onClose: () -> Unit) {
         confirmButton = {
             TextButton(enabled = !busy && (done || code.count { it.isLetterOrDigit() } >= 16), onClick = {
                 if (done) onClose() else approve(code)
-            }) { Text(if (done) "Done" else "Link device") }
+            }) { Text(if (done) "Done" else AddDeviceCopy.ADD_BUTTON) }
         },
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
-        title = { Text("Link a device") },
+        title = { Text(AddDeviceCopy.TITLE) },
         text = {
             Column {
-                Text("1. On the new device, open Skwod and log in to this Skwod with your username and password.\n2. It then shows a code. Scan it here, or type it.\n\nOnly link a device you are holding: it will be able to read your new messages.",
-                    style = MaterialTheme.typography.bodySmall)
+                if (intro != null) {
+                    Text(intro, style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(6.dp))
+                }
+                Text(AddDeviceCopy.SCAN_INTRO, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(6.dp))
                 Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = skTone(Color(0xFFFB923C)))
                 Spacer(Modifier.height(12.dp))
@@ -166,6 +170,7 @@ fun DeviceLinkApproveDialog(onClose: () -> Unit) {
                     Spacer(Modifier.height(8.dp))
                     Text(message, style = MaterialTheme.typography.labelSmall, color = if (done) skTone(Color(0xFF4ADE80)) else skTone(Color(0xFFFB923C)))
                 }
+                if (onBack != null && !done) TextButton(onClick = onBack) { Text(AddDeviceCopy.SHOW_QR_INSTEAD) }
             }
         }
     )
@@ -233,7 +238,14 @@ fun AddDeviceDialog(onClose: () -> Unit) {
     var done by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var attempt by remember { mutableStateOf(0) }
+    // The other way in: the new device signs in with its password and shows a code, scanned here.
+    // Chosen ("Scan the new device's code instead"), or the only way (noQR).
+    var scanningCode by remember { mutableStateOf(false) }
+    var noQR by remember { mutableStateOf(false) }
     fun now(): ULong = (System.currentTimeMillis() / 1000).toULong()
+
+    if (noQR) { DeviceLinkApproveDialog(onClose, intro = AddDeviceCopy.NO_QR); return }
+    if (scanningCode) { DeviceLinkApproveDialog(onClose, onBack = { scanningCode = false; attempt++ }); return }
 
     LaunchedEffect(attempt) {
         error = ""; candidate = null; offer = null; qr = null
@@ -244,8 +256,8 @@ fun AddDeviceDialog(onClose: () -> Unit) {
         if (c == null || name == null || uid == null) { error = "Not connected."; return@LaunchedEffect }
         // From the host itself: whether it is reachable by key, and lets devices pair by QR.
         val info = try { withContext(Dispatchers.IO) { c.instanceP2p() } } catch (e: Exception) { error = "Couldn't reach your Skwod. Check your connection and try again."; return@LaunchedEffect }
-        if (info == null) { error = "This Skwod isn't reachable by its key, so adding a device by QR isn't available. Use “Link a device…” instead."; return@LaunchedEffect }
-        if (!info.qrPairing) { error = "This Skwod's host hasn't turned on adding devices by QR. Use “Link a device…” instead."; return@LaunchedEffect }
+        // No QR here (not reachable by its key, or the host hasn't turned it on): the other way only.
+        if (info == null || !info.qrPairing) { noQR = true; return@LaunchedEffect }
         val o = try {
             val made = uniffi.skwod_core.pairingNewOffer(info.nodeId, info.relayUrl ?: RelayHints.get(info.nodeId), name, uid, now())
             // The server accepts requests only for offers a device of the account registered.
@@ -276,7 +288,7 @@ fun AddDeviceDialog(onClose: () -> Unit) {
             Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                 val cand = candidate
                 when {
-                    done -> Text("Linked. The new device is setting itself up.", textAlign = TextAlign.Center)
+                    done -> Text(AddDeviceCopy.ADDED, textAlign = TextAlign.Center)
                     cand != null -> {
                         Text(PairingCopy.PICK_TITLE, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
                         Spacer(Modifier.height(10.dp))
@@ -328,6 +340,7 @@ fun AddDeviceDialog(onClose: () -> Unit) {
                         Spacer(Modifier.height(10.dp))
                         Text("Waiting for the new device… No password is needed there: you approve it here. The code works once, for five minutes.",
                             style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                        TextButton(onClick = { scanningCode = true }) { Text(AddDeviceCopy.SCAN_INSTEAD) }
                     }
                     error.isEmpty() -> CircularProgressIndicator()
                 }

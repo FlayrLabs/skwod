@@ -217,7 +217,10 @@ enum LinkPreviewProviders {
             let video = (media?["videos"] as? [[String: Any]])?.first.map { string($0["thumbnail_url"]) }
             let any = (media?["all"] as? [[String: Any]])?.first.map { string($0["thumbnail_url"]).isEmpty ? string($0["url"]) : string($0["thumbnail_url"]) }
             let candidates = [photo, video, any, string(author?["avatar_url"])].compactMap { $0 }
-            p.image = candidates.lazy.compactMap { image(smallTwitterImage($0), .x) }.first
+            var pictures: [String] = []
+            for c in candidates { if let u = image(smallTwitterImage(c), .x), !pictures.contains(u) { pictures.append(u) } }
+            p.image = pictures.first
+            p.fallbacks = Array(pictures.dropFirst())
         case .xOEmbed:
             guard let o = object(body) else { return p }
             p.title = string(o["author_name"])
@@ -266,8 +269,24 @@ enum LinkPreviewProviders {
         if p.title.isEmpty { p.title = from.title }
         if p.summary.isEmpty { p.summary = from.summary }
         if p.site.isEmpty { p.site = from.site }
-        if p.image == nil { p.image = from.image }
+        // Every other picture is kept, in order, as a fallback (`pictureCandidates`).
+        for img in [from.image].compactMap({ $0 }) + from.fallbacks {
+            if p.image == nil { p.image = img }
+            else if img != p.image, !p.fallbacks.contains(img) { p.fallbacks.append(img) }
+        }
         return p
+    }
+
+    /// The pictures to try for a preview, in order: each of the page's pictures (`image`, then
+    /// `fallbacks`), an X picture first as its small rendition and then as given. The first one
+    /// that can be fetched and made into a thumbnail is used; a failed one never ends the preview.
+    static func pictureCandidates(_ p: LinkPreviewRules.Page, provider: Provider?) -> [String] {
+        var out: [String] = []
+        for img in [p.image].compactMap({ $0 }) + p.fallbacks {
+            let forms = provider == .x ? [smallTwitterImage(img), img] : [img]
+            for f in forms where !out.contains(f) { out.append(f) }
+        }
+        return out
     }
 
     /// Text and a picture: nothing more to ask for.
@@ -285,9 +304,13 @@ enum LinkPreviewProviders {
 
     // MARK: helpers
 
-    /// X's original-size picture can be megabytes: its small rendition (≤ 680 px) is asked.
+    /// X's original-size picture can be megabytes (a post's `og:image` is `name=large`, up to
+    /// 2048 px, often near or past the 1 MB picture cap): its small rendition (≤ 680 px) is
+    /// asked. The same for a video's or a GIF's cover. A profile picture is already small.
     static func smallTwitterImage(_ s: String) -> String {
-        guard var c = URLComponents(string: s), c.host == "pbs.twimg.com", c.path.hasPrefix("/media/") else { return s }
+        let renditions = ["/media/", "/ext_tw_video_thumb/", "/amplify_video_thumb/", "/tweet_video_thumb/"]
+        guard var c = URLComponents(string: s), c.host == "pbs.twimg.com",
+              renditions.contains(where: { c.path.hasPrefix($0) }) else { return s }
         var items = (c.queryItems ?? []).filter { $0.name != "name" }
         items.append(URLQueryItem(name: "name", value: "small"))
         c.queryItems = items

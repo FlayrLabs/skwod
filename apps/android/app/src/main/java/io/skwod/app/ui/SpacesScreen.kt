@@ -223,7 +223,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
     // @mentions: who was picked in the composer (user id → the "@name" inserted), the server's
     // pinned owner (whose @everyone counts), and how a mentioned account is named here.
     val mentionPicks = remember { mutableStateListOf<Pair<String, String>>() }
-    // Build 54: the preview of the link being typed (fetched on this device only on "Add preview"; none for an edit).
+    // Build 54: the preview of the link being typed (fetched on this device automatically after the person types or pastes it; none for an edit).
     val linkPreview = rememberComposerLinkPreview(if (editing == null) draft else "", model.settings.linkPreviews, space.channelId)
     var pinnedOwner by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(space.serverId) { pinnedOwner = model.pinnedServerOwner(space.serverId); model.refreshEveryoneSenders(space.serverId) }
@@ -710,7 +710,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     else Icon(if (attachMenu) Icons.Filled.Close else Icons.Filled.AddCircle, if (attachMenu) "Close attachments" else "Attach", tint = SkAccent)
                 }
             }
-            SlimMessageField(draft, { draft = it; announceTyping(it) }, "Message #${space.channelName}…", Modifier.weight(1f))
+            SlimMessageField(draft, { if (it != draft) linkPreview.typed(if (editing == null) it else "", model.settings.linkPreviews); draft = it; announceTyping(it) }, "Message #${space.channelName}…", Modifier.weight(1f))
             Spacer(Modifier.width(6.dp))
             FilledIconButton(modifier = Modifier.size(ChatComfort.SEND_BUTTON), onClick = {
                 if (!Landing.maySend(composedIn, model.chat.conversationKey(space))) return@FilledIconButton

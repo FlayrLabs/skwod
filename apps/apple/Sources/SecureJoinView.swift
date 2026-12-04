@@ -22,6 +22,10 @@ struct SecureJoinView: View {
     /// May this account create invites here (owner, Manage Invites, Administrator)? Assumed so
     /// until the roles say otherwise; the host enforces it either way (`InviteRule`).
     @State private var mayInvite = true
+    /// The server's standing invite link (never expires, approval needed): shown first.
+    @State private var standing: StandingInvite.State?
+    @State private var standingStatus = ""
+    @State private var confirmTurnOff = false
 
     var body: some View {
         ZStack {
@@ -33,6 +37,7 @@ struct SecureJoinView: View {
                     // No key-sharing here: approving a member auto-provisions the space key +
                     // channel keys to their device over an E2EE DM. The invite link is everything.
                     if mayInvite {
+                        standingCard
                         inviteToolsCard
                         activeInvitesCard
                     } else {
@@ -48,8 +53,11 @@ struct SecureJoinView: View {
                 mayInvite = chat.inviteCreators.contains(space.serverId)
             }
             await loadNodeId(); await refreshQueue()
-            if mayInvite { await refreshInvites() }
+            if mayInvite { await refreshStanding(); await refreshInvites() }
         }
+        .confirmationDialog("Turn off the invite link?", isPresented: $confirmTurnOff, titleVisibility: .visible) {
+            Button(StandingInvite.turnOffButton, role: .destructive) { Task { await changeStanding(.turnOff) } }
+        } message: { Text("Nobody can use the current link any more. Turning it on again makes a new one.") }
         .sheet(isPresented: Binding(get: { showQR != nil }, set: { if !$0 { showQR = nil } })) {
             DismissableSheet {
                 ZStack {
@@ -88,9 +96,45 @@ struct SecureJoinView: View {
         .padding(10).glassEffect(.regular, in: .rect(cornerRadius: 12, style: .continuous))
     }
 
+    /// The standing invite link first: Copy, Share, QR, Reset, Turn off (or Turn on when off).
+    private var standingCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: StandingInvite.title, systemImage: "link")
+            if let s = standing, s.enabled, let code = s.code {
+                let link = inviteLink(code)
+                Text(StandingInvite.caption).font(.skCaption).foregroundStyle(.white.opacity(0.6))
+                    .fixedSize(horizontal: false, vertical: true)
+                copyRow(link)
+                if let w = StandingInvite.waiting(s) {
+                    Text(w).font(.skCaption).foregroundStyle(s.full ? .orange : .white.opacity(0.6))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button(StandingInvite.resetButton) { Task { await changeStanding(.reset) } }
+                        .buttonStyle(.glass).tint(.skAccent).disabled(busy)
+                        .accessibilityIdentifier("invite.standing.reset")
+                    Button(StandingInvite.turnOffButton) { confirmTurnOff = true }
+                        .buttonStyle(.glass).tint(.red).disabled(busy)
+                        .accessibilityIdentifier("invite.standing.off")
+                }
+            } else if let s = standing, !s.enabled {
+                Text(StandingInvite.off).font(.skCaption).foregroundStyle(.white.opacity(0.6))
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(StandingInvite.turnOnButton) { Task { await changeStanding(.reset) } }
+                    .buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black).disabled(busy)
+            } else {
+                ProgressView().tint(.skAccent)
+            }
+            if !standingStatus.isEmpty {
+                Text(standingStatus).font(.skCaption).foregroundStyle(.skAccent).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16).glassEffect(.regular, in: .rect(cornerRadius: 18, style: .continuous))
+    }
+
     private var inviteToolsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "Create an invite", systemImage: "person.badge.plus")
+            SectionHeader(title: StandingInvite.otherInvites, systemImage: "person.badge.plus")
 
             Button { Task { await mint(kind: "token") } } label: {
                 Label("One-time link (auto-join)", systemImage: "link").frame(maxWidth: .infinity)
@@ -140,7 +184,8 @@ struct SecureJoinView: View {
                 Button { Task { await refreshInvites() } } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.glass)
             }
-            let active = invites.filter { $0.status == "active" }
+            // The standing link has its own card above.
+            let active = invites.filter { $0.status == "active" && $0.code != standing?.code }
             if active.isEmpty {
                 Text("No active invites. Create one above to let friends in.")
                     .font(.skCaption).foregroundStyle(.white.opacity(0.45))
@@ -239,6 +284,25 @@ struct SecureJoinView: View {
             // The host says this account can't: show what it CAN do instead.
             if InviteRule.failure(text) == .noPermission { mayInvite = false }
         }
+        busy = false
+    }
+
+    private func refreshStanding() async {
+        guard let chat = app.chatModel else { return }
+        if let s = await chat.standingInvite(space.serverId) { standing = s }
+        else if standing == nil { standingStatus = StandingInvite.failed }
+    }
+
+    private func changeStanding(_ action: StandingInvite.Action) async {
+        guard let chat = app.chatModel else { return }
+        busy = true; standingStatus = ""
+        if let s = await chat.standingInvite(space.serverId, action) {
+            standing = s
+            standingStatus = action == .turnOff ? StandingInvite.turnedOff : StandingInvite.resetDone
+        } else {
+            standingStatus = StandingInvite.failed
+        }
+        await refreshInvites()
         busy = false
     }
 

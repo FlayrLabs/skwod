@@ -61,7 +61,6 @@ fun DevicesDialog(onClose: () -> Unit) {
     // Devices a backup restore brought back that no other device has confirmed yet (audit M2).
     var unconfirmed by remember { mutableStateOf<List<String>>(emptyList()) }
     var addingByQr by remember { mutableStateOf(false) }
-    var linking by remember { mutableStateOf(false) }
     val revision = model.account.revision.intValue
     val requests = model.linkRequests.intValue
 
@@ -93,7 +92,6 @@ fun DevicesDialog(onClose: () -> Unit) {
         }
     }
 
-    if (linking) { DeviceLinkApproveDialog { linking = false; scope.launch { load() } }; return }
     if (addingByQr) { AddDeviceDialog { addingByQr = false; scope.launch { load() } }; return }
 
     Dialog(onDismissRequest = onClose) {
@@ -152,11 +150,8 @@ fun DevicesDialog(onClose: () -> Unit) {
                 // Build 48: the new device scans a QR shown here — nothing to type or paste.
                 run {
                     Button(enabled = !busy && loaded && !DeviceRows.atLimit(rows.size, max), onClick = { addingByQr = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Add a device")
+                        Text(if (requests > 0) AddDeviceCopy.WAITING else AddDeviceCopy.TITLE)
                     }
-                }
-                OutlinedButton(enabled = !busy && loaded && !DeviceRows.atLimit(rows.size, max), onClick = { linking = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (requests > 0) "Link a device… (a device is waiting)" else "Link a device…")
                 }
                 TextButton(onClick = onClose, modifier = Modifier.align(Alignment.End)) { Text("Done") }
             }
@@ -425,7 +420,7 @@ fun SetUpDeviceDialog() {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("Your account already has a device. Choose how to bring this one in.", style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(10.dp))
-                ChoiceCard(Icons.Filled.QrCode2, "Link from another device", "Scan or type a code on a device you're signed in on.") { choice = "link" }
+                ChoiceCard(Icons.Filled.QrCode2, AddDeviceCopy.USE_OTHER_DEVICE, "Scan or type a code on a device you're signed in on.") { choice = "link" }
                 ChoiceCard(Icons.Filled.Key, "Restore with your recovery key", "Brings back your identity, skwods and direct messages.") { choice = "restore" }
                 ChoiceCard(Icons.Filled.RestartAlt, "Reset encryption", "Removes your other devices. Use only if you have nothing else.", tint = Danger) { confirmReset = true }
                 if (message.isNotEmpty()) Text(message, color = Warn, style = MaterialTheme.typography.labelSmall)
@@ -747,7 +742,7 @@ fun EraseDeviceDialog(onClose: () -> Unit, onErased: (anotherSkwod: Boolean) -> 
         }
     }
 
-    if (linking) { DeviceLinkApproveDialog { linking = false }; return }
+    if (linking) { AddDeviceDialog { linking = false }; return }
 
     val safe = check?.safe
     AlertDialog(
@@ -770,7 +765,7 @@ fun EraseDeviceDialog(onClose: () -> Unit, onErased: (anotherSkwod: Boolean) -> 
                         Text(EraseCopy.UNSAFE, color = inkA(0.9f), style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(6.dp))
                         Button(onClick = { model.account.recoveryKeyPrompt = RecoveryKeyReason.MANUAL }, modifier = Modifier.fillMaxWidth()) { Text("Save a recovery key") }
-                        OutlinedButton(onClick = { linking = true }, modifier = Modifier.fillMaxWidth()) { Text("Link another device") }
+                        OutlinedButton(onClick = { linking = true }, modifier = Modifier.fillMaxWidth()) { Text("Add another device") }
                         TextButton(onClick = { askUnsafe = true }) { Text("Erase anyway…", color = Danger, style = MaterialTheme.typography.labelSmall) }
                     }
                     Spacer(Modifier.height(10.dp))

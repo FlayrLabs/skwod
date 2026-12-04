@@ -39,6 +39,8 @@ pub fn routes() -> Router<AppState> {
         .route("/servers/:server_id/bans/:user_id", post(ban_member).delete(unban_member))
         .route("/servers/:server_id/members/:user_id/roles/:role_id", put(assign_role).delete(remove_role))
         .route("/servers/:server_id/invites", post(create_invite).get(list_invites))
+        .route("/servers/:server_id/standing-invite", get(get_standing_invite).delete(turn_off_standing_invite))
+        .route("/servers/:server_id/standing-invite/reset", post(reset_standing_invite))
         .route("/invites/:code", delete(revoke_invite))
         .route("/invites/:code/accept", post(accept_invite))
         .route("/invites/:code/check", get(check_invite))
@@ -2094,8 +2096,8 @@ async fn list_invites(
     Path(server_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_INVITES).await?;
-    let rows: Vec<(String, String, Option<i64>, i64, Option<i64>, String, String)> = sqlx::query_as(
-        "SELECT code, inviter_id, max_uses, use_count, expires_at, status, id
+    let rows: Vec<(String, String, Option<i64>, i64, Option<i64>, String, String, i64)> = sqlx::query_as(
+        "SELECT code, inviter_id, max_uses, use_count, expires_at, status, id, standing
          FROM invites WHERE server_id = $1 ORDER BY created_at",
     )
     .bind(&server_id)
@@ -2107,9 +2109,10 @@ async fn list_invites(
     let cap = state.invite_pending_signups;
     let invites: Vec<Value> = rows
         .into_iter()
-        .map(|(code, inviter_id, max_uses, use_count, expires_at, status, id)| {
+        .map(|(code, inviter_id, max_uses, use_count, expires_at, status, id, standing)| {
             let waiting = waiting.get(&id).copied().unwrap_or(0);
             json!({
+                "standing": standing == 1,
                 "waiting": waiting,
                 "waiting_cap": cap,
                 "waiting_full": waiting >= cap,
@@ -2140,6 +2143,139 @@ async fn revoke_invite(
         .execute(&state.db)
         .await?;
     Ok(Json(json!({ "success": true })))
+}
+
+// ---- the standing invite link ----
+//
+// One per server: never expires, no use limit, but a 'code' invite — everyone it brings in waits
+// for approval, and the pending-signup cap still bounds the accounts it can create that nobody
+// let in (`join::consume_signup_tx`). Made on first ask; Reset revokes it and makes a new one
+// (and turns it back on); Turn off revokes it and makes nothing until the next Reset. All of it
+// needs Manage Invites (Administrator and the owner have it).
+
+/// The live standing code of `server_id`, if any.
+async fn live_standing_code(state: &AppState, server_id: &str) -> Result<Option<(String, String)>, ApiError> {
+    Ok(sqlx::query_as("SELECT code, id FROM invites WHERE server_id = $1 AND standing = 1 AND status = 'active'")
+        .bind(server_id)
+        .fetch_optional(&state.db)
+        .await?)
+}
+
+/// Make the standing code (none may be live: the partial unique index keeps it to one, and a
+/// concurrent maker's code is returned instead of a second one).
+async fn make_standing_code(state: &AppState, server_id: &str, user_id: &str) -> Result<(String, String), ApiError> {
+    let now = now_ms();
+    for _ in 0..5 {
+        let (id, code) = (new_id(), generate_code());
+        let insert = sqlx::query(
+            "INSERT INTO invites (id, server_id, inviter_id, code, kind, reserved_username, requires_approval, max_uses, expires_at, status, standing, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, 'code', NULL, 1, NULL, NULL, 'active', 1, $5, $6)",
+        )
+        .bind(&id)
+        .bind(server_id)
+        .bind(user_id)
+        .bind(&code)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await;
+        match insert {
+            Ok(_) => return Ok((code, id)),
+            Err(e) => match ApiError::from(e) {
+                // Someone else made it first, or (rarely) the code collided: take theirs or retry.
+                ApiError::Conflict(_) => {
+                    if let Some(live) = live_standing_code(state, server_id).await? {
+                        return Ok(live);
+                    }
+                }
+                other => return Err(other),
+            },
+        }
+    }
+    Err(ApiError::Internal)
+}
+
+async fn standing_invite_json(state: &AppState, server_id: &str, live: Option<(String, String)>) -> Result<Json<Value>, ApiError> {
+    let cap = state.invite_pending_signups;
+    let Some((code, id)) = live else {
+        return Ok(Json(json!({ "enabled": false, "code": null, "waiting": 0, "waiting_cap": cap, "waiting_full": false })));
+    };
+    let waiting = crate::join::invite_waiting(&state.db, server_id).await?.into_iter().find(|(i, _)| *i == id).map_or(0, |(_, n)| n);
+    Ok(Json(json!({
+        "enabled": true, "code": code, "expires_at": null, "max_uses": null, "requires_approval": true,
+        "waiting": waiting, "waiting_cap": cap, "waiting_full": waiting >= cap,
+    })))
+}
+
+/// The live standing code of `server_id` (`(code, invite id)`), made now unless it was turned
+/// off: `None` when off. Shared with the admin page (`control.rs`). The caller checks the right.
+pub(crate) async fn standing_code(state: &AppState, server_id: &str, user_id: &str) -> Result<Option<(String, String)>, ApiError> {
+    let off: Option<i64> =
+        sqlx::query_scalar("SELECT standing_invite_off FROM servers WHERE id = $1").bind(server_id).fetch_optional(&state.db).await?;
+    let off = off.ok_or(ApiError::NotFound)? == 1;
+    Ok(match live_standing_code(state, server_id).await? {
+        Some(live) => Some(live),
+        None if off => None,
+        None => Some(make_standing_code(state, server_id, user_id).await?),
+    })
+}
+
+/// Revoke the standing code (if any) and make a new one; turns it back on if it was off.
+pub(crate) async fn reset_standing_code(state: &AppState, server_id: &str, user_id: &str) -> Result<(String, String), ApiError> {
+    sqlx::query("UPDATE invites SET status = 'revoked', updated_at = $1 WHERE server_id = $2 AND standing = 1 AND status = 'active'")
+        .bind(now_ms())
+        .bind(server_id)
+        .execute(&state.db)
+        .await?;
+    sqlx::query("UPDATE servers SET standing_invite_off = 0 WHERE id = $1").bind(server_id).execute(&state.db).await?;
+    make_standing_code(state, server_id, user_id).await
+}
+
+/// Revoke the standing code and make none until the next reset. Off first, so a concurrent
+/// "made on first ask" cannot bring a new one back right after the revoke.
+pub(crate) async fn turn_off_standing_code(state: &AppState, server_id: &str) -> Result<(), ApiError> {
+    sqlx::query("UPDATE servers SET standing_invite_off = 1 WHERE id = $1").bind(server_id).execute(&state.db).await?;
+    sqlx::query("UPDATE invites SET status = 'revoked', updated_at = $1 WHERE server_id = $2 AND standing = 1 AND status = 'active'")
+        .bind(now_ms())
+        .bind(server_id)
+        .execute(&state.db)
+        .await?;
+    Ok(())
+}
+
+/// The server's standing invite, made on first ask unless it was turned off.
+async fn get_standing_invite(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(server_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_INVITES).await?;
+    let live = standing_code(&state, &server_id, &auth.user_id).await?;
+    standing_invite_json(&state, &server_id, live).await
+}
+
+/// Revoke the standing code (if any) and make a new one; turns it back on if it was off.
+async fn reset_standing_invite(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(server_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_INVITES).await?;
+    // Same window as minting invites: a new standing code is a new signup code.
+    state.limiter.check(&format!("create_invite:{}", auth.user_id), 30, crate::limiter::HOUR)?;
+    let live = reset_standing_code(&state, &server_id, &auth.user_id).await?;
+    standing_invite_json(&state, &server_id, Some(live)).await
+}
+
+/// Revoke the standing code and make none until the next Reset.
+async fn turn_off_standing_invite(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(server_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_INVITES).await?;
+    turn_off_standing_code(&state, &server_id).await?;
+    standing_invite_json(&state, &server_id, None).await
 }
 
 /// Redeem an invite. Trust-gated per kind (security-first):

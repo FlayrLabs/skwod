@@ -247,6 +247,15 @@ fun StoryEditorScreen(
                 Spacer(Modifier.width(12.dp))
                 ChromeIcon(Icons.Filled.Crop, "Crop and rotate") { cropping = true }
                 Spacer(Modifier.width(12.dp))
+                // Flip the photo left to right, in its pixels (owner's call, 0.55 hotfix).
+                ChromeIcon(Icons.Filled.Flip, "Mirror") {
+                    val bytes = imageBytes ?: return@ChromeIcon
+                    scope.launch {
+                        val out = withContext(Dispatchers.Default) { PhotoRender.apply(bytes, PhotoEdit.Edit(mirrored = true)) }
+                        if (out != null && imageBytes === bytes) imageBytes = out
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
             }
             Box(Modifier.size(38.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.45f))
                 .clickable {

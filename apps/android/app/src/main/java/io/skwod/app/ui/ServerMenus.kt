@@ -32,6 +32,9 @@ fun ServerActionsMenu(
     // hint, used when nothing is pinned — and then every choice carries a warning.
     var pinnedOwner by remember(group.serverId) { mutableStateOf<String?>(null) }
     LaunchedEffect(group.serverId, expanded) { if (expanded) pinnedOwner = model.pinnedServerOwner(group.serverId) }
+    // Owner, Manage Invites or Administrator ([InviteRule]): the standing invite link to copy.
+    var mayInvite by remember(group.serverId) { mutableStateOf(false) }
+    LaunchedEffect(group.serverId, expanded) { if (expanded) mayInvite = model.mayCreateInvites(group.serverId) == true }
     val ownership = ServerMenu.ownership(pinnedOwner, model.session?.userId)
     val hostSaysOwner = ServerList.hostSaysOwner(model.serverOwners, group.serverId, model.session?.userId)
     val isOwner = ownership == ServerMenu.Ownership.OWNER
@@ -56,7 +59,23 @@ fun ServerActionsMenu(
                 leadingIcon = { Icon(Icons.Filled.PersonAdd, null) })
             ServerMenu.Item.NEW_CHANNEL -> DropdownMenuItem(text = { Text("New channel") }, onClick = { onDismiss(); channelText = ""; problem = null; newChannel = true },
                 leadingIcon = { Icon(Icons.Filled.Add, null) })
-            ServerMenu.Item.COPY_LINK -> model.skwodLink()?.let { link ->
+            // Everyone keeps the Skwod link (it lets nobody in); members who may invite also get the
+            // server's standing invite link as its own item (the maintainer's call: never swapped).
+            ServerMenu.Item.COPY_LINK -> {
+                if (mayInvite) DropdownMenuItem(text = { Text(InviteRule.COPY_INVITE_LINK) }, onClick = {
+                    onDismiss()
+                    scope.launch {
+                        val link = model.standingInvite(group.serverId)?.code?.let { model.inviteLinkFor(it) }
+                        if (link == null) {
+                            android.widget.Toast.makeText(ctx, StandingInvite.FAILED, android.widget.Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        SecureClipboard.copy(ctx, link)
+                        if (!CopyFeedback.systemConfirms(android.os.Build.VERSION.SDK_INT))
+                            android.widget.Toast.makeText(ctx, "Copied", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }, leadingIcon = { Icon(Icons.Filled.Link, null) })
+                model.skwodLink()?.let { link ->
                 DropdownMenuItem(text = { Text(InviteRule.COPY_LINK) }, onClick = {
                     onDismiss()
                     SecureClipboard.copy(ctx, link)
@@ -65,6 +84,7 @@ fun ServerActionsMenu(
                     if (!CopyFeedback.systemConfirms(android.os.Build.VERSION.SDK_INT))
                         android.widget.Toast.makeText(ctx, "Copied", android.widget.Toast.LENGTH_SHORT).show()
                 }, leadingIcon = { Icon(Icons.Filled.Link, null) })
+                }
             }
             ServerMenu.Item.RENAME -> DropdownMenuItem(text = { Text("Rename server…") }, onClick = { onDismiss(); renameText = group.name; renaming = true },
                 leadingIcon = { Icon(Icons.Filled.Edit, null) })

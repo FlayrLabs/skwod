@@ -37,10 +37,13 @@ enum ServerOwnership: Equatable {
 enum ServerMenuRule {
     /// `channelsKnown`: the server has a channel on this device (invites and mutes act on its
     /// channels). There is no per-channel "unread" state on this device yet, so no "Mark as read".
-    static func items(role: ServerRole, channelsKnown: Bool, ownerPinned: Bool = true) -> [ServerMenuItem] {
+    /// `mayManageRoles`: `RoleRule.mayManageRoles` for this account here. "Server settings" (the
+    /// roles and permissions) is offered only then; nil: by role, as before rights are known.
+    static func items(role: ServerRole, channelsKnown: Bool, ownerPinned: Bool = true, mayManageRoles: Bool? = nil) -> [ServerMenuItem] {
         var out: [ServerMenuItem] = []
         if channelsKnown { out += [.mute, .invite] }
-        if role != .member { out += [.rename, .settings] }
+        if role != .member { out.append(.rename) }
+        if role == .owner || (mayManageRoles ?? (role != .member)) { out.append(.settings) }
         out.append(.copyLink)
         // The (pinned) owner deletes and never leaves (leaving forgets the keys); everyone else
         // leaves. With no pinned owner, only a Leave that warns first.
@@ -183,6 +186,15 @@ enum ServerNameRule {
 /// members with Manage Invites (or Administrator, or the owner) create them (`create_invite`,
 /// 403 otherwise); everyone can still copy the Skwod link (no code) to sign in on their own
 /// devices. Same rules and words as Android's `InviteRule`.
+/// Who sees role management (Permissions, New role, deleting a role, assigning roles): the
+/// owner, and members whose roles grant Manage Roles or Administrator — as the server requires
+/// for every one of those requests. Manage Server alone renames the server; it doesn't manage roles.
+enum RoleRule {
+    static func mayManageRoles(isOwner: Bool, permissions: Int64) -> Bool {
+        isOwner || permissions & (ServerRoleRule.manageRoles | ServerRoleRule.administrator) != 0
+    }
+}
+
 enum InviteRule {
     static let manageInvites: Int64 = 1024
 
@@ -215,4 +227,69 @@ enum InviteRule {
     }
 
     static let copyLinkTitle = "Copy Skwod link"
+    /// For members who may invite: the menu item copies the server's standing invite link instead.
+    static let copyInviteLinkTitle = "Copy invite link"
+}
+
+/// The server's standing invite link (0.55 hotfix): one per server, never expires, no use limit,
+/// but everyone it brings in waits for approval, and the host's pending-signup cap still holds.
+/// Shown to the owner and to members with Manage Invites or Administrator (`InviteRule`); the host
+/// answers everyone else 403. Read and changed over `api/servers/<id>/standing-invite`.
+enum StandingInvite {
+    struct State: Equatable {
+        var enabled: Bool
+        var code: String?
+        var waiting: Int
+        var cap: Int
+        var full: Bool
+    }
+
+    enum Action { case get, reset, turnOff }
+
+    static func path(serverId: String) -> String { "api/servers/\(serverId)/standing-invite" }
+
+    /// The method and path for `action`.
+    static func request(_ action: Action, serverId: String) -> (method: String, path: String) {
+        switch action {
+        case .get: return ("GET", path(serverId: serverId))
+        case .reset: return ("POST", path(serverId: serverId) + "/reset")
+        case .turnOff: return ("DELETE", path(serverId: serverId))
+        }
+    }
+
+    /// The host's answer, or nil when it isn't one. An enabled answer must carry a valid code.
+    static func parse(_ data: Data) -> State? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let enabled = obj["enabled"] as? Bool else { return nil }
+        let code = obj["code"] as? String
+        if enabled, !(code.map(isCode) ?? false) { return nil }
+        return State(enabled: enabled, code: enabled ? code : nil,
+                     waiting: (obj["waiting"] as? Int) ?? 0, cap: (obj["waiting_cap"] as? Int) ?? 0,
+                     full: (obj["waiting_full"] as? Bool) ?? false)
+    }
+
+    /// A code the host minted: what `InviteLink.isValidCode` accepts (letters, digits, - and _).
+    static func isCode(_ code: String) -> Bool {
+        (1...128).contains(code.count) && code.unicodeScalars.allSatisfy {
+            $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_")
+        }
+    }
+
+    // MARK: words
+
+    static let title = "Invite link"
+    static let caption = "Never expires · anyone with it can ask to join · you approve each person"
+    static let off = "The invite link is off. Turn it on to get a new one; the old link stays dead."
+    static let resetButton = "Reset link"
+    static let turnOffButton = "Turn off"
+    static let turnOnButton = "Turn on"
+    static let resetDone = "New link made. The old one no longer works."
+    static let turnedOff = "Invite link turned off. Nobody can use it any more."
+    static let failed = "Couldn't change the invite link. Check your connection and try again."
+    static let otherInvites = "Or make an invite that works for 7 days"
+
+    static func waiting(_ s: State) -> String? {
+        if s.full { return "\(s.waiting) waiting — nobody else can join with this link until you let them in, or reset it." }
+        return s.waiting > 0 ? "\(s.waiting) waiting to be let in" : nil
+    }
 }

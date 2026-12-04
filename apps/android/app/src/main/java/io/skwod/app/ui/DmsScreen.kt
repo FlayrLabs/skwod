@@ -261,7 +261,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
     val reactionsByMsg = remember(dm.conversationId) { mutableStateMapOf<String, List<ReactionPill>>() }
     var replyingTo by remember(dm.conversationId) { mutableStateOf<Message?>(null) }
     var editing by remember(dm.conversationId) { mutableStateOf<Message?>(null) }
-    // Build 54: the preview of the link being typed (fetched on this device only on "Add preview"; none for an edit).
+    // Build 54: the preview of the link being typed (fetched on this device automatically after the person types or pastes it; none for an edit).
     val linkPreview = rememberComposerLinkPreview(if (editing == null) draft else "", model.settings.linkPreviews, dm.conversationId)
     SideEffect { if (editing == null) model.chat.keepDraft(composedIn, draft) }
     // @mentions (build 46): who was picked in the composer (user id → the "@name" inserted); they
@@ -793,7 +793,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                 }
             }
             IconButton(onClick = { showMusic = true }, modifier = Modifier.size(ChatComfort.COMPOSER_ICON)) { Icon(Icons.Filled.MusicNote, "Share a song", tint = SkAccent) }
-            SlimMessageField(draft, { draft = it; announceTyping(it) }, "Encrypted message…", Modifier.weight(1f))
+            SlimMessageField(draft, { if (it != draft) linkPreview.typed(if (editing == null) it else "", model.settings.linkPreviews); draft = it; announceTyping(it) }, "Encrypted message…", Modifier.weight(1f))
             Spacer(Modifier.width(6.dp))
             FilledIconButton(modifier = Modifier.size(ChatComfort.SEND_BUTTON), onClick = {
                 // A pasted picture goes exactly like one picked with + (stripped, encrypted, queued).

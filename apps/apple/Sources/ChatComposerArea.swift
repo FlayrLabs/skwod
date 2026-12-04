@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The composer and everything that changes as the draft does: the mention suggestions, the
-/// link-preview chip, the reply/edit banner, "typing…". Its own view, so a keystroke redraws
+/// link-preview card, the reply/edit banner, "typing…". Its own view, so a keystroke redraws
 /// this — never the chat surface or the message list above it (`ChatSurface` passes the draft
 /// through as a binding and does not read it).
 struct ChatComposerArea: View {
@@ -29,8 +29,9 @@ struct ChatComposerArea: View {
     @Environment(\.messageExtras) private var surfaceExtras
     /// Who the draft mentions so far (ranges into the draft).
     @State private var mentionPayload = MentionPayload()
-    /// Build 54: the preview for a link in the draft (fetched here, on the sender's device, only
-    /// when the person taps "Add preview").
+    /// Build 54: the preview for a link in the draft (fetched here, on the sender's device,
+    /// automatically after a short pause once the person typed or pasted it; a link with a query
+    /// only on a tap of "Add preview"; never for an edit).
     @StateObject private var linkPreview = ComposerLinkPreview()
     @State private var mentionHighlight = 0
 
@@ -60,7 +61,7 @@ struct ChatComposerArea: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16).padding(.top, 6)
                 } else if linkPreview.offeredURL != nil {
-                    // Nothing is fetched until this is tapped (the page would see this device's IP).
+                    // A link with a query (it may carry a one-time token): fetched only on a tap.
                     Button { linkPreview.addTapped() } label: {
                         Label("Add preview", systemImage: "link")
                             .font(.skCaption.weight(.semibold)).foregroundStyle(.white.opacity(0.75))
@@ -74,7 +75,7 @@ struct ChatComposerArea: View {
                     .accessibilityIdentifier("composer.addPreview")
                 }
             }
-            ChatComposer(draft: $draft, sending: sending, sendError: sendError,
+            ChatComposer(draft: typedDraft, sending: sending, sendError: sendError,
                          placeholder: placeholder, onSend: sendWithMentions, canSend: canSend,
                          uploading: uploading, onSendFile: onSendFile, onSendMusic: onSendMusic,
                          onSendImage: onSendImage, staged: $staged,
@@ -85,6 +86,7 @@ struct ChatComposerArea: View {
             typing?.stoppedTyping()
             mentionPayload = MentionPayload()
             linkPreview.reset()
+            linkPreview.draftLoaded(draft, composing: composingBanner?.isEdit != true)
         }
         // "Typing…" goes out while the user types here (throttled; nothing for an empty draft).
         .onChange(of: draft) { _, now in
@@ -94,17 +96,28 @@ struct ChatComposerArea: View {
                 mentionPayload = MentionAutocomplete.reconcile(mentionPayload, draft: now, names: mentionNames)
             }
             mentionHighlight = 0
-            linkPreview.draftChanged(now)
+            // Every change, the app's own included (a kept draft, text given back): a card for a
+            // link no longer there goes. Only the person's edits (`typedDraft`) fetch.
+            linkPreview.draftLoaded(now, composing: composingBanner?.isEdit != true)
+        }
+        // Editing an old message carries no preview: nothing is fetched while it is open, and
+        // the draft's link is looked at afresh when the edit ends.
+        .onChange(of: composingBanner?.isEdit == true) { _, editing in
+            linkPreview.draftLoaded(draft, composing: !editing)
         }
         .onDisappear { typing?.stoppedTyping() }
-        // The first "Add preview" ever: what it does, before anything is fetched.
-        .alert("Add a link preview?", isPresented: Binding(get: { linkPreview.explaining },
-                                                          set: { if !$0 && linkPreview.explaining { linkPreview.explanationAnswered(add: false) } })) {
-            Button("Add preview") { linkPreview.explanationAnswered(add: true) }
-            Button("Not now", role: .cancel) { linkPreview.explanationAnswered(add: false) }
-        } message: {
-            Text(LinkPreviewSetting.explanation)
-        }
+    }
+
+    /// The draft as the field writes it: only the person's own typing, pasting or emoji goes
+    /// through here (the field's view never writes back what the app set), so only that may
+    /// start a link preview fetch. A draft the app sets (kept from before, given back after a
+    /// failed send) changes `draft` directly and fetches nothing until the person edits it.
+    private var typedDraft: Binding<String> {
+        Binding(get: { draft }, set: { new in
+            guard new != draft else { return }
+            draft = new
+            linkPreview.draftChanged(new, composing: composingBanner?.isEdit != true)
+        })
     }
 
     /// Each mentionable member's token source (what an "@…" in the draft must read).

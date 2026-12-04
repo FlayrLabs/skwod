@@ -54,48 +54,182 @@ class Build54ReviewTest {
         assertFalse(LinkPreviewRules.hostAllowed("[64:ff9b::7f00:1]"))
     }
 
-    // MARK: H1 — a preview is fetched only when "Add preview" is tapped
+    // MARK: H1, as changed in 0.55 (owner's call): a preview is made automatically, after a
+    // pause, for a link the person typed or pasted once it looks finished, and only for a link
+    // without a query (or a provider link, rebuilt without it); any other link with a query keeps
+    // "Add preview". Never for a draft the app loaded, an edit, or with the setting off; never
+    // again for a removed card; sending never waits.
 
     private val card = LinkPreview("https://example.com/a", "Title")
+    private fun cardFor(u: String) = LinkPreview(u, "Title")
 
-    @Test fun typingAndPastingNeverFetch() = kotlinx.coroutines.runBlocking {
+    /** Runs what the composer's LaunchedEffect runs for the scheduled link (no debounce in tests). */
+    private suspend fun ComposerLinkPreview.runPending(fetched: MutableList<String>, result: (String) -> LinkPreview? = { cardFor(it) }) {
+        val l = pending ?: return
+        autoFetch(l, 0) { fetched.add(it); result(it) }
+    }
+
+    @Test fun debounceIsAShortPause() { assertTrue(ComposerLinkPreview.DEBOUNCE_MS in 600L..800L) }
+
+    @Test fun typingALinkSchedulesItsFetch() = kotlinx.coroutines.runBlocking {
         val c = ComposerLinkPreview()
-        var fetches = 0
-        for (d in listOf("h", "https://exa", "https://example.com/a", "see https://example.com/a now", "https://example.com/a"))
-            c.draftChanged(d, enabled = true)
-        assertEquals(0, fetches)
-        assertEquals("https://example.com/a", c.chipLink)
-        // Nothing is fetched at send time either: without a card the text goes as typed.
-        assertEquals("https://example.com/a", c.text("https://example.com/a", enabled = true))
-        c.add { fetches++; card }
-        assertEquals(1, fetches)
+        val fetched = mutableListOf<String>()
+        for (d in listOf("h", "see https://example.com/a")) c.typed(d, enabled = true)
+        assertEquals("https://example.com/a", c.pending)
+        // Nothing is fetched at send time: before the fetch, the text goes as typed.
+        assertEquals("see https://example.com/a", c.text("see https://example.com/a", enabled = true))
+        c.runPending(fetched)
+        assertEquals(listOf("https://example.com/a"), fetched)
         assertEquals(card, c.preview)
-        assertNull(c.chipLink)
         assertTrue(c.text("https://example.com/a", enabled = true).length > "https://example.com/a".length)
+        // Typing around the same link: not scheduled again.
+        c.typed("see https://example.com/a and more https://example.org/b", enabled = true)
+        c.runPending(fetched)
+        assertEquals(1, fetched.size)
     }
 
-    @Test fun settingOffOffersNoChipAndAddDoesNothing() = kotlinx.coroutines.runBlocking {
+    @Test fun aChangedLinkReschedulesAndOnlyTheLastIsFetched() = kotlinx.coroutines.runBlocking {
         val c = ComposerLinkPreview()
-        c.draftChanged("https://example.com/a", enabled = false)
-        assertNull(c.chipLink)
-        var fetches = 0
-        c.add { fetches++; card }
-        assertEquals(0, fetches)
+        val fetched = mutableListOf<String>()
+        c.typed("https://example.com/a", enabled = true)
+        val first = c.pending!!
+        c.typed("https://example.com/ab", enabled = true)       // typed on: not finished yet
+        assertNull(c.pending)
+        c.typed("https://example.com/ab ", enabled = true)      // a space after it: finished
+        assertEquals("https://example.com/ab", c.pending)
+        // The wait for the old link ends with nothing fetched (its effect is cancelled too).
+        c.autoFetch(first, 0) { fetched.add(it); cardFor(it) }
+        assertTrue(fetched.isEmpty())
+        c.runPending(fetched)
+        assertEquals(listOf("https://example.com/ab"), fetched)
+        // A link gone before the wait ends: nothing.
+        c.typed("https://example.com/c ", enabled = true)
+        val gone = c.pending!!
+        c.typed("no link", enabled = true)
+        assertNull(c.pending)
+        c.autoFetch(gone, 0) { fetched.add(it); cardFor(it) }
+        assertEquals(1, fetched.size)
     }
 
-    @Test fun removedOrEmptyPreviewIsNotOfferedAgain() = kotlinx.coroutines.runBlocking {
+    @Test fun settingOffOrEditingSchedulesNothing() {
         val c = ComposerLinkPreview()
+        c.typed("https://example.com/a", enabled = false)
+        assertNull(c.pending)
+        // An edit: the screens pass "" for the draft while a message is being edited.
+        c.typed("", enabled = true)
+        assertNull(c.pending)
+        assertEquals("https://example.com/a", c.text("https://example.com/a", enabled = false))
+    }
+
+    @Test fun restoredDraftWithALinkFetchesNothingUntilAnEdit() = kotlinx.coroutines.runBlocking {
+        val c = ComposerLinkPreview()
+        val fetched = mutableListOf<String>()
+        // A kept draft (or text given back after a failed send): only noted.
+        c.draftChanged("kept https://example.com/a", enabled = true)
+        assertEquals("https://example.com/a", c.link)
+        assertNull(c.pending)
+        c.runPending(fetched)
+        c.draftChanged("kept https://example.com/b", enabled = true)
+        c.runPending(fetched)
+        assertTrue(fetched.isEmpty())
+        // The person edits it: now its link is fetched.
+        c.typed("kept https://example.com/b and", enabled = true)
+        c.draftChanged("kept https://example.com/b and", enabled = true)   // the recomposition's note
+        c.runPending(fetched)
+        assertEquals(listOf("https://example.com/b"), fetched)
+        // Another chat's kept draft (state reset): nothing.
+        c.reset()
         c.draftChanged("https://example.com/a", enabled = true)
-        c.add { card }
+        assertNull(c.pending)
+    }
+
+    @Test fun aTypedLinkWaitsUntilItLooksFinished() {
+        val c = ComposerLinkPreview()
+        var draft = "see "
+        c.typed(draft, enabled = true)
+        val before = c.tick
+        for (ch in "https://example.com/a") { draft += ch; c.typed(draft, enabled = true) }
+        assertNull("the cursor is still at the link", c.pending)
+        c.typed("$draft ", enabled = true)
+        assertEquals("https://example.com/a", c.pending)
+        // Each further edit starts the wait over.
+        val t = c.tick
+        c.typed("$draft n", enabled = true)
+        assertEquals(t + 1, c.tick)
+        assertTrue(t > before)
+    }
+
+    @Test fun onlyLinksWithoutAQueryOrFromAProviderAreAutomatic() {
+        assertTrue(ComposerLinkPreview.autoFetchAllowed("https://example.com/a"))
+        assertTrue("the fragment is never sent", ComposerLinkPreview.autoFetchAllowed("https://example.com/a#part?x=1"))
+        assertFalse(ComposerLinkPreview.autoFetchAllowed("https://example.com/login?token=abc"))
+        assertFalse(ComposerLinkPreview.autoFetchAllowed("https://example.com/reset?"))
+        assertTrue(ComposerLinkPreview.autoFetchAllowed("https://x.com/someone/status/1234567890?s=20"))
+        assertTrue(ComposerLinkPreview.autoFetchAllowed("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertFalse("not a post", ComposerLinkPreview.autoFetchAllowed("https://x.com/settings?token=abc"))
+    }
+
+    @Test fun providerLinkWithAQueryIsAutomaticAndTheQueryIsNeverSent() = kotlinx.coroutines.runBlocking {
+        val link = "https://x.com/someone/status/1234567890?s=20"
+        val match = LinkPreviewProviders.match(link)!!
+        assertTrue(match.steps.isNotEmpty())
+        for (step in match.steps) assertFalse(step.url, step.url.toString().contains("s=20"))
+        val c = ComposerLinkPreview()
+        val fetched = mutableListOf<String>()
+        c.typed(link, enabled = true)
+        assertNull(c.chipLink)
+        c.runPending(fetched)
+        assertEquals(listOf(link), fetched)
+    }
+
+    @Test fun unknownLinkWithATokenOffersTheChipAndFetchesOnlyOnATap() = kotlinx.coroutines.runBlocking {
+        val c = ComposerLinkPreview()
+        val fetched = mutableListOf<String>()
+        val link = "https://example.com/login?token=abc123"
+        c.typed("sign in: $link ", enabled = true)
+        assertEquals(link, c.chipLink)
+        assertNull(c.pending)
+        c.runPending(fetched)
+        assertTrue("never fetched by itself", fetched.isEmpty())
+        c.add { fetched.add(it); cardFor(it) }                 // no explanation first
+        assertEquals(listOf(link), fetched)
+        assertEquals(link, c.preview?.url)
+        assertNull(c.chipLink)
+        // A restored draft with such a link: the chip, nothing fetched.
+        c.reset()
+        c.draftChanged("https://example.com/share?key=s3cret", enabled = true)
+        c.typed("https://example.com/share?key=s3cret and more", enabled = true)
+        assertNull(c.pending)
+        assertEquals("https://example.com/share?key=s3cret", c.chipLink)
+        assertEquals(1, fetched.size)
+    }
+
+    @Test fun removedOrEmptyPreviewIsNotFetchedAgain() = kotlinx.coroutines.runBlocking {
+        val c = ComposerLinkPreview()
+        val fetched = mutableListOf<String>()
+        c.typed("https://example.com/a", enabled = true)
+        c.runPending(fetched)
         c.dismiss()
-        assertNull(c.preview); assertNull(c.chipLink)
-        c.draftChanged("https://example.com/b", enabled = true)
-        c.add { null }
-        assertNull(c.preview); assertNull(c.chipLink)
-        // The link left the draft while the fetch ran: the card is not kept.
-        c.draftChanged("https://example.com/c", enabled = true)
-        c.add { c.draftChanged("no link", enabled = true); card }
+        assertNull(c.preview); assertNull(c.pending)
+        c.typed("https://example.com/a ", enabled = true)
+        assertNull(c.pending)
+        // A → B → A: B is fetched (and gives nothing: no card, no retry), A stays removed.
+        c.typed("https://example.com/b ", enabled = true)
+        c.runPending(fetched) { null }
         assertNull(c.preview)
+        c.typed("https://example.com/b more", enabled = true)
+        c.runPending(fetched)
+        c.typed("https://example.com/a", enabled = true)
+        assertNull(c.pending)
+        assertEquals(listOf("https://example.com/a", "https://example.com/b"), fetched)
+        // The link left the draft while the fetch ran: the card is not kept.
+        c.typed("https://example.com/c ", enabled = true)
+        c.runPending(fetched) { c.draftChanged("no link", enabled = true); cardFor(it) }
+        assertNull(c.preview)
+        // A sent message starts a new draft.
+        c.reset()
+        c.typed("https://example.com/a", enabled = true)
+        assertEquals("https://example.com/a", c.pending)
     }
 
     // MARK: L2 — nothing links two previews together

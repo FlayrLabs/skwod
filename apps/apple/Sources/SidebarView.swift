@@ -63,7 +63,7 @@ struct SidebarView: View {
         .sheet(item: $inviteTarget) { s in DismissableSheet { SecureJoinView(space: s) } }
         .sheet(item: $settingsTarget) { s in DismissableSheet { ChannelSettingsSheet(space: s, chat: chat) } }
         .sheet(item: $newChannelTarget) { srv in NewChannelSheet(server: srv, chat: chat) }
-        .sheet(item: $rolesTarget) { srv in DismissableSheet { RolesSheet(server: srv) } }
+        .sheet(item: $rolesTarget) { srv in DismissableSheet { RolesSheet(server: srv, canManage: chat.mayManageRoles(in: srv.serverId)) } }
         .modifier(ServerActionsHost(actions: serverActions, chat: chat))
         .sheet(item: $serverIconTarget) { srv in
             AvatarPickerSheet(
@@ -131,8 +131,10 @@ struct SidebarView: View {
                     }
                     Button { showServerSettings = true } label: { Label("Skwod settings", systemImage: "gearshape") }
                     if let sp = headerInviteSpace {
-                        Button { rolesTarget = ServerRef(serverId: sp.serverId, name: sp.name) } label: {
-                            Label("Manage permissions", systemImage: "checkmark.shield")
+                        if chat.mayManageRoles(in: sp.serverId) {
+                            Button { rolesTarget = ServerRef(serverId: sp.serverId, name: sp.name) } label: {
+                                Label("Manage permissions", systemImage: "checkmark.shield")
+                            }
                         }
                         Button { serverIconTarget = ServerRef(serverId: sp.serverId, name: sp.name) } label: {
                             Label("Change server icon", systemImage: "photo.circle")
@@ -815,7 +817,7 @@ struct ServerSettingsSheet: View {
                             isPresented: $confirmLeave, titleVisibility: .visible) {
             Button("Sign out") { app.leaveCurrent(); dismiss() }
         } message: {
-            Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — no relinking.")
+            Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — this device doesn't need to be added again.")
         }
         .confirmationDialog("Erase all Skwod data on this Mac?",
                             isPresented: $confirmWipe, titleVisibility: .visible) {
@@ -1087,6 +1089,9 @@ enum Perm {
 /// Assign roles to people from the members panel's right-click menu.
 struct RolesSheet: View {
     let server: ServerRef
+    /// `RoleRule.mayManageRoles` here: only then are New role and the delete buttons shown (the
+    /// entry points are hidden for everyone else; the server refuses them either way).
+    var canManage = false
     @EnvironmentObject private var app: AppState
     @State private var roles: [RoleInfo] = []
     @State private var showCreate = false
@@ -1109,7 +1114,7 @@ struct RolesSheet: View {
                                 Text(Perm.summary(r.permissions)).font(.skMicro).foregroundStyle(.white.opacity(0.5))
                             }
                             Spacer()
-                            if !r.isDefault {
+                            if !r.isDefault && canManage {
                                 Button { Task { await remove(r) } } label: {
                                     Image(systemName: "trash").font(.system(size: 12)).foregroundStyle(.red.opacity(0.85))
                                 }
@@ -1118,10 +1123,12 @@ struct RolesSheet: View {
                         }
                         .padding(12).glassEffect(.regular, in: .rect(cornerRadius: 12, style: .continuous))
                     }
-                    Button { showCreate = true } label: {
-                        Label("New role", systemImage: "plus").frame(maxWidth: .infinity).padding(.vertical, 2)
+                    if canManage {
+                        Button { showCreate = true } label: {
+                            Label("New role", systemImage: "plus").frame(maxWidth: .infinity).padding(.vertical, 2)
+                        }
+                        .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
                     }
-                    .controlSize(.large).buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black)
                     if !status.isEmpty { Text(status).font(.skCaption).foregroundStyle(.orange) }
                 }
                 .padding(24).frame(maxWidth: 480)

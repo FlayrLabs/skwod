@@ -91,11 +91,11 @@ struct SecurityAlert: Equatable {
             return SecurityAlert(title: "Unrecognised device on your account",
                 message: "The server lists \(device(deviceId)) on your account that none of your devices approved. Skwod is ignoring it: nothing is sent to it and nothing from it is trusted. If you did not try to add a device, change your password.")
         case "device_linked":
-            return SecurityAlert(title: "New device linked",
-                message: "A device (\(device(deviceId))) was linked to your account and can now read your new messages. If that wasn't you, remove it and change your password.")
+            return SecurityAlert(title: "New device added",
+                message: "A device (\(device(deviceId))) was added to your account and can now read your new messages. If that wasn't you, remove it and change your password.")
         case "new_device":
             return SecurityAlert(title: "\(who) added a device",
-                message: "\(who) linked \(device(deviceId)), vouched for by a device of theirs you already trust. Their messages may now come from it, and yours reach it too.")
+                message: "\(who) added \(device(deviceId)), vouched for by a device of theirs you already trust. Their messages may now come from it, and yours reach it too.")
         case "unverified_contact_device":
             let verifiedNote = wasVerified ? " You had verified \(who): nothing at all is sent to them until you decide." : ""
             return SecurityAlert(title: "Unverified device for \(who)",

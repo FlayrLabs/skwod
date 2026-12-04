@@ -26,7 +26,7 @@ private val Danger get() = skTone(Color(0xFFF87171))
 
 /**
  * Profile → Encryption, in the order every platform uses: who and where this device is, Devices,
- * the recovery key, the account PIN, Security activity. ("Link a device…" lives inside Devices.)
+ * the recovery key, the account PIN, Security activity. ("Add a device" lives inside Devices.)
  */
 @Composable
 fun EncryptionSection() {
@@ -102,7 +102,7 @@ fun SkwodAddressDialog(onClose: () -> Unit) {
         title = { Text("This Skwod's address") },
         text = {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("On your new device choose Log in and scan this. It only says where the Skwod is — the new device still needs your password, and then has to be linked.",
+                Text("On your new device choose Log in and scan this. It only says where the Skwod is — the new device still needs your password, and then has to be added from this one (Add a device).",
                     style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(14.dp))
                 if (address.isNotEmpty()) QrImage(address, sizeDp = 200)
@@ -215,7 +215,7 @@ fun ResetPendingDialog() {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(detail, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
-                Text("Why the wait: a password alone must not be enough to take over an account. For 7 days, any device still signed in to this account stops the reset and warns its owner. If that's you on another device, link this one instead.",
+                Text("Why the wait: a password alone must not be enough to take over an account. For 7 days, any device still signed in to this account stops the reset and warns its owner. If that's you on another device, add this one from there instead (Profile → Devices → Add a device).",
                     style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(10.dp))
                 Text("Have an account PIN? It finishes the reset now (if the PIN is at least 7 days old).",
@@ -225,7 +225,7 @@ fun ResetPendingDialog() {
                 Button(enabled = !busy && pin.length >= 4, onClick = { retry(true) }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
                     Text("Reset now with PIN")
                 }
-                TextButton(onClick = { model.resetPending = null; model.needsDeviceLink = true }) { Text("Link from another device instead") }
+                TextButton(onClick = { model.resetPending = null; model.needsDeviceLink = true }) { Text(AddDeviceCopy.USE_OTHER_DEVICE_INSTEAD) }
                 if (message.isNotEmpty()) Text(message, color = Warn, style = MaterialTheme.typography.labelSmall)
             }
         }

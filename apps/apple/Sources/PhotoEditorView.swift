@@ -2,7 +2,7 @@ import SwiftUI
 import CoreImage
 
 /// Build 55: edit a photo before it goes out — filters, crop (free, 1:1, 4:5, 16:9), quarter
-/// turns and straighten. Used for photos in chat (after picking or taking one), and as the
+/// turns, mirror (0.55 hotfix) and straighten. Used for photos in chat (after picking or taking one), and as the
 /// "Adjust" step of the post and story editor. What comes back is plain JPEG pixels
 /// (`PhotoEdit.render`), and the send path strips it again as it always does.
 struct PhotoEditorView: View {
@@ -148,7 +148,9 @@ struct PhotoEditorView: View {
                 }
                 Spacer()
                 Button {
-                    state.quarterTurns = (state.quarterTurns + 1) % 4
+                    // Mirror comes after the turns: while mirrored, a clockwise turn on screen is
+                    // a counter-clockwise one underneath.
+                    state.quarterTurns = (state.quarterTurns + (state.mirrored ? 3 : 1)) % 4
                     state.crop = PhotoEdit.fitted(state.aspect, in: frameSize)
                 } label: {
                     Image(systemName: "rotate.right").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
@@ -156,6 +158,18 @@ struct PhotoEditorView: View {
                 }
                 .buttonStyle(SkRowButtonStyle(cornerRadius: 18))
                 .accessibilityLabel("Rotate 90 degrees")
+                Button {
+                    state.toggleMirror()
+                } label: {
+                    Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(state.mirrored ? Color.skAccent : .white)
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(SkRowButtonStyle(cornerRadius: 18))
+                .accessibilityLabel("Mirror")
+                .accessibilityAddTraits(state.mirrored ? .isSelected : [])
+                .accessibilityIdentifier("photo.mirror")
                 Button {
                     state = PhotoEditState(filter: state.filter)
                 } label: {

@@ -31,7 +31,8 @@ struct ServerMenuItems: View {
 
     var body: some View {
         let items = ServerMenuRule.items(role: chat.role(in: group.serverId), channelsKnown: !group.channels.isEmpty,
-                                         ownerPinned: chat.ownership(of: group.serverId) != .unknown)
+                                         ownerPinned: chat.ownership(of: group.serverId) != .unknown,
+                                         mayManageRoles: chat.mayManageRoles(in: group.serverId))
         ForEach(items, id: \.self) { item in
             switch item {
             case .mute: muteItems
@@ -42,7 +43,23 @@ struct ServerMenuItems: View {
             case .settings:
                 Button { actions.settings = ref } label: { Label("Server settings", systemImage: "gearshape") }
             case .copyLink:
-                if let link = skwodLink {
+                // Members who may invite get the server's standing invite link (it also signs them
+                // in on their own devices); everyone else the Skwod link, which lets nobody in.
+                if chat.inviteCreators.contains(group.serverId) {
+                    Button {
+                        Task {
+                            guard let code = await chat.standingInvite(group.serverId)?.code,
+                                  let link = chat.inviteLink(code: code) else {
+                                actions.outcome = StandingInvite.failed
+                                return
+                            }
+                            Clipboard.copy(link, sensitive: true)
+                            CopyFeedback.tap()
+                            actions.copied = true
+                            try? await Task.sleep(for: CopyFeedback.shown); actions.copied = false
+                        }
+                    } label: { Label(InviteRule.copyInviteLinkTitle, systemImage: "link") }
+                } else if let link = skwodLink {
                     Button {
                         Clipboard.copy(link, sensitive: true)
                         CopyFeedback.tap()
@@ -91,7 +108,7 @@ struct ServerActionsHost: ViewModifier {
     func body(content: Content) -> some View {
         content
             .sheet(item: $actions.invite) { s in DismissableSheet { SecureJoinView(space: s) } }
-            .sheet(item: $actions.settings) { srv in DismissableSheet { RolesSheet(server: srv) } }
+            .sheet(item: $actions.settings) { srv in DismissableSheet { RolesSheet(server: srv, canManage: chat.mayManageRoles(in: srv.serverId)) } }
             .modifier(ServerRenameAlert(target: $actions.rename, text: $actions.renameText, chat: chat) { actions.outcome = $0 })
             .confirmationDialog("Leave \(actions.confirmLeave?.name ?? "this server")?",
                                 isPresented: Binding(get: { actions.confirmLeave != nil }, set: { if !$0 { actions.confirmLeave = nil } }),

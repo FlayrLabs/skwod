@@ -493,6 +493,9 @@ struct HostInvitePanel: View {
     @State private var busy = false
     @State private var errorText = ""
     @State private var showPassword = false
+    /// The standing link is turned off: nothing to send until it is turned on again.
+    @State private var standingOff = false
+    @State private var confirmTurnOff = false
 
     var body: some View {
         ZStack {
@@ -505,11 +508,27 @@ struct HostInvitePanel: View {
                             .font(.skSubhead).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center)
                     }
                     if let invite {
-                        ShareableCodeCard(
-                            title: "Invite link · works for 7 days · you approve each person",
-                            value: invite,
-                            caption: "Anyone with this link can ask to join, so send it privately. Revoke it any time from the server's Invite screen.")
-                            .padding(18).glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
+                        VStack(spacing: 12) {
+                            ShareableCodeCard(
+                                title: "\(StandingInvite.title) · \(StandingInvite.caption)",
+                                value: invite,
+                                caption: "Anyone with this link can ask to join, so send it privately. Reset it to make a new one; the old one stops working.")
+                            HStack {
+                                Button(StandingInvite.resetButton) { Task { await changeStanding(.reset) } }
+                                    .buttonStyle(.glass).tint(.skAccent).disabled(busy)
+                                Button(StandingInvite.turnOffButton) { confirmTurnOff = true }
+                                    .buttonStyle(.glass).tint(.red).disabled(busy)
+                            }
+                        }
+                        .padding(18).glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
+                    } else if standingOff {
+                        VStack(spacing: 12) {
+                            Text(StandingInvite.off).font(.skSubhead).foregroundStyle(.white.opacity(0.7))
+                                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                            Button(StandingInvite.turnOnButton) { Task { await changeStanding(.reset) } }
+                                .buttonStyle(.glassProminent).tint(.skAccent).foregroundStyle(.black).disabled(busy)
+                        }
+                        .padding(18).glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
                     } else if errorText.isEmpty {
                         ProgressView().tint(.skAccent).padding(40)
                     }
@@ -518,7 +537,7 @@ struct HostInvitePanel: View {
                             .font(.skCaption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                         Button("Try again") { Task { await prepare() } }.buttonStyle(.glass).tint(.skAccent)
                     }
-                    if invite != nil {
+                    if invite != nil || standingOff {
                         instantCard
                         pendingCard
                         ownerCard
@@ -528,6 +547,9 @@ struct HostInvitePanel: View {
             }
         }
         .frame(minWidth: 560, minHeight: 700)
+        .confirmationDialog("Turn off the invite link?", isPresented: $confirmTurnOff, titleVisibility: .visible) {
+            Button(StandingInvite.turnOffButton, role: .destructive) { Task { await changeStanding(.turnOff) } }
+        } message: { Text("Nobody can use the current link any more. Turning it on again makes a new one.") }
         // The address for friends can come up after the server (the p2p endpoint retries by
         // itself): build the invite as soon as it is known.
         .onChange(of: host.nodeId) { _, id in
@@ -592,12 +614,12 @@ struct HostInvitePanel: View {
     }
 
     /// The owner account was created with a generated password; to sign in to the same account on
-    /// a phone (and then link it as a device) the host needs to see it once.
+    /// a phone (and then add it as a device) the host needs to see it once.
     @ViewBuilder private var ownerCard: some View {
         if let login = host.ownerLogin {
             VStack(alignment: .leading, spacing: 8) {
                 SectionHeader(title: "Your own login", systemImage: "person.badge.key")
-                Text("To use this account on your phone: open your invite there, choose Log in, and enter these. Then link the phone from Profile → Encryption.")
+                Text("To use this account on your phone: open your invite there, choose Log in, and enter these. Then add the phone from this Mac: Profile → Devices → Add a device.")
                     .font(.skCaption).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Text("Username").font(.skCaption).foregroundStyle(.white.opacity(0.5))
@@ -625,7 +647,7 @@ struct HostInvitePanel: View {
 
     // MARK: actions
 
-    /// Make sure there is a server to invite into, then mint the reusable (approval) invite.
+    /// Make sure there is a server to invite into, then show its standing invite link.
     private func prepare() async {
         errorText = ""
         // No owner account on this Mac (the server was started without the setup): there is
@@ -661,19 +683,25 @@ struct HostInvitePanel: View {
             }
             guard let sid else { return }
             serverId = sid
-            // Reuse a still-valid approval invite rather than minting one per open.
-            let existing = (try? await client.listInvites(serverId: sid))?.first {
-                $0.status == "active" && $0.maxUses == nil
-                    && ($0.expiresAt.map { Double($0) / 1000 > Date().timeIntervalSince1970 + 86_400 } ?? true)
-            }
-            let code: String
-            if let existing { code = existing.code }
-            else { code = try await client.inviteToSpace(serverId: sid, kind: "code", reservedUsername: nil) }
-            invite = InviteLink.shareLink(nodeId: nodeId, joinCode: code)
-            if invite == nil { errorText = "Couldn't build the invite link." }
+            // The server's one standing link (made on first ask): never expires, you approve each person.
+            show(await chat.standingInvite(sid), nodeId: nodeId)
         } catch {
             errorText = "Couldn't create the invite. Try again."
         }
+    }
+
+    private func show(_ state: StandingInvite.State?, nodeId: String) {
+        guard let state else { errorText = "Couldn't create the invite. Try again."; return }
+        standingOff = !state.enabled
+        invite = state.code.flatMap { InviteLink.shareLink(nodeId: nodeId, joinCode: $0) }
+        if state.enabled, invite == nil { errorText = "Couldn't build the invite link." }
+    }
+
+    private func changeStanding(_ action: StandingInvite.Action) async {
+        guard let sid = serverId, let nodeId = host.nodeId else { return }
+        busy = true; defer { busy = false }
+        errorText = ""
+        show(await chat.standingInvite(sid, action), nodeId: nodeId)
     }
 
     private func mintInstant() async {

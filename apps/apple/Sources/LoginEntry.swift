@@ -265,14 +265,14 @@ enum AccountFlow {
     }
 
     static func needsInvite(_ known: String?) -> String {
-        "Wrong username or password for \(name(known)). To create an account here you need an invite link."
+        "Wrong username or password for \(name(known)). To create an account here you need an invite link from its owner or an admin."
     }
 
     /// Under the "Password again" field, for each check that is not `.ok`.
     static func problem(_ check: CreateCheck) -> String? {
         switch check {
         case .ok, .notConfirmed: return nil
-        case .noInviteCode: return "Creating an account needs an invite link from the host."
+        case .noInviteCode: return "Creating an account needs an invite link from the owner or an admin."
         case .badUsername: return "Usernames are 3–32 characters: a–z, 0–9, underscore."
         case .tooShort: return "Passwords need at least 8 characters. Go back and pick a longer one."
         case .mismatch: return "The passwords don't match."

@@ -107,7 +107,7 @@ private fun AppearanceSettings() {
         "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
         settings.crtLook) { settings.crtLook = it }
     SettingRow("Link previews",
-        "When your message has a link, you can tap “Add preview”: only then does this phone load the page's title and picture, and send them inside your encrypted message, so the people you send it to never contact that site. The site sees this phone's internet address. Off: no “Add preview”, and nothing is loaded.",
+        "A link in your message gets a preview (the page's title and picture), sent inside your encrypted message; × removes it. A link with a “?” part (it can hold a sign-in code) offers “Add preview” instead. $LINK_PREVIEW_EXPLAINER Off: no previews, and nothing is loaded.",
         settings.linkPreviews) { settings.linkPreviews = it }
 }
 

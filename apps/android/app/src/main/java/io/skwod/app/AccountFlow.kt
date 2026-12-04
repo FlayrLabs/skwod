@@ -142,12 +142,12 @@ object AccountFlow {
         "No account with that username and password on ${name(known)}. Create a new account “$username” here? Accounts don't carry over between skwods."
 
     fun needsInvite(known: String?): String =
-        "Wrong username or password for ${name(known)}. To create an account here you need an invite link."
+        "Wrong username or password for ${name(known)}. To create an account here you need an invite link from its owner or an admin."
 
     /** Under the "Password again" field, for each check that is not OK. */
     fun problem(check: CreateCheck): String? = when (check) {
         CreateCheck.OK, CreateCheck.NOT_CONFIRMED -> null
-        CreateCheck.NO_INVITE_CODE -> "Creating an account needs an invite link from the host."
+        CreateCheck.NO_INVITE_CODE -> "Creating an account needs an invite link from the owner or an admin."
         CreateCheck.BAD_USERNAME -> "Usernames are 3–32 characters: a–z, 0–9, underscore."
         CreateCheck.TOO_SHORT -> "Passwords need at least 8 characters. Go back and pick a longer one."
         CreateCheck.MISMATCH -> "The passwords don't match."
@@ -160,6 +160,18 @@ object AccountFlow {
  * otherwise); everyone can still copy the Skwod link (no code) to sign in on their own devices.
  * Same rules and words as the Apple app's `InviteRule`.
  */
+/**
+ * Who sees role management (Manage permissions, Create a role, deleting and assigning roles): the
+ * owner, and members whose roles grant Manage Roles or Administrator — what the host requires for
+ * every one of those requests. Same rule as the Apple app's `RoleRule`.
+ */
+object RoleRule {
+    const val MANAGE_ROLES = 2L
+
+    fun mayManageRoles(isOwner: Boolean, permissions: Long): Boolean =
+        isOwner || permissions and (MANAGE_ROLES or InviteRule.ADMINISTRATOR) != 0L
+}
+
 object InviteRule {
     const val MANAGE_INVITES = 1024L
     const val ADMINISTRATOR = 8192L
@@ -184,11 +196,60 @@ object InviteRule {
     const val OFFLINE = "Couldn't reach the host."
     const val OTHER = "Couldn't create the invite."
     const val COPY_LINK = "Copy Skwod link"
+    /** For members who may invite: the menu item copies the server's standing invite link instead. */
+    const val COPY_INVITE_LINK = "Copy invite link"
 
     fun message(detail: String?): String = when (failure(detail)) {
         Failure.NO_PERMISSION -> NO_PERMISSION
         Failure.OFFLINE -> OFFLINE
         Failure.OTHER -> OTHER
+    }
+}
+
+/**
+ * The server's standing invite link (owner's call, same as the Apple app): one per server, never
+ * expires, no use limit, but everyone it brings in waits for approval and the host's pending cap
+ * still holds. For the owner and members with Manage Invites or Administrator ([InviteRule]); the
+ * host answers everyone else 403. Read and changed over `api/servers/<id>/standing-invite`.
+ */
+object StandingInvite {
+    data class State(val enabled: Boolean, val code: String?, val waiting: Int, val cap: Int, val full: Boolean)
+    enum class Action { GET, RESET, TURN_OFF }
+
+    fun request(action: Action, serverId: String): Pair<String, String> {
+        val path = "api/servers/$serverId/standing-invite"
+        return when (action) {
+            Action.GET -> "GET" to path
+            Action.RESET -> "POST" to "$path/reset"
+            Action.TURN_OFF -> "DELETE" to path
+        }
+    }
+
+    /** The host's answer, or null when it isn't one. An enabled answer must carry a valid code. */
+    fun parse(body: String?): State? {
+        val o = try { org.json.JSONObject(body ?: return null) } catch (_: Exception) { return null }
+        if (!o.has("enabled")) return null
+        val enabled = o.optBoolean("enabled", false)
+        val code = if (o.isNull("code")) null else o.optString("code")
+        if (enabled && (code == null || !InviteLink.isValidCode(code))) return null
+        return State(enabled, if (enabled) code else null, o.optInt("waiting", 0), o.optInt("waiting_cap", 0), o.optBoolean("waiting_full", false))
+    }
+
+    const val TITLE = "Invite link"
+    const val CAPTION = "Never expires · anyone with it can ask to join · you approve each person"
+    const val OFF = "The invite link is off. Turn it on to get a new one; the old link stays dead."
+    const val RESET = "Reset link"
+    const val TURN_OFF = "Turn off"
+    const val TURN_ON = "Turn on"
+    const val RESET_DONE = "New link made. The old one no longer works."
+    const val TURNED_OFF = "Invite link turned off. Nobody can use it any more."
+    const val FAILED = "Couldn't change the invite link. Check your connection and try again."
+    const val OTHER_INVITES = "Or make an invite that works for 7 days"
+
+    fun waiting(s: State): String? = when {
+        s.full -> "${s.waiting} waiting — nobody else can join with this link until you let them in, or reset it."
+        s.waiting > 0 -> "${s.waiting} waiting to be let in"
+        else -> null
     }
 }
 

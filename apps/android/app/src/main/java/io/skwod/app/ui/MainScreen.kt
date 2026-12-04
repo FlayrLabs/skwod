@@ -427,7 +427,7 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text("Cancel") } },
             title = { Text("Sign out of $name?") },
-            text = { Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — no relinking.") }
+            text = { Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — this device doesn't need to be added again.") }
         )
     }
 }
@@ -470,6 +470,11 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
 
     // The space to invite into / manage: the selected one, else the first.
     val inviteSpace = (chat.selection as? SidebarItem.Space)?.space ?: chat.spaces.firstOrNull()
+    // "Manage permissions" only for the owner and role managers ([RoleRule]); hidden until known.
+    var managesRoles by remember(inviteSpace?.serverId) { mutableStateOf(false) }
+    LaunchedEffect(inviteSpace?.serverId, menu) {
+        if (menu) managesRoles = inviteSpace?.let { model.mayManageRoles(it.serverId) } == true
+    }
 
     inviteFor?.let { sp ->
         SecureJoinScreen(sp, onClose = { inviteFor = null })
@@ -523,7 +528,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                         leadingIcon = { Icon(Icons.Filled.PersonAdd, null) })
                     DropdownMenuItem(text = { Text("Skwod settings") },
                         onClick = { menu = false; showSettings = true }, leadingIcon = { Icon(Icons.Filled.Settings, null) })
-                    if (inviteSpace != null) DropdownMenuItem(text = { Text("Manage permissions") },
+                    if (inviteSpace != null && managesRoles) DropdownMenuItem(text = { Text("Manage permissions") },
                         onClick = { menu = false; rolesFor = inviteSpace }, leadingIcon = { Icon(Icons.Filled.Shield, null) })
                     if (inviteSpace != null) DropdownMenuItem(text = { Text("Change server icon") },
                         onClick = { menu = false; serverIconFor = inviteSpace }, leadingIcon = { Icon(Icons.Filled.Image, null) })
@@ -1180,7 +1185,7 @@ fun ProfileScreen(onSignOut: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { confirmSignOut = null }) { Text("Cancel") } },
             title = { Text("Sign out of $name?") },
-            text = { Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — no relinking.") }
+            text = { Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — this device doesn't need to be added again.") }
         )
     }
     if (showErase) EraseDeviceDialog(onClose = { showErase = false }, onErased = { showErase = false; tick++; onSignOut() })

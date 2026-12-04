@@ -68,6 +68,9 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
     val members = remember { mutableStateListOf<PresenceMember>() }
     val roles = remember { mutableStateListOf<RoleInfo>() }
     var sheetFor by remember { mutableStateOf<PresenceMember?>(null) }
+    // Owner, Manage Roles or Administrator ([RoleRule]): only then the role toggles.
+    var canManageRoles by remember(serverId) { mutableStateOf(false) }
+    LaunchedEffect(serverId) { canManageRoles = model.mayManageRoles(serverId) == true }
     var confirmKick by remember { mutableStateOf<PresenceMember?>(null) }
     var blocking by remember { mutableStateOf<SafetyTarget?>(null) }
     var reporting by remember { mutableStateOf<SafetyTarget?>(null) }
@@ -148,7 +151,7 @@ fun MembersSheet(serverId: String, serverName: String, onClose: () -> Unit) {
             title = { Text(model.contacts.shown(m.userId, m.username).label) },
             text = {
                 Column {
-                    if (roles.any { !it.isDefault }) {
+                    if (canManageRoles && roles.any { !it.isDefault }) {
                         Text("Roles", color = inkA(0.6f), style = MaterialTheme.typography.labelMedium)
                         roles.filter { !it.isDefault }.forEach { r ->
                             val has = m.roleIds.contains(r.roleId)
@@ -369,6 +372,9 @@ fun RolesSheet(serverId: String, serverName: String, onClose: () -> Unit) {
     var assignFor by remember { mutableStateOf<RoleInfo?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
     var tick by remember { mutableStateOf(0) }
+    // Owner, Manage Roles or Administrator ([RoleRule]): only then Create, Assign and Delete.
+    var canManage by remember(serverId) { mutableStateOf(false) }
+    LaunchedEffect(serverId) { canManage = model.mayManageRoles(serverId) == true }
 
     LaunchedEffect(serverId, tick) {
         roles.clear(); roles.addAll(try { withContext(Dispatchers.IO) { model.client!!.listRoles(serverId) } } catch (_: Exception) { emptyList() })
@@ -397,7 +403,7 @@ fun RolesSheet(serverId: String, serverName: String, onClose: () -> Unit) {
                         Text(permissionSummary(r.permissions), color = inkA(0.5f),
                             style = MaterialTheme.typography.labelSmall)
                     }
-                    if (!r.isDefault) {
+                    if (!r.isDefault && canManage) {
                         TextButton(onClick = { assignFor = r }) { Text("Assign") }
                         IconButton(onClick = {
                             scope.launch {
@@ -410,7 +416,7 @@ fun RolesSheet(serverId: String, serverName: String, onClose: () -> Unit) {
             }
         }
         Spacer(Modifier.height(12.dp))
-        OutlinedButton(onClick = { showCreate = true }, modifier = Modifier.fillMaxWidth()) {
+        if (canManage) OutlinedButton(onClick = { showCreate = true }, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Filled.Add, null); Spacer(Modifier.width(6.dp)); Text("Create a role")
         }
     }

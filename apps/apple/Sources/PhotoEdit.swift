@@ -139,6 +139,8 @@ struct PhotoEditState: Equatable {
     var filter: PhotoFilter = .normal
     /// Clockwise quarter turns, 0…3.
     var quarterTurns = 0
+    /// Flipped left to right (after the quarter turns, so it flips what the screen shows).
+    var mirrored = false
     /// Degrees, −15…15 (positive = clockwise).
     var straighten: Double = 0
     var aspect: CropAspect = .free
@@ -146,7 +148,13 @@ struct PhotoEditState: Equatable {
     var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
 
     var isIdentity: Bool {
-        filter == .normal && quarterTurns % 4 == 0 && straighten == 0 && crop == CGRect(x: 0, y: 0, width: 1, height: 1)
+        filter == .normal && quarterTurns % 4 == 0 && !mirrored && straighten == 0 && crop == CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    /// Mirror (or un-mirror) the picture, keeping the crop over the same part of it.
+    mutating func toggleMirror() {
+        mirrored.toggle()
+        crop.origin.x = 1 - crop.maxX
     }
 }
 
@@ -231,14 +239,19 @@ enum PhotoEdit {
         return image
     }
 
-    /// Turn, straighten, crop and filter. Core Image's origin is bottom-left; the crop is given
-    /// top-left like the screen.
+    /// Turn, mirror, straighten, crop and filter. Core Image's origin is bottom-left; the crop is
+    /// given top-left like the screen.
     static func apply(_ state: PhotoEditState, to input: CIImage) -> CIImage {
         var image = input
         let turns = ((state.quarterTurns % 4) + 4) % 4
         if turns != 0 {
             // Clockwise on screen = negative angle in Core Image's y-up space.
             image = image.transformed(by: CGAffineTransform(rotationAngle: -CGFloat(turns) * .pi / 2))
+            image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+        }
+        if state.mirrored {
+            // Left to right, in the pixels themselves: what is encrypted and sent is the flip.
+            image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1))
             image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
         }
         let frame = image.extent

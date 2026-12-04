@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -56,10 +57,19 @@ object PhotoRender {
         return Bitmap.createScaledBitmap(src, (src.width * s).toInt().coerceAtLeast(1), (src.height * s).toInt().coerceAtLeast(1), true)
     }
 
-    /** Quarter turns, then straightening (enlarged so no corner is empty). */
+    /** Flipped left to right, in the pixels themselves ([PhotoEdit.mirrored]). */
+    fun mirror(src: Bitmap): Bitmap {
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        return Bitmap.createBitmap(PhotoEdit.mirrored(px, w, h), w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /** Quarter turns, mirror, then straightening (enlarged so no corner is empty). */
     fun geometry(src: Bitmap, edit: PhotoEdit.Edit): Bitmap {
         val q = ((edit.quarterTurns % 4) + 4) % 4
-        val turned = if (q == 0) src else Bitmap.createBitmap(src, 0, 0, src.width, src.height, Matrix().apply { postRotate(90f * q) }, true)
+        val rotated = if (q == 0) src else Bitmap.createBitmap(src, 0, 0, src.width, src.height, Matrix().apply { postRotate(90f * q) }, true)
+        val turned = if (edit.mirrored) mirror(rotated) else rotated
         if (edit.straighten == 0f) return turned
         val w = turned.width; val h = turned.height
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -116,7 +126,7 @@ fun PhotoEditorScreen(
     val base by produceState<Bitmap?>(null, source) {
         value = withContext(Dispatchers.Default) { SafeImage.decodeUpright(source, PhotoRender.PREVIEW_EDGE) }
     }
-    val geo by produceState<Bitmap?>(null, base, edit.quarterTurns, edit.straighten) {
+    val geo by produceState<Bitmap?>(null, base, edit.quarterTurns, edit.mirrored, edit.straighten) {
         val b = base
         value = if (b == null) null else withContext(Dispatchers.Default) { PhotoRender.geometry(b, edit) }
     }
@@ -196,11 +206,16 @@ fun PhotoEditorScreen(
                     Spacer(Modifier.weight(1f))
                     IconButton(onClick = {
                         // A turn changes the picture's shape: the crop starts again for it.
-                        val turns = edit.quarterTurns + 1
+                        // Mirror comes after the turns: while mirrored, a clockwise turn on screen
+                        // is a counter-clockwise one underneath.
+                        val turns = edit.quarterTurns + if (edit.mirrored) 3 else 1
                         val g = base
                         val (w, h) = if (g == null) 1 to 1 else PhotoEdit.rotatedSize(g.width, g.height, turns)
                         edit = edit.copy(quarterTurns = turns % 4, crop = PhotoEdit.fitted(edit.aspect, w, h))
                     }, modifier = Modifier.testTag("photo-rotate")) { Icon(Icons.Filled.RotateRight, "Rotate 90°", tint = Color.White) }
+                    IconButton(onClick = { edit = edit.toggledMirror() }, modifier = Modifier.testTag("photo-mirror")) {
+                        Icon(Icons.Filled.Flip, "Mirror", tint = if (edit.mirrored) SkAccent else Color.White)
+                    }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Straighten", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelMedium)

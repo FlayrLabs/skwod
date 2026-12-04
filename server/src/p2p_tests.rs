@@ -438,3 +438,44 @@ async fn the_udp_port_survives_a_restart() {
     assert_eq!(port_of(&host), second);
     host.shutdown().await;
 }
+
+/// 0.55 hotfix: a p2p-hosted skwod is served by the same router, so role changes are gated the
+/// same way through the tunnel: a plain member is refused, a member made administrator may.
+#[tokio::test]
+async fn role_changes_are_gated_through_the_tunnel_too() {
+    use reqwest::Method;
+    let w = world().await;
+    let (_, owner) = signup(&w.app, "p2proleowner").await;
+    let (admin_id, admin) = signup(&w.app, "p2proleadmin").await;
+    let (_, plain) = signup(&w.app, "p2proleplain").await;
+    let (_, body) = send(&w.app, "POST", "/api/servers", Some(&owner), Some(json!({ "name_ciphertext": B64.encode(b"s") }))).await;
+    let server_id = body["server_id"].as_str().unwrap().to_string();
+    for m in [&admin, &plain] {
+        let (_, body) = send(&w.app, "POST", &format!("/api/servers/{server_id}/invites"), Some(&owner), Some(json!({ "kind": "token" }))).await;
+        let code = body["code"].as_str().unwrap().to_string();
+        let (status, _) = send(&w.app, "POST", &format!("/api/invites/{code}/accept"), Some(m), None).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+    }
+    let new_role = |perms: i64, position: i64| json!({ "name_ciphertext": B64.encode(b"r"), "permissions": perms, "position": position });
+    let (_, body) = send(&w.app, "POST", &format!("/api/servers/{server_id}/roles"), Some(&owner), Some(new_role(crate::perms::ADMINISTRATOR, 50))).await;
+    let admin_role = body["role_id"].as_str().unwrap().to_string();
+    let (status, _) = send(&w.app, "PUT", &format!("/api/servers/{server_id}/members/{admin_id}/roles/{admin_role}"), Some(&owner), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let (_, body) = send(&w.app, "POST", &format!("/api/servers/{server_id}/roles"), Some(&owner), Some(new_role(crate::perms::SEND_MESSAGES, 1))).await;
+    let target = body["role_id"].as_str().unwrap().to_string();
+
+    let (status, _) = w.member_send(Method::POST, &format!("/api/servers/{server_id}/roles"), Some(&plain), Some(new_role(crate::perms::SEND_MESSAGES, 0))).await;
+    assert_eq!(status, 403, "create");
+    let (status, _) = w.member_send(Method::PATCH, &format!("/api/roles/{target}"), Some(&plain), Some(json!({ "permissions": 0 }))).await;
+    assert_eq!(status, 403, "update");
+    let (status, _) = w.member_send(Method::DELETE, &format!("/api/roles/{target}"), Some(&plain), None).await;
+    assert_eq!(status, 403, "delete");
+
+    let (status, body) = w.member_send(Method::POST, &format!("/api/servers/{server_id}/roles"), Some(&admin), Some(new_role(crate::perms::SEND_MESSAGES, 2))).await;
+    assert_eq!(status, 200, "{body}");
+    let made = body["role_id"].as_str().unwrap().to_string();
+    let (status, _) = w.member_send(Method::PATCH, &format!("/api/roles/{made}"), Some(&admin), Some(json!({ "permissions": 0 }))).await;
+    assert_eq!(status, 200);
+    let (status, _) = w.member_send(Method::DELETE, &format!("/api/roles/{made}"), Some(&admin), None).await;
+    assert_eq!(status, 200);
+}

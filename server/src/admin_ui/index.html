@@ -27,7 +27,7 @@
   </section>
 
   <section id="stopped" hidden>
-    <p class="lead">Your server is off. Start it and you get your one-time owner setup link: open it yourself first to become the owner. Then you can make invites for your friends.
+    <p class="lead">Your server is off. Start it and you get your one-time owner setup link: open it yourself first to become the owner. Then your invite link for friends shows here.
        Nothing to configure: no domain, no port forwarding, no account.</p>
     <button id="start" class="big">Start server</button>
     <p class="note" id="firewall-note">On Windows, the first start may show a <b>Windows Firewall</b> prompt for
@@ -37,13 +37,14 @@
 
   <section id="running" hidden>
     <div id="invite-block">
-      <h2 id="invite-title">Invite</h2>
+      <h2 id="invite-title">Invite link</h2>
       <p id="invite-help"></p>
-      <img id="qr" alt="Invite QR code" width="240" height="240">
+      <img id="qr" alt="Invite link QR code" width="240" height="240">
       <p><code id="invite"></code></p>
       <div class="row">
-        <button id="copy">Copy invite</button>
-        <button id="new-invite" class="quiet">New invite</button>
+        <button id="copy">Copy link</button>
+        <button id="new-invite" class="quiet">Reset link</button>
+        <button id="invite-off" class="quiet">Turn off</button>
       </div>
       <p id="invite-expiry" class="note"></p>
     </div>

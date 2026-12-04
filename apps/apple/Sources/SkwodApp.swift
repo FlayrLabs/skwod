@@ -238,7 +238,15 @@ final class AppState: ObservableObject {
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.store.enteredBackground() }
             },
+            // The phone was unlocked: a key that could not be read a moment ago can be now
+            // (`ForegroundRecovery`: a client left up without its cache is put up again).
+            center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scheduleRecovery(fresh: false) }
+            },
         ]
+        // The app's phase as UIKit reports it, from launch on (the root and the privacy cover follow
+        // it: `AppPhaseCenter`).
+        _ = AppPhaseCenter.shared
         switch UIApplication.shared.applicationState {
         case .active: store.becameActive()
         // (Started by a push: not in use. `becameActive` says otherwise.)
@@ -523,11 +531,62 @@ final class AppState: ObservableObject {
     func becameActive() {
         store.becameActive()
         if !appActive { setActive(true) }
+        scheduleRecovery(fresh: true)
         guard store.needsActivation, !foregroundQueued else { return }
         foregroundQueued = true
         Task { await enterForeground() }
     }
     private var foregroundQueued = false
+
+    // MARK: The safety net (`ForegroundRecovery`)
+
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryAttempts = 0
+
+    /// In front: look, a little later, whether the skwod on screen has what it needs (a client with
+    /// its cache, its lists read through it), and put up what is missing — through `activate`, as
+    /// every other way does. `fresh`: the app has just come to the front (the tries start again).
+    func scheduleRecovery(fresh: Bool) {
+        if fresh { recoveryAttempts = 0 }
+        guard recoveryTask == nil else { return }
+        recoveryTask = Task { [weak self] in
+            // Bounded however it goes: a minute of looking at most.
+            for _ in 0..<12 {
+                guard let self else { return }
+                try? await Task.sleep(for: .seconds(ForegroundRecovery.delay(attempt: self.recoveryAttempts)))
+                let state = self.recoveryState()
+                let action = ForegroundRecovery.decide(state)
+                if action == .nothing { break }
+                if action == .wait { continue }
+                self.recoveryAttempts += 1
+                Log.app.notice("foreground recovery: \(String(describing: action), privacy: .public) (try \(self.recoveryAttempts, privacy: .public))")
+                switch action {
+                case .activate: if let w = self.current, !w.isSignedOut { await self.activate(w) }
+                case .reloadLists: await self.chatModel?.loadIfNeeded(retry: true)
+                case .nothing, .wait: break
+                }
+            }
+            self?.recoveryTask = nil
+        }
+    }
+
+    private func recoveryState() -> ForegroundRecovery.State {
+        #if os(iOS)
+        let inFront = store.phase == .active && UIApplication.shared.applicationState == .active
+        #else
+        let inFront = true
+        #endif
+        var shown = ForegroundRecovery.Bound.none
+        if let b = bound, let w = current, b.workspaceId == w.id {
+            shown = b.cacheOpen || b.pin == .failed ? .open : .withoutCache
+        }
+        let listsRead = bound.map { chatModel?.listsRead(workspaceId: $0.workspaceId, turn: $0.turn) ?? false } ?? false
+        return ForegroundRecovery.State(
+            inFront: inFront, restoring: restoring,
+            signedIn: session != nil && stopped == nil, activating: isConnecting, bound: shown,
+            listsMounted: chatModel != nil && !AppLock.shared.isLocked, listsLoading: chatModel?.isLoadingLists ?? false,
+            listsRead: listsRead, attempts: recoveryAttempts)
+    }
 
     /// A call was answered on the system's call screen: with the app not in front, the client is
     /// put up for it now (`StoreLifecycle`).
@@ -916,8 +975,21 @@ final class AppState: ObservableObject {
         await SiblingSync.requestIfNeeded(self)
     }
 
+    /// The launch restore, run once however many times it is asked for. It runs in a task of its
+    /// own: the view that asks for it (the splash) can go away — the app lock coming up, the scene
+    /// rebuilt — and that cancels the view's task, not the restore. (Cancelled, its waits stopped
+    /// waiting and spun; and the splash asking again started a second restore beside the first.)
+    private var restoreTask: Task<Void, Never>?
+
     /// Restore persisted workspaces at launch and open the last-active one (no network sign-in).
     func restore() async {
+        if let restoreTask { return await restoreTask.value }
+        let task = Task { @MainActor in await self.runRestore() }
+        restoreTask = task
+        await task.value
+    }
+
+    private func runRestore() async {
         defer { restoring = false }
         #if os(macOS)
         // If this Mac has hosted before, bring its local server back up first so the host's own
@@ -927,7 +999,13 @@ final class AppState: ObservableObject {
         #if os(iOS)
         // A push can start the app on a phone nobody has unlocked since it was restarted: what is
         // stored cannot be read yet, and "unreadable" is not "signed in nowhere".
-        while WorkspaceStore.loadIfReadable() == nil, !UIApplication.shared.isProtectedDataAvailable {
+        // And "readable" is the keychain's answer, not the system's word on protected data: the
+        // two can disagree for a moment at unlock, and reading then gave "no skwods" — the log-in
+        // screen until the app was closed. A list that stays unreadable once the data is
+        // available (one that will not decode) is given up on after a few seconds, as before.
+        var unreadableWhileAvailable = 0
+        while WorkspaceStore.loadIfReadable() == nil, unreadableWhileAvailable < 5 {
+            if UIApplication.shared.isProtectedDataAvailable { unreadableWhileAvailable += 1 }
             try? await Task.sleep(for: .seconds(1))
         }
         #endif
@@ -2507,6 +2585,7 @@ struct SkwodApp: App {
     private var mainWindow: some Scene {
         let group = WindowGroup {
             root
+                .modifier(TextLookRoot())
                 .environmentObject(app)
                 .environmentObject(updater)
                 .environment(\.typingCenter, app.typing)
@@ -2541,41 +2620,14 @@ struct SkwodApp: App {
                     app.pushPhase(.locked)
                 }
                 #endif
-                .onChange(of: scenePhase) { _, phase in
-                    app.setInFront(phase == .active)
-                    // Back in front: the network may have changed while we were away and a p2p
-                    // session may need to re-dial.
-                    #if os(iOS)
-                    // Away (background, or inactive for longer than a glance at Control
-                    // Center): the server is told, so it pushes instead of trusting the socket.
-                    app.pushPhase(phase == .active ? .active : phase == .background ? .background : .inactive)
-                    #endif
-                    if phase == .active {
-                        #if os(iOS)
-                        app.store.becameActive()
-                        #endif
-                        appLock.didBecomeActive(); MentionBadges.reload(); Task { await app.enterForeground() }
-                    }
-                    // Looking at a chat again: what Notification Center holds about it is read.
-                    if phase == .active, let topic = app.realtime.focusedTopic { app.realtime.clearDelivered(topic: topic) }
-                    if phase == .background { appLock.didEnterBackground(); app.enterBackground() }
-                    // Presence follows the CONNECTION, not window focus. On macOS, scenePhase goes
-                    // .inactive whenever the window loses focus — that must never read as offline
-                    // (it made everyone red the moment they looked at another app). On iOS, a real
-                    // background suspends the process and the server flips us offline when the
-                    // socket dies; going offline eagerly here just makes it instant.
-                    #if os(iOS)
-                    app.setActive(phase != .background)
-                    // Leaving the app: a good moment to tell this account's other devices what
-                    // was read here (`ReadsSyncRule`; best effort before the background).
-                    if phase == .inactive { Task { await ReadsSync.flush(app, trigger: .leftApp) } }
-                    #else
-                    // macOS: focus DOES gate notifications (a message in the focused chat while
-                    // you're in another app must still notify) — but never presence. Decided by
-                    // `MacFocus` from the app's activation and its windows, not the scene phase
-                    // (a closed window reports nothing more).
-                    #endif
-                }
+                #if os(iOS)
+                // iOS: the app's phase as UIKit reports it — never only the scene's, which a
+                // process the system started in the background is told late or not at all (and
+                // then nothing below ran: no lock decision, no catch-up, no "in front").
+                .onReceive(AppPhaseCenter.shared.$phase.dropFirst()) { phase in phaseChanged(Self.scenePhase(phase)) }
+                #else
+                .onChange(of: scenePhase) { _, phase in phaseChanged(phase) }
+                #endif
         }
         #if os(macOS)
         // Compact titlebar: the toolbar (back/forward + centered workspace label)
@@ -2590,6 +2642,53 @@ struct SkwodApp: App {
             }
         #else
         return group
+        #endif
+    }
+
+    #if os(iOS)
+    private static func scenePhase(_ phase: AppPhase) -> ScenePhase {
+        switch phase {
+        case .active: return .active
+        case .inactive: return .inactive
+        case .background: return .background
+        }
+    }
+    #endif
+
+    /// The app went in or out of the front (iOS: `AppPhaseCenter`; macOS: the scene).
+    private func phaseChanged(_ phase: ScenePhase) {
+        app.setInFront(phase == .active)
+        // Back in front: the network may have changed while we were away and a p2p
+        // session may need to re-dial.
+        #if os(iOS)
+        // Away (background, or inactive for longer than a glance at Control
+        // Center): the server is told, so it pushes instead of trusting the socket.
+        app.pushPhase(phase == .active ? .active : phase == .background ? .background : .inactive)
+        #endif
+        if phase == .active {
+            #if os(iOS)
+            app.store.becameActive()
+            #endif
+            appLock.didBecomeActive(); MentionBadges.reload(); Task { await app.enterForeground() }
+        }
+        // Looking at a chat again: what Notification Center holds about it is read.
+        if phase == .active, let topic = app.realtime.focusedTopic { app.realtime.clearDelivered(topic: topic) }
+        if phase == .background { appLock.didEnterBackground(); app.enterBackground() }
+        // Presence follows the CONNECTION, not window focus. On macOS, scenePhase goes
+        // .inactive whenever the window loses focus — that must never read as offline
+        // (it made everyone red the moment they looked at another app). On iOS, a real
+        // background suspends the process and the server flips us offline when the
+        // socket dies; going offline eagerly here just makes it instant.
+        #if os(iOS)
+        app.setActive(phase != .background)
+        // Leaving the app: a good moment to tell this account's other devices what
+        // was read here (`ReadsSyncRule`; best effort before the background).
+        if phase == .inactive { Task { await ReadsSync.flush(app, trigger: .leftApp) } }
+        #else
+        // macOS: focus DOES gate notifications (a message in the focused chat while
+        // you're in another app must still notify) — but never presence. Decided by
+        // `MacFocus` from the app's activation and its windows, not the scene phase
+        // (a closed window reports nothing more).
         #endif
     }
 

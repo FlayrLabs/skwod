@@ -153,9 +153,9 @@ final class MessageAlertTests: XCTestCase {
         var s = shaper.shape(title: "Dana Whitfield", body: "meet me at 8", text: .personal, thread: "dm:c", identifier: "x", target: nil, appLock: false, previews: true, now: 1)
         XCTAssertEqual([s.title, s.body], ["Dana Whitfield", "meet me at 8"])
         // A sentence of the app's own that names nobody survives previews-off, not app lock.
-        s = shaper.shape(title: "Link a device?", body: "A new device is asking to join your account.", text: .fixed, thread: "account", identifier: "link-request", target: nil, appLock: false, previews: false, now: 1)
-        XCTAssertEqual(s.title, "Link a device?")
-        s = shaper.shape(title: "Link a device?", body: "A new device is asking to join your account.", text: .fixed, thread: "account", identifier: "link-request", target: nil, appLock: true, previews: true, now: 1)
+        s = shaper.shape(title: AddDeviceCopy.requestNotificationTitle, body: "A new device is asking to join your account.", text: .fixed, thread: "account", identifier: "link-request", target: nil, appLock: false, previews: false, now: 1)
+        XCTAssertEqual(s.title, "Add a device?")
+        s = shaper.shape(title: AddDeviceCopy.requestNotificationTitle, body: "A new device is asking to join your account.", text: .fixed, thread: "account", identifier: "link-request", target: nil, appLock: true, previews: true, now: 1)
         XCTAssertEqual([s.title, s.body], ["Skwod", "New message"])
     }
 }

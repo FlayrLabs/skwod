@@ -103,7 +103,7 @@ class AccountFlowTest {
         assertEquals("this skwod", AccountFlow.name("My Skwod"))
         assertEquals("No account with that username and password on Book Club. Create a new account “ann” here? Accounts don't carry over between skwods.",
             AccountFlow.offerCreate("Book Club", "ann"))
-        assertEquals("Wrong username or password for this skwod. To create an account here you need an invite link.",
+        assertEquals("Wrong username or password for this skwod. To create an account here you need an invite link from its owner or an admin.",
             AccountFlow.needsInvite(null))
     }
 

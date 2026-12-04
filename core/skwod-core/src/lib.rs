@@ -3553,7 +3553,7 @@ pub struct JoinRequest {
 /// What `restore_key_backup` says when the server will not hand the backup to a new sign-in
 /// yet AND there is no request another device could approve (user-facing as is).
 pub const RESTORE_APPROVED_KEY_AGAIN: &str = "This restore was approved. Enter your recovery key again to finish restoring.";
-pub const RECOVERY_KEY_TOO_NEW: &str = "This account's recovery key was set less than 7 days ago, so its backup can't be restored on a new device yet. Try again once the key is 7 days old, or link this device from one that is still signed in.";
+pub const RECOVERY_KEY_TOO_NEW: &str = "This account's recovery key was set less than 7 days ago, so its backup can't be restored on a new device yet. Try again once the key is 7 days old, or add this device from one that is still signed in (Profile, Devices, Add a device).";
 
 /// An existing invite a host can show or revoke (rotate = revoke + mint new).
 #[derive(uniffi::Record)]

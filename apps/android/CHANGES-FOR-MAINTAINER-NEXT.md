@@ -574,3 +574,119 @@ large part of the chat's catch-up cost (287 ms → 13 ms once the shapes were in
 book/roster change). Android already has the index (`Contacts.CollisionSet`), but the
 convenience `collides(userId, name, book, roster)` (Contacts.kt:121) builds a fresh one on every
 call. Worth checking it isn't called once per message row. Your call; no change made.
+
+## Security fix made: a provider's preview picture stays on its image hosts (2026-12-04)
+
+`LinkPreviewFetcher.get` checked a big site's picture address against that site's image hosts
+when it was read from the answer, but followed the picture's redirects to any public host. A
+redirect from an image host could send your phone (and its IP address) to a third party. Every
+hop of a provider's picture now has to be on that provider's image hosts
+(`LinkPreviewProviders.pictureHopAllowed`), as in the Apple app. A plain link's own picture is
+unchanged. No screen changes. Separate commit so it can be taken on its own.
+
+## Fix made: X previews try every picture until one works (2026-12-04)
+
+Owner report: X previews come without a thumbnail. Both apps asked for one picture only, the
+page's `og:image` (X serves `name=large`, up to ~1 MB); if that one failed, the card went out
+without a picture and fxtwitter's media and the author's picture were never tried. Now every
+picture of the post is kept (`Page.fallbacks`) and tried in order (`pictureCandidates`: X's
+small rendition, then as given, then the next answer's, then the author's), and on the 8 s
+deadline the text already read is sent instead of nothing. Video and GIF covers are asked small
+too. No change to the card or any screen.
+
+## Change made (owner's call): role tools only for role managers (2026-12-04)
+
+Owner: roles looked creatable by anyone. The host already refuses role changes without Manage
+Roles (403), but every member saw the tools. Now only the owner and members whose
+roles grant Manage Roles or Administrator (`RoleRule.mayManageRoles`, `AppModel.mayManageRoles`,
+mirroring `InviteRule`) see them. Per screen:
+
+- Drawer header menu: "Manage permissions" shows only for them (checked when the menu opens).
+- Permissions sheet (`RolesSheet`): "Create a role", "Assign" and the delete icon only for them;
+  everyone else who reaches it sees the roles read-only.
+- Members sheet, a member's dialog: the "Roles" toggles only for them.
+- The server long-press menu was already owner-only for permissions: unchanged.
+
+No look changes; nothing moved. Overlaps your screens: your call before merge.
+
+## Change made (owner's call): one "Add a device" instead of Add and Link (2026-12-04)
+
+Owner: two buttons for one job confused people. Now one, "Add a device", on every platform. No
+protocol, server or core change: both ways in work exactly as before. Per screen:
+
+- Devices: the "Link a device…" button is removed. "Add a device" stays where it was (it reads
+  "Add a device (a device is waiting)" when a request came in, as the Link button used to).
+- Add a device dialog: with QR available, unchanged plus a text button under it, "Scan the new
+  device's code instead" (opens the old Link dialog, now titled "Add a device", with "Show a code
+  for the new device instead" to go back). Without QR (host has it off, or not reachable by key)
+  it goes straight to that scan/type dialog, which then says "Sign in on the new device with your
+  username and password, then scan its code here." The old "Use Link a device instead" errors are gone.
+- Erase this device: "Link another device" → "Add another device", opens the Add a device dialog.
+- New device: "Link from another device" → "Use your other device" (chooser card and its dialog
+  title, instruction now points at Profile → Devices → Add a device → "Scan the new device's code instead").
+- Wording only: the reset screen's "Use your other device instead", the "already has a device" error,
+  the join/server-recovery hints, the device-limit line, the address dialog, and the security
+  notices ("New device added").
+
+Every safety sentence stays. Strings are in `AddDeviceCopy` (unit-tested). No look changes.
+
+## Change made (owner's call): the standing invite link (2026-12-04)
+
+Owner: one long-lived invite link per server, like a community link. The host now has it (server
+`GET/DELETE /api/servers/<id>/standing-invite`, `POST …/reset`): it never expires and has no use
+limit, but everyone it brings in waits for approval and the pending cap still holds. Only the
+owner and members with Manage Invites or Administrator get it (403 otherwise). Needs the matching
+server update; with an older server the card just shows the spinner/failure line and the 7-day
+invites work as before. Per screen:
+
+- Server long-press menu: for those members, "Copy Skwod link" becomes "Copy invite link" and
+  copies the standing link (everyone else still gets the Skwod link).
+- Invite screen (`SecureJoinScreen`): a new first card, "Invite link", with the link (copy, share),
+  its QR, the waiting count, "Reset link" and "Turn off" (confirmed), or "Turn on" when off. The
+  "Create an invite" card below is renamed "Or make an invite that works for 7 days" and is
+  otherwise unchanged.
+- Sign-in error with a plain link and no account: "…needs an invite link from the owner or an admin."
+
+Same card style (`Card2`, `CopyRow`) as the rest of the screen; no other look changes.
+
+## Change made (owner's call): Mirror for photos (2026-12-04)
+
+- Photo editor, Crop tab: a Mirror button (`Icons.Filled.Flip`) next to Rotate; accent-tinted when on.
+- Story/post editor top bar: a Mirror button next to Crop and rotate; flips the photo at once.
+
+The flip is in the pixels (`PhotoEdit.mirrored`, applied after the EXIF orientation and the
+quarter turns) and the result is a fresh JPEG with no metadata, as every edit. Front camera: the
+app uses the system camera app, whose own setting decides whether a selfie is saved mirrored;
+Skwod applies whatever EXIF orientation it writes (flips included), so nothing to fix here.
+Song/music code untouched.
+
+## Change made (owner's call): link previews without "Add preview" (2026-12-04)
+
+Owner: "stop having to click allow for link previews; it should work automatically across all
+apps." The owner authorised this Android change for this release ahead of your review: it alters
+the 0.54 "Add preview" flow on your list, so it is your call before merge.
+
+- Composer: the first-time "Not now / Add preview" dialog is gone, and so is the "Add preview"
+  chip for most links. When the person types or pastes a link (Link previews on, not editing),
+  its preview is fetched automatically once the link looks finished (something typed after it,
+  or it arrived in one paste) and 700 ms pass with no further edit (`ComposerLinkPreview.typed`,
+  `pending`, `tick`, `autoFetch`, a `LaunchedEffect` in `rememberComposerLinkPreview`).
+- Security review: a link with a query string (`?…`) can carry a one-time token (sign-in links,
+  password resets, private shares). Such a link is automatic only if `LinkPreviewProviders`
+  matches it (its requests are rebuilt from the post id, never carrying the query); any other
+  link with a query keeps your "Add preview" chip, unchanged in look, for that link only, and a
+  tap fetches it with no dialog (`ComposerLinkPreview.autoFetchAllowed`, `chipLink`, `add`). The card shows as before
+  (`LinkPreviewCard` with its ×, unchanged). A new first link cancels and starts over; a removed
+  card's link, or one that gave nothing, is not fetched again for that draft; a failure shows
+  nothing; while it loads nothing is shown (the spinner lived in the chip).
+- Security review: a draft the app sets (kept from before, given back after a failed send) is
+  never fetched for until the person edits it; only the message field's own `onValueChange`
+  schedules a fetch (one call added in `DmsScreen` and `SpacesScreen`).
+- Unchanged: edits carry no preview and fetch nothing; sending never waits (no card yet, no
+  preview); the proxy check, the pinned public-only client, provider allowlists and caps; no
+  fetch on the receiving side; `LinkPolicy.withoutPreviewedLink`.
+- Settings → Appearance → Link previews: the description now states what the site sees
+  (`LINK_PREVIEW_EXPLAINER`, the old dialog's text). Still on by default. The unused
+  `linkPreviewExplained` flag is removed.
+
+No look changes beyond the dialog going away and the chip showing only for links with a query.

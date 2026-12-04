@@ -19,7 +19,6 @@ struct ProfileView: View {
     @State private var showAvatarPicker = false
     @State private var backupEnabled = false
     @State private var showLicenses = false
-    @State private var showLinkApprove = false
     @State private var showBackupSetup = false
     @State private var showPin = false
     @State private var previewsTick = 0
@@ -68,9 +67,7 @@ struct ProfileView: View {
                     if app.isInstanceOwner || !app.reports.isEmpty { reportsCard }
                     e2eeCard
                     privacyCard
-                    #if os(iOS)
-                    ChatTextSizeSettings()
-                    #endif
+                    AppearanceSettings()
                     aboutCard
                     if let current = app.current {
                         Button { confirmSignOutOne = true } label: {
@@ -110,13 +107,13 @@ struct ProfileView: View {
                                 isPresented: $confirmSignOut, titleVisibility: .visible) {
                 Button("Sign out") { app.signOut() }
             } message: {
-                Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — no relinking.")
+                Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — this device doesn't need to be added again.")
             }
             .confirmationDialog("Sign out of \(app.current?.displayName ?? "this Skwod")?",
                                 isPresented: $confirmSignOutOne, titleVisibility: .visible) {
                 Button("Sign out") { app.leaveCurrent() }
             } message: {
-                Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — no relinking.")
+                Text("Your messages and keys stay on this device, locked. Sign in again with your password to carry on where you left off — this device doesn't need to be added again.")
             }
             .confirmationDialog("Remove \(forgetting?.displayName ?? "this Skwod") from this device?",
                                 isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
@@ -343,7 +340,6 @@ struct ProfileView: View {
             Text("It stops working at once, on every device, and can't be brought back. You'll make a new one next.")
         }
         .onReceive(NotificationCenter.default.publisher(for: .skwodAccountChanged)) { _ in Task { await refreshAccountRows() } }
-        .sheet(isPresented: $showLinkApprove) { DeviceLinkApproveSheet() }
         .sheet(isPresented: $showPin) { RegistrationPinSheet() }
         .confirmationDialog("Turn off key backup?", isPresented: $confirmDisableBackup, titleVisibility: .visible) {
             Button("Delete the backup from the server", role: .destructive) {
@@ -461,7 +457,7 @@ struct ProfileView: View {
                                  set: { UserDefaults.standard.set($0, forKey: LinkPreviewSetting.key); previewsTick += 1 })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Link previews").foregroundStyle(.white)
-                    Text("A link you type or paste offers “Add preview”. Only when you tap it does this device fetch the page's title and picture, and send them inside your encrypted message, so the people you send it to never contact that site. That site sees this device's IP address. Off: no previews, nothing is fetched.")
+                    Text("A link in your message gets a preview (the page's title and picture), sent inside your encrypted message; × removes it. A link with a “?” part (it can hold a sign-in code) offers “Add preview” instead. \(LinkPreviewSetting.explanation) Off: no previews, nothing is fetched.")
                         .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
             }

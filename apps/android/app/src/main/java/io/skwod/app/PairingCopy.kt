@@ -64,3 +64,29 @@ object PairingCopy {
     const val PICK_HINT = "Pick the five emoji on the device in your hand. Picking a set it doesn't show refuses it. It will be able to read your new messages."
     const val NONE_OF_THESE = "None of these"
 }
+
+/**
+ * One "Add a device" (owner's call, same as the Apple app), on the device already on the account.
+ * Two ways, one dialog: the QR the new device scans (when the host allows it), or — secondary, and
+ * the only way when it doesn't — the new device signs in with username and password and shows a
+ * code, scanned or typed here. Both are exactly as safe as before; only the names changed.
+ */
+object AddDeviceCopy {
+    const val TITLE = "Add a device"
+    const val WHERE = "Profile → Devices → Add a device"
+    const val SCAN_INSTEAD = "Scan the new device's code instead"
+    const val SHOW_QR_INSTEAD = "Show a code for the new device instead"
+    const val NO_QR = "Sign in on the new device with your username and password, then scan its code here."
+    const val SCAN_INTRO = "1. On the new device, open Skwod and sign in to this Skwod with your username and password.\n2. It then shows a code. Scan it here, or type it.\n\nOnly add a device you are holding: it will be able to read your new messages."
+    const val ADD_BUTTON = "Add device"
+    const val ADDED = "Added. The new device is setting itself up."
+    const val NOT_WAITING = "No device is waiting with that code. Check the code on the new device — it expires after 10 minutes."
+    const val NOT_A_CODE = "That isn't a Skwod device code."
+    const val WAITING = "Add a device (a device is waiting)"
+
+    // The new device (signed in with username and password, showing its code).
+    const val USE_OTHER_DEVICE = "Use your other device"
+    const val USE_OTHER_DEVICE_INSTEAD = "Use your other device instead"
+    const val NEW_DEVICE_INSTRUCTION = "Open Skwod on a device you're signed in on, go to $WHERE → “$SCAN_INSTEAD”, and scan this — or type the code:"
+    const val ALREADY_HAS_DEVICE = "This account already has a device. Add this one from it: $WHERE."
+}

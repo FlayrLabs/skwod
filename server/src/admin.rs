@@ -914,6 +914,7 @@ pub fn router(admin: Admin) -> Router {
         .route("/admin/api/stop", post(stop))
         .route("/admin/api/restart", post(restart))
         .route("/admin/api/invite", post(new_invite))
+        .route("/admin/api/invite/off", post(invite_off))
         .route("/admin/api/local-discovery", post(local_discovery))
         .route("/admin/api/quit", post(quit))
         .route("/admin/api/ticket", post(ticket))
@@ -1060,9 +1061,11 @@ async fn current_invite(ctl: &HostControl, local: bool) -> Option<(String, &'sta
         let code = st.setup_code?;
         return Some((ctl.invite(Some(&code))?, "owner", None));
     }
-    match st.friend_invite.filter(|(_, exp)| *exp > now_ms()) {
-        Some((code, exp)) => Some((ctl.invite(Some(&code))?, "friend", Some(exp))),
-        None => Some((ctl.invite(None)?, "address", None)),
+    // The first space's standing invite link (never expires; the owner approves each person).
+    match ctl.standing_invite().await {
+        Ok(Some(code)) => Some((ctl.invite(Some(&code))?, "friend", None)),
+        Ok(None) => Some((ctl.invite(None)?, "off", None)),
+        Err(_) => Some((ctl.invite(None)?, "address", None)),
     }
 }
 
@@ -1162,14 +1165,20 @@ async fn restart(State(admin): State<Admin>) -> Response {
     outcome(tokio::spawn(async move { ctl.restart().await }).await.unwrap_or_else(|_| Err("restart was interrupted".to_string())))
 }
 
-/// A fresh invite: a new owner setup code while unclaimed, an approval-required friend invite after.
+/// A fresh link: a new owner setup code while unclaimed; after that, Reset (or Turn on) the first
+/// space's standing invite link, whose old code then stops working.
 async fn new_invite(State(admin): State<Admin>) -> Response {
     let res = if admin.ctl.owner_claimed().await {
-        admin.ctl.friend_invite().await.map(|_| ())
+        admin.ctl.reset_standing_invite().await.map(|_| ())
     } else {
         admin.ctl.rotate_setup_code().await.map(|_| ())
     };
     outcome(res.map_err(str::to_string))
+}
+
+/// Turn off the standing invite link: its code stops working until the next Reset / Turn on.
+async fn invite_off(State(admin): State<Admin>) -> Response {
+    outcome(admin.ctl.turn_off_standing_invite().await.map_err(str::to_string))
 }
 
 #[derive(Deserialize)]
@@ -1999,7 +2008,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_shows_an_owner_invite_then_friend_invites_need_a_space_and_stop_refuses_the_api() {
+    async fn start_shows_an_owner_invite_then_the_standing_link_needs_a_space_and_stop_refuses_the_api() {
         let (app, ctl, token, _launch, _dir) = admin(true).await;
         let session = login(&app, &token).await;
         let authed = |method: &'static str, path: &'static str| Call { cookie: Some(&session), ..Call::new(method, path) };
@@ -2028,16 +2037,35 @@ mod tests {
         let (_, _, st) = call(&app, authed("GET", "/admin/api/status")).await;
         assert_eq!((st["owner_claimed"].as_bool(), st["members"].as_i64()), (Some(true), Some(1)));
 
-        // Friend invites: need a space; then they are approval-required codes from the owner.
+        // The standing invite link: needs a space; then it is the owner's approval-required,
+        // never-expiring code — the same one the app shows (one per server).
         assert_eq!(call(&app, authed("POST", "/admin/api/invite")).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(call(&app, authed("POST", "/admin/api/invite/off")).await.0, StatusCode::INTERNAL_SERVER_ERROR);
         let owner_token = owner["token"].as_str().unwrap();
-        let (status, _) = crate::tests::send(&api, "POST", "/api/servers", Some(owner_token), Some(json!({ "name_ciphertext": "AAAA" }))).await;
+        let (status, made) = crate::tests::send(&api, "POST", "/api/servers", Some(owner_token), Some(json!({ "name_ciphertext": "AAAA" }))).await;
         assert_eq!(status, StatusCode::OK);
+        let server_id = made["server_id"].as_str().or(made["id"].as_str()).expect("server id").to_string();
+        let standing = || async { ctl.standing_invite().await.unwrap() };
+        let invite = standing().await.expect("made on first ask");
+        let (kind, approval, inviter, expires, max_uses): (String, i64, String, Option<i64>, Option<i64>) =
+            sqlx::query_as("SELECT kind, requires_approval, inviter_id, expires_at, max_uses FROM invites WHERE code = $1").bind(&invite).fetch_one(&ctl.state.db).await.unwrap();
+        assert_eq!((kind.as_str(), approval, inviter.as_str(), expires, max_uses), ("code", 1, owner["user_id"].as_str().unwrap(), None, None));
+        let (_, app_view) = crate::tests::send(&api, "GET", &format!("/api/servers/{server_id}/standing-invite"), Some(owner_token), None).await;
+        assert_eq!(app_view["code"], invite.as_str(), "the page and the app show the same link");
+        // Reset: a new code, the old one is dead.
         assert_eq!(call(&app, authed("POST", "/admin/api/invite")).await.0, StatusCode::OK);
-        let (invite, _) = ctl.status().friend_invite.unwrap();
-        let (kind, approval, inviter): (String, i64, String) =
-            sqlx::query_as("SELECT kind, requires_approval, inviter_id FROM invites WHERE code = $1").bind(&invite).fetch_one(&ctl.state.db).await.unwrap();
-        assert_eq!((kind.as_str(), approval, inviter.as_str()), ("code", 1, owner["user_id"].as_str().unwrap()));
+        let fresh = standing().await.unwrap();
+        assert_ne!(fresh, invite);
+        assert_eq!(signup("late", Some(invite)).await.0, StatusCode::FORBIDDEN);
+        // Turn off: no link at all, and none made on the next status poll; the page says so.
+        assert_eq!(call(&app, authed("POST", "/admin/api/invite/off")).await.0, StatusCode::OK);
+        assert_eq!(standing().await, None);
+        let (_, _, st) = call(&app, authed("GET", "/admin/api/status")).await;
+        assert!(st["invite"].is_null() || st["invite"]["kind"] == "off", "{st}");
+        assert_eq!(signup("after", Some(fresh)).await.0, StatusCode::FORBIDDEN);
+        // Turn on (the same button as Reset): a new code.
+        assert_eq!(call(&app, authed("POST", "/admin/api/invite")).await.0, StatusCode::OK);
+        assert!(standing().await.is_some());
 
         // Stop: the API refuses everyone (health stays up), and the choice is remembered.
         assert_eq!(call(&app, authed("POST", "/admin/api/stop")).await.0, StatusCode::OK);

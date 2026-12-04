@@ -55,7 +55,7 @@ present on Android already; they are listed so nobody asks for them again.
 | Hosting a skwod from the app | Design | n/a | ✅ `HostWizardView`, `HostManager` | n/a | A Mac-only role. |
 | Keyboard shortcuts, hover rows, titlebar back/forward | Design | n/a | ✅ | n/a | |
 | Bold mentions, blue links | Design | ✅ | ✅ | ✅ in Android's own style | Android keeps SemiBold mentions and cyan links by the maintainer's choice. |
-| Link-preview "Add preview" chip | Functional | ✅ | ✅ | ✅ `LinkPreviewViews` | Already at parity. |
+| Link previews made automatically (0.55; was the "Add preview" chip) | Functional | ✅ | ✅ | ✅ `LinkPreviewViews` | At parity. |
 | Key-hold UI (accept / verify / block a changed key) | Functional | ✅ | ✅ | ✅ `ui/KeyHold.kt` | Already at parity. |
 | Pairing by code (paste the "Add a device" code) | Functional | ✅ | ✅ | ✅ `PairingCopy.PASTE_CODE` | Already at parity. |
 | Post song section | Functional | ✅ | ✅ | ✅ | Already at parity. |

@@ -273,7 +273,7 @@ struct NewDevicePairingSheet: View {
                 ProgressView().tint(.skAccent)
                 Text("Setting up this device…").font(.skCaption).foregroundStyle(.white.opacity(0.55))
             case .done:
-                Label("This device is linked.", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Label("This device is added to your account.", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
             case .failed(let why):
                 Label(why, systemImage: "exclamationmark.triangle.fill")
                     .font(.skBody).foregroundStyle(.orange).multilineTextAlignment(.center)

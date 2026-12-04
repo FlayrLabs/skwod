@@ -119,10 +119,13 @@ Unless the Android maintainer asks for it in the task you were given:
   - The connection notification's channel is `skwod.connection.quiet` at minimum importance (the
     old `skwod.connection` channel is deleted on start).
 
-  - Link previews are the sender's (0.54: "Add preview" in the composer, `LinkPreviewWire`), drawn as the
+  - Link previews are the sender's (0.54: "Add preview" in the composer; since 0.55, owner's call, made
+    automatically after a short pause once the person types or pastes a link; a link with a query keeps
+    "Add preview" unless a provider rebuilds it, `ComposerLinkPreview`,
+    `LinkPreviewWire`), drawn as the
     maintainer's card (`LinkPreviewCard`: cyan bar, pixel-font site, full-width picture). Sites whose pages
     don't describe themselves go through `LinkPreviewProviders` (fixed endpoints, host allowlists). While a card shows, the address itself is not repeated as text
-    (`LinkPolicy.withoutPreviewedLink`). Settings → Link previews turns "Add preview" off.
+    (`LinkPolicy.withoutPreviewedLink`). Settings → Link previews turns them off (its description states what the site sees).
 
   - Calls: their window fits the screen (`CallWindow`, `callInsets`), so the buttons clear the navigation bar.
 

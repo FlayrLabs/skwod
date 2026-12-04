@@ -152,7 +152,6 @@ struct DevicesView: View {
     @State private var markingLost: ErasedDevice?
     /// Devices a backup restore brought back that no other device has confirmed yet (M2).
     @State private var unconfirmed: [String] = []
-    @State private var showLink = false
     @State private var showAddDevice = false
     @State private var busy = false
     @ObservedObject private var deferred = DeferredRecoveries.shared
@@ -179,7 +178,7 @@ struct DevicesView: View {
                 ProgressView().tint(.skAccent)
             }
             if atLimit {
-                warningBox("You've reached the \(max)-device limit. Remove one to link another.")
+                warningBox("You've reached the \(max)-device limit. Remove one to add another.")
             }
             // A restore the user said "Decide later" to: still theirs to answer, from here.
             ForEach(putOff) { request in
@@ -225,15 +224,10 @@ struct DevicesView: View {
                 .disabled(atLimit || list == nil)
                 .accessibilityIdentifier("devices.addByQR")
             }
-            Button { showLink = true } label: {
-                Label("Link a device…", systemImage: "link.badge.plus").frame(maxWidth: .infinity).padding(.vertical, 2)
-            }
-            .controlSize(.large).buttonStyle(.glass).tint(.skAccent).disabled(atLimit || list == nil)
             Button("Done") { dismiss() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
         }
         .task { await load() }
         .onReceive(NotificationCenter.default.publisher(for: .skwodAccountChanged)) { _ in Task { await load() } }
-        .sheet(isPresented: $showLink, onDismiss: { Task { await load() } }) { DeviceLinkApproveSheet() }
         .sheet(isPresented: $showAddDevice, onDismiss: { Task { await load() } }) { AddDeviceSheet() }
         .sheet(item: $reviewing) { request in
             RecoveryApprovalSheet(request: request, onClose: { reviewing = nil }).environmentObject(app)
@@ -422,7 +416,7 @@ struct EraseDeviceSheet: View {
                     app.recoveryKeyPrompt = .manual
                 }
                 Button { showLink = true } label: {
-                    Text("Link another device").frame(maxWidth: .infinity).padding(.vertical, 2)
+                    Text("Add another device").frame(maxWidth: .infinity).padding(.vertical, 2)
                 }
                 .controlSize(.large).buttonStyle(.glass).tint(.skAccent)
                 Button("Erase anyway…", role: .destructive) { confirmUnsafe = true }
@@ -449,7 +443,7 @@ struct EraseDeviceSheet: View {
             Button("Cancel") { dismiss() }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.5))
         }
         .task { await load() }
-        .sheet(isPresented: $showLink, onDismiss: { Task { await load() } }) { DeviceLinkApproveSheet() }
+        .sheet(isPresented: $showLink, onDismiss: { Task { await load() } }) { AddDeviceSheet() }
         .confirmationDialog("Erase without a way back?", isPresented: $confirmUnsafe, titleVisibility: .visible) {
             Button("Erase anyway", role: .destructive) { unsafeAccepted = true }
         } message: {
@@ -650,7 +644,7 @@ struct DeviceSetupSheet: View {
     private var chooser: some View {
         AccountSheet(icon: "person.badge.key.fill", title: "Set up this device") {
             bodyText("Your account already has a device. Choose how to bring this one in.")
-            choice(icon: "link.badge.plus", title: "Link from another device",
+            choice(icon: "link.badge.plus", title: AddDeviceCopy.useOtherDevice,
                    caption: "Scan or type a code on a device you're signed in on.", id: "setup.link") { route = .link }
             choice(icon: "key.horizontal.fill", title: "Restore with your recovery key",
                    caption: "Brings back your identity, skwods and direct messages.", id: "setup.restore") { route = .restore }

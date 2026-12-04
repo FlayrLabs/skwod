@@ -172,4 +172,57 @@ class LinkPreviewProvidersTest {
         LinkPreviewRules.page(html, "https://example.com/")
         assertTrue((System.nanoTime() - start) / 1_000_000 < 1000)
     }
+
+    // 0.55 hotfix: an X post's preview tries every picture until one works.
+
+    @Test fun videoAndGifCoversAreAskedSmallToo() {
+        assertEquals("https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/A?format=webp&name=small",
+            LinkPreviewProviders.smallTwitterImage("https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/A?format=webp&name=large"))
+        assertEquals("https://pbs.twimg.com/tweet_video_thumb/A.jpg?name=small", LinkPreviewProviders.smallTwitterImage("https://pbs.twimg.com/tweet_video_thumb/A.jpg"))
+        assertEquals("https://example.com/media/A.jpg", LinkPreviewProviders.smallTwitterImage("https://example.com/media/A.jpg"))
+    }
+
+    @Test fun fxTwitterGivesEveryPictureInOrder() {
+        val body = """{"tweet":{"text":"t","author":{"name":"N","screen_name":"h","avatar_url":"https://pbs.twimg.com/profile_images/1/a.jpg"},"media":{"videos":[{"thumbnail_url":"https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/V.jpg"}],"all":[{"thumbnail_url":"https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/V.jpg"}]}}}""".toByteArray()
+        val p = LinkPreviewProviders.parse(LinkPreviewProviders.Kind.FX_TWITTER, body, "https://api.fxtwitter.com/h/status/1", LinkPreviewProviders.Provider.X)
+        assertEquals("https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/V.jpg?name=small", p.image)
+        assertEquals(listOf("https://pbs.twimg.com/profile_images/1/a.jpg"), p.fallbacks)
+    }
+
+    @Test fun mergeKeepsEveryOtherPictureAsAFallback() {
+        val a = LinkPreviewRules.Page(title = "t", image = "https://pbs.twimg.com/media/A?name=large")
+        val b = LinkPreviewRules.Page(image = "https://pbs.twimg.com/media/A.jpg?name=small",
+            fallbacks = listOf("https://pbs.twimg.com/profile_images/1/a.jpg", "https://pbs.twimg.com/media/A?name=large"))
+        val m = LinkPreviewProviders.merge(a, b)
+        assertEquals("https://pbs.twimg.com/media/A?name=large", m.image)
+        assertEquals(listOf("https://pbs.twimg.com/media/A.jpg?name=small", "https://pbs.twimg.com/profile_images/1/a.jpg"), m.fallbacks)
+        assertEquals(listOf("https://pbs.twimg.com/media/A?name=small", "https://pbs.twimg.com/media/A?name=large",
+            "https://pbs.twimg.com/media/A.jpg?name=small", "https://pbs.twimg.com/profile_images/1/a.jpg"),
+            LinkPreviewProviders.pictureCandidates(m, LinkPreviewProviders.Provider.X))
+        assertEquals(listOf(m.image!!) + m.fallbacks, LinkPreviewProviders.pictureCandidates(m, null))
+    }
+
+    @Test fun theSharedXPageGivesTheSmallRenditionFirst() {
+        val p = LinkPreviewProviders.parse(LinkPreviewProviders.Kind.PAGE, fixture("x-status.html"), "https://x.com/BarackObama/status/266031293945503744", LinkPreviewProviders.Provider.X)
+        assertEquals(listOf("https://pbs.twimg.com/media/A7EiDWcCYAAZT1D?format=webp&name=small", "https://pbs.twimg.com/media/A7EiDWcCYAAZT1D?format=webp&name=large"),
+            LinkPreviewProviders.pictureCandidates(p, LinkPreviewProviders.Provider.X))
+    }
+
+    @Test fun fallbackPicturesStayOnTheProvidersImageHosts() {
+        val body = """{"tweet":{"text":"t","author":{"name":"N","avatar_url":"https://tracker.example/a.jpg"},"media":{"photos":[{"url":"https://pbs.twimg.com/media/A.jpg"}]}}}""".toByteArray()
+        val p = LinkPreviewProviders.parse(LinkPreviewProviders.Kind.FX_TWITTER, body, "https://api.fxtwitter.com/h/status/1", LinkPreviewProviders.Provider.X)
+        assertEquals("https://pbs.twimg.com/media/A.jpg?name=small", p.image)
+        assertEquals(emptyList<String>(), p.fallbacks)
+    }
+
+    /** A provider's picture, and every redirect it gives, stays on that provider's image hosts. */
+    @Test fun aProvidersPictureNeverRedirectsOffItsImageHosts() {
+        val x = LinkPreviewProviders.Provider.X
+        assertTrue(LinkPreviewProviders.pictureHopAllowed("https://pbs.twimg.com/media/a.jpg", x))
+        assertFalse(LinkPreviewProviders.pictureHopAllowed("https://tracker.example/a.jpg", x))
+        assertFalse(LinkPreviewProviders.pictureHopAllowed("https://i.ytimg.com/vi/a.jpg", x))
+        assertTrue(LinkPreviewProviders.pictureHopAllowed("https://p16.tiktokcdn.com/a.jpg", LinkPreviewProviders.Provider.TIKTOK))
+        assertFalse(LinkPreviewProviders.pictureHopAllowed("https://tiktokcdn.com.evil.example/a.jpg", LinkPreviewProviders.Provider.TIKTOK))
+        assertTrue(LinkPreviewProviders.pictureHopAllowed("https://cdn.example.org/a.jpg", null))
+    }
 }

@@ -41,6 +41,23 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
     var mayInvite by remember { mutableStateOf(true) }
     LaunchedEffect(space.serverId) { model.mayCreateInvites(space.serverId)?.let { mayInvite = it } }
     val skwodLink = remember { model.skwodLink() }
+    // The server's standing invite link (never expires, approval needed): shown first.
+    var standing by remember { mutableStateOf<StandingInvite.State?>(null) }
+    var standingStatus by remember { mutableStateOf<String?>(null) }
+    var confirmTurnOff by remember { mutableStateOf(false) }
+    var standingBusy by remember { mutableStateOf(false) }
+    LaunchedEffect(space.serverId, mayInvite) {
+        if (mayInvite) model.standingInvite(space.serverId)?.let { standing = it }
+    }
+    fun changeStanding(action: StandingInvite.Action) = scope.launch {
+        standingBusy = true; standingStatus = null
+        val s = model.standingInvite(space.serverId, action)
+        if (s != null) {
+            standing = s
+            standingStatus = if (action == StandingInvite.Action.TURN_OFF) StandingInvite.TURNED_OFF else StandingInvite.RESET_DONE
+        } else standingStatus = StandingInvite.FAILED
+        standingBusy = false
+    }
 
     suspend fun refresh() {
         pending = try { model.client!!.listJoinRequests(space.serverId) } catch (_: Exception) { emptyList() }
@@ -96,8 +113,37 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
             Spacer(Modifier.height(6.dp))
             Text(InviteRule.NO_PERMISSION, color = inkA(0.65f), style = MaterialTheme.typography.bodySmall)
             skwodLink?.let { Spacer(Modifier.height(8.dp)); SkwodLinkRow(it) }
-        } else Card2 {
-            Text("Create an invite", color = SkInk, fontWeight = FontWeight.SemiBold)
+        } else {
+            Card2 {
+                Text(StandingInvite.TITLE, color = SkInk, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                val s = standing
+                val code = s?.code
+                when {
+                    s != null && s.enabled && code != null -> {
+                        Text(StandingInvite.CAPTION, color = inkA(0.6f), style = MaterialTheme.typography.labelSmall)
+                        CopyRow(inviteLink(code), ctx)
+                        Spacer(Modifier.height(6.dp))
+                        QrImage(inviteLink(code), sizeDp = 180)
+                        StandingInvite.waiting(s)?.let {
+                            Text(it, color = if (s.full) skTone(Color(0xFFFB923C)) else inkA(0.6f), style = MaterialTheme.typography.labelSmall)
+                        }
+                        Row {
+                            TextButton(enabled = !standingBusy, onClick = { changeStanding(StandingInvite.Action.RESET) }) { Text(StandingInvite.RESET) }
+                            TextButton(enabled = !standingBusy, onClick = { confirmTurnOff = true }) { Text(StandingInvite.TURN_OFF, color = skTone(Color(0xFFF87171))) }
+                        }
+                    }
+                    s != null && !s.enabled -> {
+                        Text(StandingInvite.OFF, color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(enabled = !standingBusy, onClick = { changeStanding(StandingInvite.Action.RESET) }) { Text(StandingInvite.TURN_ON) }
+                    }
+                    else -> CircularProgressIndicator()
+                }
+                standingStatus?.let { Text(it, color = SkAccent, style = MaterialTheme.typography.labelSmall) }
+            }
+            Spacer(Modifier.height(14.dp))
+            Card2 {
+            Text(StandingInvite.OTHER_INVITES, color = SkInk, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             Button(onClick = { mint("token") }, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Filled.Link, null); Spacer(Modifier.width(8.dp)); Text("One-time link (auto-join)")
@@ -128,6 +174,7 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
                 Text("Signing in on another device of yours? Use the Skwod link — no invite needed.",
                     color = inkA(0.5f), style = MaterialTheme.typography.labelSmall)
                 SkwodLinkRow(it)
+            }
             }
         }
         Spacer(Modifier.height(14.dp))
@@ -173,6 +220,18 @@ fun SecureJoinScreen(space: RealSpace, onClose: () -> Unit) {
             }
         }
     }
+
+    if (confirmTurnOff) AlertDialog(
+        onDismissRequest = { confirmTurnOff = false },
+        title = { Text("Turn off the invite link?") },
+        text = { Text("Nobody can use the current link any more. Turning it on again makes a new one.") },
+        confirmButton = {
+            TextButton(onClick = { confirmTurnOff = false; changeStanding(StandingInvite.Action.TURN_OFF) }) {
+                Text(StandingInvite.TURN_OFF, color = skTone(Color(0xFFF87171)))
+            }
+        },
+        dismissButton = { TextButton(onClick = { confirmTurnOff = false }) { Text("Cancel") } },
+    )
 }
 
 @Composable

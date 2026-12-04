@@ -970,7 +970,7 @@ private struct DrawerList: View {
         .sheet(isPresented: $showSkwodSettings) { DismissableSheet { ServerSettingsSheet() } }
         .sheet(isPresented: $showCreate) { CreateSpaceSheet { chat.addSpace($0) } }
         .sheet(item: $newChannelTarget) { srv in NewChannelSheet(server: srv, chat: chat) }
-        .sheet(item: $rolesTarget) { srv in DismissableSheet { RolesSheet(server: srv) } }
+        .sheet(item: $rolesTarget) { srv in DismissableSheet { RolesSheet(server: srv, canManage: chat.mayManageRoles(in: srv.serverId)) } }
         .alert("Couldn't rename the server", isPresented: Binding(get: { renameProblem != nil }, set: { if !$0 { renameProblem = nil } })) {
             Button("OK", role: .cancel) { renameProblem = nil }
         } message: { Text(renameProblem ?? "") }
@@ -1008,8 +1008,10 @@ private struct DrawerList: View {
                                     Label("Rename server…", systemImage: "pencil")
                                 }
                             }
-                            Button { rolesTarget = ServerRef(serverId: sp.serverId, name: sp.name) } label: {
-                                Label("Manage permissions", systemImage: "checkmark.shield")
+                            if chat.mayManageRoles(in: sp.serverId) {
+                                Button { rolesTarget = ServerRef(serverId: sp.serverId, name: sp.name) } label: {
+                                    Label("Manage permissions", systemImage: "checkmark.shield")
+                                }
                             }
                         }
                         Divider()

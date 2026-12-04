@@ -91,3 +91,34 @@ enum PairingCopy {
         max(0, Int(expiresAt) - Int(now.timeIntervalSince1970))
     }
 }
+
+/// One "Add a device" (0.55 hotfix), on the device already on the account. Two ways, one screen:
+/// the QR the new device scans (when the host allows it), or — secondary, and the only way when it
+/// doesn't — the new device signs in with username and password and shows a code that is scanned
+/// or typed here. Both are exactly as safe as before; only the names changed (no "link").
+enum AddDeviceCopy {
+    static let title = "Add a device"
+    static let where_ = "Profile → Devices → Add a device"
+    /// The secondary path while a QR is shown.
+    static let scanInstead = "Scan the new device's code instead"
+    static let showQRInstead = "Show a code for the new device instead"
+    /// Shown instead of the QR when the host doesn't allow it (or the skwod isn't reachable by its key).
+    static let noQR = "Sign in on the new device with your username and password, then scan its code here."
+    static let scanIntro = "On the new device, open Skwod and sign in to this Skwod with your username and password. It then shows a code. Scan it here, or type it. Only add a device you are holding: it will be able to read your new messages."
+    static let addButton = "Add device"
+    static let added = "Added. The new device is setting itself up."
+    static let notWaiting = "No device is waiting with that code. Check the code on the new device — it expires after 10 minutes."
+    static let notACode = "That isn't a Skwod device code."
+
+    // The new device (signed in with username and password, showing its code).
+    static let newDeviceTitle = "Add this device"
+    static let newDeviceInstruction = "Your account is already set up on another device. Open Skwod there, go to \(where_) → “\(scanInstead)”, and scan this — or type the code:"
+    static let useOtherDevice = "Use your other device"
+    static let useOtherDeviceInstead = "Use your other device instead"
+    static let alreadyHasDevice = "This account already has a device. Add this one from it: \(where_)."
+
+    // The request notice on the existing device.
+    static let requestTitle = "A device wants to join your account"
+    static let requestMessage = "Someone signed in to your account on a new device and is asking to add a device to your account. If that is you, open \(where_), choose “\(scanInstead)” and enter the code shown on the new device. If it isn't, change your password."
+    static let requestNotificationTitle = "Add a device?"
+}

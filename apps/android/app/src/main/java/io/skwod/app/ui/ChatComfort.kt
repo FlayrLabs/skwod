@@ -90,6 +90,9 @@ object ChatComfort {
     const val PINCH_GAIN = 2.0f
 
     /** Space kept between the newest message and the message box. */
+    /** A reaction under a message, easy to make out; grows with the pinched text size. */
+    const val REACTION_SP = 20
+
     val BOTTOM_GAP = 14.dp
 
     /**

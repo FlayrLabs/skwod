@@ -210,7 +210,9 @@ fun MessageRow(
                     heldName = actions?.heldName ?: { "this contact" })
             }
             if (reactions.isNotEmpty() && actions != null) {
-                Row(Modifier.padding(top = 3.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                androidx.compose.foundation.layout.FlowRow(Modifier.padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     for (r in reactions) {
                         val bg = if (r.mine) SkAccent.copy(alpha = 0.28f) else SkInk.copy(alpha = 0.08f)
                         Row(
@@ -220,8 +222,8 @@ fun MessageRow(
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            EmojiGlyph(r.emoji, 12.sp)
-                            if (r.count > 1) Text(" ${r.count}", color = inkA(0.7f), fontSize = 11.sp)
+                            EmojiGlyph(r.emoji, ChatComfort.REACTION_SP.sp)
+                            if (r.count > 1) Text(" ${r.count}", color = inkA(0.8f), fontSize = 14.sp)
                         }
                     }
                 }

@@ -53,6 +53,8 @@ class ConnectionService : Service() {
 
     override fun onDestroy() {
         running = false
+        // A status line posted while it was stopping would outlive it: no connection, no notice.
+        try { NotificationManagerCompat.from(this).cancel(Notifications.ID_CONNECTION) } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -91,6 +93,7 @@ class ConnectionService : Service() {
         fun stop(ctx: Context) {
             if (!gate.mayStop()) return       // on its way up: it stops itself once it has started
             try { ctx.applicationContext.stopService(Intent(ctx.applicationContext, ConnectionService::class.java)) } catch (_: Exception) {}
+            try { NotificationManagerCompat.from(ctx).cancel(Notifications.ID_CONNECTION) } catch (_: Exception) {}
         }
 
         /** Refresh the status line ("Connected directly", "Host is offline", …). */

@@ -250,7 +250,7 @@ class Build46Test {
 
     @Test fun onlyTheOpenSkwodHasItsActions() {
         assertEquals(listOf(SkwodMenu.Item.LOG_IN), SkwodMenu.items(isOpen = true, signedOut = true))
-        assertEquals(listOf(SkwodMenu.Item.LOG_IN), SkwodMenu.items(isOpen = false, signedOut = true))
+        assertEquals(listOf(SkwodMenu.Item.LOG_IN, SkwodMenu.Item.FORGET_SIGNED_OUT), SkwodMenu.items(isOpen = false, signedOut = true))
         assertEquals(listOf(SkwodMenu.Item.OPEN), SkwodMenu.items(isOpen = false, signedOut = false))
         val open = SkwodMenu.items(isOpen = true, signedOut = false)
         assertTrue(SkwodMenu.Item.SIGN_OUT in open && SkwodMenu.Item.REMOVE_FROM_DEVICE in open && SkwodMenu.Item.MUTE in open)

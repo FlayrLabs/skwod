@@ -351,7 +351,7 @@ object ServerMenu {
  * the core's `setInstanceName`); every member then sees that name beside the host key.
  */
 object SkwodMenu {
-    enum class Item { OPEN, LOG_IN, RENAME, MUTE, DEVICES, SIGN_OUT, REMOVE_FROM_DEVICE, REMOVE_DUPLICATE }
+    enum class Item { OPEN, LOG_IN, RENAME, MUTE, DEVICES, SIGN_OUT, REMOVE_FROM_DEVICE, REMOVE_DUPLICATE, FORGET_SIGNED_OUT }
 
     /** The core has `setInstanceName` (build 46). */
     const val RENAME_AVAILABLE = true
@@ -364,7 +364,8 @@ object SkwodMenu {
     fun items(isOpen: Boolean, signedOut: Boolean, duplicate: Boolean = false, instanceOwner: Boolean = false,
               renameAvailable: Boolean = RENAME_AVAILABLE): List<Item> {
         val base = when {
-            signedOut -> listOf(Item.LOG_IN)
+            // Signed out and not open: it can also just be taken off this phone ([AppModel.forgetSignedOut]).
+            signedOut -> listOfNotNull(Item.LOG_IN, Item.FORGET_SIGNED_OUT.takeIf { !isOpen })
             !isOpen -> listOf(Item.OPEN)
             else -> listOfNotNull(Item.RENAME.takeIf { instanceOwner && renameAvailable },
                 Item.MUTE, Item.DEVICES, Item.SIGN_OUT, Item.REMOVE_FROM_DEVICE)

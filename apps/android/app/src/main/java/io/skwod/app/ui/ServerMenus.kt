@@ -149,6 +149,7 @@ fun SkwodActionsMenu(
 ) {
     val model = AppModel.get(LocalContext.current)
     var muting by remember { mutableStateOf(false) }
+    var forgetting by remember { mutableStateOf(false) }
     var devices by remember { mutableStateOf(false) }
     var erase by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
@@ -170,11 +171,21 @@ fun SkwodActionsMenu(
             SkwodMenu.Item.REMOVE_DUPLICATE -> DropdownMenuItem(text = { Text("Remove this duplicate") },
                 onClick = { onDismiss(); model.removeDuplicate(w.localId) },
                 leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
+            SkwodMenu.Item.FORGET_SIGNED_OUT -> DropdownMenuItem(text = { Text("Remove from this phone", color = skTone(Color(0xFFF87171))) },
+                onClick = { onDismiss(); forgetting = true }, leadingIcon = { Icon(Icons.Filled.PhonelinkErase, null, tint = skTone(Color(0xFFF87171))) })
             SkwodMenu.Item.REMOVE_FROM_DEVICE -> DropdownMenuItem(text = { Text("Remove from this device", color = skTone(Color(0xFFF87171))) },
                 onClick = { onDismiss(); erase = true }, leadingIcon = { Icon(Icons.Filled.PhonelinkErase, null, tint = skTone(Color(0xFFF87171))) })
         }
     }
     if (muting) MuteDialog(model, MuteList.SKWOD) { muting = false }
+    if (forgetting) {
+        val scope = rememberCoroutineScope()
+        AlertDialog(onDismissRequest = { forgetting = false },
+            title = { Text("Remove ${w.displayName} from this phone?") },
+            text = { Text("You're signed out of it. This phone forgets it: its messages and keys here are deleted. Your account on it isn't touched, and nothing is sent to it. Your other Skwods stay as they are.") },
+            confirmButton = { TextButton(onClick = { forgetting = false; scope.launch { model.forgetSignedOut(w.localId) } }) { Text("Remove", color = skTone(Color(0xFFF87171))) } },
+            dismissButton = { TextButton(onClick = { forgetting = false }) { Text("Cancel") } })
+    }
     if (devices) DevicesDialog { devices = false }
     if (erase) EraseDeviceDialog(onClose = { erase = false }, onErased = { erase = false; onRemoved() })
     if (renaming) RenameOnHostDialog(initial = w.instanceName ?: "", onClose = { renaming = false })

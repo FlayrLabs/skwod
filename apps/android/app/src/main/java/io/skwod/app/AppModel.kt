@@ -2560,6 +2560,18 @@ class AppModel private constructor(private val ctx: Context) {
      * "Remove this duplicate": drop the RECORD of a second entry for a skwod and account this
      * phone has twice (never the open one). Its cache file and key are left on the phone.
      */
+    /**
+     * A skwod this phone is signed OUT of, and not the one open, taken off this phone: its record,
+     * cached messages and keys here go. Nothing is sent: the account and this device's entry on that
+     * skwod stay (signing in again later makes this phone a new device there). The open skwod is untouched.
+     */
+    suspend fun forgetSignedOut(localId: String): Boolean {
+        val w = workspaces.firstOrNull { it.localId == localId } ?: return false
+        if (!w.isSignedOut || current?.localId == localId) return false
+        forgetLocally(w, LocalData.Departure.ERASE, reactivate = false)
+        return true
+    }
+
     fun removeDuplicate(localId: String): Boolean {
         val w = workspaces.firstOrNull { it.localId == localId } ?: return false
         if (current?.localId == localId || !WorkspaceLabel.hasTwin(w, workspaces)) return false
@@ -2812,7 +2824,7 @@ class AppModel private constructor(private val ctx: Context) {
      * Delete what this phone holds for [w] — exactly the parts [LocalData.removedBy] names for
      * [why]. Local only: whether the device is still on the account was decided before this.
      */
-    private suspend fun forgetLocally(w: Workspace, why: LocalData.Departure): Boolean {
+    private suspend fun forgetLocally(w: Workspace, why: LocalData.Departure, reactivate: Boolean = true): Boolean {
         val parts = LocalData.removedBy(why)
         val live = current?.localId == w.localId
         val ended = if (LocalData.Part.SESSION_TOKEN in parts) endSession(w, if (live) baseUrl else null) else null
@@ -2842,6 +2854,7 @@ class AppModel private constructor(private val ctx: Context) {
         }
         AttachmentService.purgeCache(ctx)
         if (ended == null && w.nodeId != null) P2PManager.disconnect(w.id)
+        if (!reactivate) return current != null
         val next = workspaces.firstOrNull { !it.isSignedOut }
         if (next != null) { activate(next); return true }
         try { prefs.edit().remove("current").apply() } catch (_: Exception) {}

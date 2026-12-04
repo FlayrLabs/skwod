@@ -185,7 +185,7 @@ fun MessageRow(
     Column(
         Modifier.fillMaxWidth()
             .then(if (mentionsMe) Modifier.background(skTone(Color(0xFFFFA726)).copy(alpha = 0.08f)) else Modifier)
-            .messageLongPress(enabled = !isDeleted && actions != null) { menu = true }
+            .messageLongPress(enabled = !isDeleted && actions != null, skip = { reactorsOf != null }) { menu = true }
             .semantics { if (!isDeleted && actions != null) onLongClick("Message actions") { menu = true; true } }
             .padding(start = ChatComfort.ROW_START, end = 6.dp).padding(top = if (grouped) 1.dp else 10.dp, bottom = 1.dp)
     ) {
@@ -302,7 +302,8 @@ fun MessageRow(
  * a little (a scroll, a swipe of the pager), touching a conversation that is still gliding, lifting early or a second finger cancels it.
  * Once it fires, the rest of that gesture is consumed so the child does not also see a tap.
  */
-fun Modifier.messageLongPress(enabled: Boolean, onLongPress: () -> Unit): Modifier = composed {
+fun Modifier.messageLongPress(enabled: Boolean, skip: () -> Boolean = { false }, onLongPress: () -> Unit): Modifier = composed {
+    val skipNow by rememberUpdatedState(skip)
     val latest by rememberUpdatedState(onLongPress)
     val haptic = LocalHapticFeedback.current
     val moving by rememberUpdatedState(LocalChatMoving.current)
@@ -319,7 +320,8 @@ fun Modifier.messageLongPress(enabled: Boolean, onLongPress: () -> Unit): Modifi
                         (c.position - down.position).getDistance() > viewConfiguration.touchSlop * ChatComfort.HOLD_DRIFT || moving()) cancelled = true
                 }
             }
-            if (finished != null || cancelled || moving()) return@awaitEachGesture
+            // A held reaction already opened "who reacted": the message menu stays shut.
+            if (finished != null || cancelled || moving() || skipNow()) return@awaitEachGesture
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             latest()
             do {

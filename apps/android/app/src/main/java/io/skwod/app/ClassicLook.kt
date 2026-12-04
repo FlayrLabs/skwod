@@ -31,7 +31,8 @@ import androidx.compose.ui.window.DialogWindowProvider
 object ClassicLook {
     /** The iPhone's base: rgb(0.055, 0.06, 0.085). */
     val Base = Color(0xFF0E0F16)
-    val CardGlass = Color(0x1FFFFFFF)
+    // Dark, see-through slate (not white at low alpha): a screen that sets its own alpha on it stays dark.
+    val CardGlass = Color(0xA6262838)
     val BarGlass = Color(0x14FFFFFF)
     val DialogGlass = Color(0xC41A1B26)
     val Link = Color(0xFF8AB4FF)
@@ -45,7 +46,7 @@ object ClassicLook {
         secondary = Color(0xFFB8B8B8), onSecondary = Color.Black,
         background = Base, onBackground = Color.White,
         surface = Color(0xFF161824), onSurface = Color.White,
-        surfaceVariant = Color(0x1FFFFFFF), onSurfaceVariant = Color(0xFFD0D0D8),
+        surfaceVariant = Color(0xA6262838), onSurfaceVariant = Color(0xFFD0D0D8),
         outline = Color(0x40FFFFFF), outlineVariant = Color(0x1FFFFFFF),
         surfaceContainerLowest = Base, surfaceContainerLow = CardGlass,
         surfaceContainer = DialogGlass, surfaceContainerHigh = DialogGlass, surfaceContainerHighest = DialogGlass,

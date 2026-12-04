@@ -102,6 +102,7 @@ private fun AppearanceSettings() {
         }
     }
     ThemeRow(settings)
+    SongAppRow(settings)
     SettingRow("CRT screen effect",
         "Scanlines, phosphor stripes, a soft vignette and grain, like an old analogue display.",
         settings.crtLook) { settings.crtLook = it }
@@ -126,6 +127,28 @@ private fun ThemeRow(settings: AppSettings) {
                 for (l in Look.entries) DropdownMenuItem(
                     text = { Text(l.label + if (l == settings.look) "  ✓" else "") },
                     onClick = { open = false; settings.look = l })
+            }
+        }
+    }
+}
+
+/** Settings → Appearance → Songs: the app a song shared in a chat opens in. */
+@Composable
+private fun SongAppRow(settings: AppSettings) {
+    var open by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Songs open in", color = SkInk)
+            Text(if (settings.songApp == SongApp.SPOTIFY) "Spotify finds the song by its title and artist. Now and then it may pick another version, or not have it."
+                else "Songs shared in chats open in Apple Music.",
+                color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
+        }
+        Box {
+            TextButton(onClick = { open = true }) { Text("${settings.songApp.label} ▾", color = SkAccent) }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                for (a in SongApp.entries) DropdownMenuItem(
+                    text = { Text(a.label + if (a == settings.songApp) "  ✓" else "") },
+                    onClick = { open = false; settings.songApp = a })
             }
         }
     }

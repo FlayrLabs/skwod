@@ -305,18 +305,26 @@ private fun FileAttachment(a: ChatAttachment) {
 internal fun MusicContent(t: MusicTrack, playable: Boolean = false, clip: MusicClip? = null) {
     val ctx = LocalContext.current
     val openUrl = t.safeUrl
+    val spotify = AppSettings.get(ctx).songApp == SongApp.SPOTIFY
+    val open: (() -> Unit)? = if (spotify && SpotifySong.query(t).isNotEmpty()) ({ SpotifySong.open(ctx, t) })
+        else openUrl?.let { url -> { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }; Unit } }
     Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)
         // The URL comes from the sender: it is offered only if it is on one of Apple's own
         // hosts (https, no credentials, default port) — the same allowlist as the Apple app.
-        .then(openUrl?.let { url -> Modifier.clickable { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } } } ?: Modifier)
+        .then(open?.let { Modifier.clickable(onClick = it) } ?: Modifier)
         ) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.MusicNote, null, tint = Color(0xFFFA57A5), modifier = Modifier.size(26.dp))
             Spacer(Modifier.width(12.dp))
             Column {
                 Text(t.title, color = SkInk, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
-                Text(t.artist.ifBlank { "Apple Music" }, color = inkA(0.5f),
+                Text(t.artist.ifBlank { if (spotify) "Song" else "Apple Music" }, color = inkA(0.5f),
                     style = MaterialTheme.typography.labelSmall)
+                if (spotify && open != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Open in Spotify", color = SkAccent, style = MaterialTheme.typography.labelSmall)
+                    Text("Search", color = SkAccent, style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.clickable { SpotifySong.search(ctx, t) }.padding(horizontal = 14.dp, vertical = 8.dp))
+                }
             }
             // A post's song plays here (build 55), the part its author chose.
             if (playable) { Spacer(Modifier.width(12.dp)); PostSongButton(t, clip) }

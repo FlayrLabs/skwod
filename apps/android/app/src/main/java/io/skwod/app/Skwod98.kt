@@ -132,7 +132,7 @@ fun TitleStrip98(modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically) {
         androidx.compose.foundation.Image(rememberAppLogo(), null, Modifier.size(18.dp))
         Spacer(Modifier.width(6.dp))
-        Text(Skwod98.NAME, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        Text(Look.SKWOD98.label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
     }
 }
 

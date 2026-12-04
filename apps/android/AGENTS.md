@@ -120,6 +120,9 @@ Unless the Android maintainer asks for it in the task you were given:
 
   - The connection bubble is tight around its words and sits at the bottom right, never beside the name (`ConnectionPillFace`, `YouBarRow`).
 
+  - Settings → Appearance → Songs open in: Apple Music or Spotify (`SongApp`, `SpotifySong`). Sending a song is unchanged; Spotify is only
+    given the title and artist, on tap.
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

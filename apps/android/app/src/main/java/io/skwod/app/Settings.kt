@@ -40,6 +40,12 @@ class AppSettings(ctx: Context) {
         get() = squidEmojiFlag.value
         set(v) { squidEmojiFlag.value = v }
 
+    /** Settings → Appearance → Songs. Live. */
+    private val songAppState = androidx.compose.runtime.mutableStateOf(SongApp.of(prefs.getString("songApp", null)))
+    var songApp: SongApp
+        get() = songAppState.value
+        set(v) { songAppState.value = v; prefs.edit().putString("songApp", v.name).apply() }
+
     /** Settings → Appearance → Emoji: the phone's own, blobs, or squid faces (with blobs for the rest). */
     var emojiChoice: EmojiChoice
         get() = EmojiChoice.of(blob = blobEmoji, squid = squidEmoji)

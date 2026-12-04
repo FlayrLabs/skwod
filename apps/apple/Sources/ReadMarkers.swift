@@ -11,6 +11,18 @@ final class ReadMarkerStore {
     @ObservationIgnored private var loaded: Set<String> = []
     @ObservationIgnored private var writes: [String: Task<Void, Never>] = [:]
     @ObservationIgnored weak var app: AppState?
+    /// macOS: what the open conversation showed while the app was behind (`markRead`).
+    @ObservationIgnored private var heldWhileAway: [String: UnreadItem] = [:]
+
+    /// macOS: back in front — what was on screen meanwhile is read now, if that conversation is
+    /// still the one open.
+    func cameToFront(focusedTopic: String?) {
+        let held = heldWhileAway
+        heldWhileAway = [:]
+        for (conversationId, item) in held where focusedTopic == "channel:\(conversationId)" || focusedTopic == "dm:\(conversationId)" {
+            markRead(conversationId, upTo: item)
+        }
+    }
 
     private func key(_ conversationId: String) -> String? {
         guard let bound = app?.bound, !conversationId.isEmpty else { return nil }
@@ -44,9 +56,43 @@ final class ReadMarkerStore {
     /// a moment later (one write for a burst of arrivals).
     func markRead(_ conversationId: String, upTo item: UnreadItem) {
         guard let key = key(conversationId) else { return }
+        #if os(macOS)
+        // Next version: on the Mac, "the reader saw it" needs the app in front (`MacFocus`), not
+        // only an active scene: a message arriving in the open conversation while the user is in
+        // another app stays unread (badge, bold) until they come back — then it is marked.
+        if let app, !app.realtime.appActive {
+            heldWhileAway[conversationId] = heldWhileAway[conversationId].map { $0.createdAt >= item.createdAt ? $0 : item } ?? item
+            return
+        }
+        #endif
         let next = UnreadRule.advanced(markers[key], to: item)
         guard next != markers[key] else { return }
         markers[key] = next
+        // Next version: the indicators count again, and the account's other devices are told
+        // (rarely: `ReadsSyncRule`).
+        if let wid = app?.bound?.workspaceId { ReadsSync.noteRead(workspaceId: wid, conversationId: conversationId, marker: next) }
+        UnreadCenter.shared.markerMoved(conversationId)
+        persist(key, conversationId: conversationId)
+    }
+
+    /// Next version: read markers one of this account's other devices handed over (`reads.v1`),
+    /// merged forward only (`ReadsWire.merged`). Not handed on again. Returns the conversations
+    /// whose marker moved.
+    func mergeFromSibling(_ incoming: [String: ReadMarker]) async -> [String] {
+        var moved: [String] = []
+        for (conversationId, marker) in incoming {
+            // What this device stored first: a marker it has not read yet must not be overwritten
+            // by an older one.
+            await load(conversationId)
+            guard let key = key(conversationId), isLoaded(conversationId), let next = ReadsWire.merged(markers[key], marker) else { continue }
+            markers[key] = next
+            moved.append(conversationId)
+            persist(key, conversationId: conversationId)
+        }
+        return moved
+    }
+
+    private func persist(_ key: String, conversationId: String) {
         writes[key]?.cancel()
         writes[key] = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(600))

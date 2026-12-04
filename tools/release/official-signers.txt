@@ -1,0 +1,12 @@
+# The official signing identities of Skwod's released apps (public values, no secrets).
+# package-release.sh and publish-release.sh refuse an artifact signed by anything else
+# (tools/release/check-signers.sh), and docs/SECURITY.md "Checking a first install" publishes
+# the same values for people checking a first download. tools/release/test-official-signers.sh
+# keeps this file, docs/SECURITY.md and the site's app-link pin in step.
+#
+# Android: SHA-256 of the release apk's signing certificate, as `apksigner verify --print-certs`
+# prints it (read from the published skwod-56.apk on 2026-12-03; the same value as the site's
+# assetlinks.json).
+android_cert_sha256=5aa63ff4af892987e31ae780c076f783bde898684a6ea2cc86958b85ef34051f
+# Apple: the Developer ID team that signs the Mac app and DMG (TeamIdentifier in `codesign -dv`).
+apple_team_id=NRNU83UJ68

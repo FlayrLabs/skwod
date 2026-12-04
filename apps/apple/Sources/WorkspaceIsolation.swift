@@ -180,6 +180,29 @@ enum AttachmentCacheName {
     }
 }
 
+/// Every file of one skwod's cache (audit M2): the cache, its SQLite side files, and every copy
+/// the core set aside because it would not open under its key — `<file>.unreadable` and, since
+/// an earlier copy is never replaced, `<file>.unreadable-<n>`, each with its own side files. A
+/// set-aside copy still holds a keyed identity, so erasing a skwod deletes it too, and it is
+/// kept out of backups like the cache itself.
+enum CacheFiles {
+    static let sideSuffixes = ["", "-wal", "-shm", "-journal"]
+
+    /// `names`: the file names in the cache's directory.
+    static func all(cachePath: String, names: [String]) -> [String] {
+        let url = URL(fileURLWithPath: cachePath)
+        let dir = url.deletingLastPathComponent()
+        let aside = url.lastPathComponent + ".unreadable"
+        return sideSuffixes.map { cachePath + $0 }
+            + names.filter { $0.hasPrefix(aside) }.sorted().map { dir.appendingPathComponent($0).path }
+    }
+
+    static func all(cachePath: String) -> [String] {
+        let dir = URL(fileURLWithPath: cachePath).deletingLastPathComponent().path
+        return all(cachePath: cachePath, names: (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
+    }
+}
+
 /// Which images someone else chose are decoded at all (Apple A15). ImageIO reads dozens of
 /// formats — TIFF, PSD, camera RAW, ICNS, PDF-backed ones — each a parser fed by a stranger.
 /// Only what phones and the app itself produce is decoded, and nothing above what a phone

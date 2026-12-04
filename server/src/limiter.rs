@@ -126,6 +126,12 @@ impl RateLimiter {
         self.windows.lock().expect("limiter lock").map.remove(stored_key(key).as_ref());
     }
 
+    /// Start over every window whose key starts with `prefix` (tests: "a minute later").
+    #[cfg(test)]
+    pub(crate) fn forget_prefix(&self, prefix: &str) {
+        self.windows.lock().expect("limiter lock").map.retain(|k, _| !k.starts_with(prefix));
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.windows.lock().expect("limiter lock").map.len()

@@ -108,7 +108,8 @@ non-zero on any failure):
 ```sh
 ./check-deps.sh                      # needs cargo-deny (cargo install --locked cargo-deny) and npm
 ./check-deps.sh --static-only        # the offline subset (says it is not the gate)
-tools/release/test-deny-expiry.sh && tools/release/test-sign-manifest.sh && deploy/test-verify-image.sh
+tools/release/test-deny-expiry.sh && tools/release/test-sign-manifest.sh && tools/release/test-official-signers.sh
+deploy/test-verify-image.sh && deploy/test-image-release-guard.sh
 ```
 
 `check-deps.sh` must exit 0: no RustSec advisory or yanked crate in `core/`, `server/` or
@@ -154,8 +155,8 @@ What it does, in order:
 3. `appcast.xml`, EdDSA-signed, enclosure → `…/releases/download/v<n>/Skwod-<n>-macos.zip`.
 4. Android release apk (release keystore) → `skwod-<n>.apk`, publisher-signed → `manifest.json`
    with the apk's url (`…/releases/download/v<n>/skwod-<n>.apk`), sha256 and signature, plus the
-   iOS TestFlight link — all of it inside the signed statement (`tools/release/sign-manifest.sh`),
-   together with an expiry and the source commit.
+   iOS TestFlight link and the macOS build number — all of it inside the signed statement
+   (`tools/release/sign-manifest.sh`), together with an expiry and the source commit.
 5. Verification: the archive signature with Sparkle's `sign_update --verify` and again against the
    `SUPublicEDKey` inside the built app; the **feed's own** signature (the trailing
    `sparkle-signatures` block) against that key with openssl; the manifest statement with
@@ -176,7 +177,10 @@ the output `UNVERIFIED-SOURCE-DO-NOT-PUBLISH` (also refused). `SKWOD_MANIFEST_VA
 (default 120) is how long the manifest statement counts as fresh — **publish a release, or
 re-sign and re-publish `manifest.json`, before it runs out**, or Android and iOS installs start
 saying they cannot confirm they are up to date. `SKWOD_SKIP_CORE=1` reuses a
-Rust core already built in the tree. `SKWOD_MAC_PROFILE=<file>` — see the keychain note below.
+Rust core already built in the tree; it is a dry run only (it needs `SKWOD_UNVERIFIED_SOURCE=1`,
+and the output is marked unpublishable), because nothing ties a reused core to the tag.
+The release apk must be signed by the official certificate (`tools/release/official-signers.txt`,
+checked by `tools/release/check-signers.sh`); the script stops otherwise. `SKWOD_MAC_PROFILE=<file>` — see the keychain note below.
 
 **3. Publish** — the irreversible step: from here installs update themselves within a day.
 
@@ -184,8 +188,14 @@ Rust core already built in the tree. `SKWOD_MAC_PROFILE=<file>` — see the keyc
 ./publish-release.sh <n>
 ```
 
-It re-checks the files (notarization tickets, build number, feed URLs), refuses to overwrite an
-existing release, runs `gh release create v<n> --repo FlayrLabs/skwod-releases --latest …` with the
+It re-checks the files (notarization tickets, Gatekeeper, build number, feed URLs, that the
+appcast carries a signature block, the manifest's signed statement against the pinned publisher
+key, and the official signers: the apk's certificate and the app's and DMG's Developer ID team,
+`tools/release/check-signers.sh`). It does **not** verify the Sparkle EdDSA signatures again:
+`package-release.sh` verified them with openssl when it built them. It finds the server image's
+digest for this build, verifies it with `deploy/verify-image.sh` (needs cosign 3+), and adds the
+digest, the signing identities and the public source tag to the release notes. It refuses to
+overwrite an existing release, runs `gh release create v<n> --repo FlayrLabs/skwod-releases --latest …` with the
 five files, then downloads `latest/download/appcast.xml` and `manifest.json` (and the zip and apk)
 the way the apps do and compares them byte for byte with what was built. It also warns if GitHub
 serves assets from a host the Android app does not allow redirects to (`REDIRECT_HOSTS` in
@@ -252,7 +262,12 @@ its SwiftPM checkout: `Sparkle/SUAppcastDriver.m`, `SPUUpdater.m`, `SUAppcastIte
   do not require the signature and ignore the block.
 - **Sparkle's limits.** Sparkle has no signed "this feed is current until <date>": an old,
   validly signed appcast can be served again, so a Mac can be held on an older-but-newer signed
-  build, or told nothing, and cannot tell (no equivalent of the manifest's `expires`). Sparkle
+  build, or told nothing, and cannot tell (no equivalent of the manifest's `expires`). From the
+  next version the Mac reads the manifest's signed statement as well (`macos.build`, `issued`,
+  `expires`; `UpdateFreshness` in `apps/apple/Sources/UpdateManifest.swift`): it remembers the
+  newest statement it has seen and says "Can't confirm Skwod is up to date", on automatic checks
+  too, when the statement is expired, older than one seen, unsigned, or names a build the feed
+  does not offer. That bounds a Mac freeze the way the statement bounds Android's. Sparkle
   also offers one key for archive and feed, no second signer, and no revocation; rotation means
   shipping a build that carries the new `SUPublicEDKey` signed with the old one.
 - **Freshness, Android and iOS: bounded, not solved.** The statement expires
@@ -310,7 +325,10 @@ holds the keys.
    PKCS#11).
 3. *Sign offline, publish online.* Build and sign on a machine without the `gh` login; carry
    `releases/<n>/` to the publishing machine, which holds no signing key and only runs
-   `publish-release.sh` (it already re-verifies every signature against the pinned public keys).
+   `publish-release.sh`. Today that script verifies the manifest statement against the pinned
+   key and checks the signers' identities, but only checks that the appcast carries a Sparkle
+   signature block; it would need the openssl checks `package-release.sh` runs on the archive
+   and the feed to be a full second key.
 4. *Rotation.* Each app accepts a **set** of publisher keys (current + next) instead of one:
    `UPDATE_PUBLIC_KEY_B64` / `publisherKeyB64` become lists, the statement names a key id, and a
    release signed by the current key introduces the next. Sparkle: ship the new `SUPublicEDKey`
@@ -342,7 +360,9 @@ failing `./check-deps.sh`; the commit id is inside the signed manifest statement
   `xcodebuild` is not told to refuse re-resolution.
 - **`SKWOD_SKIP_CORE=1`** ships whatever Rust core is already built in the tree, checked only
   for existence.
-- **Tags are not required to be signed**, and nothing checks that the tagged commit was reviewed.
+- **Tags are not required to be signed**, and nothing in `package-release.sh` checks that the
+  tagged commit was reviewed. (The server image does: `image-publish.yml` runs from `main` and
+  refuses a tagged commit that is not on it.)
 - **No CI runs the gate** for this product yet; `check-deps.sh` is CI-able (non-interactive,
   exit status) but is only enforced at packaging time.
 
@@ -367,52 +387,77 @@ failing `./check-deps.sh`; the commit id is inside the signed manifest statement
    whatever cannot be made deterministic.
 6. A second, independent builder reproduces each release before `publish-release.sh` runs.
 
-### The Docker image (audit M5)
+### The Docker image (audit M5; reworked after the 2026-12-03 audit, H1 and M11)
 
-**Workflow.** `.github/workflows/image.yml` in the public repository builds
+**Workflows.** Two files in the public repository. `.github/workflows/image.yml` builds
 `ghcr.io/flayrlabs/skwod-server` for linux/amd64 and linux/arm64, each on a native GitHub runner
-(no QEMU). It runs only on a `skwod-v<n>` tag: pushed, or re-run by hand with
-`gh workflow run image.yml -R FlayrLabs/skwod --ref skwod-v<n>`. It never runs for pull requests.
-`deploy/image-release-guard.sh` (tested by `deploy/test-image-release-guard.sh`) refuses unless
-`<n>` equals `CURRENT_PROJECT_VERSION` in `apps/apple/project.yml` and the tagged commit is on
-`main`, so a tag on an unreviewed commit gets no image.
+(no QEMU), and smoke-tests it. It runs only on a `skwod-v<n>` tag: pushed, or re-run by hand
+with `gh workflow run image.yml -R FlayrLabs/skwod --ref skwod-v<n>`. It never runs for pull
+requests. It then calls `.github/workflows/image-publish.yml` **as it is on `main`**
+(`uses: FlayrLabs/skwod/.github/workflows/image-publish.yml@main`), which publishes and signs.
 
-1. **Build and test, per architecture, with no registry credentials.** The image is built with no
-   cache, with SBOM and provenance (`mode=max`) attestations, as an OCI archive.
+Why two files: a tag runs the workflow files of the commit it points at, so a check inside
+`image.yml` could be deleted by whoever tags a commit that changes `image.yml`. `image-publish.yml`
+is read from `main`, checks out `main` and runs `main`'s `deploy/image-release-guard.sh`
+(tested by `deploy/test-image-release-guard.sh`): it refuses unless the caller is `image.yml`
+on a `skwod-v<n>` tag, `<n>` equals `CURRENT_PROJECT_VERSION` in `apps/apple/project.yml` at
+the tagged commit (and the build job's number), and the tagged commit is on `main`. Keyless
+signing certifies the called workflow, so the signature names
+`image-publish.yml@refs/heads/main`, and that is the identity hosts accept. A tag on an
+unreviewed commit can rewrite `image.yml` and sign something under its own identity, but not
+under that one.
+
+1. **Build and test, per architecture, with no registry credentials** (`image.yml`). The image is
+   built with no cache, with SBOM and provenance (`mode=max`) attestations, as an OCI archive.
    `deploy/smoke-test-image.sh` then runs that exact archive twice. The first run uses the Unraid
    template's flags, and the image must become healthy, print the one-time admin token, wait for
    Start, and run as 99:100. The second run uses the compose posture, started at once, and the
    bundled `livekit-server` must be running.
-2. **Publish** (the only job with `packages: write` and `id-token: write`). It runs behind the
-   `release` environment, so a maintainer approves each run. Before pushing anything it refuses a
-   build that is already published, or one that is not newer than the `org.opencontainers.image.version`
-   label of the current `latest`. All publishing shares one concurrency group (`image-publish`).
-   It then pushes the two tested
-   archives byte for byte (`<n>-amd64`, `<n>-arm64`), merges them into one multi-arch index tagged
-   `<n>-candidate`, and signs that digest keylessly: `cosign sign --yes …@sha256:<digest>`. That is a Fulcio
-   certificate bound to the workflow and its ref, with an entry in Rekor; there is no long-lived key
-   to steal. The job then checks the signature with `deploy/verify-image.sh`, the same check hosts
-   run. **Only then** does it tag that digest `<n>` and move `latest` to it, after checking once more that this only moves
-   it forward. The run summary prints the digest; put
-   it in the release notes.
-3. **Tags.** `<n>` is never overwritten; the workflow refuses. `latest` exists for Unraid's "check for updates" and always points at a
-   signed, smoke-tested build. Compose and VPS hosts still pin by digest (`SKWOD_IMAGE` is
-   required and has no default).
-4. **Hosts verify** with `deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@sha256:<digest>`
+2. **Publish** (`image-publish.yml`, the only job with `packages: write` and `id-token: write`).
+   It runs behind the `release` environment, so a maintainer approves each run. Before pushing
+   anything it refuses a build that is already published, or one that is not newer than the
+   `org.opencontainers.image.version` label of the current `latest`; a registry read that fails
+   stops the run (it is never read as "nothing published yet"). All publishing shares one
+   concurrency group (`image-publish`). It then pushes the two tested archives byte for byte
+   (`<n>-amd64`, `<n>-arm64`), merges them into one multi-arch index tagged `<n>-candidate`, and
+   signs that digest keylessly: `cosign sign --yes …@sha256:<digest>`. That is a Fulcio
+   certificate bound to the workflow and its ref, with an entry in Rekor; there is no long-lived
+   key to steal. The job then checks the signature with `deploy/verify-image.sh` (from `main`),
+   the same check hosts run. **Only then** does it tag that digest `<n>` and move `latest` to it,
+   after checking once more, failing closed, that this only moves it forward. The run summary
+   prints the digest.
+3. **After the image is published** (a release step, by hand): put the new build and its digest
+   in `deploy/image.lock` and the new number in the Unraid template's `<Repository>` and in
+   `docs/UNRAID.md` (`deploy/test-verify-image.sh` checks they agree), after
+   `deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@<digest>` passed. `publish-release.sh`
+   puts the digest in the release notes.
+4. **Tags.** `<n>` is never overwritten; the workflow refuses. The Unraid template names one `<n>`
+   (Unraid never checks a signature, so nothing changes until the host chooses an update and can
+   check it first; `docs/UNRAID.md`). `latest` exists for hosts who opt into Unraid's "check for
+   updates" and always points at a signed, smoke-tested build. Compose and VPS hosts pin by
+   digest (`SKWOD_IMAGE` is required and has no default).
+5. **Hosts verify** with `deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@sha256:<digest>`
    (cosign 3 or newer). It pins the signer to
-   `https://github.com/FlayrLabs/skwod/.github/workflows/image.yml@refs/tags/skwod-v<n>` (the
-   workflow path, the repository and a release-tag ref), with the certificate's GitHub
-   repository extension set to `FlayrLabs/skwod` and the issuer set to GitHub Actions. If the
-   workflow moves, change `IDENTITY_REGEXP` in that script in the same commit.
-5. **Repository settings this relies on.** `main` is protected. A tag ruleset lets only
-   maintainers create, move or delete `skwod-v*` tags. The `release` environment requires a
-   maintainer's approval. These live in the repository's settings, not in code. The GHCR
-   package `skwod-server` must be **public**, or hosts cannot pull it. The repository variable
-   `SKWOD_DEFAULT_PUSH_GATEWAY` (not a secret) is baked in as the built-in push gateway; when it is
-   empty, the workflow warns and the image has none (docs/PUSH.md).
-6. **Residual trust.** You still trust GitHub Actions and Sigstore. A compromised workflow run on
-   a release tag produces a validly signed image. Reproducible image builds (the plan
-   above, step 5) are what would let a host check the digest against source.
+   `https://github.com/FlayrLabs/skwod/.github/workflows/image-publish.yml@refs/heads/main`, or,
+   for the builds published before the change (45, 47, 48, 50 to 53, 55, 56), to `image.yml` on
+   that build's tag AND the exact commit it was built from (`--certificate-github-workflow-sha`;
+   a tag can be re-created or moved, a commit cannot), with the certificate's GitHub repository
+   extension set to `FlayrLabs/skwod` and the issuer set to GitHub Actions. Exact identities
+   only, no regular expression. If a workflow moves, change `NEW_IDENTITY` in that script, and
+   the copy in `docs/UNRAID.md`, in the same commit. Never add to the legacy list.
+6. **Repository settings this relies on** (they live in settings, not in code; the exact list is
+   in the owner runbook). `main` is protected. Nobody but the maintainers has the Write role:
+   GHCR grants package write to the repository as a whole, so any workflow on any pushed branch
+   can push a tag to the package (it cannot sign as `image-publish.yml@main`). A tag ruleset lets
+   only maintainers create, move or delete `skwod-v*` tags. The `release` environment requires a
+   maintainer's approval and only admits `skwod-v*` tags. The GHCR package `skwod-server` must be
+   **public**, or hosts cannot pull it. The repository variable `SKWOD_DEFAULT_PUSH_GATEWAY` (not
+   a secret) is baked in as the built-in push gateway; when it is empty, the workflow warns and
+   the image has none (docs/PUSH.md).
+7. **Residual trust.** You still trust GitHub Actions, Sigstore and whoever can merge to `main`.
+   A compromised workflow run of `image-publish.yml` on `main` produces a validly signed image.
+   Reproducible image builds (the plan above, step 5) are what would let a host check the digest
+   against source.
 
 ### The published Mac build keeps its secrets in the login keychain (L7)
 

@@ -325,6 +325,8 @@ final class ChatModel: ObservableObject {
             NotificationState.setSenders(senders, workspaceId: wid)
         }
         app.realtime.setTopics(topics)
+        // Next version: the "new" indicators count what joined the lists (and forget what left).
+        UnreadCenter.shared.listsChanged()
     }
     /// True when the skwod (home) rail icon is active — the list shows Direct Messages instead of a
     /// server's channels.

@@ -75,6 +75,8 @@ mod build52_tests;
 mod build53_tests;
 #[cfg(test)]
 mod build531_tests;
+#[cfg(test)]
+mod shipping_audit_tests;
 
 use clap::{Parser, Subcommand};
 use sqlx::any::AnyPoolOptions;
@@ -371,6 +373,40 @@ pub(crate) async fn open_db(data: &Path, database_url: Option<&str>) -> Result<D
     }
 }
 
+/// What `run` prints once hosting has started.
+async fn startup_report(ctl: &control::HostControl, fresh_code: Option<&str>) -> Vec<String> {
+    startup_lines(fresh_code, ctl.owner_claimed().await, ctl.invite(fresh_code).as_deref())
+}
+
+/// The lines behind [`startup_report`]. A container log is what people paste into forum posts
+/// and bug reports, and it is printed again on every start. So once the server has an owner it
+/// carries no link at all: the link is the server's address and, with local discovery on, the
+/// LAN key that only members are meant to hold. Invites are made in the app (or with New invite
+/// on the admin page) instead. Until then the first-run lines stay: whoever starts a fresh server
+/// needs the owner setup code, and the Mac host app learns the server's key from the link (once
+/// it owns the server it asks `/api/instance/p2p` instead).
+fn startup_lines(fresh_code: Option<&str>, owner_claimed: bool, invite: Option<&str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(code) = fresh_code {
+        lines.push("[skwod] fresh instance initialized. The first account to sign up with this code owns it:".to_string());
+        lines.push(format!("Join code: {code}"));
+        lines.push("(stored only as a hash — save it now)".to_string());
+    }
+    if owner_claimed {
+        lines.push("[skwod] Running. This server has an owner, so no invite link is printed here: make invites in the Skwod app, or with New invite on the admin page.".to_string());
+        return lines;
+    }
+    if let Some(link) = invite {
+        lines.push(format!("Invite: {link}"));
+        // The same invite in the app's own scheme, for tools that read this output (the Mac
+        // host app learns its node id from it) and for pasting into the app.
+        if let Ok(parsed) = skwod_net::invite::Invite::parse(link) {
+            lines.push(format!("App link: {parsed}"));
+        }
+    }
+    lines
+}
+
 async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_listen: String, wait_for_start: bool, p2p: P2pArgs) {
     if let Err(e) = privs::probe_writable(&data).and_then(|_| ensure_data_dir(&data)) {
         eprintln!("[skwod] {}", privs::explain_unwritable(&data, &e));
@@ -419,18 +455,8 @@ async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_
     if !wait_for_start || ctl.should_autostart().await {
         match ctl.start().await {
             Ok(fresh_code) => {
-                if let Some(code) = &fresh_code {
-                    println!("[skwod] fresh instance initialized. The first account to sign up with this code owns it:");
-                    println!("Join code: {code}");
-                    println!("(stored only as a hash — save it now)");
-                }
-                if let Some(link) = ctl.invite(fresh_code.as_deref()) {
-                    println!("Invite: {link}");
-                    // The same invite in the app's own scheme, for tools that read this output
-                    // (the Mac host app learns its node id from it) and for pasting into the app.
-                    if let Ok(invite) = skwod_net::invite::Invite::parse(&link) {
-                        println!("App link: {invite}");
-                    }
+                for line in startup_report(&ctl, fresh_code.as_deref()).await {
+                    println!("{line}");
                 }
             }
             Err(e) => {
@@ -550,6 +576,9 @@ fn main() {
     // volume's ownership if we were started as root, then stop being root. See `privs.rs`.
     match &cli.command {
         Command::Run { data, .. } => {
+            // The first line of every start names the version (the one the apps show; the
+            // image tag is the build number).
+            println!("[skwod] Skwod server {}", env!("CARGO_PKG_VERSION"));
             // Takes SKWOD_ADMIN_PASSWORD out of the environment while there is one thread, so
             // nothing this process starts (LiveKit) inherits it.
             admin::capture_env();
@@ -784,5 +813,51 @@ mod cli_tests {
             panic!()
         };
         assert_eq!((admin_listen.as_str(), wait_for_start), ("0.0.0.0:3477", true));
+    }
+
+    /// A shared container log must not hand out the server: once it has an owner, no start
+    /// prints a link (the address, or the members-only LAN key). First run still does.
+    #[test]
+    fn a_claimed_server_prints_no_invite_or_app_link_at_start() {
+        let node = skwod_net::SecretKey::generate().public();
+        let lan = Some(skwod_net::lan::LanKey([7; 16]));
+        let address = crate::p2p::invite_link_with(node, None, lan);
+        let leaks = |lines: &[String]| lines.iter().any(|l| l.contains("skwod.io/join") || l.contains("skwod://") || l.contains(&node.to_string()) || l.starts_with("Invite:") || l.starts_with("App link:"));
+
+        // Claimed: one line pointing at the app and the admin page, nothing usable.
+        let claimed = startup_lines(None, true, Some(&address));
+        assert!(!leaks(&claimed), "{claimed:?}");
+        assert_eq!(claimed.len(), 1);
+        assert!(claimed[0].starts_with("[skwod] ") && claimed[0].contains("admin page"), "{claimed:?}");
+
+        // First run (unclaimed, fresh code): the owner setup code and the link, as before.
+        let owner_link = crate::p2p::invite_link_with(node, Some("SKWD-AAAA-BBBB"), None);
+        let first = startup_lines(Some("SKWD-AAAA-BBBB"), false, Some(&owner_link));
+        assert!(first.contains(&"Join code: SKWD-AAAA-BBBB".to_string()), "{first:?}");
+        assert!(first.contains(&format!("Invite: {owner_link}")), "{first:?}");
+        assert!(first.iter().any(|l| l.starts_with("App link: skwod://join/")), "{first:?}");
+
+        // Unclaimed restart (code already shown once): the link still comes, so the Mac host
+        // app, which has no owner session yet, learns the server's key.
+        let unclaimed = startup_lines(None, false, Some(&address));
+        assert!(unclaimed.iter().any(|l| l.starts_with("Invite: ")), "{unclaimed:?}");
+    }
+
+    /// The decision follows the database: an owner recorded there switches the links off.
+    #[tokio::test]
+    async fn the_startup_report_follows_the_recorded_owner() {
+        let state = crate::tests::test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = control::HostControl::new(state.clone(), api::router(state.clone()), dir.path().to_path_buf(), None);
+        // p2p off here, so no link either way; unclaimed prints nothing at all.
+        assert!(startup_report(&ctl, None).await.is_empty());
+        sqlx::query("INSERT INTO instance_secrets (name, value, created_at) VALUES ('owner_user_id', $1, 0)")
+            .bind(b"alice".as_slice())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let lines = startup_report(&ctl, None).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("has an owner"), "{lines:?}");
     }
 }

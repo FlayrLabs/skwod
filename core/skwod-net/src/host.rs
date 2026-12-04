@@ -359,6 +359,19 @@ pub(crate) fn validate_livekit_request(parts: &hyper::http::request::Parts, has_
     if has_body || parts.headers.contains_key(TRANSFER_ENCODING) {
         return None; // a signaling request has no body; refusing one removes every length trick
     }
+    // Signaling only: GET on `/rtc` or a plain path under it (`/rtc/validate`, `/rtc/v1`). The
+    // same port also serves LiveKit's room-service API (`/twirp/...`), which a member's room
+    // token has no business reaching, even though LiveKit would check its grant (audit
+    // 2026-12-03, L22). No dot, percent or empty segment survives, so nothing normalises
+    // into another path upstream.
+    let path = parts.uri.path();
+    let rtc = path == "/rtc"
+        || path.strip_prefix("/rtc/").is_some_and(|rest| {
+            rest.split('/').all(|seg| !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
+        });
+    if parts.method != hyper::Method::GET || !rtc {
+        return None;
+    }
 
     // Credentials: collect EVERY one, wherever it is, then require exactly one.
     let mut tokens: Vec<String> = Vec::new();
@@ -777,35 +790,215 @@ impl Promoter {
     }
 }
 
-/// Connection stamps already used (single use), until their window has passed.
-#[derive(Default)]
-struct SpentProofs(Mutex<HashMap<SpentKey, Instant>>);
+/// Connection stamps already used (single use), for as long as their window still verifies.
+///
+/// Bounded, and not refusing new stamps because it is full (audit 2026-12-03, M7); a stamp is
+/// accepted twice only past the thresholds below, and then at most a few times per node. It
+/// used to refuse every stamp while it held [`SpentProofs::CAP`] live ones, and stamps for a
+/// window can be made ahead of time, so an unauthenticated attacker could keep it full and lock
+/// every new relayed connection out of the host. Past the documented thresholds the per-node
+/// counts saturate too, so refusals in that window climb again: the lock-out is priced (well
+/// over 2^38 hashes on one window), not removed.
+///
+/// - Stamps whose window no longer verifies (`pow::verify_for` takes the current window ± 1)
+///   are dropped: they cannot be presented again anyway. So at most three windows are live.
+/// - When the exact record is full, one entry goes from the window holding the MOST entries: an
+///   attacker pouring stamps into one window (a future one, made ahead of time, or the current
+///   one) evicts its own stamps, never another window's.
+/// - An evicted stamp is remembered in that window's Bloom filter ([`EvictedFilter`], 1 MiB,
+///   7 hashes, keyed per process) and refused if it comes back. A filter has no false
+///   negatives, so a remembered stamp is never accepted twice.
+/// - A filter's false positives refuse fresh honest stamps (the member retries), so a filter is
+///   never filled past [`EvictedFilter::MAX_REMEMBERED`] stamps, where that rate is about 0.6 %
+///   (1e-9 at 65,536). Past it the window **fails open**: further evictions are forgotten, and
+///   such a stamp could be presented again by the node it was made for (the node id is hashed
+///   into the stamp and authenticated by the handshake) until its window closes. That takes
+///   over 865,000 stamps (2^38 hashes) spent on one 10-minute window first. From then on each
+///   node id is admitted on a stamp of that window at most [`SATURATED_PER_NODE`] times,
+///   counted in a fixed-size count-min sketch ([`NodeCounts`]: no node is ever untracked), so
+///   a replay is bounded per node and a flood spends only its own nodes' allowance. The sketch
+///   only overcounts: an honest node is refused (and retries later) when its estimate reaches
+///   the cap through collisions, with probability under 1 % until about 730,000 admissions in
+///   that window after saturation (another 2^37 hashes), about 0.002 % at 260,000.
+/// - Memory stays bounded: the exact record plus at most three 1 MiB filters.
+struct SpentProofs(Mutex<Spent>);
 
-/// (member node id, stamp window, stamp nonce).
-type SpentKey = ([u8; 32], u64, u64);
+impl Default for SpentProofs {
+    fn default() -> Self {
+        Self::with_filter_limit(EvictedFilter::MAX_REMEMBERED)
+    }
+}
+
+struct Spent {
+    /// stamp window → what was spent in it.
+    by_window: std::collections::BTreeMap<u64, WindowRecord>,
+    /// Entries in all the exact sets.
+    len: usize,
+    keys: (std::collections::hash_map::RandomState, std::collections::hash_map::RandomState),
+    /// Stamps one window's filter remembers at most ([`EvictedFilter::MAX_REMEMBERED`]).
+    filter_limit: usize,
+}
+
+#[derive(Default)]
+struct WindowRecord {
+    /// (member node id, nonce), exactly.
+    exact: HashSet<([u8; 32], u64)>,
+    /// What had to be evicted from `exact`, approximately.
+    evicted: Option<EvictedFilter>,
+    /// How many stamps `evicted` holds.
+    remembered: usize,
+    /// Set once an eviction had to be forgotten (the filter was at its limit): from then on
+    /// admissions in this window are counted per node id, in `per_node`.
+    per_node: Option<NodeCounts>,
+}
+
+/// A count-min sketch of admissions per node id (see [`SpentProofs`]): 4 rows of 2^18
+/// saturating byte counters, 1 MiB. Never undercounts.
+struct NodeCounts(Box<[u8]>);
+
+impl NodeCounts {
+    const ROWS: usize = 4;
+    const WIDTH: usize = 1 << 18;
+
+    fn new() -> Self {
+        Self(vec![0u8; Self::ROWS * Self::WIDTH].into_boxed_slice())
+    }
+
+    fn cells(h: (u64, u64)) -> impl Iterator<Item = usize> {
+        (0..Self::ROWS).map(move |row| row * Self::WIDTH + (h.0.wrapping_add((row as u64).wrapping_mul(h.1 | 1)) % Self::WIDTH as u64) as usize)
+    }
+
+    fn estimate(&self, h: (u64, u64)) -> u8 {
+        Self::cells(h).map(|i| self.0[i]).min().unwrap_or(0)
+    }
+
+    fn add(&mut self, h: (u64, u64)) {
+        for i in Self::cells(h) {
+            self.0[i] = self.0[i].saturating_add(1);
+        }
+    }
+}
+
+/// Admissions per node id on stamps of one window once that window's filter is saturated
+/// (see [`SpentProofs`]): enough for honest reconnects within ten minutes.
+const SATURATED_PER_NODE: u8 = 4;
+
+/// A Bloom filter of evicted stamps (see [`SpentProofs`]).
+struct EvictedFilter(Box<[u64]>);
+
+impl EvictedFilter {
+    const BITS: u64 = 1 << 23;
+    const HASHES: u64 = 7;
+    /// Stamps one filter takes at most: its false-positive rate stays under 1 % (about 0.6 %).
+    const MAX_REMEMBERED: usize = 800_000;
+
+    fn new() -> Self {
+        Self(vec![0u64; (Self::BITS / 64) as usize].into_boxed_slice())
+    }
+
+    fn positions(h: (u64, u64)) -> impl Iterator<Item = usize> {
+        (0..Self::HASHES).map(move |i| (h.0.wrapping_add(i.wrapping_mul(h.1 | 1)) % Self::BITS) as usize)
+    }
+
+    fn insert(&mut self, h: (u64, u64)) {
+        for bit in Self::positions(h) {
+            self.0[bit / 64] |= 1 << (bit % 64);
+        }
+    }
+
+    fn contains(&self, h: (u64, u64)) -> bool {
+        Self::positions(h).all(|bit| self.0[bit / 64] & (1 << (bit % 64)) != 0)
+    }
+}
+
+impl Spent {
+    fn node_hash(&self, member: &[u8; 32]) -> (u64, u64) {
+        use std::hash::BuildHasher;
+        (self.keys.0.hash_one(("node", member)), self.keys.1.hash_one(("node", member)))
+    }
+
+    fn hash(&self, window: u64, entry: &([u8; 32], u64)) -> (u64, u64) {
+        use std::hash::BuildHasher;
+        (self.keys.0.hash_one((window, entry)), self.keys.1.hash_one((window, entry)))
+    }
+}
 
 impl SpentProofs {
     const CAP: usize = 65_536;
-    const KEEP: Duration = Duration::from_secs(3 * crate::pow::WINDOW_SECS);
 
-    /// Record the stamp; `false` if it was used before, or the record is full of live ones.
-    fn spend(&self, member: [u8; 32], stamp: (u64, u64), now: Instant) -> bool {
-        let mut used = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if used.len() >= Self::CAP {
-            used.retain(|_, at| now.duration_since(*at) < Self::KEEP);
-            if used.len() >= Self::CAP {
+    fn with_filter_limit(filter_limit: usize) -> Self {
+        Self(Mutex::new(Spent { by_window: Default::default(), len: 0, keys: Default::default(), filter_limit }))
+    }
+
+    /// Record the stamp; `false` if it was used before, if the filter of evicted stamps of its
+    /// window says it may have been, or if its window is saturated and this node id has used
+    /// its [`SATURATED_PER_NODE`] admissions there.
+    fn spend(&self, member: [u8; 32], stamp: (u64, u64), now_window: u64) -> bool {
+        let mut spent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut *spent;
+        let (window, nonce) = stamp;
+        let entry = (member, nonce);
+        // What can no longer verify.
+        while let Some((&w, _)) = s.by_window.first_key_value() {
+            if w.saturating_add(1) >= now_window {
+                break;
+            }
+            s.len -= s.by_window.remove(&w).map_or(0, |r| r.exact.len());
+        }
+        let h = s.hash(window, &entry);
+        if let Some(record) = s.by_window.get(&window) {
+            if record.exact.contains(&entry) || record.evicted.as_ref().is_some_and(|f| f.contains(h)) {
+                return false;
+            }
+            if record.per_node.as_ref().is_some_and(|counts| counts.estimate(s.node_hash(&member)) >= SATURATED_PER_NODE) {
                 return false;
             }
         }
-        used.insert((member, stamp.0, stamp.1), now).is_none()
+        while s.len >= Self::CAP {
+            // The fullest window gives up one entry, remembered in its filter.
+            let Some(fullest) = s.by_window.iter().max_by_key(|(_, r)| r.exact.len()).map(|(w, _)| *w) else { break };
+            let victim = {
+                let record = &s.by_window[&fullest];
+                *record.exact.iter().next().expect("the fullest window is not empty")
+            };
+            let vh = s.hash(fullest, &victim);
+            let record = s.by_window.get_mut(&fullest).expect("listed");
+            record.exact.remove(&victim);
+            // Past its limit the filter takes no more (fail open, see above).
+            if record.remembered < s.filter_limit {
+                record.evicted.get_or_insert_with(EvictedFilter::new).insert(vh);
+                record.remembered += 1;
+            } else if record.per_node.is_none() {
+                record.per_node = Some(NodeCounts::new());
+            }
+            s.len -= 1;
+        }
+        let nh = s.node_hash(&member);
+        let record = s.by_window.entry(window).or_default();
+        record.exact.insert(entry);
+        if let Some(counts) = &mut record.per_node {
+            counts.add(nh);
+        }
+        s.len += 1;
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len
+    }
+
+    #[cfg(test)]
+    fn holds_exactly(&self, member: [u8; 32], stamp: (u64, u64)) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).by_window.get(&stamp.0).is_some_and(|r| r.exact.contains(&(member, stamp.1)))
     }
 }
 
 /// Check a connection stamp for `member` against this host and spend it.
-fn accept_proof(host: &[u8; 32], member: &[u8; 32], stamp: &[u8], spent: &SpentProofs, now: Instant) -> bool {
+fn accept_proof(host: &[u8; 32], member: &[u8; 32], stamp: &[u8], spent: &SpentProofs, now_window: u64) -> bool {
     let Ok(stamp) = std::str::from_utf8(stamp) else { return false };
-    match crate::pow::verify_for(crate::pow::Purpose::Connection, host, member, stamp, crate::pow::current_window(), crate::pow::CONN_POW_BITS) {
-        Ok(pair) => spent.spend(*member, pair, now),
+    match crate::pow::verify_for(crate::pow::Purpose::Connection, host, member, stamp, now_window, crate::pow::CONN_POW_BITS) {
+        Ok(pair) => spent.spend(*member, pair, now_window),
         Err(_) => false,
     }
 }
@@ -883,7 +1076,7 @@ async fn accept_loop(endpoint: Endpoint, backend: Arc<dyn HostBackend>, slots: S
                     }
                     _ => None,
                 };
-                proven = stamp.is_some_and(|s| accept_proof(&host_id, peer.as_bytes(), &s, &spent, Instant::now()));
+                proven = stamp.is_some_and(|s| accept_proof(&host_id, peer.as_bytes(), &s, &spent, crate::pow::current_window()));
                 if !proven {
                     conn.close(4u32.into(), b"proof of work required");
                     return;
@@ -902,7 +1095,7 @@ async fn accept_loop(endpoint: Endpoint, backend: Arc<dyn HostBackend>, slots: S
             for old in evicted {
                 old.close(2u32.into(), b"replaced by a newer connection");
             }
-            serve_connection(conn, relayed, backend.clone(), id, slots.clone(), account.is_some(), (host_id, spent)).await;
+            serve_connection(conn, relayed, backend.clone(), id, slots.clone(), account.is_some(), (host_id, spent, proven)).await;
             // The node's standing ends with its (last) connection: a node id cannot be parked
             // as "signed in" and come back later to claim a member's treatment.
             let gone = slots.table().remove(id);
@@ -913,8 +1106,12 @@ async fn accept_loop(endpoint: Endpoint, backend: Arc<dyn HostBackend>, slots: S
     }
 }
 
-async fn serve_connection(conn: Connection, relayed: bool, backend: Arc<dyn HostBackend>, id: u64, slots: Slots, mut authenticated: bool, proofs: ([u8; 32], Arc<SpentProofs>)) {
+async fn serve_connection(conn: Connection, relayed: bool, backend: Arc<dyn HostBackend>, id: u64, slots: Slots, mut authenticated: bool, proofs: ([u8; 32], Arc<SpentProofs>, bool)) {
     let peer = conn.remote_id();
+    // One stamp per connection is spent into the record (audit M7): none more if the connection
+    // already paid at admission, and a connection cannot pour stamps into it stream by stream.
+    let stamped = Arc::new(std::sync::atomic::AtomicBool::new(proofs.2));
+    let proofs = (proofs.0, proofs.1);
     let voice = VoiceGate::new();
     let watcher = tokio::spawn(crate::member::log_path_changes(conn.clone(), "member", None));
     let mut streams = tokio::task::JoinSet::new();
@@ -969,7 +1166,7 @@ async fn serve_connection(conn: Connection, relayed: bool, backend: Arc<dyn Host
                     conn.close(1u32.into(), b"too many requests");
                     break;
                 }
-                let (backend, conn, voice, slots, proofs) = (backend.clone(), conn.clone(), voice.clone(), slots.clone(), proofs.clone());
+                let (backend, conn, voice, slots, proofs, stamped) = (backend.clone(), conn.clone(), voice.clone(), slots.clone(), proofs.clone(), stamped.clone());
                 streams.spawn(async move {
                     let mut kind = [0u8; 1];
                     // A stream that never says what it is does not hold a task open.
@@ -983,10 +1180,19 @@ async fn serve_connection(conn: Connection, relayed: bool, backend: Arc<dyn Host
                         // The connection pays for its slot: among strangers it now gives way
                         // only to another that paid.
                         wire::KIND_PROOF => {
-                            if let Some(stamp) = read_proof(&mut recv).await {
-                                if accept_proof(&proofs.0, peer.as_bytes(), &stamp, &proofs.1, Instant::now()) {
-                                    slots.table().mark_proven(id);
-                                }
+                            use std::sync::atomic::Ordering;
+                            if stamped.swap(true, Ordering::SeqCst) {
+                                return;
+                            }
+                            let accepted = match read_proof(&mut recv).await {
+                                Some(stamp) => accept_proof(&proofs.0, peer.as_bytes(), &stamp, &proofs.1, crate::pow::current_window()),
+                                None => false,
+                            };
+                            if accepted {
+                                slots.table().mark_proven(id);
+                            } else {
+                                // Nothing was spent: a later stream may still bring a good one.
+                                stamped.store(false, Ordering::SeqCst);
                             }
                         }
                         _ => {}
@@ -1393,7 +1599,7 @@ mod tests {
     fn a_connection_stamp_is_checked_and_spent_once() {
         let (host, member) = ([1u8; 32], [2u8; 32]);
         let spent = SpentProofs::default();
-        let now = Instant::now();
+        let now = crate::pow::current_window();
         let stamp = crate::pow::solve_for(crate::pow::Purpose::Connection, &host, &member, crate::pow::current_window(), crate::pow::CONN_POW_BITS);
         assert!(!accept_proof(&host, &[3u8; 32], stamp.as_bytes(), &spent, now), "made for another node id");
         assert!(!accept_proof(&[9u8; 32], &member, stamp.as_bytes(), &spent, now), "made for another host");
@@ -1402,6 +1608,159 @@ mod tests {
         assert!(!accept_proof(&host, &member, request.as_bytes(), &spent, now), "a sign-in stamp is not a connection stamp");
         assert!(accept_proof(&host, &member, stamp.as_bytes(), &spent, now));
         assert!(!accept_proof(&host, &member, stamp.as_bytes(), &spent, now), "single use");
+    }
+
+    /// Audit 2026-12-03, M7: a full record used to refuse every stamp — an unauthenticated
+    /// attacker who kept it full locked every new relayed connection out of the host.
+    #[test]
+    fn a_full_stamp_record_never_locks_newcomers_out_and_never_takes_a_stamp_twice() {
+        let w = 1_000u64;
+        let node = |tag: u8, i: usize| {
+            let mut n = [tag; 32];
+            n[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            n
+        };
+        let cap = SpentProofs::CAP;
+
+        // The attacker fills the record with CURRENT-window stamps, then twice as many again.
+        let spent = SpentProofs::default();
+        for i in 0..3 * cap {
+            assert!(spent.spend(node(0xEE, i), (w, i as u64), w));
+        }
+        assert_eq!(spent.len(), cap, "bounded");
+        // Fresh honest stamps of the current window still get in, every one of them.
+        for i in 0..1_000 {
+            assert!(spent.spend(node(0x22, i), (w, 7), w), "honest stamp {i} locked out");
+        }
+        // No attacker stamp, evicted or kept, is ever taken again.
+        for i in 0..3 * cap {
+            assert!(!spent.spend(node(0xEE, i), (w, i as u64), w), "stamp {i} replayed");
+        }
+        // Nor an honest one.
+        assert!(!spent.spend(node(0x22, 0), (w, 7), w));
+
+        // FUTURE-window stamps made ahead of time cannot push out the current window's.
+        let spent = SpentProofs::default();
+        for i in 0..100 {
+            assert!(spent.spend(node(0x22, i), (w, 1), w));
+        }
+        for i in 0..3 * cap {
+            assert!(spent.spend(node(0xEE, i), (w + 1, i as u64), w));
+        }
+        assert!((0..100).all(|i| spent.holds_exactly(node(0x22, i), (w, 1))), "the current window kept its stamps");
+        assert!(spent.spend(node(0x33, 0), (w, 1), w), "and a newcomer of the current window gets in");
+        assert!((0..3 * cap).all(|i| !spent.spend(node(0xEE, i), (w + 1, i as u64), w)), "no future stamp is taken twice");
+
+        // A record full of current-window stamps, then a flood of future ones: the current
+        // window is not given up as a whole (no floor), newcomers still get in.
+        let spent = SpentProofs::default();
+        for i in 0..cap {
+            assert!(spent.spend(node(0xEE, i), (w, i as u64), w));
+        }
+        for i in 0..cap {
+            assert!(spent.spend(node(0xDD, i), (w + 1, i as u64), w));
+        }
+        assert!(spent.spend(node(0x44, 0), (w, 9), w), "the current window is never closed");
+
+        // An OLDER (still valid) window filled up: the same, it pays for itself.
+        let spent = SpentProofs::default();
+        for i in 0..2 * cap {
+            assert!(spent.spend(node(0xEE, i), (w - 1, i as u64), w));
+        }
+        assert!(spent.spend(node(0x22, 0), (w, 7), w));
+        assert!(spent.spend(node(0x22, 0), (w - 1, 7), w), "a skewed honest client of the older window too");
+        assert!((0..2 * cap).all(|i| !spent.spend(node(0xEE, i), (w - 1, i as u64), w)));
+
+        // Stamps that can no longer verify are dropped as time moves on.
+        let spent = SpentProofs::default();
+        let honest = node(0x22, 0);
+        assert!(spent.spend(honest, (w, 1), w));
+        assert!(spent.spend(honest, (w + 1, 2), w + 1));
+        assert_eq!(spent.len(), 2);
+        assert!(spent.spend(honest, (w + 2, 3), w + 2));
+        assert_eq!(spent.len(), 2, "the stamp of window w no longer verifies at w + 2 and is gone");
+    }
+
+    /// Review of M7: forced evictions must not fill a window's filter until it refuses everyone.
+    /// Past its limit the filter takes no more (fail open): fresh stamps keep getting in, and
+    /// what it did remember is still refused.
+    #[test]
+    fn a_saturated_eviction_filter_fails_open() {
+        let w = 1_000u64;
+        let node = |tag: u8, i: usize| {
+            let mut n = [tag; 32];
+            n[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            n
+        };
+        let (cap, limit) = (SpentProofs::CAP, 1_000);
+        let spent = SpentProofs::with_filter_limit(limit);
+        // Three times the record, all in the current window: 2 × CAP evictions, far past the limit.
+        let pushed = 3 * cap;
+        for i in 0..pushed {
+            assert!(spent.spend(node(0xEE, i), (w, i as u64), w));
+        }
+        {
+            let g = spent.0.lock().unwrap();
+            assert_eq!(g.by_window[&w].remembered, limit, "the filter stops at its limit");
+        }
+        // Fresh honest stamps are accepted…
+        for i in 0..2_000 {
+            assert!(spent.spend(node(0x22, i), (w, 7), w), "honest stamp {i} refused");
+        }
+        // …and every stamp the record or the filter remembers is still refused: at least the
+        // exact record's worth plus the filter's.
+        let refused = (0..pushed).filter(|&i| !spent.spend(node(0xEE, i), (w, i as u64), w)).count();
+        assert!(refused >= limit, "remembered stamps stay refused ({refused})");
+    }
+
+    /// Coordinator decision on M7: past saturation, a replay is bounded per node id; other
+    /// nodes' fresh stamps still get in.
+    #[test]
+    fn past_saturation_a_replay_is_bounded_per_node() {
+        let w = 1_000u64;
+        let spent = SpentProofs::with_filter_limit(10);
+        // One attacker node pours stamps into the window until its filter is saturated.
+        let attacker = [0xEEu8; 32];
+        let mut nonce = 0u64;
+        while spent.0.lock().unwrap().by_window.get(&w).is_none_or(|r| r.per_node.is_none()) {
+            assert!(spent.spend(attacker, (w, nonce), w));
+            nonce += 1;
+        }
+        // From now on that node is admitted at most SATURATED_PER_NODE more times in this
+        // window, whether on replays (stamps evicted and forgotten) or on new stamps.
+        let already = {
+            let g = spent.0.lock().unwrap();
+            g.by_window[&w].per_node.as_ref().unwrap().estimate(g.node_hash(&attacker)) as usize
+        };
+        let admitted = (0..nonce + 1_000).filter(|&n| spent.spend(attacker, (w, n), w)).count();
+        assert_eq!(admitted + already, SATURATED_PER_NODE as usize, "a replaying node is bounded");
+        // Another node's fresh stamp is admitted, up to its own allowance.
+        let honest = [0x22u8; 32];
+        for n in 0..SATURATED_PER_NODE as u64 {
+            assert!(spent.spend(honest, (w, n), w), "fresh stamp {n} of another node");
+        }
+        assert!(!spent.spend(honest, (w, 99), w), "each node has its own allowance");
+        // The next window starts clean.
+        assert!(spent.spend(attacker, (w + 1, 0), w));
+
+        // More distinct node ids than the exact record holds: every one is counted (none is
+        // untracked), so a replaying node among them is still held to the cap.
+        let node = |i: u64| {
+            let mut n = [0x55u8; 32];
+            n[..8].copy_from_slice(&i.to_be_bytes());
+            n
+        };
+        let many = SpentProofs::CAP as u64 + 10_000;
+        for i in 0..many {
+            assert!(spent.spend(node(i), (w, 1_000_000 + i), w), "fresh stamp of node {i}");
+        }
+        let late = node(many + 1);
+        let admitted = (0..100u64).filter(|&n| spent.spend(late, (w, 5_000_000 + n), w)).count();
+        assert!(admitted <= SATURATED_PER_NODE as usize, "a node past the old CAP is still bounded ({admitted})");
+        // Fresh stamps of new honest nodes still get in, at the sketch's error bound (75,000
+        // admissions here: well under 0.01 % refused; allow 1 %).
+        let refused = (0..2_000u64).filter(|&i| !spent.spend(node(10_000_000 + i), (w, 9_000_000 + i), w)).count();
+        assert!(refused <= 20, "{refused} of 2000 fresh honest nodes refused");
     }
 
     #[test]
@@ -1508,6 +1867,33 @@ mod tests {
         assert!(check("GET", "/rtc?access_token=a.b.c", &[], true).is_none());
     }
 
+    /// Audit 2026-12-03, L22: any method and path used to be forwarded to LiveKit's HTTP port,
+    /// its room-service API included.
+    #[test]
+    fn only_signaling_gets_through_to_livekit() {
+        let t = token("skwod-chan-1");
+        let bearer = format!("Bearer {t}");
+        let auth: &[(&str, &str)] = &[("authorization", bearer.as_str())];
+        for path in ["/rtc", "/rtc/validate", "/rtc/v1", "/rtc/v1/validate"] {
+            assert!(check("GET", path, auth, false).is_some(), "{path}");
+        }
+        for (method, path) in [
+            ("POST", "/twirp/livekit.RoomService/ListRooms"),
+            ("GET", "/twirp/livekit.RoomService/ListRooms"),
+            ("POST", "/rtc"),
+            ("DELETE", "/rtc"),
+            ("GET", "/"),
+            ("GET", "/rtcx"),
+            ("GET", "/rtc/"),
+            ("GET", "/rtc//validate"),
+            ("GET", "/rtc/../twirp/livekit.RoomService/ListRooms"),
+            ("GET", "/rtc/%2e%2e/twirp"),
+            ("GET", "/rtc/./validate"),
+        ] {
+            assert!(check(method, path, auth, false).is_none(), "{method} {path}");
+        }
+    }
+
     #[test]
     fn ambiguous_credentials_are_rejected_not_guessed() {
         let (a, b) = (token("skwod-allowed"), token("skwod-forbidden"));
@@ -1550,15 +1936,15 @@ mod tests {
     fn only_a_real_websocket_handshake_keeps_the_stream_open() {
         let t = token("skwod-chan-1");
         let target = format!("/rtc?access_token={t}");
-        let not_ws: [(&str, &[(&str, &str)]); 4] = [
+        let not_ws: [(&str, &[(&str, &str)]); 3] = [
             // `Upgrade` to something else: must not leave a raw pipe behind.
             ("GET", &[("upgrade", "h2c"), ("connection", "Upgrade")]),
             // `Upgrade: websocket` without `Connection: upgrade`.
             ("GET", &[("upgrade", "websocket"), ("connection", "keep-alive")]),
             ("GET", &[("upgrade", "websocket")]),
-            // Not a GET.
-            ("POST", &[("upgrade", "websocket"), ("connection", "Upgrade")]),
         ];
+        // Not a GET: not forwarded at all (audit 2026-12-03, L22).
+        assert!(check("POST", &target, &[("upgrade", "websocket"), ("connection", "Upgrade")], false).is_none());
         for (method, headers) in not_ws {
             let r = check(method, &target, headers, false).unwrap();
             assert!(!r.websocket, "{method} {headers:?}");

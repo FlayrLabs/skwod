@@ -14,6 +14,9 @@
 //!   control characters, no `\` anywhere and no `%` or `@` in the authority. Scheme `ws`, `wss`,
 //!   `http` or `https`; no user name or password.
 //! - The core's own tunnel URL, compared whole after normalization, is accepted.
+//! - Anything else must be TLS (`wss` / `https`, audit L9): a cleartext URL would carry the
+//!   call token and the signalling in the clear past every network on the way. The one
+//!   exception is the Mac's own call server on its loopback address (below).
 //! - An IP literal is accepted only when it is global unicast (`skwod_net::endpoint::is_global`,
 //!   the rule the transport applies to host-signed addresses; it refuses every IPv6 form with an
 //!   embedded IPv4 address other than `::ffff:a.b.c.d`, which is judged by its IPv4 address).
@@ -137,7 +140,7 @@ fn answer(ip: IpAddr) -> IpAddr {
 }
 
 /// A name that is never public: single-label, `localhost`, or under a local suffix.
-fn local_name(name: &str) -> bool {
+pub(crate) fn local_name(name: &str) -> bool {
     !name.contains('.') || LOCAL_SUFFIXES.iter().any(|suffix| name.ends_with(suffix) || name == &suffix[1..])
 }
 
@@ -150,9 +153,10 @@ pub(crate) fn check(raw: &str, route: Route<'_>, resolved: Option<&[IpAddr]>) ->
             return Verdict::Ok(out);
         }
     }
+    let tls = matches!(u.scheme(), "wss" | "https");
     if let Some(ip) = ip_of(&u) {
         if skwod_net::endpoint::is_global(ip) {
-            return Verdict::Ok(out);
+            return if tls { Verdict::Ok(out) } else { Verdict::Refused };
         }
         // A Mac hosting its own skwod, signed in at its loopback address: its own call server.
         // Build 52 review (L1): on an explicit fact, not the URL's shape — the base must be the
@@ -168,7 +172,7 @@ pub(crate) fn check(raw: &str, route: Route<'_>, resolved: Option<&[IpAddr]>) ->
         return if own_loopback { Verdict::Ok(out) } else { Verdict::Refused };
     }
     let Some(name) = domain_of(&u) else { return Verdict::Refused };
-    if local_name(&name) {
+    if !tls || local_name(&name) {
         return Verdict::Refused;
     }
     match resolved {
@@ -294,6 +298,19 @@ mod tests {
         let lan: [IpAddr; 1] = ["64:ff9b::c0a8:107".parse().unwrap()];
         assert_eq!(check("wss://lk.example.org", P2P, Some(&lan)), Verdict::Refused, "64:ff9b::192.168.1.7");
         assert_eq!(check("ws://[64:ff9b::808:808]:7880", P2P, None), Verdict::Refused, "never for a literal");
+    }
+
+    /// Audit L9: a call server the host hands out must be TLS, except the tunnel and the Mac's
+    /// own loopback call server.
+    #[test]
+    fn a_cleartext_call_server_is_refused() {
+        for raw in ["ws://8.8.8.8:7880", "http://8.8.8.8:7880", "ws://lk.example.org", "WS://lk.example.org", "http://[2606:4700::1111]"] {
+            for route in [P2P, P2P_BARE, REMOTE] {
+                assert_eq!(check(raw, route, Some(PUBLIC)), Verdict::Refused, "{raw} via {route:?}");
+            }
+        }
+        assert_eq!(check("https://8.8.8.8", REMOTE, None), Verdict::Ok("https://8.8.8.8".into()));
+        assert_eq!(check(TUNNEL, P2P, None), Verdict::Ok(TUNNEL.into()));
     }
 
     #[test]

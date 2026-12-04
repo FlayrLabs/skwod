@@ -390,7 +390,7 @@ final class Build45Tests: XCTestCase {
         for prefix in [KeyAccess.notifNamesPrefix, KeyAccess.notifSendersPrefix] {
             XCTAssertTrue(KeyAccess.followsCacheKey(prefix + "w"))
         }
-        XCTAssertEqual(Set(WorkspaceItems.defaultsKeys("w")), ["skwod.removedDevice.w", "skwod.uploadLimit.w"])
+        XCTAssertEqual(Set(WorkspaceItems.defaultsKeys("w")), ["skwod.removedDevice.w", "skwod.uploadLimit.w", "skwod.unread.since.w"])
     }
 
     // MARK: a contact's changed key: held, accepted, never "sent"

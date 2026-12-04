@@ -100,6 +100,8 @@ pub struct CreateBlob {
     pub download_token_hash: Option<String>,
 }
 
+const DISK_FULL: &str = "this skwod's host is almost out of disk space, so it is not accepting attachments right now";
+
 /// Blob creations per account per hour.
 const CREATES_PER_HOUR: u32 = 240;
 /// An upload nobody finished, or a finished one nothing refers to, is removed after this long.
@@ -143,20 +145,28 @@ async fn create_blob(
     if member == 0 {
         return Err(ApiError::Forbidden);
     }
+    if let Some(free) = free_space(&state.blob_dir) {
+        if free < state.blob_free_floor_bytes.saturating_add(req.total_size as u64) {
+            return Err(ApiError::InsufficientStorage(DISK_FULL));
+        }
+    }
+    // The quota is read and the reservation written in ONE transaction, under the account's
+    // row lock (`auth::lock_account`; on SQLite the write transaction alone serializes): the
+    // sum and the insert used to be two statements on the pool, and parallel creates all read
+    // the same sum and each reserved a full quota (audit 2026-12-03, M6).
+    let id = new_id();
+    let now = now_ms();
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if !crate::auth::lock_account(&mut tx, &auth.user_id).await? {
+        return Err(ApiError::Unauthorized);
+    }
     let used: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(total_size), 0) AS BIGINT) FROM blobs WHERE owner_id = $1")
         .bind(&auth.user_id)
-        .fetch_one(&state.db)
+        .fetch_one(&mut *tx)
         .await?;
     if used.saturating_add(req.total_size) > state.blob_quota_bytes {
         return Err(ApiError::PayloadTooLarge("you have used all of your attachment storage on this skwod; delete some messages with attachments, or ask the host for more"));
     }
-    if let Some(free) = free_space(&state.blob_dir) {
-        if free < state.blob_free_floor_bytes.saturating_add(req.total_size as u64) {
-            return Err(ApiError::InsufficientStorage("this skwod's host is almost out of disk space, so it is not accepting attachments right now"));
-        }
-    }
-    let id = new_id();
-    let now = now_ms();
     sqlx::query("INSERT INTO blobs (id, owner_id, total_size, received_bytes, complete, created_at, updated_at, token_hash) VALUES ($1, $2, $3, 0, 0, $4, $5, $6)")
         .bind(&id)
         .bind(&auth.user_id)
@@ -164,8 +174,9 @@ async fn create_blob(
         .bind(now)
         .bind(now)
         .bind(token_hash)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     std::fs::File::create(blob_path(&state, &id)?).map_err(|_| ApiError::Internal)?;
     Ok(Json(json!({ "blob_id": id, "max_chunk": MAX_CHUNK })))
 }
@@ -211,6 +222,14 @@ async fn upload_chunk(
     }
     if declared.is_some_and(|n| n > room) {
         return Err(ApiError::BadRequest("chunk exceeds declared total_size"));
+    }
+    // The free-space floor holds for every chunk, not only at creation (when the file is still
+    // empty): uploads that were started while there was room must not fill the disk now
+    // (audit 2026-12-03, M6). Decided before the chunk is read.
+    if let Some(free) = free_space(&state.blob_dir) {
+        if free < state.blob_free_floor_bytes.saturating_add(declared.unwrap_or(room) as u64) {
+            return Err(ApiError::InsufficientStorage(DISK_FULL));
+        }
     }
     let body: Bytes = axum::body::to_bytes(body, room).await.map_err(|_| ApiError::BadRequest("chunk exceeds declared total_size"))?;
     if body.is_empty() {

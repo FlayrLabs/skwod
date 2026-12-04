@@ -50,8 +50,8 @@ fn is_insecure_ws_remote(url: &str) -> bool {
 }
 
 /// Build the WS handshake request carrying the bearer token in the `Authorization` header rather
-/// than the URL query string (query strings leak into proxy/access logs). The server accepts either
-/// form (see `server/src/ws.rs`), so the header path is compatible.
+/// than the URL query string (query strings leak into proxy/access logs). The header is the only
+/// place the server takes it from (`server/src/ws.rs`; from the next version a `?token=` is ignored).
 fn build_ws_request(ws_url: &str, token: &str) -> Option<tokio_tungstenite::tungstenite::handshake::client::Request> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;

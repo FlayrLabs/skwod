@@ -7,11 +7,19 @@ import SwiftUI
 /// stored in the workspace's encrypted cache.
 @MainActor
 final class ContactBook: ObservableObject {
-    @Published private(set) var entries: [String: Contact] = [:]
+    @Published private(set) var entries: [String: Contact] = [:] { didSet { shapesKept = nil } }
     /// Accepted members of the servers the user shares (user id → the server's name for them):
     /// listed, not held by the core, not waiting to be let in. The collision set for the
     /// impersonation warning, together with known/verified contacts. Not persisted.
-    @Published private(set) var roster: [String: String] = [:]
+    @Published private(set) var roster: [String: String] = [:] { didSet { shapesKept = nil } }
+    /// `NameShapes` of `entries` and `roster`, until either changes (`shapes`).
+    private var shapesKept: NameShapes?
+    private var shapes: NameShapes {
+        if let kept = shapesKept { return kept }
+        let made = NameShapes(book: entries, roster: roster)
+        shapesKept = made
+        return made
+    }
     private var rosterByServer: [String: [String: String]] = [:]
     /// "user id|name" → whether the directory lookup of that name led to that account.
     @Published private(set) var lookups: [String: Bool] = [:]
@@ -243,13 +251,13 @@ final class ContactBook: ObservableObject {
         guard let userId, !userId.isEmpty else { return ContactTrust.authorLabel(userId: nil, claimedName: nil, book: [:]) }
         let name = (claimedName?.isEmpty == false ? claimedName : entries[userId]?.name) ?? ""
         return ContactTrust.authorLabel(userId: userId, claimedName: claimedName, book: entries, roster: roster,
-                                        lookup: lookups["\(userId)|\(name)"], overdue: overdue("\(userId)|\(name)"))
+                                        lookup: lookups["\(userId)|\(name)"], overdue: overdue("\(userId)|\(name)"), shapes: shapes)
     }
 
     func display(_ userId: String, claimedName: String?) -> ContactTrust.Display {
         let name = (claimedName?.isEmpty == false ? claimedName : entries[userId]?.name) ?? ""
         return ContactTrust.display(userId: userId, claimedName: claimedName, book: entries, roster: roster,
-                                    lookup: lookups["\(userId)|\(name)"], overdue: overdue("\(userId)|\(name)"))
+                                    lookup: lookups["\(userId)|\(name)"], overdue: overdue("\(userId)|\(name)"), shapes: shapes)
     }
 }
 

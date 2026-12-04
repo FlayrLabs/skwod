@@ -54,6 +54,11 @@ xcrun stapler validate -q "$WORK/app/Skwod.app" || die "the app in $MAC_ZIP has 
 spctl --assess --type execute "$WORK/app/Skwod.app" || die "Gatekeeper rejects the app in $MAC_ZIP"
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$WORK/app/Skwod.app/Contents/Info.plist")" = "$BUILD" ] \
   || die "the app in $MAC_ZIP is not build $BUILD"
+# The official signers, not just any (audit M12): Gatekeeper accepts every Developer ID, and any
+# keystore makes an apk that installs. First installs from the site have nothing else to check.
+"$HERE/tools/release/check-signers.sh" apple "$WORK/app/Skwod.app" || die "the app in $MAC_ZIP is not signed by the official team"
+"$HERE/tools/release/check-signers.sh" apple "$DIR/$MAC_DMG" || die "$MAC_DMG is not signed by the official team"
+"$HERE/tools/release/check-signers.sh" apk "$DIR/$APK" || die "$APK is not signed by the official certificate"
 # Both feeds must point at THIS tag, or installs would be sent to files that don't exist.
 grep -q "url=\"$BASE/download/$TAG/$MAC_ZIP\"" "$DIR/appcast.xml" || die "appcast.xml does not point at $TAG/$MAC_ZIP"
 grep -q 'sparkle:edSignature="[A-Za-z0-9+/=]\{80,\}"' "$DIR/appcast.xml" || die "appcast.xml carries no EdDSA signature"
@@ -91,13 +96,35 @@ gh auth status >/dev/null 2>&1 || die "gh is not signed in (gh auth login)"
 # The apps and the server ship together: the server image for this build must already be published
 # (tag the public repo skwod-v<build> and approve the image first). SKWOD_SKIP_IMAGE_CHECK=1 skips
 # this check only when the build changes nothing the server needs, and says so.
+IMAGE_DIGEST=""
 if [ "${SKWOD_SKIP_IMAGE_CHECK:-0}" = "1" ]; then
   echo "⚠️  not checking for ghcr.io/$IMAGE:$BUILD (SKWOD_SKIP_IMAGE_CHECK=1)" >&2
 else
-  gh api "/orgs/${IMAGE%%/*}/packages/container/${IMAGE#*/}/versions?per_page=30" \
-      -q '.[].metadata.container.tags[]' 2>/dev/null | grep -qx "$BUILD" \
+  # The digest that carries the tag <build>, verified the way hosts verify it, then printed in
+  # the release notes (audit L52): hosts pin a digest, and need to find it somewhere.
+  IMAGE_DIGEST="$(gh api "/orgs/${IMAGE%%/*}/packages/container/${IMAGE#*/}/versions?per_page=30" \
+      -q ".[] | select(.metadata.container.tags | index(\"$BUILD\")) | .name" 2>/dev/null | head -n 1)"
+  [ -n "$IMAGE_DIGEST" ] \
     || die "ghcr.io/$IMAGE:$BUILD is not published — publish the server image for this build first, so hosts and apps stay in step"
+  [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "ghcr.io/$IMAGE:$BUILD has an unexpected digest '$IMAGE_DIGEST'"
+  "$HERE/deploy/verify-image.sh" "ghcr.io/$IMAGE@$IMAGE_DIGEST" >/dev/null \
+    || die "ghcr.io/$IMAGE@$IMAGE_DIGEST (tag $BUILD) does not verify (deploy/verify-image.sh; needs cosign 3+)"
+  # shellcheck disable=SC2016  # the backquotes are Markdown
+  printf '\n### Server image\n\n```\nghcr.io/%s@%s\n```\n\nVerify: `deploy/verify-image.sh ghcr.io/%s@%s`\n' \
+    "$IMAGE" "$IMAGE_DIGEST" "$IMAGE" "$IMAGE_DIGEST" >> "$NOTES_FILE"
 fi
+# Who signs the downloads, for anyone checking a first install. The authoritative copy is
+# docs/SECURITY.md in the source repository ("Checking a first install"), not these notes,
+# which live in the same repository as the files.
+# shellcheck disable=SC2016  # the backquotes are Markdown
+{
+  printf '\n### Signing identities\n\n'
+  printf -- '- Android apk certificate SHA-256: `%s`\n' "$("$HERE/tools/release/check-signers.sh" print | sed -n 's/^android_cert_sha256=//p')"
+  printf -- '- Mac app and DMG: Developer ID team `%s`\n' "$("$HERE/tools/release/check-signers.sh" print | sed -n 's/^apple_team_id=//p')"
+  printf -- '- Check them against https://github.com/FlayrLabs/skwod/blob/main/docs/SECURITY.md ("Checking a first install").\n'
+  # Audit L43: the signed statement names the private build commit; this is the public source.
+  printf '\n### Source\n\nhttps://github.com/FlayrLabs/skwod/tree/skwod-v%s\n' "$BUILD"
+} >> "$NOTES_FILE"
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   die "release $TAG already exists in $REPO — a published build is never replaced; bump the build (./bump-build.sh) and package again"
 fi

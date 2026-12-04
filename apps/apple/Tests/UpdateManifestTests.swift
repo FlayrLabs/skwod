@@ -88,4 +88,45 @@ final class UpdateManifestTests: XCTestCase {
         XCTAssertEqual(ios.link?.absoluteString, link)
         XCTAssertEqual(ios.notes, "Fixes \"things\" & more.")
     }
+
+    // MARK: audit M13 — the Mac tells a frozen feed by the signed statement
+
+    private func macStatement(mac: Int?, issued: Int = 1_800_000_000, expires: Int = 1_810_368_000) -> Data {
+        var s: [String: Any] = ["v": 1, "issued": issued, "expires": expires]
+        if let mac { s["macos"] = ["build": mac, "version": "0.55"] }
+        return try! JSONSerialization.data(withJSONObject: s, options: [.sortedKeys])
+    }
+
+    func testTheMacReadsItsBuildAndTheStatementsAgeOnlyWhenSigned() {
+        XCTAssertEqual(UpdateManifest.statement(manifest(macStatement(mac: 57)), publisherKeyB64: pub, now: now),
+                       UpdateManifest.Statement(issued: 1_800_000_000, expired: false, macBuild: 57))
+        XCTAssertEqual(UpdateManifest.statement(manifest(macStatement(mac: nil)), publisherKeyB64: pub, now: now)?.macBuild, nil)
+        XCTAssertNil(UpdateManifest.statement(manifest(macStatement(mac: 57), signer: Curve25519.Signing.PrivateKey()), publisherKeyB64: pub, now: now))
+        let late = Date(timeIntervalSince1970: 1_810_368_000)
+        XCTAssertEqual(UpdateManifest.statement(manifest(macStatement(mac: 57)), publisherKeyB64: pub, now: late)?.expired, true)
+    }
+
+    func testAnExpiredReplayedOrUnsignedStatementIsStaleOnTheMac() {
+        typealias F = UpdateFreshness
+        let fresh = UpdateManifest.Statement(issued: 2000, expired: false, macBuild: 56)
+        // Current: nothing newer, fresh. Remembered.
+        let (v1, seen1) = F.judge(fresh, currentBuild: 56, seen: F.Seen())
+        XCTAssertEqual(v1, .current)
+        XCTAssertEqual(seen1, F.Seen(issued: 2000, macBuild: 56))
+        // A newer build: Sparkle's feed must offer it.
+        XCTAssertEqual(F.judge(UpdateManifest.Statement(issued: 3000, expired: false, macBuild: 57), currentBuild: 56, seen: seen1).0, .newer(build: 57))
+        // Expired: genuine, but no proof of being the latest.
+        XCTAssertEqual(F.judge(UpdateManifest.Statement(issued: 2000, expired: true, macBuild: 56), currentBuild: 56, seen: seen1).0, .stale)
+        // An older statement served again, or one naming an older build than one seen: stale,
+        // and what was seen is kept.
+        let seen2 = F.Seen(issued: 3000, macBuild: 57)
+        let (v2, kept) = F.judge(fresh, currentBuild: 56, seen: seen2)
+        XCTAssertEqual(v2, .stale)
+        XCTAssertEqual(kept, seen2)
+        XCTAssertEqual(F.judge(UpdateManifest.Statement(issued: 4000, expired: false, macBuild: 56), currentBuild: 56, seen: seen2).0, .stale)
+        // A manifest that does not verify.
+        XCTAssertEqual(F.judge(nil, currentBuild: 56, seen: seen1).0, .stale)
+        // A newer build already seen stays expected even when a later statement has no Mac entry.
+        XCTAssertEqual(F.judge(UpdateManifest.Statement(issued: 5000, expired: false, macBuild: nil), currentBuild: 56, seen: seen2).0, .newer(build: 57))
+    }
 }

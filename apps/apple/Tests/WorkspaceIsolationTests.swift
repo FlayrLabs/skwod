@@ -145,4 +145,18 @@ final class WorkspaceIsolationTests: XCTestCase {
         XCTAssertFalse(InboundImageRule.plausible(width: 0, height: 10))
         XCTAssertFalse(InboundImageRule.plausible(width: 70_000, height: 1))
     }
+
+    /// Audit M2: erasing a skwod deletes every set-aside copy of its cache too (each still holds
+    /// a keyed identity), and nothing of another skwod.
+    func testEveryCopyOfACacheIsItsFiles() {
+        let path = "/dir/skwod-a.sqlite3"
+        let names = ["skwod-a.sqlite3", "skwod-a.sqlite3-wal", "skwod-a.sqlite3.unreadable", "skwod-a.sqlite3.unreadable-wal",
+                     "skwod-a.sqlite3.unreadable-1", "skwod-a.sqlite3.unreadable-1-shm", "skwod-b.sqlite3", "skwod-b.sqlite3.unreadable", "store.lock"]
+        let files = CacheFiles.all(cachePath: path, names: names)
+        for kept in ["/dir/skwod-a.sqlite3", "/dir/skwod-a.sqlite3-wal", "/dir/skwod-a.sqlite3-shm", "/dir/skwod-a.sqlite3-journal",
+                     "/dir/skwod-a.sqlite3.unreadable", "/dir/skwod-a.sqlite3.unreadable-wal", "/dir/skwod-a.sqlite3.unreadable-1", "/dir/skwod-a.sqlite3.unreadable-1-shm"] {
+            XCTAssertTrue(files.contains(kept), kept)
+        }
+        XCTAssertFalse(files.contains { $0.contains("skwod-b") || $0.hasSuffix("store.lock") }, "\(files)")
+    }
 }

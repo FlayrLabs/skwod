@@ -35,6 +35,11 @@ pub(crate) async fn is_admitted(state: &AppState, user_id: &str) -> Result<bool,
     Ok(admitted == 1)
 }
 
+/// `/api/instance/<name>` routes about the instance's public identity, open to the waiting room
+/// and to a stopped install (`auth::stopped_install_allows`). NOT `p2p` (the LAN-discovery key),
+/// the server-creator list or the skwod's name: those are for members.
+pub(crate) const PUBLIC_INSTANCE_ROUTES: &[&str] = &["identity", "address-record", "owner-attestation", "can-create-servers", "limits", "local-proof"];
+
 /// The routes open to an account that has not been admitted. `path` is the full request path.
 /// Deny by default: anything not named here needs admission.
 pub(crate) fn waiting_room_allows(method: &Method, path: &str, user_id: &str) -> bool {
@@ -72,7 +77,7 @@ pub(crate) fn waiting_room_allows(method: &Method, path: &str, user_id: &str) ->
     // instance is this, what the app needs to draw an (empty) home screen without errors.
     // The instance routes are named one by one: `/api/instance/p2p` (the LAN-discovery key),
     // the server-creator list and the skwod's name (`/api/instance/name`) are for members.
-    const INSTANCE: &[&str] = &["identity", "address-record", "owner-attestation", "can-create-servers", "limits", "local-proof"];
+    const INSTANCE: &[&str] = PUBLIC_INSTANCE_ROUTES;
     get && (path == "/api/servers"
         || path == "/api/dms"
         || path == "/api/blocks"

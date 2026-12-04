@@ -7,6 +7,8 @@ export interface Env {
   ALLOWED_TOPICS?: string;
   APNS_HOST?: string;
   APNS_SANDBOX_HOST?: string;
+  /** "1" lets APNS_HOST / APNS_SANDBOX_HOST replace Apple's hosts. Set by the tests only; never in production. */
+  APNS_TEST_ENDPOINTS?: string;
   RL_MESSAGE_BURST?: string;
   RL_MESSAGE_BURST_WINDOW_S?: string;
   RL_MESSAGE_PER_10MIN?: string;
@@ -30,7 +32,7 @@ export interface Env {
   /** Requests per minute from one source address: `/v1/wake`, and the device routes together. "0" = off. */
   RL_SOURCE_WAKE_PER_MINUTE?: string;
   RL_SOURCE_DEVICE_PER_MINUTE?: string;
-  /** "0" refuses the legacy raw-token wake shape. Anything else (or unset) accepts it. */
+  /** "1" accepts the legacy raw-token wake shape (audit M9). Anything else, or unset, refuses it with 410. */
   LEGACY_RAW_WAKES?: string;
   /** Comma-separated Android package names FCM registrations may name. Empty: Android refused. */
   ALLOWED_FCM_PACKAGES?: string;
@@ -46,7 +48,7 @@ export interface Env {
   APNS_TEAM_ID?: string;
   /** Keys every stored row (>= 16 characters). REQUIRED: without it every route but /health answers 503. */
   RATE_KEY_SALT?: string;
-  /** Seals wake credentials (>= 32 characters). Without it only legacy raw wakes work. */
+  /** Seals wake credentials (>= 32 characters). Without it the credential routes answer 503. */
   WAKE_CRED_SECRET?: string;
   /**
    * The Google service-account key file (JSON) of the Firebase project, for FCM HTTP v1. Only

@@ -140,29 +140,22 @@ final class StoryClipPlayer: ObservableObject {
         }
     }
 
-    #if os(iOS)
     private var holdsSession = false
-    #endif
 
-    /// iPhone: like any other sound of an app in front — silent when the ring/silent switch
-    /// is, and other apps' audio pauses for it. Not while muted: a story nobody hears must not
-    /// stop the music the user is listening to.
+    /// iPhone: silent when the ring/silent switch is (and other apps' audio pauses for it),
+    /// until a volume press in the open viewer turns the sound on (`SongSound`). Not while
+    /// muted: a story nobody hears must not stop the music the user is listening to.
     private func takeAudioIfAudible() {
-        #if os(iOS)
         guard !muted, player != nil || trackId != nil, !holdsSession else { return }
-        try? AVAudioSession.sharedInstance().setCategory(.soloAmbient, mode: .default)
-        try? AVAudioSession.sharedInstance().setActive(true)
         holdsSession = true
-        #endif
+        SongSound.shared.setAudible(true, player: "story")
     }
 
     /// Give the audio back, so what was playing before (another app's music) can resume.
     private func releaseAudio() {
-        #if os(iOS)
         guard holdsSession else { return }
         holdsSession = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
+        SongSound.shared.setAudible(false, player: "story")
     }
 
     /// Jump to the start of the chosen part and carry on (unless held).
@@ -260,7 +253,10 @@ struct StoryMusicStrip: View {
         HStack(spacing: 10) {
             artwork
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(track.title).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                    if track.isExplicit { ExplicitBadge() }
+                }
                 Text(status).font(.skCaption).foregroundStyle(.white.opacity(0.65)).lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -282,7 +278,11 @@ struct StoryMusicStrip: View {
             } else if player.loading {
                 ProgressView().controlSize(.small).tint(.white).frame(width: 34, height: 34)
             } else if onOpen == .fetch, !player.unavailable {
-                Button { player.muted.toggle() } label: {
+                Button {
+                    // Unmuting is asking to hear it: in silent mode too, like a volume press.
+                    if player.muted { SongSound.shared.unmutedByTap() }
+                    player.muted.toggle()
+                } label: {
                     Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                         .frame(width: 34, height: 34).background(.white.opacity(0.14), in: Circle())
@@ -353,6 +353,7 @@ struct MusicClipTrimmer: View {
             HStack(spacing: 8) {
                 Image(systemName: "music.note").font(.skCaption.bold())
                 Text("\(track.title) — \(track.artist)").font(.skCaption.weight(.semibold)).lineLimit(1)
+                if track.isExplicit { ExplicitBadge() }
                 Spacer(minLength: 4)
                 Button { player.muted.toggle() } label: {
                     Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill").font(.skCaption.bold())

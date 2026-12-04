@@ -34,8 +34,13 @@ const DB_FILE: &str = "skwod.db";
 pub const SNAPSHOT_DIR: &str = "snapshots";
 /// Daily snapshots kept.
 pub const SNAPSHOTS_KEPT: usize = 7;
-/// Pre-migration copies kept.
+/// Pre-migration copies kept…
 const PRE_MIGRATE_KEPT: usize = 3;
+/// …for at most this many days (audit 2026-12-03, L18: they had no age limit, so data deleted
+/// on the live database — acknowledged sealed mail, deleted messages — lived on in them for
+/// good). (Daily snapshots stay count-based: an age rule there would delete every one of them
+/// after a long downtime, before a new one is written.)
+pub const PRE_MIGRATE_MAX_DAYS: i64 = 30;
 /// The archive entry carrying the host owner's login (what the Mac app keeps in its keychain).
 const OWNER_LOGIN_ENTRY: &str = ".owner-login";
 /// Largest single archive entry name / owner login accepted on restore.
@@ -878,9 +883,31 @@ fn prune(dir: &Path, prefix: &str, keep: usize) {
     }
 }
 
+/// Remove files in `dir` named `<prefix>…-YYYY-MM-DD.db` whose day is before `cutoff`
+/// (`YYYY-MM-DD`; the names sort by date within a prefix, and so do the days).
+fn prune_before(dir: &Path, prefix: &str, cutoff: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for name in entries.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+        let Some(stem) = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(".db")) else { continue };
+        let Some(day) = stem.get(stem.len().saturating_sub(10)..) else { continue };
+        if day.len() == 10 && day.as_bytes()[4] == b'-' && day < cutoff {
+            let _ = std::fs::remove_file(dir.join(&name));
+        }
+    }
+}
+
+/// The age limit on local copies of the database: pre-migration copies older than
+/// [`PRE_MIGRATE_MAX_DAYS`] go.
+fn prune_by_age(dir: &Path, now_ms: i64) {
+    const DAY: i64 = 86_400_000;
+    prune_before(dir, "pre-migrate-", &day_of(now_ms - PRE_MIGRATE_MAX_DAYS * DAY));
+}
+
 /// Take today's snapshot of the database in `data` unless there is one already, then keep the
-/// newest [`SNAPSHOTS_KEPT`]. Returns the file written, if any.
+/// newest [`SNAPSHOTS_KEPT`]. Old pre-migration copies are removed by age first
+/// ([`prune_by_age`]), every pass. Returns the file written, if any.
 pub async fn snapshot_if_due(data: &Path, now_ms: i64) -> Result<Option<PathBuf>, BackupError> {
+    prune_by_age(&data.join(SNAPSHOT_DIR), now_ms);
     let db = data.join(DB_FILE);
     if !db.is_file() {
         return Ok(None);
@@ -1376,5 +1403,23 @@ mod tests {
         assert!(copy.file_name().unwrap().to_string_lossy().starts_with(&format!("pre-migrate-v{latest:04}-")));
         assert_eq!(usernames(copy.parent().unwrap().parent().unwrap()).await, ["alice"]);
         assert!(database_ok(&copy).await);
+    }
+
+    /// Audit 2026-12-03, L18: pre-migration copies had no age limit.
+    #[tokio::test]
+    async fn old_local_copies_are_removed_by_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        skwod(&data, "alice").await;
+        let dir = data.join(SNAPSHOT_DIR);
+        ensure_private_dir(&dir).unwrap();
+        for name in ["pre-migrate-v0021-2025-09-01.db", "pre-migrate-v0022-2025-11-01.db", "daily-2025-11-01.db", "daily-2025-11-15.db", "unrelated.db"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let now = 1_763_510_400_000; // 2025-11-19
+        snapshot_if_due(&data, now).await.unwrap();
+        let mut kept: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        kept.sort();
+        assert_eq!(kept, ["daily-2025-11-01.db", "daily-2025-11-15.db", "daily-2025-11-19.db", "pre-migrate-v0022-2025-11-01.db", "unrelated.db"], "dailies are kept by count, not age");
     }
 }

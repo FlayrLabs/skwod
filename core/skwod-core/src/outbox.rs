@@ -200,8 +200,25 @@ pub(crate) enum Verdict {
     Done,
 }
 
+/// The most of the host's own sentence shown as the reason a send failed (audit L8).
+const MAX_SERVER_SENTENCE_CHARS: usize = 160;
+
+/// The host's own reason for refusing a send, as the app may show it (audit L8): one line, no
+/// control or direction-changing characters, at most [`MAX_SERVER_SENTENCE_CHARS`]. It is the
+/// host's text, so it can say little and cannot take over the screen.
 fn server_sentence(body: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v["error"].as_str().map(str::to_string)).filter(|s| !s.is_empty())
+    let raw = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v["error"].as_str().map(str::to_string))?;
+    let bidi = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let cleaned: String = raw.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control() && !bidi(*c)).collect();
+    let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= MAX_SERVER_SENTENCE_CHARS {
+        return Some(line);
+    }
+    let cut: String = line.chars().take(MAX_SERVER_SENTENCE_CHARS - 1).collect();
+    Some(format!("{}…", cut.trim_end()))
 }
 
 pub(crate) fn judge(kind: &str, e: &EngineError) -> Verdict {
@@ -706,6 +723,21 @@ mod tests {
 
     fn status(status: u16, body: &str) -> EngineError {
         EngineError::Client(ClientError::Status { status, body: body.to_string(), retry_after: None })
+    }
+
+    /// Audit L8: the host's sentence is shown as one short line with no control or
+    /// direction-changing characters.
+    #[test]
+    fn the_hosts_reason_is_one_short_clean_line() {
+        let long = format!("{{\"error\":\"{}\"}}", "word ".repeat(500));
+        let Verdict::Fatal(s) = judge("send", &status(400, &long)) else { panic!("fatal") };
+        assert!(s.chars().count() <= MAX_SERVER_SENTENCE_CHARS && s.ends_with('…'), "{s}");
+        let tricky = "{\"error\":\"You are\\nbanned\\u202e here\\u0007\\t now\"}";
+        let Verdict::Fatal(s) = judge("send", &status(403, tricky)) else { panic!("fatal") };
+        assert_eq!(s, "You are banned here now");
+        // Nothing but invisible characters: the app's own sentence.
+        let Verdict::Fatal(s) = judge("send", &status(403, "{\"error\":\"\\u202e\\n\"}")) else { panic!("fatal") };
+        assert_eq!(s, "You are not allowed to do that here.");
     }
 
     #[test]

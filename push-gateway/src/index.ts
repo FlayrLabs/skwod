@@ -28,11 +28,14 @@ import {
   liveKeyInput,
   mintKeyInput,
   pendingKeyInput,
+  type SourceClass,
   sourceKeyInput,
   sourceOf,
+  sourceShardName,
   spentKeyInput,
+  voipDeadKeyInput,
 } from "./ratelimit";
-import { type Parsed, type Platform, type Proof, type Wake, parseAllowedTopics, parseRegister, parseRevoke, parseToken, parseWake } from "./validate";
+import { type Parsed, type Platform, type Proof, type Wake, parseAllowedTopics, parseRegister, parseRevoke, parseToken, parseWake, precheck } from "./validate";
 
 export { RateLimiter } from "./ratelimit";
 
@@ -77,7 +80,13 @@ function upstreamFailure(platform: Platform): Response {
   return fail(503, "upstream", wait > 0 ? { "retry-after": String(wait) } : undefined);
 }
 
+/** The main limiter object: every credential, revocation, cut-off and budget row lives here. */
 const limiterOf = (env: Env) => env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName("global"));
+/** The shard holding one caller's per-minute rows (ratelimit.ts `SOURCE_SHARDS`); never the main object. */
+const sourceLimiterOf = (env: Env, sourceKey: string) => env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(sourceShardName(sourceKey)));
+
+/** The legacy raw-token wake shape is accepted only when the operator says so, with exactly "1". Unset: refused. */
+const legacyRawWakesOn = (env: Env) => env.LEGACY_RAW_WAKES === "1";
 
 /**
  * `POST /v1/challenge`, called by the DEVICE before it registers: push a one-time value to the
@@ -257,12 +266,14 @@ async function resolve(parsed: Extract<Parsed, { ok: true }>, env: Env): Promise
   if ("wake" in parsed) {
     // The legacy shape: a raw token, known to every skwod that was ever handed it. It keeps its
     // own budget (keyed by the token alone — the tag is the caller's to invent), which no
-    // credential's budget shares.
-    if (env.LEGACY_RAW_WAKES === "0") return fail(410, "gone");
+    // credential's budget shares. Off unless LEGACY_RAW_WAKES is "1" (audit M9): a raw token
+    // cannot be revoked, so whoever kept one could alert or ring the phone for good.
+    if (!legacyRawWakesOn(env)) return fail(410, "gone");
     if (!parseAllowedTopics(env.ALLOWED_TOPICS).has(parsed.wake.topic)) return fail(403, "forbidden");
     const key = await limiterKey(parsed.wake.token, env.RATE_KEY_SALT);
     const destKey = await limiterKey(destKeyInput(parsed.wake.token), env.RATE_KEY_SALT);
-    return { wake: parsed.wake, budgetKey: key, options: { deadKey: key, destKey, revocable: false } };
+    const deadKey = parsed.wake.kind === "call" ? await limiterKey(voipDeadKeyInput(parsed.wake.token), env.RATE_KEY_SALT) : key;
+    return { wake: parsed.wake, budgetKey: key, options: { deadKey, destKey, revocable: false } };
   }
   const { credential, kind } = parsed.credentialWake;
   if (!hasCredentialSecret(env.WAKE_CRED_SECRET)) return fail(503, "unavailable");
@@ -303,7 +314,9 @@ async function resolve(parsed: Extract<Parsed, { ok: true }>, env: Env): Promise
     wake,
     budgetKey: await limiterKey(credentialKeyInput(reg.id), env.RATE_KEY_SALT),
     options: {
-      deadKey: await limiterKey(token, env.RATE_KEY_SALT),
+      // A ring's dead mark lives in its own namespace (audit L29): the VoIP token is not proven,
+      // so Apple calling it dead must never silence alerts to the same string.
+      deadKey: await limiterKey(effective === "call" ? voipDeadKeyInput(token) : token, env.RATE_KEY_SALT),
       // The device ceiling, shared by every credential of the same PROVEN device: its APNs
       // token for an alert, the (APNs token, VoIP token) pair for a ring. Another device's
       // credentials naming the same VoIP token count under their own pair, and raw wakes under
@@ -345,6 +358,9 @@ async function wakeRoute(request: Request, env: Env): Promise<Response> {
       await limiter.markDead(budgetKey, wake.kind, decision.ts, Date.now(), options.deadKey, options.destKey);
       return fail(410, "gone");
     case "upstream":
+      // Not delivered, so not counted: the server's one retry must not meet the burst slot
+      // this attempt took (audit L27). The per-caller row stays, which bounds the retries.
+      await limiter.refund(budgetKey, wake.kind, decision.ts, options.destKey);
       return upstreamFailure(platform);
   }
 }
@@ -358,18 +374,44 @@ const ROUTES: Record<string, (request: Request, env: Env) => Promise<Response>> 
 };
 
 /**
+ * Which per-caller row a request counts under. A wake whose credential opens, and a revoke whose
+ * revoke token opens, count as `verified`, apart from junk from the same address (audit L26).
+ * Opening is crypto on a copy of the (at most 2 KB) body, with no object call and no provider
+ * request. Whether the credential is still live (revoked, cut off, expired) is decided later,
+ * in the main object, and such requests are still counted here, so a revoked credential
+ * replayed from one address stays bounded by that address's own row.
+ */
+async function sourceClass(request: Request, env: Env, pathname: string): Promise<SourceClass> {
+  if (pathname !== "/v1/wake" && pathname !== "/v1/revoke") return "device";
+  const unverified: SourceClass = pathname === "/v1/wake" ? "wake" : "device";
+  if (!hasCredentialSecret(env.WAKE_CRED_SECRET)) return unverified;
+  if (pathname === "/v1/wake") {
+    const parsed = await parseWake(request.clone());
+    if (!parsed.ok || !("credentialWake" in parsed)) return unverified;
+    return (await open(env.WAKE_CRED_SECRET, parsed.credentialWake.credential)) === null ? unverified : "verified";
+  }
+  const parsed = await parseRevoke(request.clone());
+  if (!parsed.ok) return unverified;
+  return (await openRevoke(env.WAKE_CRED_SECRET, parsed.revoke)) === null ? unverified : "verified";
+}
+
+/**
  * The per-caller limit: null to go on, or the 429 to answer with. Applied to every POST route
- * before the body is read — so before any APNs request and before a made-up token is looked
- * at. No address (not behind Cloudflare: local dev, tests) or a limit of 0: not limited.
+ * after the header-only refusals and before the route runs, so before any APNs request and
+ * before a made-up token is looked at. Counted in one of SOURCE_SHARDS shard objects, never in
+ * the main one (audit M8). No address (not behind Cloudflare: local dev, tests) or a limit of
+ * 0: not limited.
  */
 async function sourceLimited(request: Request, env: Env, pathname: string): Promise<Response | null> {
   const source = sourceOf(request.headers.get("cf-connecting-ip"));
   if (source === null) return null;
-  const routeClass = pathname === "/v1/wake" ? "wake" : "device";
   const limits = limitsFromEnv(env);
-  const max = routeClass === "wake" ? limits.sourceWakePerMinute : limits.sourceDevicePerMinute;
+  const routeClass = await sourceClass(request, env, pathname);
+  // A request that verifies gets the wake allowance, whatever its route.
+  const max = routeClass === "device" ? limits.sourceDevicePerMinute : limits.sourceWakePerMinute;
   if (max === 0) return null;
-  const decision = await limiterOf(env).sourceTake(await limiterKey(sourceKeyInput(routeClass, source), env.RATE_KEY_SALT), max);
+  const sourceKey = await limiterKey(sourceKeyInput(routeClass, source), env.RATE_KEY_SALT);
+  const decision = await sourceLimiterOf(env, sourceKey).sourceTake(sourceKey, max);
   return decision.ok ? null : fail(429, "rate_limited", { "retry-after": String(decision.retryAfterS) });
 }
 
@@ -388,6 +430,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
   // Fail closed: without the secret that keys every stored row there is no limiter, and no
   // public constant stands in for it. Nothing is parsed, counted or sent.
   if (!hasRateKeySalt(env.RATE_KEY_SALT)) return fail(503, "unavailable");
+  // Header-only refusals (media type, declared length, no body) cost no object call at all.
+  const refused = precheck(request);
+  if (refused !== null) return fail(refused.status, refused.error);
   const limited = await sourceLimited(request, env, pathname);
   if (limited !== null) return limited;
   return route(request, env);

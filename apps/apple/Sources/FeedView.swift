@@ -7,11 +7,15 @@ struct FeedView: View {
     @StateObject private var feed = FeedModel()
     @State private var showCompose = false
     @State private var showStoryComposer = false
-    @State private var previewStory: FeedItem?
+    @State private var viewingStories: StoryViewing?
     @State private var openPost: FeedItem?
     /// Which server's feed a new story goes to (asked first when there is more than one).
     @State private var storyServer: String?
     @State private var askStoryServer = false
+    /// Next version: what is new in the feed (`UnreadCenter`), and how many posts were new when
+    /// the feed was opened (the "N new posts" line, for this visit).
+    @ObservedObject private var unread = UnreadCenter.shared
+    @State private var newAtOpen = 0
 
     var body: some View {
         SkwodScreen(title: "Feed", detail: true) {
@@ -23,6 +27,7 @@ struct FeedView: View {
                         VStack(alignment: .leading, spacing: 18) {
                             statusRow
                             storiesRow
+                            if newAtOpen > 0 { newPostsLine }
                             if feed.posts.isEmpty && !feed.loading { emptyPosts }
                             ForEach(feed.posts) { post in
                                 FeedCard(item: post, onLike: { Task { await feed.toggleLike(post) } },
@@ -62,13 +67,21 @@ struct FeedView: View {
                     Button(src.name) { storyServer = src.serverId; showStoryComposer = true }
                 }
             }
-            .sheet(item: $previewStory) { item in
+            // What was in the row when the circle was tapped: the viewer walks that, unchanged by
+            // refreshes underneath it.
+            .sheet(item: $viewingStories) { viewing in
                 DismissableSheet {
-                    StoryViewer(item: item, onDelete: { Task { await feed.delete(messageId: item.id, channelId: item.channelId) } })
+                    StoryViewer(viewing: viewing,
+                                onShown: { s in unread.storyOpened(id: s.id, createdAt: s.createdAt) },
+                                onDelete: { s in Task { await feed.delete(messageId: s.id, channelId: s.channelId) } })
                 }
             }
             .sheet(item: $openPost) { post in DismissableSheet { PostDetailSheet(post: post, feed: feed) } }
         }
+        .onAppear { newAtOpen = unread.newPosts }
+        // The feed is in front: what it shows is seen (and what arrives while it is).
+        .onChange(of: feed.posts.map(\.id)) { _, _ in unread.feedLookedAt() }
+        .onChange(of: unread.newPosts) { _, n in if n > 0, app.realtime.appActive { unread.feedLookedAt() } }
         .task {
             feed.bind(app: app, chat: chat)
             // New posts, likes and comments arrive as live events for the feed channel (below);
@@ -157,8 +170,13 @@ struct FeedView: View {
                 } label: { myStoryRing }.buttonStyle(.plain)
                     // One story at a time: while one is on its way up, another cannot be started.
                     .disabled(feed.posting)
-                ForEach(feed.stories) { s in
-                    Button { previewStory = s } label: { storyRing(s) }.buttonStyle(.plain)
+                // One circle per author (`StoryTray`), not one per story.
+                let tray = storyTray
+                ForEach(Array(tray.groups.enumerated()), id: \.element.id) { i, group in
+                    Button {
+                        viewingStories = StoryViewing(groups: tray.groups, items: tray.items,
+                                                      start: StoryTray.Position(group: i, index: group.startIndex))
+                    } label: { storyRing(group, items: tray.items) }.buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 4)
@@ -206,13 +224,34 @@ struct FeedView: View {
         .accessibilityIdentifier("feed.myStory")
     }
 
-    private func storyRing(_ s: FeedItem) -> some View {
-        VStack(spacing: 6) {
+    /// The stories row's circles, and the stories they hold by id.
+    private var storyTray: (groups: [StoryTray.Group], items: [String: FeedItem]) {
+        let items = Dictionary(feed.stories.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let stories = feed.stories.map {
+            StoryTray.Story(id: $0.id, author: $0.authorKey.isEmpty ? "story:" + $0.id : $0.authorKey,
+                            createdAt: $0.createdAt, mine: $0.mine, seen: unread.feedSeen.stories[$0.id] != nil)
+        }
+        return (StoryTray.groups(stories), items)
+    }
+
+    private func storyRing(_ group: StoryTray.Group, items: [String: FeedItem]) -> some View {
+        // The author's newest story stands for the circle (its name, its song badge).
+        let s = group.storyIds.last.flatMap { items[$0] } ?? FeedItem(id: group.author, author: "", mine: group.mine, text: "", createdAt: 0)
+        let hasMusic = group.storyIds.contains { items[$0]?.music != nil }
+        // Next version: the accent ring while ANY of the author's stories is unseen on this
+        // device; all seen keeps a faint ring (seen-state is local: `FeedUnread`).
+        let unseen = group.unseen
+        return VStack(spacing: 6) {
             ZStack {
-                Circle().strokeBorder(LinearGradient(colors: [.skAccent, .skAccentWash], startPoint: .top, endPoint: .bottom), lineWidth: 2.5)
-                    .frame(width: 66, height: 66)
+                if unseen {
+                    Circle().strokeBorder(LinearGradient(colors: [.skAccent, .skAccentWash], startPoint: .top, endPoint: .bottom), lineWidth: 2.5)
+                        .frame(width: 66, height: 66)
+                } else {
+                    Circle().strokeBorder(.white.opacity(0.18), lineWidth: 1.5)
+                        .frame(width: 66, height: 66)
+                }
                 avatar(s)
-                if s.music != nil {
+                if hasMusic {
                     Image(systemName: "music.note")
                         .font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
                         .padding(5).background(.skAccent, in: Circle())
@@ -220,8 +259,22 @@ struct FeedView: View {
                         .offset(x: 22, y: 22)
                 }
             }
-            Text(s.author).font(.skCaption).foregroundStyle(.white.opacity(0.7)).lineLimit(1).frame(maxWidth: 62)
+            Text(s.author).font(.skCaption.weight(unseen ? .semibold : .regular))
+                .foregroundStyle(.white.opacity(unseen ? 0.9 : 0.6)).lineLimit(1).frame(maxWidth: 62)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(s.author)'s \(group.storyIds.count == 1 ? "story" : "\(group.storyIds.count) stories")\(unseen ? ", new" : "")")
+    }
+
+    /// "3 new posts" — what arrived since the feed was last looked at, for this visit.
+    private var newPostsLine: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Color.skAccent).frame(width: 6, height: 6)
+            Text("\(newAtOpen) new post\(newAtOpen == 1 ? "" : "s")")
+                .font(.skCaption.weight(.semibold)).foregroundStyle(.white.opacity(0.75))
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("feed.newPosts")
     }
 
     @ViewBuilder private func avatar(_ s: FeedItem) -> some View {
@@ -439,14 +492,48 @@ struct StoryComposer: View {
 /// Story viewer: the photo (or a colored gradient) with the author and the attached song.
 /// Full-screen on iOS; a fixed story-shaped card on macOS (an unconstrained sheet would size itself
 /// to the photo's pixels and swallow the window). Esc or the ✕ closes it.
+///
+/// Next version: it walks the stories row as it was when a circle was tapped (`StoryViewing`):
+/// that author's stories oldest to newest, then the next author's. A tap on the right two
+/// thirds goes on, on the left third goes back; the bars at the top say which of the author's
+/// stories this is. The last story's tap closes it. On iPhone, a volume press turns the sound
+/// on for the rest of this viewing (`SongSound`).
 struct StoryViewer: View {
-    let item: FeedItem
+    let viewing: StoryViewing
+    /// A story came on screen: it is seen.
+    var onShown: (FeedItem) -> Void = { _ in }
     /// Delete this story for everyone (offered on my own).
-    var onDelete: (() -> Void)? = nil
+    var onDelete: ((FeedItem) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var app: AppState
     /// A finger (or the pointer) is held on the story: it — and its song — pause.
     @State private var pressing = false
+    @State private var position: StoryTray.Position?
+    /// This viewer, as a watcher for volume presses.
+    @State private var token = UUID()
+
+    private var at: StoryTray.Position { position ?? viewing.start }
+    private var group: StoryTray.Group? { viewing.groups.indices.contains(at.group) ? viewing.groups[at.group] : nil }
+    private var item: FeedItem? {
+        guard let group, group.storyIds.indices.contains(at.index) else { return nil }
+        return viewing.items[group.storyIds[at.index]]
+    }
+
+    /// When the current press began (a hold longer than a tap does not advance).
+    @State private var pressedAt: Date?
+
+    /// The story's view is replaced on a move: a release it never saw must not leave the next
+    /// story (and its song) paused.
+    private func goNext() {
+        pressing = false; pressedAt = nil
+        if let next = StoryTray.next(at, in: viewing.groups) { position = next } else { dismiss() }
+    }
+
+    private func goBack() {
+        pressing = false; pressedAt = nil
+        position = StoryTray.previous(at, in: viewing.groups)
+    }
 
     /// Paused: held, or (iPhone) the app is not in front.
     private var held: Bool {
@@ -458,12 +545,61 @@ struct StoryViewer: View {
     }
 
     var body: some View {
+        Group {
+            if let item { story(item).id(item.id) } else { Color.black }
+        }
+        #if os(macOS)
+        .frame(width: 430, height: 700)
+        #else
+        .ignoresSafeArea()
+        #endif
+        .onAppear {
+            if let item { onShown(item) }
+            // Story music follows the silent switch until a volume press turns it on.
+            SongSound.shared.beginWatching(token, inCall: { [weak app] in app?.activeCall != nil },
+                                           onPress: { StoryClipPlayer.shared.muted = false })
+        }
+        .onChange(of: item?.id) { _, _ in if let item { onShown(item) } }
+        // The viewing is over: the next one follows the silent switch again, and the audio
+        // category from before is put back.
+        .onDisappear { SongSound.shared.endWatching(token) }
+        // The song strip stops its own song when it goes (`StoryClipPlayer.stop(owner:)`). An
+        // unconditional stop here ran late — after the NEXT story had started its song — and
+        // silenced it (build 55).
+    }
+
+    /// Which of the author's stories this is (shown when there is more than one).
+    @ViewBuilder private var segments: some View {
+        if let group, group.storyIds.count > 1 {
+            HStack(spacing: 4) {
+                ForEach(group.storyIds.indices, id: \.self) { i in
+                    Capsule().fill(.white.opacity(i <= at.index ? 0.95 : 0.3)).frame(height: 2.5)
+                }
+            }
+            .padding(.horizontal).padding(.top, 10)
+            .accessibilityElement()
+            .accessibilityLabel("Story \(at.index + 1) of \(group.storyIds.count)")
+        }
+    }
+
+    private func story(_ item: FeedItem) -> some View {
         GeometryReader { geo in
             ZStack {
                 Color.black
                     .contentShape(Rectangle())
                     // Never completes, so `pressing` is exactly "is it being held right now".
-                    .onLongPressGesture(minimumDuration: .infinity, perform: {}, onPressingChanged: { pressing = $0 })
+                    .onLongPressGesture(minimumDuration: .infinity, perform: {}, onPressingChanged: { now in
+                        pressing = now
+                        if now { pressedAt = Date() }
+                    })
+                    // A tap: the left third goes back, the rest goes on. A hold that ends is
+                    // not a tap (it paused the story; letting go only resumes it).
+                    .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                        if let pressedAt, Date().timeIntervalSince(pressedAt) > 0.3 { return }
+                        if tap.location.x < geo.size.width / 3 { goBack() } else { goNext() }
+                    })
+                    .accessibilityAction(named: "Next story") { goNext() }
+                    .accessibilityAction(named: "Previous story") { goBack() }
                 if item.photoData != nil || item.attachment != nil {
                     // Opening a story is asking for its picture.
                     FeedPhoto(thumb: item.photoData, attachment: item.attachment, autoLoad: true)
@@ -475,14 +611,15 @@ struct StoryViewer: View {
                 } else {
                     Rectangle().fill(Color.seeded(item.author).gradient).opacity(0.5).allowsHitTesting(false)
                 }
-                VStack {
+                VStack(spacing: 0) {
+                    segments
                     HStack(spacing: 10) {
                         Circle().fill(Color.seeded(item.author).gradient).frame(width: 34, height: 34)
                             .overlay(Text(item.author.prefix(1).uppercased()).font(.skSubhead.bold()).foregroundStyle(.white))
                         Text(item.author).font(.skHeadline).foregroundStyle(.white)
                         Spacer()
                         if item.mine, let onDelete {
-                            Button { onDelete(); dismiss() } label: { Image(systemName: "trash").font(.skHeadline).foregroundStyle(.white) }
+                            Button { onDelete(item); dismiss() } label: { Image(systemName: "trash").font(.skHeadline).foregroundStyle(.white) }
                                 .buttonStyle(.plain).padding(.trailing, 14)
                                 .help("Delete this story for everyone")
                                 .accessibilityLabel("Delete story")
@@ -499,15 +636,15 @@ struct StoryViewer: View {
                 }
             }
         }
-        #if os(macOS)
-        .frame(width: 430, height: 700)
-        #else
-        .ignoresSafeArea()
-        #endif
-        // The song strip stops its own song when it goes (`StoryClipPlayer.stop(owner:)`). An
-        // unconditional stop here ran late — after the NEXT story had started its song — and
-        // silenced it (build 55).
     }
+}
+
+/// The stories row as it was when a circle was tapped, and where the viewer starts in it.
+struct StoryViewing: Identifiable {
+    let id = UUID()
+    let groups: [StoryTray.Group]
+    let items: [String: FeedItem]
+    let start: StoryTray.Position
 }
 
 /// A post opened to read + add comments. The post card up top, its comments below, an input pinned

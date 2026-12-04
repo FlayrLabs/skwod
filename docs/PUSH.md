@@ -16,9 +16,14 @@ content.** Apple sees the same for iPhones (plus the device's `tag`, below). In 
 Android app no longer needs a permanent "connected" notification, and the phone's battery lasts
 longer. A phone without Google Play services keeps the persistent connection.
 
-**Status: the FCM path is in the gateway; the Android app turns it on in a later app update.**
-Until then every Android phone keeps its persistent connection and nothing about Skwod goes
-through Google.
+**Status (Android 0.54, build 55, and later): on by default in the official build.** The
+official APK is the FCM build. On the first foreground with a Skwod open it creates an FCM token
+and a Firebase Installation, with no prompt, and registers with the gateway. **To turn it off:**
+Preferences, "Push through Google (FCM)": every credential is revoked, the FCM token and the
+Firebase Installation are deleted, and the app keeps its persistent connection instead. Builds
+made without the Firebase values (your own, or F-Droid-style) contain no Firebase code at all.
+Phones without Google Play services never use it. Signing out of a Skwod revokes that Skwod's
+credential; the FCM token and the Installation stay until the switch is turned off.
 
 ## Contract
 
@@ -132,9 +137,8 @@ alert; Google sees a data message with no content (below).
 
 ### Android (FCM)
 
-**Status: the FCM path is in the gateway; the Android app turns it on in a later app update.**
-Until then every Android phone keeps its persistent connection and nothing about Skwod goes
-through Google.
+**Status: on by default in the official Android build (0.54 and later)**; off with
+Preferences, "Push through Google (FCM)". See the status note at the top.
 
 The same contract, steps 0–6, with these differences (field rules and status codes:
 `push-gateway/README.md` "Android (FCM)"):
@@ -199,9 +203,10 @@ Build-44 apps sent their raw tokens to the Skwod, and build-44 servers wake with
 
 Both sides stay supported for now:
 
-- The gateway accepts the raw wake shape while its `LEGACY_RAW_WAKES` var is not `"0"`. Raw
-  wakes are budgeted per token in rows **no credential shares**, so a raw-token holder can no
-  longer starve anyone — but can still deliver generic alerts and ring at the raw budget's rate.
+- The gateway accepted the raw wake shape while its `LEGACY_RAW_WAKES` var was on. **It is now
+  off** (`"0"` in `push-gateway/wrangler.toml`; the code accepts the shape only for exactly
+  `"1"`): raw wakes answer `410`, and the server drops the row. Raw wakes were budgeted per
+  token in rows no credential shares.
 - A new server accepts both registration shapes and wakes each row the way it was registered.
 - A build-45 app registers with the gateway first and sends only the credential. **It never
   falls back to raw tokens** (`allowLegacyRawPushRegistration = false`, audit M1): a Skwod
@@ -213,20 +218,23 @@ Both sides stay supported for now:
 - A build-45 app never rings for, nor dials a host because of, a wake without a `skwod_cred`
   it registered — so a raw token a host kept from a build-44 app is useless against it.
 
-**Raw wakes stay on at the gateway for build-44 phones.** While `LEGACY_RAW_WAKES` is on, a
-raw token still reaches the phone (within the raw budget and the device ceiling). For a
-build-44 phone that is the old behaviour. For a build-45 phone it is at most a generic banner
-or a call that is reported and ended at once — never a ring and never a dial.
+**Raw wakes are off at the gateway (audit 2026-12-03, M9).** Only iPhones on builds 43 and 44
+registered raw tokens (43 is the oldest build a current server admits, `server/src/oldbuilds.rs`
+`MIN_BUILD`; build 45 has `allowLegacyRawPushRegistration = false`). Such a phone gets no push
+until it updates; a current phone is unaffected. While the shape was on, a raw token reached the
+phone within the raw budget: for a build-45 phone at most a generic banner or a call that was
+reported and ended at once.
 
 **Order of rollout:** gateway (with `WAKE_CRED_SECRET` set) → servers → apps. Nothing breaks in
 any other order; credentials simply are not used until all three are in place.
 
 **Plan to drop raw tokens.** (1) Done in build 45: the app has no raw fallback and does not
 ring for raw wakes. (2) Servers stop accepting the raw registration shape and delete their raw
-rows. (3) **Turn off once no build-44 clients remain:** set `LEGACY_RAW_WAKES = "0"` in
-`push-gateway/wrangler.toml` and deploy — raw wakes then answer `410`, which makes any
-remaining server drop the row. Until (3) a build-44 phone can still be rung through a raw token
-a host kept; only after it is a token that leaked during the legacy era useless for waking.
+rows. (3) **Done in the gateway source (audit 2026-12-03):** `LEGACY_RAW_WAKES = "0"` in
+`push-gateway/wrangler.toml` — raw wakes answer `410`, which makes any remaining server drop
+the row. It takes effect when the publisher deploys the gateway (`push-gateway/README.md`,
+"Upgrading to the sharded per-source limit"). From then on a token that leaked during the
+legacy era is useless for waking.
 
 ### Who is woken, and when not
 
@@ -236,6 +244,15 @@ Server side (`server/src/push.rs`, `gateway.rs`, `ws.rs`):
   message the other participants; in both cases nobody who has **blocked the author**. Sealed
   mail carries no sender the server can see, so it wakes its recipient regardless. Mutes live
   on the device only: a muted conversation still wakes the phone, and the app keeps quiet.
+- **Never for your own post.** A channel message (and a message on the plain DM route) wakes
+  none of the *author's* installs: the author's phone is not woken because the author wrote
+  from the Mac, so no quiet period is opened that would hold back the next reply
+  (`gateway.rs`, `the_owners_own_post_wakes_none_of_their_installs_and_holds_back_no_reply`).
+  This cannot extend to sealed mail — every E2EE direct message and the copy of it a device
+  sends its siblings. A deposit is made without a session, over a throwaway connection, and
+  names only its recipient: the server cannot tell the owner's own copy from a friend's
+  message, and telling it would hand it the very link sealed sender hides. Those copies still
+  wake the phone, which shows the quiet "New activity" line.
 - **Coalescing.** Per registration: the first wake of a burst after a random 0–750 ms (call:
   0–150 ms), then a 20 s quiet period (call: 5 s), then at most one trailing wake after a
   random 1.5–6 s. One busy Skwod therefore wakes a phone at most ~23–28 times in ten minutes,
@@ -256,24 +273,27 @@ Server side (`server/src/push.rs`, `gateway.rs`, `ws.rs`):
 Stated plainly, because they are the difference between this and the full design:
 
 1. **The VoIP token is not proven: a stale server can flash the phone.** A Skwod that stored a
-   phone's VoIP token (build ≤ 45) and has a device of its own can mint credentials that name
+   phone's VoIP token (build ≤ 44) and has a device of its own can mint credentials that name
    it, or use the raw path while that is on. It cannot stop the phone registering, cannot
    revoke or cut off anything of the phone's, and **cannot use up the phone's call budget**:
    its rings are counted under its own (proven APNs token, VoIP token) pair. What it can do is
    make the phone's CallKit flash: each stranger needs a real proven device, each such device
    gets **6 rings a minute and 20 an hour**, and the app ends at once any VoIP push whose
-   `skwod_cred` it did not register. So the residual, once raw wakes are off
-   (`LEGACY_RAW_WAKES=0`), is: *a stale server can flash-and-end at most 20 times an hour per
+   `skwod_cred` it did not register. So the residual, with raw wakes off
+   (`LEGACY_RAW_WAKES=0`, the default), is: *a stale server can flash-and-end at most 20 times an hour per
    proven device it controls* (`RL_DEST_CALL_PER_HOUR`). There is deliberately no cap across
    devices keyed on the VoIP token — that would be the owner's budget for a stranger to drain.
-   While raw wakes are on, a raw-token holder can additionally ring at the raw budget's rate
-   (6 a minute, 20 an hour per token; no `skwod_cred`, which the app cannot tell from a
-   build-44/45 Skwod's real call). It ends when PushKit issues a new VoIP token. **Next:** a
+   If an operator turns raw wakes back on, a raw-token holder can additionally ring at the raw
+   budget's rate (6 a minute, 20 an hour per token; no `skwod_cred`). It ends when PushKit issues a new VoIP token. **Next:** a
    proof for VoIP tokens; there is no push to a VoIP token that does not ring, so it needs an
    app-side handshake, which is not built.
-   A raw-token holder can also request challenges (one silent push per ten minutes reaches the
-   phone, up to 10 a day). A phone that keeps the delivered challenge, or already holds a
-   credential, is unaffected; a first-time registration that missed it waits for the window.
+   Anyone who knows a phone's APNs or FCM token can also request challenges for it: one silent
+   push per ten minutes reaches the phone, and ten requests a day use up its 10 challenges.
+   A phone that already holds a credential is unaffected (it renews and revokes by revoke
+   token), and so is one that kept the challenge it was delivered. A **first** registration
+   that missed it is locked out until the oldest of those ten falls out of the 24-hour window,
+   which is about 22 hours, and the holder can repeat it every day (audit L28). Tokens are not
+   guessable, so this needs someone who was given the token (a host from the raw-token era).
    Each caller is also limited by source address, in the Worker (10 device-route requests a
    minute; `push-gateway/README.md` "Per-source limit").
 2. **The device contacts the gateway directly** for register and revoke, so the gateway's edge
@@ -289,7 +309,8 @@ Stated plainly, because they are the difference between this and the full design
 3. **A malicious Skwod could force the raw-token fallback** (build 44) by answering 4xx to the
    credential shape. Closed in build 45: there is no fallback (that Skwod gets no
    registration), and a wake without a registered `skwod_cred` is never rung. A host that
-   already holds a build-44 phone's raw tokens keeps them until `LEGACY_RAW_WAKES = "0"`.
+   already holds a build-44 phone's raw tokens can no longer use them once the gateway runs
+   with `LEGACY_RAW_WAKES = "0"`.
 4. **Revocation needs the gateway to be reachable.** A revoke that fails (offline at sign-out)
    must be retried by the app; until it lands, the credential works. A credential also dies on
    its own at `expires_at`.
@@ -309,15 +330,18 @@ Stated plainly, because they are the difference between this and the full design
    logs nothing; Cloudflare, and the publisher as account owner, could see more.
    **Next:** nothing planned; an onion-routed or batched wake would be a different design.
 8. **Strangers can still make the gateway ask Apple about made-up tokens** on the two routes
-   that accept a bare token: `/v1/challenge`, and the raw wake shape until
-   `LEGACY_RAW_WAKES=0`. A repeated token costs nothing (10-minute dead mark); distinct ones
-   are bounded per source address by the Worker (120 wakes and 10 device-route requests a
-   minute, checked before the body is read) — so by how many addresses the stranger has. The
+   that accept a bare token: `/v1/challenge`, and the raw wake shape if an operator turns it
+   back on. A repeated token costs nothing (10-minute dead mark); distinct ones are bounded
+   per source address by the Worker (120 wakes and 10 device-route requests a minute, checked
+   before any route runs) — so by how many addresses the stranger has. The
    publisher's gateway stays on `workers.dev`, because that address is baked into builds
    44/45; a Cloudflare edge rule on top needs a custom domain, and moving is a staged change
    (`push-gateway/README.md` "Moving off workers.dev").
-   All requests still pass through one limiter object. A wake by credential is not exposed
-   this way: a credential the gateway did not seal is refused before the limiter or Apple.
+   The per-source check runs in 64 shard objects, not in the one object that holds the
+   credentials, so one address cannot slow every wake (audit M8); what one address can still
+   use up is the Cloudflare account's own request quota, which is why the publisher's gateway
+   runs on a paid Workers plan. A wake by credential is not exposed this way: a credential the
+   gateway did not seal is refused before the main limiter or Apple.
 9. **Raw rows keep the old weaknesses** (the first table under "Transition"): the same token
    at every Skwod, `409` on `/api/push/register` revealing that a raw token already has an
    account on that server, and first-holder-keeps-it. They end with the raw shape.
@@ -349,7 +373,10 @@ report an existing identity, and it syncs with `process_notification_inbox`, whi
 in a mode where nothing is registered and no key is created, rotated or uploaded — no prekey
 refill, no signed-prekey or delivery-key rotation, no new sender key; a member's request to be
 provisioned is kept for the app; enforced in the engine where keys are made,
-`Engine::set_passive`); it only *tries* the cross-process cache lock and gives up if the app
+`Engine::set_passive`); it reads the mailbox page after page (oldest first, 200 envelopes each)
+until it is empty, up to five pages, so the message that caused the wake is read even behind a
+backlog — a mailbox still not empty after that is an error, and the generic banner stays, never
+the quiet line (next version: it used to read one page and stop); it only *tries* the cross-process cache lock and gives up if the app
 has it; it bumps a generation counter when it has written to the cache so the app re-opens it on
 return.
 
@@ -472,8 +499,9 @@ limited to 3 per minute per caller and channel and 6 per minute per caller overa
 ## Not verified
 
 Android: the gateway's FCM provider is covered by its tests against a stubbed FCM and token
-endpoint, and the server by a test with an Android-sized credential. Nothing has been sent
-through Google, and the Android app has not been built against it yet.
+endpoint, and the server by a test with an Android-sized credential. The Android app ships the
+FCM path from 0.54 (the published APK is the FCM build); this document's authors have not
+traced a real FCM delivery end to end.
 
 The credential flow (register, wake by credential, revoke) is covered by the gateway's tests
 against a stubbed APNs and has **not been exercised against Apple or on a device**. The VoIP push

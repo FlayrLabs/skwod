@@ -2,15 +2,16 @@ import SwiftUI
 import MusicKit
 import AVFoundation
 
-/// Apple Music search via MusicKit. Requests authorization on demand; degrades gracefully (empty
-/// results + a prompt) if the user declines or Apple Music isn't available.
+/// Apple Music search. MusicKit's catalogue search when the app is already authorized (each
+/// song carries its `contentRating`, `.explicit` or `.clean`; whatever MusicKit itself leaves
+/// out, this app adds no filter); otherwise, or when it fails, the public iTunes Search API
+/// (`ITunesSearchClient`, which also brings back the explicit editions that endpoint hides).
+/// The sheet's state lives in `MusicSearchModel`, one per open sheet.
 @MainActor
 final class MusicService: ObservableObject {
     static let shared = MusicService()
     @Published var authorized = MusicAuthorization.currentStatus == .authorized
     @Published var denied = MusicAuthorization.currentStatus == .denied
-    @Published var results: [MusicTrack] = []
-    @Published var searching = false
 
     /// Ask for Apple Music access (no-op if already decided).
     func ensureAuthorized() async {
@@ -24,74 +25,41 @@ final class MusicService: ObservableObject {
         denied = status == .denied
     }
 
-    /// Search for songs matching `term`. Prefers MusicKit (full catalog) when the app is authorized
-    /// AND the build can mint a developer token (App ID registered + team-signed); otherwise — or on
-    /// any MusicKit failure, e.g. ad-hoc-signed dev builds — falls back to Apple's public iTunes
-    /// Search API, which needs no account or entitlement and returns the same previews/artwork.
-    func search(_ term: String) async {
-        let q = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { results = []; return }
-        searching = true
-        defer { searching = false }
-        // Never gate search on an authorization prompt — MusicKit only when ALREADY authorized
-        // (ad-hoc dev builds can hang in the request); otherwise the public iTunes API.
-        if MusicAuthorization.currentStatus == .authorized, let hits = try? await musicKitSearch(q), !hits.isEmpty {
-            results = hits
-            return
+    /// How long MusicKit may take before the iTunes API is asked instead (ad-hoc-signed dev
+    /// builds can stall in it rather than fail).
+    nonisolated static let musicKitDeadline: Duration = .seconds(4)
+
+    /// Songs matching `term`. Never gated on an authorization prompt: MusicKit only when ALREADY
+    /// authorized AND it answers (team-signed build, App ID registered); otherwise the public
+    /// iTunes Search API, which needs no account or entitlement. Throws when the search could
+    /// not be made, so the sheet can say so instead of "No songs found".
+    nonisolated static func search(_ term: String) async throws -> MusicSearchAnswer {
+        let q = MusicSearchModel.query(term)
+        guard !q.isEmpty else { return MusicSearchAnswer([]) }
+        if MusicAuthorization.currentStatus == .authorized,
+           let hits = await Deadline.first(within: musicKitDeadline, { try? await musicKitSearch(q) }) ?? nil,
+           !hits.isEmpty {
+            return MusicSearchAnswer(hits)
         }
-        results = (try? await Self.itunesSearch(q)) ?? []
+        try Task.checkCancellation()
+        return try await ITunesSearchClient.live.search(q)
     }
 
-    private func musicKitSearch(_ q: String) async throws -> [MusicTrack] {
+    private nonisolated static func musicKitSearch(_ q: String) async throws -> [MusicTrack] {
         var req = MusicCatalogSearchRequest(term: q, types: [Song.self])
         req.limit = 25
         let resp = try await req.response()
-        return resp.songs.map { s in
+        return ITunesSearch.unique(resp.songs.map { s in
             MusicTrack(
                 id: s.id.rawValue,
                 title: s.title,
                 artist: s.artistName,
                 artworkURL: s.artwork?.url(width: 200, height: 200),
                 previewURL: s.previewAssets?.first?.url,
-                appleMusicURL: s.url
+                appleMusicURL: s.url,
+                explicit: s.contentRating == .explicit ? true : nil
             )
-        }
-    }
-
-    // MARK: iTunes Search API fallback
-
-    private struct ITunesResponse: Decodable { let results: [ITunesTrack] }
-    private struct ITunesTrack: Decodable {
-        let trackId: Int?
-        let trackName: String?
-        let artistName: String?
-        let artworkUrl100: String?
-        let previewUrl: String?
-        let trackViewUrl: String?
-    }
-
-    static func itunesSearch(_ term: String) async throws -> [MusicTrack] {
-        var comps = URLComponents(string: "https://itunes.apple.com/search")!
-        comps.queryItems = [
-            URLQueryItem(name: "term", value: term),
-            URLQueryItem(name: "media", value: "music"),
-            URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "25"),
-        ]
-        guard let url = comps.url else { return [] }
-        let (data, _) = try await URLSession.shared.data(from: url)
-        let resp = try JSONDecoder().decode(ITunesResponse.self, from: data)
-        return resp.results.compactMap { t in
-            guard let title = t.trackName, let artist = t.artistName else { return nil }
-            return MusicTrack(
-                id: t.trackId.map(String.init) ?? UUID().uuidString,
-                title: title,
-                artist: artist,
-                artworkURL: t.artworkUrl100.map { $0.replacingOccurrences(of: "100x100", with: "200x200") }.flatMap(URL.init(string:)),
-                previewURL: t.previewUrl.flatMap(URL.init(string:)),
-                appleMusicURL: t.trackViewUrl.flatMap(URL.init(string:))
-            )
-        }
+        })
     }
 }
 
@@ -141,9 +109,10 @@ final class MusicPreviewPlayer: ObservableObject {
     private var statusObserver: NSKeyValueObservation?
     private var boundaryObserver: Any?
     private var startedItem: AVPlayerItem?
-    #if os(iOS)
     private var holdsSession = false
-    #endif
+    /// This player, as a watcher for volume presses while a card plays (`SongSound`).
+    private let watchToken = UUID()
+    private var inCall: () -> Bool = { false }
     private var file: URL?
     private var usingFullPlayer = false
 
@@ -178,7 +147,11 @@ final class MusicPreviewPlayer: ObservableObject {
         stop()
         StoryClipPlayer.shared.stop()
         failed = nil
+        // The call owns the audio session, as for a story's song (`StoryClipPlayer.start`): with
+        // the call minimized the feed is reachable during one, and a card must never take it.
+        if app.activeCall != nil { failed = (track.id, "Songs don't play during a call"); return }
         loadingID = track.id
+        inCall = { [weak app] in app?.activeCall != nil }
         Task { [weak self] in
             guard let self else { return }
             // A post's chosen part is a part of the preview: the preview plays it.
@@ -215,6 +188,7 @@ final class MusicPreviewPlayer: ObservableObject {
         let p = AVPlayer(playerItem: item)
         previewPlayer = p
         playingID = id
+        SongSound.shared.beginWatching(watchToken, inCall: inCall)
         takeAudio()
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
@@ -249,23 +223,20 @@ final class MusicPreviewPlayer: ObservableObject {
         }
     }
 
-    /// iPhone: sound like any other app's in front (other audio pauses; the ring switch is
-    /// respected), and give it back after — a call may have left the session in voice mode.
+    /// iPhone: like a story's song, the ring/silent switch is respected (other audio pauses)
+    /// until a volume press while the card plays turns the sound on (`SongSound`). The session
+    /// is given back after, as it was.
     private func takeAudio() {
-        #if os(iOS)
         guard !holdsSession else { return }
-        try? AVAudioSession.sharedInstance().setCategory(.soloAmbient, mode: .default)
-        try? AVAudioSession.sharedInstance().setActive(true)
         holdsSession = true
-        #endif
+        SongSound.shared.setAudible(true, player: "card")
     }
 
     private func releaseAudio() {
-        #if os(iOS)
         guard holdsSession else { return }
         holdsSession = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
+        SongSound.shared.setAudible(false, player: "card")
+        SongSound.shared.endWatching(watchToken)
     }
 
     func stop() {
@@ -337,7 +308,10 @@ struct MusicCard: View {
         HStack(spacing: 12) {
             artwork
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(track.title).font(.skSubhead.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                    if track.isExplicit { ExplicitBadge() }
+                }
                 Text(track.artist).font(.skCaption).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                 if let failed = player.failed, failed.id == track.id {
                     Text(failed.why).font(.skMicro).foregroundStyle(.orange.opacity(0.9)).lineLimit(1)
@@ -378,11 +352,12 @@ struct MusicCard: View {
     }
 }
 
-/// The Apple Music search sheet: type a song, tap to attach. Handles the not-yet-authorized and
-/// declined states inline.
+/// The Apple Music search sheet: type a song, tap to attach. Each open sheet has its own search
+/// (`MusicSearchModel`): nothing from the last time shows, and closing it stops the search.
 struct MusicSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var svc = MusicService.shared
+    @StateObject private var search = MusicSearchModel(search: { try await MusicService.search($0) })
     @State private var term = ""
     var onPick: (MusicTrack) -> Void
 
@@ -392,21 +367,7 @@ struct MusicSearchSheet: View {
                 SkwodBackground()
                 VStack(spacing: 12) {
                     searchField
-                    if svc.searching {
-                        ProgressView().tint(.skAccent).padding(.top, 24)
-                        Spacer()
-                    } else if svc.results.isEmpty {
-                        prompt(term.isEmpty ? "Search Apple Music to add a song." : "No songs found.")
-                    } else {
-                        List(svc.results) { t in
-                            Button { onPick(t); dismiss() } label: { MusicRow(track: t).padding(.horizontal, 6) }
-                                .buttonStyle(.skRow)
-                                .listRowBackground(Color.clear)
-                                .listRowSeparatorTint(.white.opacity(0.08))
-                        }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
-                    }
+                    content
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
             }
@@ -420,6 +381,31 @@ struct MusicSearchSheet: View {
         .frame(minWidth: 460, minHeight: 560)   // macOS sheets size to content; give results room
         #endif
         .task { await svc.ensureAuthorized() }
+        .onDisappear { search.stop() }
+    }
+
+    /// Results stay on screen while the next query loads; the spinner takes their place only
+    /// when there is nothing to show yet.
+    @ViewBuilder private var content: some View {
+        if !search.results.isEmpty {
+            List(search.results) { t in
+                Button { search.stop(); onPick(t); dismiss() } label: { MusicRow(track: t).padding(.horizontal, 6) }
+                    .buttonStyle(.skRow)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparatorTint(.white.opacity(0.08))
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        } else {
+            switch search.phase {
+            case .searching:
+                ProgressView().tint(.skAccent).padding(.top, 24)
+                Spacer()
+            case .empty: prompt("No songs found.")
+            case .failed: prompt(MusicSearchModel.failureText)
+            case .idle, .results: prompt("Search Apple Music to add a song.")
+            }
+        }
     }
 
     private var searchField: some View {
@@ -427,18 +413,20 @@ struct MusicSearchSheet: View {
             Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.5))
             TextField("Songs, artists…", text: $term)
                 .textFieldStyle(.plain).foregroundStyle(.white)
+                .submitLabel(.search)
                 #if os(iOS)
                 .autocorrectionDisabled()
                 #endif
-                .onSubmit { Task { await svc.search(term) } }
-                .task(id: term) {
-                    // Live search: task(id:) cancels on each keystroke → a natural 400ms debounce.
-                    try? await Task.sleep(for: .milliseconds(400))
-                    if !Task.isCancelled { await svc.search(term) }
-                }
+                .onSubmit { search.submit(term) }
+                .onChange(of: term) { _, new in search.termChanged(new) }
+            // A new query on its way while the last one's songs are still shown.
+            if search.phase == .searching && !search.results.isEmpty {
+                ProgressView().controlSize(.small).tint(.skAccent)
+            }
             if !term.isEmpty {
-                Button { term = ""; svc.results = [] } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.4)) }
+                Button { term = ""; search.clear() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.4)) }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 11)
@@ -452,6 +440,20 @@ struct MusicSearchSheet: View {
             Text(text).font(.skSubhead).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center).padding(.top, 8)
             Spacer()
         }
+    }
+}
+
+/// The "E" beside an explicit song: the usual music-app marker, in the app's own type and
+/// neutral palette.
+struct ExplicitBadge: View {
+    var body: some View {
+        Text(verbatim: "E")
+            .font(.skMicro.weight(.bold))
+            .foregroundStyle(.black.opacity(0.85))
+            .frame(minWidth: 14, minHeight: 14)
+            .background(.white.opacity(0.6), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+            .fixedSize()
+            .accessibilityLabel("Explicit")
     }
 }
 
@@ -473,7 +475,10 @@ private struct MusicRow: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title).foregroundStyle(.white).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(track.title).foregroundStyle(.white).lineLimit(1)
+                    if track.isExplicit { ExplicitBadge() }
+                }
                 Text(track.artist).font(.skCaption).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
             }
             Spacer()

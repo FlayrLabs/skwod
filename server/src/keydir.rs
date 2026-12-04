@@ -65,6 +65,10 @@ const MAX_MAILBOX_BYTES: i64 = 64 * 1024 * 1024;
 /// Deposit REQUESTS one source may make per minute (a message fanned out to a group is one
 /// request of up to 256 envelopes).
 const SEALED_REQUESTS_PER_MINUTE: u32 = 240;
+/// Sealed deposits one recipient device takes a minute, from everyone together…
+pub(crate) const SEALED_RX_PER_DEVICE: u32 = 600;
+/// …and from any one source (network address / p2p node) of them.
+pub(crate) const SEALED_RX_PER_SOURCE: u32 = 150;
 /// Once a mailbox is this full its device is clearly not reading (offline, or being flooded)…
 const MAILBOX_CROWDED: i64 = MAX_MAILBOX / 2;
 /// …and from then on ONE source may add only this many more envelopes to it per day. Deposits
@@ -92,6 +96,8 @@ pub fn routes() -> Router<AppState> {
         .route("/devices/:device_id/recovery/approve", post(approve_recovery))
         .route("/devices/:device_id/recovery/cancel", post(cancel_recovery))
         .route("/devices/:device_id/name", put(set_device_name))
+        .route("/devices/:device_id/reads", put(put_sibling_reads))
+        .route("/sibling-reads", get(get_sibling_reads))
         .route("/link-requests", post(create_link_request).get(list_link_requests))
         .route("/link-requests/:request_id", get(get_link_request))
         .route("/link-requests/:request_id/approve", post(approve_link_request))
@@ -769,7 +775,15 @@ pub(crate) async fn verify_registration_pin(state: &AppState, user_id: &str, pin
     };
     // Every attempt is taken (by guesses still being verified): this one is not looked at.
     let Some(attempts) = taken else { return Err(lock().await?) };
-    if crate::auth::verify_secret(presented, &stored) {
+    // No hashing slot (the host is busy): the guess was never judged, so its attempt is given back.
+    let verified = match crate::auth::verify_secret_async(presented.to_string(), stored.clone()).await {
+        Ok(verified) => verified,
+        Err(e) => {
+            sqlx::query("UPDATE profiles SET pin_attempt_count = pin_attempt_count - 1 WHERE id = $1 AND pin_attempt_count > 0").bind(user_id).execute(&state.db).await?;
+            return Err(e);
+        }
+    };
+    if verified {
         sqlx::query("UPDATE profiles SET pin_attempt_count = 0, pin_locked_until = NULL WHERE id = $1")
             .bind(user_id)
             .execute(&state.db)
@@ -2031,6 +2045,66 @@ async fn set_device_name(
     Ok(Json(json!({ "success": true })))
 }
 
+/// One device's read markers for its own account's other devices (next version), sealed under
+/// the account key and padded by the client. Bytes, at most.
+const MAX_SIBLING_READS: usize = 64 * 1024;
+/// Writes per device per hour (the apps write at most every few minutes).
+const SIBLING_READS_WRITES_PER_HOUR: u32 = 20;
+
+#[derive(Deserialize)]
+pub struct SiblingReads {
+    /// base64 of the sealed, padded `reads.v1` (`skwod-sync` `b49.rs`).
+    pub ciphertext: String,
+}
+
+/// Store this device's sealed read markers (last writer wins). Only the device itself, over its
+/// signed-in session. Nothing is published and nobody is woken: the account's other devices take
+/// it on their next sync (`get_sibling_reads`).
+async fn put_sibling_reads(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(device_id): Path<String>,
+    Json(req): Json<SiblingReads>,
+) -> Result<Json<Value>, ApiError> {
+    require_device_session(&state, &auth, &device_id).await?;
+    if auth.device_id.as_deref() != Some(device_id.as_str()) {
+        return Err(ApiError::Forbidden);
+    }
+    state.limiter.check(&format!("e2ee_reads:{}:{}", auth.user_id, device_id), SIBLING_READS_WRITES_PER_HOUR, crate::limiter::HOUR)?;
+    let blob = b64_decode(&req.ciphertext)?;
+    if blob.is_empty() || blob.len() > MAX_SIBLING_READS {
+        return Err(ApiError::BadRequest("read markers size"));
+    }
+    sqlx::query("UPDATE user_devices SET reads_ciphertext = $1, reads_updated_at = $2 WHERE user_id = $3 AND device_id = $4")
+        .bind(&blob)
+        .bind(now_ms())
+        .bind(&auth.user_id)
+        .bind(&device_id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({ "success": true })))
+}
+
+/// The sealed read markers of every device of the caller's account (its own among them; the
+/// client skips it and anything not from a sibling it verified).
+async fn get_sibling_reads(State(state): State<AppState>, auth: AuthUser) -> Result<Json<Value>, ApiError> {
+    let Some(device_id) = auth.device_id.clone() else { return Err(ApiError::Forbidden) };
+    require_device_session(&state, &auth, &device_id).await?;
+    state.limiter.check(&format!("e2ee_reads_get:{}", auth.user_id), 240, crate::limiter::HOUR)?;
+    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT device_id, reads_ciphertext, reads_updated_at FROM user_devices
+         WHERE user_id = $1 AND reads_ciphertext IS NOT NULL AND reads_updated_at IS NOT NULL ORDER BY device_id",
+    )
+    .bind(&auth.user_id)
+    .fetch_all(&state.db)
+    .await?;
+    let devices: Vec<Value> = rows
+        .into_iter()
+        .map(|(device_id, blob, at)| json!({ "device_id": device_id, "ciphertext": B64.encode(blob), "updated_at": at }))
+        .collect();
+    Ok(Json(json!({ "devices": devices })))
+}
+
 #[derive(Deserialize)]
 pub struct DeliveryKeyRequest {
     pub delivery_key: String,
@@ -2476,11 +2550,27 @@ async fn cancel_reset(
     headers: axum::http::HeaderMap,
     Json(req): Json<CancelReset>,
 ) -> Result<Json<Value>, ApiError> {
-    device_authority(&state, &auth, &headers, "cancel-reset", &req.device_id, b"").await?;
+    let signer = device_authority(&state, &auth, &headers, "cancel-reset", &req.device_id, b"").await?;
+    // The proof was checked outside any lock. Under the account lock (which a completing reset
+    // takes first too), the signing device must still be on the account: a reset that completed
+    // in between removed it, and its cancel must not report a veto that came too late.
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if !crate::auth::lock_account(&mut tx, &auth.user_id).await? {
+        return Err(ApiError::Unauthorized);
+    }
+    let still_here: Option<i64> = sqlx::query_scalar("SELECT 1 FROM user_devices WHERE user_id = $1 AND device_id = $2")
+        .bind(&auth.user_id)
+        .bind(&signer)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if still_here.is_none() {
+        return Err(ApiError::Forbidden);
+    }
     sqlx::query("UPDATE e2ee_accounts SET reset_requested_at = NULL, reset_identity_key = NULL WHERE user_id = $1")
         .bind(&auth.user_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(Json(json!({ "success": true })))
 }
 
@@ -2896,7 +2986,19 @@ async fn sealed_send(State(state): State<AppState>, source: crate::client_key::C
             results.push(json!({ "user_id": m.user_id, "device_id": m.device_id, "status": "gone" }));
             continue;
         }
-        if state.limiter.check(&format!("sealed_rx:{}:{}", m.user_id, m.device_id), 600, crate::limiter::MINUTE).is_err() {
+        // Deposits per recipient device a minute: SEALED_RX_PER_DEVICE from everyone together,
+        // and at most SEALED_RX_PER_SOURCE of those from any one source, so one depositor
+        // cannot use up a device's allowance by itself (audit 2026-12-03, L17). Taken, not
+        // checked: a refused deposit counts against neither, and a deposit refused further
+        // down (a full box) is given back.
+        let share = format!("sealed_rx_src:{}:{}:{}", source.key, m.user_id, m.device_id);
+        let total = format!("sealed_rx:{}:{}", m.user_id, m.device_id);
+        if state.limiter.take(&share, SEALED_RX_PER_SOURCE, crate::limiter::MINUTE).is_err() {
+            results.push(json!({ "user_id": m.user_id, "device_id": m.device_id, "status": "busy" }));
+            continue;
+        }
+        if state.limiter.take(&total, SEALED_RX_PER_DEVICE, crate::limiter::MINUTE).is_err() {
+            state.limiter.refund(&share);
             results.push(json!({ "user_id": m.user_id, "device_id": m.device_id, "status": "busy" }));
             continue;
         }
@@ -2908,6 +3010,8 @@ async fn sealed_send(State(state): State<AppState>, source: crate::client_key::C
         let crowded_out = queued >= MAILBOX_CROWDED
             && state.limiter.check(&format!("sealed_src:{}:{}:{}", source.key, m.user_id, m.device_id), CROWDED_PER_SOURCE_PER_DAY, 24 * crate::limiter::HOUR).is_err();
         if disk_full || queued >= MAX_MAILBOX || queued_bytes + envelope.len() as i64 > MAX_MAILBOX_BYTES || crowded_out {
+            state.limiter.refund(&share);
+            state.limiter.refund(&total);
             results.push(json!({ "user_id": m.user_id, "device_id": m.device_id, "status": "busy" }));
             continue;
         }
@@ -3422,7 +3526,7 @@ async fn set_registration_pin(
         if pin.chars().count() < 6 || pin.len() > 128 {
             return Err(ApiError::BadRequest("pin must be 6-128 characters"));
         }
-        Some(crate::auth::hash_secret(&pin)?)
+        Some(crate::auth::hash_secret_async(pin).await?)
     } else {
         None
     };

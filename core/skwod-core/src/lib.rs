@@ -533,6 +533,11 @@ pub struct DeviceInfo {
     /// Vouched for by this device's own link chain. `false` = the server lists it but none of
     /// our devices approved it (show it flagged; it gets nothing from us).
     pub verified: bool,
+    /// The name is bound to the key this device holds for that device. `false` with a name:
+    /// the old unbound form, or a device this device holds no key for — the host's word; show
+    /// the name as unverified.
+    #[uniffi(default = false)]
+    pub name_verified: bool,
 }
 
 /// A device that erased itself (see `SkwodClient::erased_devices`).
@@ -633,6 +638,9 @@ const CURSOR_PREFIX: &str = "sync-cursor:";
 const REACTIONS_PREFIX: &str = "reactions:";
 /// Pages a single catch-up may fetch (× 100 messages) before it yields; the next call continues.
 const MAX_CATCHUP_PAGES: usize = 50;
+/// Mailbox pages (× 200 envelopes) one notification-extension wake reads before it gives up and
+/// keeps the generic banner. Bounded: the extension has about 30 s in all.
+const NOTIFICATION_INBOX_PAGES: usize = 5;
 /// Channels read again after one key decision, at most (the rest on the next pass).
 const MAX_REREAD_CHANNELS: usize = 32;
 /// A first sync keeps walking back until it holds this many CHAT messages (a channel whose
@@ -701,6 +709,13 @@ impl SkwodClient {
                 Some(bytes) => engine.load_state(bytes),
                 None => LoadOutcome::Unreadable,
             };
+            if let (Some(bytes), LoadOutcome::Unreadable) = (&stored, outcome) {
+                // A state IS stored and does not parse (a downgrade, a newer layout, damage).
+                // It is never overwritten (audit M3): before anything persists, it is copied to
+                // a side slot of its own in this cache, and the reset is recorded so the app
+                // tells the user. If that cannot be done, nothing goes ahead.
+                keep_unreadable_state(&cache, bytes)?;
+            }
             let mut slot = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = self.cache_use.refuse_if_detached() {
                 // Detached while opening: what was loaded from it must not be used either.
@@ -881,6 +896,7 @@ impl SkwodClient {
     /// the cache is open and holds nothing under `key`, `Err(NoCache)` = no cache is attached,
     /// `Err(Cache)` = the cache is attached but could not be read.
     pub async fn kv_read(&self, key: String) -> Result<Option<String>, CoreError> {
+        refuse_core_kv(&key)?;
         let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let cache = guard.as_ref().ok_or_else(|| CoreError::NoCache { detail: "kv_read".into() })?;
         Ok(cache.kv_get(&key)?)
@@ -888,6 +904,7 @@ impl SkwodClient {
 
     /// Store an app-level value, or say why it was not stored (`NoCache`, `Cache`).
     pub async fn kv_write(&self, key: String, value: String) -> Result<(), CoreError> {
+        refuse_core_kv(&key)?;
         let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let cache = guard.as_ref().ok_or_else(|| CoreError::NoCache { detail: "kv_write".into() })?;
         Ok(cache.kv_set(&key, &value)?)
@@ -1183,7 +1200,7 @@ impl SkwodClient {
         Ok(DeviceList {
             devices: devices
                 .into_iter()
-                .map(|d| DeviceInfo { device_id: d.device_id, name: d.name, created_at: d.created_at, last_active_at: d.last_active_at, is_this_device: d.is_this_device, verified: d.verified })
+                .map(|d| DeviceInfo { device_id: d.device_id, name: d.name, created_at: d.created_at, last_active_at: d.last_active_at, is_this_device: d.is_this_device, verified: d.verified, name_verified: d.name_verified })
                 .collect(),
             max_devices,
         })
@@ -1368,9 +1385,7 @@ impl SkwodClient {
         }
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(path) = self.cache_path.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let _ = std::fs::remove_file(format!("{path}{suffix}"));
-            }
+            remove_cache_files(&path);
         }
         Ok(())
     }
@@ -2009,8 +2024,9 @@ impl SkwodClient {
     }
 
     /// Build 49: hand app state to every verified device of our own account, sealed (kinds:
-    /// `contacts.v1` — sent with this device's contact verifications — and `avatars.v1`; at most
-    /// 160 KiB each, rate-limited). Returns how many devices it went to.
+    /// `contacts.v1` — sent with this device's contact verifications — `avatars.v1`, and (next
+    /// version) `reads.v1`, the read markers, on a budget of their own; at most 160 KiB each,
+    /// rate-limited). Returns how many devices it went to.
     pub async fn share_with_siblings(&self, kind: String, body: Vec<u8>) -> Result<u32, CoreError> {
         let r = self.engine.lock().await.share_with_siblings(&kind, body).await;
         self.persist().await;
@@ -2078,11 +2094,22 @@ impl SkwodClient {
     /// (no prekey refill, no signed-prekey or delivery-key rotation, no new sender key), in
     /// this call or in any later one (`fetch_channel_messages`, `history`, …). Provision
     /// requests that arrive are kept for the app. See docs/PUSH.md.
+    ///
+    /// The mailbox is served a page at a time, oldest first. The page that holds what woke the
+    /// device may not be the first: each page is filed, persisted and acknowledged, and the next
+    /// one asked for, up to [`NOTIFICATION_INBOX_PAGES`]. A mailbox that still has more after that
+    /// is an ERROR, never Ok: what was read is not all there is, so the wake cannot conclude
+    /// "nothing new" (the extension then keeps the generic banner).
     pub async fn process_notification_inbox(&self) -> Result<(), CoreError> {
-        let result = self.engine.lock().await.process_inbox_passive().await;
-        self.store_inbound_dms().await;
-        self.persist().await;
-        Ok(result?)
+        for _ in 0..NOTIFICATION_INBOX_PAGES {
+            let result = self.engine.lock().await.process_inbox_passive().await;
+            self.store_inbound_dms().await;
+            self.persist().await;
+            if !result? {
+                return Ok(());
+            }
+        }
+        Err(CoreError::Engine { detail: "the mailbox holds more than one wake reads".into() })
     }
 
     /// Create an invite for a space. `kind`: "token" (one-time auto-join link), "username"
@@ -2421,7 +2448,7 @@ impl SkwodClient {
         let session = p2p::session_for(self.api().base_url());
         let mut tunnel = None;
         if let Some(session) = &session {
-            if url.as_deref().is_some_and(|u| u.starts_with("ws://")) {
+            if url.as_deref().is_some_and(|u| u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ws://"))) {
                 let own = session.voice_url().await?;
                 tunnel = Some(own.clone());
                 url = Some(own);
@@ -2861,13 +2888,83 @@ const BACKUP_CONFIG_PENDING_KEY: &str = "key-backup-config-pending";
 /// When an unreadable cache was set aside (unix ms).
 const CACHE_RESET_KEY: &str = "cache-reset-at";
 
-/// Move an unreadable cache (and its SQLite side files) out of the way: `<path>.unreadable`.
-/// One generation is kept; an older one is replaced.
-fn set_aside(path: &str) {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let (from, to) = (format!("{path}{suffix}"), format!("{path}.unreadable{suffix}"));
-        let _ = std::fs::remove_file(&to);
-        let _ = std::fs::rename(&from, &to);
+/// The app's kv calls (`kv_read`, `kv_write` and their lenient forms) share the cache's kv
+/// table with the core; what the core keeps there as a secret or a trust anchor is not theirs
+/// to read or replace (audit L10): the backup key's configuration and the `trust|` pins.
+fn refuse_core_kv(key: &str) -> Result<(), CoreError> {
+    if key == BACKUP_CONFIG_KEY || key == BACKUP_CONFIG_PENDING_KEY || key.starts_with("trust|") {
+        return Err(CoreError::Invalid { detail: "that key is the core's own".into() });
+    }
+    Ok(())
+}
+
+/// SQLite's side files, moved and deleted with a cache.
+const CACHE_SIDE_FILES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+/// Set-aside copies of one cache kept at most; past it nothing more is set aside (the open fails).
+const MAX_SET_ASIDE: usize = 64;
+
+/// Move an unreadable cache (and its SQLite side files) out of the way: `<path>.unreadable`, or
+/// `<path>.unreadable-<n>` when that is taken. An earlier set-aside copy is NEVER replaced
+/// (audit M2: it may be the only copy of this device's identity). If the file itself cannot be
+/// moved, nothing is opened over it.
+fn set_aside(path: &str) -> std::io::Result<()> {
+    let taken = |base: &str| CACHE_SIDE_FILES.iter().any(|s| std::path::Path::new(&format!("{base}{s}")).exists());
+    let target = std::iter::once(format!("{path}.unreadable"))
+        .chain((1..MAX_SET_ASIDE).map(|n| format!("{path}.unreadable-{n}")))
+        .find(|t| !taken(t))
+        .ok_or_else(|| std::io::Error::other("too many set-aside caches"))?;
+    std::fs::rename(path, &target)?;
+    for suffix in &CACHE_SIDE_FILES[1..] {
+        let from = format!("{path}{suffix}");
+        if std::path::Path::new(&from).exists() {
+            std::fs::rename(&from, format!("{target}{suffix}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Where an engine state that did not parse is kept: `engine-state.unreadable`, then `-1`, `-2`…
+const UNREADABLE_STATE_KEY: &str = "engine-state.unreadable";
+
+/// Keep a stored engine state that does not parse (audit M3): copied, inside the same encrypted
+/// cache, to the first free side slot (an earlier one is never replaced), and the reset recorded
+/// (`cache_was_reset`) so the app tells the user. Both before anything can store a new state
+/// over it; an error here fails the attach.
+fn keep_unreadable_state(cache: &Cache, bytes: &[u8]) -> Result<(), skwod_sync::CacheError> {
+    let mut slot = None;
+    for key in std::iter::once(UNREADABLE_STATE_KEY.to_string()).chain((1..MAX_SET_ASIDE).map(|n| format!("{UNREADABLE_STATE_KEY}-{n}"))) {
+        match cache.session_get(&key)? {
+            // The same blob already kept (a second launch of the same build): nothing to add.
+            Some(kept) if kept == bytes => return Ok(()),
+            Some(_) => continue,
+            None => {
+                slot = Some(key);
+                break;
+            }
+        }
+    }
+    let slot = slot.ok_or(skwod_sync::CacheError::BadKey)?;
+    cache.session_put(&slot, bytes, now_ms())?;
+    cache.kv_set(CACHE_RESET_KEY, &now_ms().to_string())?;
+    Ok(())
+}
+
+/// Delete the cache at `path`, its side files and every copy of it that was set aside: what
+/// "erase this device" means (a set-aside copy still holds a keyed identity, audit M2).
+fn remove_cache_files(path: &str) {
+    for suffix in CACHE_SIDE_FILES {
+        let _ = std::fs::remove_file(format!("{path}{suffix}"));
+    }
+    let file = std::path::Path::new(path);
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else { return };
+    let prefix = format!("{name}.unreadable");
+    let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -2890,8 +2987,10 @@ fn open_or_set_aside(path: &str, key: &[u8; 32]) -> Result<Cache, skwod_sync::Ca
         // move the unreadable file ASIDE (nothing is deleted — it can still be opened if
         // its key turns up), start a fresh cache under this key, and say so. The caller
         // sees "no device restored" and takes the normal recovery path.
+        // Only a PROVEN wrong key comes here (`CacheError::BadKey`: "not a database"); a busy
+        // or locked file, or an I/O error, fails the open and is retried (audit M2).
         Err(skwod_sync::CacheError::BadKey) => {
-            set_aside(path);
+            set_aside(path).map_err(|_| skwod_sync::CacheError::BadKey)?;
             let cache = Cache::open(&PathBuf::from(path), key)?;
             let _ = cache.kv_set(CACHE_RESET_KEY, &now_ms().to_string());
             Ok(cache)
@@ -3915,6 +4014,17 @@ fn check_address_record(pinned: &[u8], v: &serde_json::Value, last_ts: i64, now:
     if canonical != address || !address.starts_with("https://") || skwod_crypto::instance::is_loopback_origin(address) {
         return None;
     }
+    // A public origin (audit L10): an IP literal must be global unicast, whatever its spelling,
+    // and a name must not be single-label or under a local suffix.
+    let public = url::Url::parse(address).ok().is_some_and(|u| match u.host() {
+        Some(url::Host::Ipv4(ip)) => skwod_net::endpoint::is_global(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => skwod_net::endpoint::is_global(std::net::IpAddr::V6(ip)),
+        Some(url::Host::Domain(d)) => !call_url::local_name(&d.trim_end_matches('.').to_ascii_lowercase()),
+        None => false,
+    });
+    if !public {
+        return None;
+    }
     if ts <= last_ts || ts > now + 10 * 60 * 1000 {
         return None;
     }
@@ -3984,17 +4094,6 @@ pub async fn publish_beacon_address(
     )
     .await
     .is_ok()
-}
-
-/// Debug probe for the beacon's Tor path: reports the last bootstrap error (if any) and a
-/// connect/TLS probe of each default relay over Tor. For surfacing platform-specific failures
-/// (Android dirs, censored networks) in app logs — not used by product flows.
-#[uniffi::export(async_runtime = "tokio")]
-pub async fn beacon_tor_diagnose(beacon_pubkey_hex: String, content_key_hex: String) -> String {
-    let probe = skwod_sync::beacon::tor_probe(&beacon_relays(vec![])).await;
-    let query =
-        skwod_sync::beacon::tor_probe_query(&beacon_pubkey_hex, &content_key_hex, &beacon_relays(vec![])).await;
-    format!("{probe} | query: {query}")
 }
 
 /// The result of a verified beacon resolve: the new address, its signed `created_at` (so the caller
@@ -4111,7 +4210,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         client.attach_cache(dir.path().join("c.sqlite3").to_string_lossy().to_string(), "ab".repeat(32)).await.unwrap();
         client.kv_write("k".into(), "v".into()).await.unwrap();
-        client.kv_write("trust|instance_owner".into(), "u-owner".into()).await.unwrap();
+        // (The pin is the core's own key: written here as the core would.)
+        client.with_cache(|c| c.kv_set("trust|instance_owner", "u-owner").unwrap());
         assert_eq!(client.instance_owner().await.as_deref(), Some("u-owner"));
 
         client.break_kv_for_test();
@@ -4122,6 +4222,112 @@ mod tests {
         assert_eq!(client.kv_get("k".into()).await, None);
         // The pin cannot be read: no owner is reported, and nothing is attested or pinned anew.
         assert_eq!(client.instance_owner().await, None);
+    }
+
+    /// Audit M2: a cache another process holds locked is busy, not a wrong key. The attach
+    /// fails (the app retries), nothing is set aside and no reset is recorded; once the lock is
+    /// gone it opens with everything in it.
+    #[tokio::test]
+    async fn a_busy_cache_is_not_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.sqlite3").to_string_lossy().to_string();
+        let key = "ab".repeat(32);
+        let first = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+        first.attach_cache(path.clone(), key.clone()).await.unwrap();
+        first.kv_write("marker".into(), "kept".into()).await.unwrap();
+        drop(first);
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.pragma_update(None, "key", format!("x'{key}'")).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let busy = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+        assert!(busy.attach_cache(path.clone(), key.clone()).await.is_err(), "busy is an error, not a fresh start");
+        assert!(!std::path::Path::new(&format!("{path}.unreadable")).exists(), "nothing was set aside");
+        holder.execute_batch("COMMIT").unwrap();
+        drop(holder);
+        let again = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+        again.attach_cache(path.clone(), key).await.unwrap();
+        assert_eq!(again.cache_was_reset().await, None);
+        assert_eq!(again.kv_read("marker".into()).await.unwrap().as_deref(), Some("kept"));
+    }
+
+    /// Audit M2: a cache that really does not open under its key is set aside; an earlier
+    /// set-aside copy is never replaced; erasing the device deletes every copy.
+    #[tokio::test]
+    async fn set_aside_copies_are_never_replaced_and_erase_deletes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.sqlite3").to_string_lossy().to_string();
+        let keys = ["01".repeat(32), "02".repeat(32), "03".repeat(32)];
+        for (i, key) in keys.iter().enumerate() {
+            let c = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+            assert!(!c.attach_cache(path.clone(), key.clone()).await.unwrap());
+            c.kv_write("which".into(), i.to_string()).await.unwrap();
+            if i > 0 {
+                assert!(c.cache_was_reset().await.is_some());
+            }
+        }
+        // Key 1's cache went to `.unreadable`, key 2's to `.unreadable-1`: both still open.
+        let read = |p: String, k: &str| skwod_sync::Cache::open(std::path::Path::new(&p), &hex_to_32(k).unwrap()).unwrap().kv_get("which").unwrap();
+        assert_eq!(read(format!("{path}.unreadable"), &keys[0]).as_deref(), Some("0"));
+        assert_eq!(read(format!("{path}.unreadable-1"), &keys[1]).as_deref(), Some("1"));
+
+        let c = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+        c.attach_cache(path.clone(), keys[2].clone()).await.unwrap();
+        c.erase_device(true).await.unwrap();
+        let left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(left.is_empty(), "erase leaves nothing behind: {left:?}");
+    }
+
+    /// Audit M3: a stored state that does not parse is kept (in a side slot, never replaced),
+    /// the reset is recorded so the user is told, and a new state never lands on top of it.
+    #[tokio::test]
+    async fn an_unparsable_state_is_kept_aside_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.sqlite3").to_string_lossy().to_string();
+        let key = "ab".repeat(32);
+        let bad = b"a state from a newer build".to_vec();
+        skwod_sync::Cache::open(std::path::Path::new(&path), &hex_to_32(&key).unwrap()).unwrap().session_put(ENGINE_STATE_KEY, &bad, 0).unwrap();
+
+        let c = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+        assert!(!c.attach_cache(path.clone(), key.clone()).await.unwrap());
+        assert!(c.cache_was_reset().await.is_some(), "the user is told");
+        // Something persists a new state now.
+        c.persist().await;
+        drop(c);
+        let cache = skwod_sync::Cache::open(std::path::Path::new(&path), &hex_to_32(&key).unwrap()).unwrap();
+        assert_ne!(cache.session_get(ENGINE_STATE_KEY).unwrap(), Some(bad.clone()), "a new state was stored…");
+        assert_eq!(cache.session_get(UNREADABLE_STATE_KEY).unwrap(), Some(bad.clone()), "…and the old one is kept aside");
+        // A second unreadable state does not replace the first.
+        let other = b"another unreadable state".to_vec();
+        cache.session_put(ENGINE_STATE_KEY, &other, 0).unwrap();
+        drop(cache);
+        let c = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+        c.attach_cache(path.clone(), key.clone()).await.unwrap();
+        drop(c);
+        let cache = skwod_sync::Cache::open(std::path::Path::new(&path), &hex_to_32(&key).unwrap()).unwrap();
+        assert_eq!(cache.session_get(UNREADABLE_STATE_KEY).unwrap(), Some(bad));
+        assert_eq!(cache.session_get(&format!("{UNREADABLE_STATE_KEY}-1")).unwrap(), Some(other));
+    }
+
+    /// Audit L7: a DM reply is filed by when it arrived, like a plain DM; the time its sender
+    /// claims is kept beside it (`sent_at`) and cannot move it up the history.
+    #[tokio::test]
+    async fn a_dm_reply_is_filed_when_it_arrived_not_when_its_sender_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+        c.attach_cache(dir.path().join("c.sqlite3").to_string_lossy().to_string(), "ab".repeat(32)).await.unwrap();
+        let (claimed, arrived) = (1_000, 1_700_000_000_000);
+        let op = skwod_sync::DmOp {
+            conversation_id: "conv".into(),
+            message_id: "r1".into(),
+            author_id: "bob".into(),
+            peer_user_id: "bob".into(),
+            kind: skwod_sync::DmOpKind::Reply { text: "backdated".into(), sent_at: claimed, reply_to: "m0".into() },
+            received_at: arrived,
+        };
+        c.apply_ops(vec![op], Vec::new());
+        let row = c.history("dm:conv".into()).await.into_iter().find(|m| m.message_id == "r1").expect("filed");
+        assert_eq!(row.created_at, arrived);
+        assert_eq!(row.sent_at, Some(claimed));
     }
 
     /// A client made offline goes online with its cache open throughout: what was queued and
@@ -4301,6 +4507,25 @@ mod tests {
         assert_eq!(check_address_record(&public, &rec("http://new.example", 5000, &secret), 0, now), None, "not https");
         assert_eq!(check_address_record(&public, &rec("https://new.example/path", 5000, &secret), 0, now), None, "not an origin");
         assert_eq!(check_address_record(&public, &rec("https://new.example", now + 3_600_000, &secret), 0, now), None, "future-dated");
+        // Audit L10: only a public origin, however a local one is spelled.
+        for local in ["https://127.1", "https://2130706433", "https://0x7f.0.0.1", "https://[::ffff:127.0.0.1]", "https://10.0.0.2", "https://192.168.1.1:8443", "https://[fd00::1]", "https://router.lan", "https://intranet", "https://nas.local"] {
+            assert_eq!(check_address_record(&public, &rec(local, 5000, &secret), 0, now), None, "{local}");
+        }
+        assert!(check_address_record(&public, &rec("https://8.8.8.8", 5000, &secret), 0, now).is_some(), "a public address literal");
+    }
+
+    /// Audit L10: the app's kv calls cannot read or replace the core's secrets and trust pins.
+    #[tokio::test]
+    async fn the_apps_kv_calls_cannot_reach_the_cores_own_keys() {
+        let client = SkwodClient::new("http://127.0.0.1:9".into(), "t".into());
+        let dir = tempfile::tempdir().unwrap();
+        client.attach_cache(dir.path().join("c.sqlite3").to_string_lossy().to_string(), "ab".repeat(32)).await.unwrap();
+        for key in [BACKUP_CONFIG_KEY, BACKUP_CONFIG_PENDING_KEY, "trust|instance_owner"] {
+            assert!(matches!(client.kv_write(key.into(), "x".into()).await, Err(CoreError::Invalid { .. })), "{key}");
+            assert!(matches!(client.kv_read(key.into()).await, Err(CoreError::Invalid { .. })), "{key}");
+        }
+        client.kv_write("sidebar".into(), "ok".into()).await.unwrap();
+        assert_eq!(client.kv_get("sidebar".into()).await.as_deref(), Some("ok"));
     }
 
     /// A placeholder (and a system notice) is a fact about the ROW, recorded by the core when

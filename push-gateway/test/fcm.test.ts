@@ -82,6 +82,7 @@ function testEnv(overrides: Partial<Env> = {}): Env {
     APNS_TEAM_ID: "TESTTEAM01",
     APNS_HOST: APNS,
     APNS_SANDBOX_HOST: "http://sandbox.apns.test",
+    APNS_TEST_ENDPOINTS: "1",
     ...overrides,
   };
 }

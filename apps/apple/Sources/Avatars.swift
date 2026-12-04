@@ -26,6 +26,8 @@ final class AvatarStore: ObservableObject {
     /// The newest timestamp SEEN per key, including for cleared avatars (a tombstone). Keeps an old
     /// pointer arriving after a clear from resurrecting the removed image.
     private var seenTs: [String: Int64] = [:]
+    /// The key and time of avatar pointers already read, by message id and body length.
+    private var heads: [String: (key: String, ts: Int64)] = [:]
     /// Keys whose avatar was CLEARED (not just evicted), with when: persisted and handed to our
     /// other devices, so an older picture can never come back over a clear.
     private var cleared: [String: Int64] = [:]
@@ -64,7 +66,7 @@ final class AvatarStore: ObservableObject {
         do { read = try await bound.client.kvRead(key: key) } catch { return }
         guard app.bound?.workspaceId == wid, app.bound?.turn == bound.turn, app.current?.id == wid, loadedFor != wid else { return }
         loadedFor = wid
-        images = [:]; seenTs = [:]; cleared = [:]
+        images = [:]; seenTs = [:]; cleared = [:]; heads = [:]
         guard let json = read, let data = json.data(using: .utf8),
               let stored = try? JSONDecoder().decode([String: StoredAvatar].self, from: data) else { return }
         // Bitmap decode happens lazily in the views; here we only hold the raw JPEG bytes.
@@ -171,9 +173,16 @@ final class AvatarStore: ObservableObject {
         let me = app?.session?.userId
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         for m in messages {
-            guard let body = m.content, body.hasPrefix(Self.tag),
-                  let data = String(body.dropFirst(Self.tag.count)).data(using: .utf8),
+            guard let body = m.content, body.hasPrefix(Self.tag) else { continue }
+            // Every catch-up hands over the whole window again. A pointer whose key and time were
+            // read before, and that is not newer than what was seen for that key, is skipped
+            // below whatever else it says — so it is not decoded again (tens of kB of JSON each).
+            let headKey = "\(m.messageId)|\(body.utf8.count)"
+            if let head = heads[headKey], let seen = seenTs[head.key], seen >= head.ts { continue }
+            guard let data = String(body.dropFirst(Self.tag.count)).data(using: .utf8),
                   let msg = try? JSONDecoder().decode(AvatarMessage.self, from: data) else { continue }
+            if heads.count > 4000 { heads.removeAll(keepingCapacity: true) }
+            heads[headKey] = (msg.key, msg.ts)
             guard Self.mayWrite(key: msg.key, authorId: m.authorId, me: me, authority: authority),
                   Self.plausible(ts: msg.ts, now: now) else { continue }
             // Tombstone check: ignore anything not strictly newer than the newest we've SEEN for the
@@ -303,9 +312,9 @@ final class AvatarStore: ObservableObject {
 /// Cross-platform square center-crop → JPEG.
 enum AvatarImageTools {
     static func squareJPEG(_ data: Data, side: Int, quality: CGFloat) -> Data? {
+        #if os(iOS)
         // Bounded decode (and orientation applied) before any drawing — see `SafeImage`.
         guard let decoded = SafeImage.decode(data, maxEdge: max(side * 4, 1024)) else { return nil }
-        #if os(iOS)
         let img = UIImage(cgImage: decoded)
         let s = min(img.size.width, img.size.height)
         let rect = CGRect(x: (img.size.width - s) / 2, y: (img.size.height - s) / 2, width: s, height: s)
@@ -318,17 +327,10 @@ enum AvatarImageTools {
             cropped.draw(in: CGRect(origin: .zero, size: target))
         }
         #else
-        let img = NSImage(cgImage: decoded, size: NSSize(width: decoded.width, height: decoded.height))
-        let s = min(img.size.width, img.size.height)
-        let target = NSSize(width: side, height: side)
-        let out = NSImage(size: target)
-        out.lockFocus()
-        img.draw(in: CGRect(origin: .zero, size: target),
-                 from: CGRect(x: (img.size.width - s) / 2, y: (img.size.height - s) / 2, width: s, height: s),
-                 operation: .copy, fraction: 1)
-        out.unlockFocus()
-        guard let tiff = out.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: quality])
+        // Through `SafeImage.neutralColor`, like every other image that leaves (audit L31): no
+        // AppKit drawing, which would tag the avatar with this Mac's display profile. (The same
+        // bounded decode first.)
+        return SafeImage.squareJPEG(data, side: side, quality: quality)
         #endif
     }
 }
@@ -346,6 +348,9 @@ struct AvatarImage: View {
     var monospacedInitial: Bool = false
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfProbe.hit(.avatar)
+        #endif
         let data = key.flatMap { app.avatars.data(for: $0) }
         Group {
             if let data, let img = Image(data: data) {

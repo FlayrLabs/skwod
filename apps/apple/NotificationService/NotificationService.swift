@@ -52,6 +52,10 @@ final class NotificationService: UNNotificationServiceExtension {
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         self.contentHandler = contentHandler
         original = request.content.mutableCopy() as? UNMutableNotificationContent
+        // Never the push's own text (audit L33): the generic line, unless rewritten below.
+        original?.title = GenericBanner.title
+        original?.subtitle = GenericBanner.subtitle
+        original?.body = GenericBanner.body
         nseLog.notice("wake received")
         work = Task { [weak self] in
             // The wake's opaque tag (when the gateway passes one) says which skwod it is for.

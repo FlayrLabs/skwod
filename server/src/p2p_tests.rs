@@ -94,9 +94,10 @@ async fn http_and_websocket_round_trip_through_the_tunnel() {
     let raw = w.http.get(format!("{}/api/auth/me", w.proxy.base_url())).bearer_auth(&token).send().await.unwrap();
     assert_eq!((raw.status().as_u16(), raw.headers().get("x-skwod-front").and_then(|v| v.to_str().ok())), (503, Some("stale-credential")));
 
-    // WebSocket subscription through the proxy (HTTP upgrade → raw QUIC stream).
-    let ws_url = format!("{}/api/ws?token={token}", w.proxy.base_url().replacen("http://", "ws://", 1));
-    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.expect("ws through the tunnel");
+    // WebSocket subscription through the proxy (HTTP upgrade → raw QUIC stream). Like the apps,
+    // the front credential in the header, which the front swaps for the token.
+    let ws_url = format!("{}/api/ws", w.proxy.base_url().replacen("http://", "ws://", 1));
+    let (mut ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&ws_url, &format!("front-{token}"))).await.expect("ws through the tunnel");
     let topic = format!("channel:{channel_id}");
     ws.send(WsMessage::Text(json!({ "type": "subscribe", "topic": topic }).to_string())).await.unwrap();
     assert_eq!(recv_frame(&mut ws).await["type"], "subscribed");

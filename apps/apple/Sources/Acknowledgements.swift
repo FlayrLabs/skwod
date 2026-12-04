@@ -37,6 +37,9 @@ struct AcknowledgementsSheet: View {
         Entry(name: "LiveKit client SDK",
               license: "Apache-2.0",
               note: "Voice and video transport (media is end-to-end encrypted with keys Skwod generates)."),
+        Entry(name: "Chess pieces (the \"cburnett\" set)",
+              license: "BSD-3-Clause · © Cburnett",
+              note: "The chess piece drawings, from Wikimedia Commons. Full licence: LICENSE-chess-pieces.txt in the app."),
     ]
 
     var body: some View {

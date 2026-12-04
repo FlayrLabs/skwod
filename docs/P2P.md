@@ -36,11 +36,11 @@ print the `skwod://` form. Grammar and tests: `core/skwod-net/src/invite.rs`; th
 | Piece | What | Where |
 |---|---|---|
 | Identity | Persistent iroh key in `<data>/p2p.key` (0600). Losing it changes the address. | `skwod-net/src/endpoint.rs` |
-| Discovery | pkarr record signed by that key, published to the **BitTorrent Mainline DHT** (global addresses + relay URL only); members resolve it there. Optional same-LAN discovery over mDNS, opt-in. | `endpoint.rs`, `lan.rs` |
+| Discovery | pkarr record signed by that key, published to the **BitTorrent Mainline DHT** (global addresses + relay URL only); members resolve it there and keep only its global addresses and allow-listed relays. Optional same-LAN discovery over mDNS, opt-in. | `endpoint.rs`, `lan.rs` |
 | Connectivity | iroh QUIC, hole punching, UPnP/NAT-PMP/PCP on the host. | iroh `=1.4.1` (pinned) |
 | API | The unchanged axum router, served in-process on each QUIC bi-stream. No extra listener. | `server/src/p2p.rs` |
 | Apps | A loopback HTTP proxy inside the app process: `http://127.0.0.1:<port>/<128-bit secret>` replaces the server URL everywhere (Rust core, URLSession, OkHttp, WebSocket). | `skwod-net/src/proxy.rs` |
-| Voice/video | Always supervised: a call server that does not start the first time, or exits, is tried again (2 s → 60 s), and whether it runs is asked live (`GET /api/voice/config`: `status` `on`/`starting`/`off` and a short `reason`; a token request while it is down is 503 with `code` `voice_off`/`voice_starting`). A LiveKit that came back on other ports is followed on the live connection: every join, and every new signaling stream, asks the host again, and both ends move. LiveKit signaling on a stream (served by hyper, bound to the room named in the LiveKit token); media as QUIC datagrams into a loopback forwarder. LiveKit advertises one ICE candidate, `127.0.0.1:<udp port>`. | `host.rs`, `voice.rs`, `server/src/livekit.rs` |
+| Voice/video | Always supervised: a call server that does not start the first time, or exits, is tried again (2 s → 60 s), and whether it runs is asked live (`GET /api/voice/config`: `status` `on`/`starting`/`off` and a short `reason`; a token request while it is down is 503 with `code` `voice_off`/`voice_starting`). A LiveKit that came back on other ports is followed on the live connection: every join, and every new signaling stream, asks the host again, and both ends move. LiveKit signaling on a stream (served by hyper, bound to the room named in the LiveKit token; only `GET /rtc` and plain paths under it are forwarded, never the room-service API); media as QUIC datagrams into a loopback forwarder. LiveKit advertises one ICE candidate, `127.0.0.1:<udp port>`. | `host.rs`, `voice.rs`, `server/src/livekit.rs` |
 
 Stream kinds on ALPN `skwod/1` (one preamble byte): `1` HTTP, `2` LiveKit signaling, `3` voice hello.
 
@@ -93,7 +93,7 @@ Other switches: `--no-p2p`, `--local-discovery`, `--admin-listen`, `--wait-for-s
 | n0 relay | nothing — never contacted. | Both IPs of a relayed connection + packet sizes/timing. Never content (QUIC end to end). |
 | n0 DNS (pkarr over HTTPS) | nothing. | The IP of whoever resolves/publishes, and the node id — n0's server only. Since the build-45 audit the member no longer ALSO asks for `_iroh.<node id>.dns.iroh.link` through the system resolver, which put the node id in plaintext DNS for every Wi-Fi operator and ISP on the way. |
 | Other members | nothing — all traffic goes via the host. | nothing. |
-| LiveKit (on the host) | loopback only; never a member address. | same. |
+| LiveKit (on the host) | loopback, or a private address on the host's own container network; never a member address. A `ws://` URL resolving to a public address is not tunnelled (enforced from the next version: audit 2026-12-03, L25). | same. |
 | The publisher | nothing. No telemetry, no update ping in this layer. | nothing. |
 
 A member uses a fresh throwaway key per session, so the host cannot link sessions by node id.
@@ -141,6 +141,27 @@ Node ids are free, so nothing rests on counting them alone (`server/src/client_k
      a connection stamp (2^18 hashes, bound to host, node id and time; single use). Members
      send one on every connection, so a member behind a busy NAT or a drained relay bucket
      still gets in. A build from before this cannot, while its allowance is exhausted.
+     The connection stamp's difficulty is fixed at 18 bits (it is sent unasked, before the
+     host could ask for more); only the sign-in stamp's rises under flood. What keeps a flood
+     of connection stamps from locking newcomers out is the spent-stamp record, which never
+     refuses a new stamp because it is full (next version; audit 2026-12-03, M7). Stamps
+     whose window no longer verifies are dropped. When the exact record (65,536 stamps) is
+     full, one stamp goes from the window holding the most, so a flood of stamps for one
+     window (made ahead of time, or the current one) evicts its own stamps, not another
+     window's. Each evicted stamp is remembered in that window's Bloom filter (1 MiB, keyed
+     per process) and refused if it comes back. A filter remembers at most 800,000 stamps,
+     where its false positives (a fresh honest stamp refused, and retried) stay under 1 %
+     (about 1e-9 at 65,536); past that the window fails open and forgets further evictions.
+     *Residual:* after more than 865,000 stamps (2^38 hashes) spent on one 10-minute window,
+     a stamp evicted from then on can be presented again by the node it was made for, until
+     its window closes. From that point each node id is admitted on a stamp of that window
+     at most 4 times, counted in a fixed 1 MiB count-min sketch (no node goes uncounted), so
+     a replay is bounded per node and a flood spends only its own nodes' allowance. The
+     sketch can only overcount: a rare honest node is refused (and retries later) with
+     probability under 1 % until about 730,000 admissions in that window after saturation,
+     about 0.002 % at 260,000. Each connection spends at most one stamp into the record. Until
+     this version a record full of 65,536 live stamps refused every newcomer that had to
+     prove work.
 - **Slots:** 256 of 1,024 are reserved for members; among strangers, one that proved work
   gives way only to another that did; a connection becomes a member's at its first
   authenticated request (not after a 10–60 s timer); when the table is full of members, the

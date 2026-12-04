@@ -111,6 +111,15 @@ fn is_insecure_remote(url: &str) -> bool {
     plaintext_to_remote(url, "http")
 }
 
+/// Redirects are never followed. A skwod answers every route itself and sends none, and the
+/// plaintext check above is made on the base URL only: a followed redirect sends the request on
+/// to wherever `Location` says, `http://` to a remote host included, without that check (and a
+/// `307`/`308` repeats the method and body: a password at sign-in). A `3xx` is handed back as
+/// the answer it is, an error.
+fn no_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::none()
+}
+
 /// Build 52: is `url` a `plain`-scheme (`http`, `ws`) URL to anything but a loopback literal?
 /// Decided on the URL as the HTTP stack will parse it — not on a prefix of the string — so the
 /// unusual spellings are judged by where they actually go: `HTTP://`, leading blanks,
@@ -596,6 +605,7 @@ impl ApiClient {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(std::time::Duration::from_secs(15))
+            .redirect(no_redirects())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { http, base: base_url.into().trim_end_matches('/').to_string(), token: None, sealed: false, sent: Default::default(), windows: Default::default() }
@@ -794,6 +804,7 @@ impl ApiClient {
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(SEALED_REQUEST_TIMEOUT)
             .pool_max_idle_per_host(0)
+            .redirect(no_redirects())
             .build()
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let mut req = http.request(method, format!("{}{path}", self.base));
@@ -991,6 +1002,68 @@ pub fn parse_list<T: DeserializeOwned>(v: &Value, field: &str) -> Result<Vec<T>,
 }
 
 #[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Accept connections on `listener`; record each request (head and body); answer `reply`.
+    fn serve(listener: tokio::net::TcpListener, reply: String, seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let (seen, reply) = (seen.clone(), reply.clone());
+                tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    let mut buf = vec![0u8; 8192];
+                    // Read until the body that content-length announces is in, or the peer stops.
+                    loop {
+                        let n = match tokio::time::timeout(std::time::Duration::from_millis(300), tcp.read(&mut buf)).await {
+                            Ok(Ok(n)) if n > 0 => n,
+                            _ => break,
+                        };
+                        got.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&got).to_lowercase();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let want = head.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                            if body.len() >= want {
+                                break;
+                            }
+                        }
+                    }
+                    seen.lock().unwrap().push(String::from_utf8_lossy(&got).to_string());
+                    let _ = tcp.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+    }
+
+    /// Audit 2026-12-03 (D19): the plaintext check is made on the base URL, and reqwest follows
+    /// redirects by default — a `307` from whatever answers at the base sent the request on to
+    /// the `Location` it named (an `http://` remote included), past that check.
+    /// No redirect is followed now: the request reaches the base only, and the `307` is an error.
+    #[tokio::test]
+    async fn a_redirect_is_never_followed_so_nothing_reaches_its_target() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let target_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        serve(target, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(), target_seen.clone());
+
+        let base = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_port = base.local_addr().unwrap().port();
+        let base_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let moved = format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{target_port}/sink\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        serve(base, moved, base_seen.clone());
+
+        let client = ApiClient::new(format!("http://127.0.0.1:{base_port}"));
+        let answer = client.post("/api/auth/login", serde_json::json!({ "username": "alice", "password": "correct horse battery" })).await;
+        assert!(answer.is_err(), "a 307 is not an answer: {answer:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(base_seen.lock().unwrap().len(), 1, "the base got the request");
+        let at_target = target_seen.lock().unwrap().clone();
+        assert!(at_target.is_empty(), "the redirect target received: {at_target:?}");
+    }
+}
+
+#[cfg(test)]
 mod retired_base_tests {
     use super::*;
 
@@ -1052,30 +1125,63 @@ mod front_tests {
         (secret.clone(), format!("http://127.0.0.1:{port}/{secret}"))
     }
 
-    /// A test transport: records (secret, headers) of every in-process request, answers 200 {}.
+    /// What a test transport recorded: (secret, headers) of every in-process request.
     type Recorded = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<(String, String)>)>>>;
-    fn recorded() -> Recorded {
-        static LOG: std::sync::OnceLock<Recorded> = std::sync::OnceLock::new();
-        let log = LOG.get_or_init(Default::default).clone();
-        let sink = log.clone();
-        set_front_transport(std::sync::Arc::new(move |secret, _m, _p, headers, _b| {
-            sink.lock().unwrap().push((secret, headers));
-            Box::pin(async { Some((200u16, b"{}".to_vec())) })
-        }));
-        log
+    /// Each test's own log, keyed by its front's secret.
+    type Logs = std::sync::Mutex<std::collections::HashMap<String, Recorded>>;
+
+    /// The transports are process globals installed once, and the tests run in parallel: so each
+    /// test gets a log of its OWN (keyed by its front's random secret), and the one installed
+    /// transport writes a request only into the log of the front it went to. No test ever sees
+    /// another's requests (a shared log let a parallel test's deposit land between a count and
+    /// its assert — the client::front_tests flake).
+    fn front_logs() -> &'static Logs {
+        static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
+        LOGS.get_or_init(Default::default)
     }
 
-    /// The anonymous requests' test transport (build 53): records (secret, headers); a path
-    /// ending in `/unreachable` gets no answer (a throwaway that could not be dialed).
-    fn sealed_recorded() -> Recorded {
-        static LOG: std::sync::OnceLock<Recorded> = std::sync::OnceLock::new();
-        let log = LOG.get_or_init(Default::default).clone();
-        let sink = log.clone();
-        set_sealed_transport(std::sync::Arc::new(move |secret, _m, path, headers, _b| {
-            sink.lock().unwrap().push((secret, headers));
-            Box::pin(async move { (!path.ends_with("/unreachable")).then(|| (200u16, b"{}".to_vec())) })
-        }));
-        log
+    fn sealed_logs() -> &'static Logs {
+        static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
+        LOGS.get_or_init(Default::default)
+    }
+
+    fn log_of(logs: &'static Logs, secret: &str) -> Recorded {
+        logs.lock().unwrap_or_else(|e| e.into_inner()).entry(secret.to_string()).or_default().clone()
+    }
+
+    /// Record into the log of `secret`'s test (a front no test asked about: not recorded).
+    fn record(logs: &'static Logs, secret: String, headers: Vec<(String, String)>) {
+        let log = logs.lock().unwrap_or_else(|e| e.into_inner()).get(&secret).cloned();
+        if let Some(log) = log { log.lock().unwrap_or_else(|e| e.into_inner()).push((secret, headers)); }
+    }
+
+    /// Install both test transports (once per process). The front one answers 200 {}; the
+    /// anonymous one (build 53) gives a path ending in `/unreachable` no answer (a throwaway that
+    /// could not be dialed).
+    fn install_transports() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            set_front_transport(std::sync::Arc::new(|secret, _m, _p, headers, _b| {
+                record(front_logs(), secret, headers);
+                Box::pin(async { Some((200u16, b"{}".to_vec())) })
+            }));
+            set_sealed_transport(std::sync::Arc::new(|secret, _m, path, headers, _b| {
+                record(sealed_logs(), secret, headers);
+                Box::pin(async move { (!path.ends_with("/unreachable")).then(|| (200u16, b"{}".to_vec())) })
+            }));
+        });
+    }
+
+    /// This test's log of the in-process requests to the front `secret`.
+    fn recorded(secret: &str) -> Recorded {
+        install_transports();
+        log_of(front_logs(), secret)
+    }
+
+    /// This test's log of the anonymous requests to the front `secret`.
+    fn sealed_recorded(secret: &str) -> Recorded {
+        install_transports();
+        log_of(sealed_logs(), secret)
     }
 
     fn auth_of(log: &[(String, Vec<(String, String)>)], secret: &str) -> Vec<Option<String>> {
@@ -1089,10 +1195,10 @@ mod front_tests {
     /// take the session's way to the host either, but the anonymous one.
     #[tokio::test]
     async fn the_token_never_crosses_loopback_and_sealed_sender_stays_anonymous() {
-        let log = recorded();
-        let sealed_log = sealed_recorded();
         let (port, heads) = recorder().await;
         let (secret, base) = front(port);
+        let log = recorded(&secret);
+        let sealed_log = sealed_recorded(&secret);
         let credential = front_sign_in(&secret, "real-session-token").unwrap();
         let client = ApiClient::new(base.clone()).with_token(credential.clone());
         assert_eq!(client.real_token().as_deref(), Some("real-session-token"), "resolved in process");
@@ -1113,9 +1219,9 @@ mod front_tests {
     /// given a session is not the anonymous one any more.
     #[tokio::test]
     async fn an_anonymous_request_fails_closed() {
-        let log = recorded();
-        let sealed_log = sealed_recorded();
         let (secret, base) = front(4996);
+        let log = recorded(&secret);
+        let sealed_log = sealed_recorded(&secret);
         let credential = front_sign_in(&secret, "the-token").unwrap();
         let client = ApiClient::new(base.clone()).with_token(credential.clone());
         let anon = client.anonymous();
@@ -1141,9 +1247,9 @@ mod front_tests {
     /// live front has no way at all — an error, never HTTP.
     #[tokio::test]
     async fn an_anonymous_request_keeps_its_way_through_the_pause() {
-        let sealed_log = sealed_recorded();
         let (port, heads) = recorder().await;
         let (secret, base) = front(port);
+        let sealed_log = sealed_recorded(&secret);
         let anon = ApiClient::new(base.clone()).anonymous();
         let route = anon.sealed_route().unwrap();
         assert!(matches!(route, SealedRoute::Front(ref s, _) if *s == secret));
@@ -1163,8 +1269,8 @@ mod front_tests {
     /// Review: an empty token means no token — no Authorization, no credential.
     #[tokio::test]
     async fn an_empty_token_client_gets_no_auth() {
-        let log = recorded();
         let (secret, base) = front(4999);
+        let log = recorded(&secret);
         let _signed_in = front_sign_in(&secret, "someone-elses-session").unwrap();
         let client = ApiClient::new(base.clone()).with_token("");
         assert_eq!(client.token(), None);
@@ -1176,8 +1282,8 @@ mod front_tests {
     /// Review (H2): a suspect front gets nothing, pre-auth included.
     #[tokio::test]
     async fn a_suspect_front_gets_nothing() {
-        let log = recorded();
         let (secret, base) = front(4998);
+        let log = recorded(&secret);
         let epoch = front_suspect_epoch(&secret).unwrap();
         front_suspect(&secret);
         assert!(ApiClient::new(base.clone()).post("/api/auth/login", serde_json::json!({"password": "p"})).await.is_err());

@@ -30,8 +30,8 @@ import javax.net.ssl.X509TrustManager
  *  - Never through a proxy: none is used ([java.net.Proxy.NO_PROXY]), and with one configured
  *    nothing is fetched at all ([systemProxyConfigured]), as on Apple.
  *  - A client of its own per preview ([newClient]: no pooled connection, no TLS session
- *    resumption); no cookies, no cache, no Accept-Language, a fixed generic user agent; 5 seconds in all; at most 512 KB of HTML and
- *    1 MB of picture. The picture is redrawn as a small JPEG with no metadata ([thumbnail]).
+ *    resumption); no cookies, no cache, no Accept-Language, a fixed generic user agent; 8 seconds in all; at most 512 KB of HTML,
+ *    128 KB of JSON and 1 MB of picture. The picture is redrawn as a small JPEG with no metadata ([thumbnail]).
  */
 object LinkPreviewFetcher {
     const val SETTING_KEY = "privacy.linkPreviews"
@@ -86,13 +86,22 @@ object LinkPreviewFetcher {
      * The one request: a fixed generic user agent, Accept, identity encoding (no transparent
      * gzip, which would name the client library) — no Accept-Language, no cookies.
      */
-    internal fun request(url: String, html: Boolean): Request = Request.Builder().url(url)
+    internal fun request(url: String, html: Boolean): Request = request(url, if (html) "text/html,application/xhtml+xml" else "image/*")
+
+    internal fun request(url: String, accept: String): Request = Request.Builder().url(url)
         .header("User-Agent", LinkPreviewRules.USER_AGENT)
-        .header("Accept", if (html) "text/html,application/xhtml+xml" else "image/*")
+        .header("Accept", accept)
         .header("Accept-Encoding", "identity")
         .build()
 
-    /** The preview for [link], or null (setting off, refused, nothing usable, too slow). */
+    private enum class Want(val accept: String) { HTML("text/html,application/xhtml+xml"), JSON("application/json"), IMAGE("image/*") }
+
+    /**
+     * The preview for [link], or null (setting off, refused, nothing usable, too slow). A link to
+     * one of the big sites in [LinkPreviewProviders] goes through that site's own steps (its page,
+     * its oEmbed, its embed page; for X a third party only when X's page gives nothing); any other
+     * link through its page. Every request goes through [get].
+     */
     suspend fun preview(link: String, enabled: Boolean): LinkPreview? {
         if (!enabled || !LinkPreviewRules.fetchable(link) || systemProxyConfigured(link)) return null
         return withTimeoutOrNull(LinkPreviewRules.TIMEOUT_MS.toLong()) {
@@ -101,30 +110,62 @@ object LinkPreviewFetcher {
                 val deadline = System.nanoTime() + LinkPreviewRules.TIMEOUT_MS * 1_000_000L
                 runCatching {
                     val client = newClient()
-                    // YouTube and Reddit hide their tags from anything but a browser: their own preview
-                    // endpoint instead (same site, same checks).
-                    LinkPreviewRules.oEmbedEndpoint(link)?.let { endpoint ->
-                        val (json, _) = get(client, endpoint, 64 * 1024, html = false, deadline, json = true) ?: return@runCatching null
-                        val page = LinkPreviewRules.parseOEmbed(String(json, Charsets.UTF_8)) ?: return@runCatching null
-                        val image = page.image?.let { get(client, it, LinkPreviewRules.MAX_IMAGE_BYTES, html = false, deadline)?.first }?.let(::thumbnail)
-                        return@runCatching LinkPreview(link, page.title, page.summary, page.site, image)
+                    var match = LinkPreviewProviders.match(link)
+                    var steps = match?.steps ?: listOf(LinkPreviewProviders.Step(LinkPreviewProviders.Kind.PAGE, link))
+                    var got = LinkPreviewRules.Page()
+                    var i = 0
+                    while (i < steps.size && !LinkPreviewProviders.complete(got)) {
+                        val step = steps[i++]
+                        val m = match
+                        // A provider's steps go only to the allowlisted hosts (a plain link: its own page).
+                        if (m != null) {
+                            if (!LinkPreviewProviders.stepAllowed(step)) continue
+                            if (step.kind == LinkPreviewProviders.Kind.RESOLVE) {
+                                val location = redirect(client, step.url, deadline) ?: return@runCatching null
+                                val next = LinkPreviewProviders.resolved(location, m.provider) ?: return@runCatching null
+                                match = next; steps = next.steps; i = 0
+                                continue
+                            }
+                        }
+                        val only = if (m == null) null else LinkPreviewProviders.ENDPOINT_HOSTS
+                        val answer = if (step.kind.isJson) get(client, step.url, LinkPreviewRules.MAX_JSON_BYTES, Want.JSON, deadline, only)
+                            else get(client, step.url, LinkPreviewRules.MAX_HTML_BYTES, Want.HTML, deadline, only)
+                        if (answer != null) got = LinkPreviewProviders.merge(got, LinkPreviewProviders.parse(step.kind, answer.first, answer.second, m?.provider))
                     }
-                    val (bytes, finalUrl) = get(client, link, LinkPreviewRules.MAX_HTML_BYTES, html = true, deadline) ?: return@runCatching null
-                    val page = LinkPreviewRules.page(String(bytes, Charsets.UTF_8), finalUrl)
-                    val image = page.image?.let { get(client, it, LinkPreviewRules.MAX_IMAGE_BYTES, html = false, deadline)?.first }?.let(::thumbnail)
-                    LinkPreview(link, page.title, page.summary, page.site, image)
+                    val image = got.image?.let { get(client, it, LinkPreviewRules.MAX_IMAGE_BYTES, Want.IMAGE, deadline, null)?.first }?.let(::thumbnail)
+                    LinkPreview(link, got.title, got.summary, got.site, image)
                         .takeIf { it.title.isNotEmpty() || it.summary.isNotEmpty() }
                 }.getOrNull()
             }
         }
     }
 
-    /** Body (bounded) and the address it finally came from; null if refused or not what was asked. */
-    private fun get(client: OkHttpClient, start: String, cap: Int, html: Boolean, deadline: Long, json: Boolean = false): Pair<ByteArray, String>? {
+    /**
+     * A short or share link's target: ONE request through the same client and checks, and only its
+     * redirect's address is used — nothing of the answer is read, nothing more is followed.
+     */
+    private fun redirect(client: OkHttpClient, url: String, deadline: Long): String? {
+        if (!LinkPreviewRules.fetchable(url)) return null
+        val left = (deadline - System.nanoTime()) / 1_000_000L
+        if (left <= 0) return null
+        client.newBuilder().callTimeout(left, TimeUnit.MILLISECONDS).build().newCall(request(url, html = true)).execute().use { r ->
+            if (!r.isRedirect) return null
+            val next = r.header("Location")?.let { r.request.url.resolve(it)?.toString() } ?: return null
+            return next.takeIf(LinkPreviewRules::fetchable)
+        }
+    }
+
+    /**
+     * Body (bounded) and the address it finally came from; null if refused or not what was asked.
+     * HTML is cut at its cap; JSON and pictures past theirs are refused. [onlyHosts]: a provider's
+     * endpoint, whose redirects may lead only to another of them.
+     */
+    private fun get(client: OkHttpClient, start: String, cap: Int, want: Want, deadline: Long, onlyHosts: Set<String>?): Pair<ByteArray, String>? {
         var url = start
         repeat(4) { hop ->
             if (!LinkPreviewRules.fetchable(url)) return null
-            val req = request(url, html).let { if (json) it.newBuilder().header("Accept", "application/json").build() else it }
+            if (!LinkPreviewProviders.hostListed(url, onlyHosts)) return null
+            val req = request(url, want.accept)
             val left = (deadline - System.nanoTime()) / 1_000_000L
             if (left <= 0) return null
             client.newBuilder().callTimeout(left, TimeUnit.MILLISECONDS).build().newCall(req).execute().use { r ->
@@ -137,9 +178,12 @@ object LinkPreviewFetcher {
                 if (!r.isSuccessful) return null
                 val body = r.body ?: return null
                 val type = body.contentType()?.let { "${it.type}/${it.subtype}" }?.lowercase() ?: ""
-                if (html && type.isNotEmpty() && !type.contains("html")) return null
-                if (json) { if (type.isNotEmpty() && !type.contains("json")) return null }
-                else if (!html && type.isNotEmpty() && !type.startsWith("image/")) return null
+                when (want) {
+                    Want.HTML -> if (type.isNotEmpty() && !type.contains("html")) return null
+                    Want.JSON -> if (!type.contains("json")) return null
+                    Want.IMAGE -> if (type.isNotEmpty() && !type.startsWith("image/")) return null
+                }
+                val html = want == Want.HTML
                 if (body.contentLength() > cap && !html) return null
                 val src = body.byteStream()
                 val out = java.io.ByteArrayOutputStream()
@@ -147,7 +191,7 @@ object LinkPreviewFetcher {
                 while (true) {
                     val n = src.read(buf); if (n < 0) break
                     out.write(buf, 0, n)
-                    // A long page is read only as far as its head needs; a large picture is refused.
+                    // A long page is read only as far as its head needs; a large answer or picture is refused.
                     if (out.size() >= cap) { if (html) break else return null }
                 }
                 return out.toByteArray() to url

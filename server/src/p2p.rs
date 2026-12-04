@@ -242,6 +242,28 @@ impl AuthenticatedNodes {
     }
 }
 
+/// How long a p2p HTTP stream may take to send a request's headers.
+pub(crate) const P2P_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Read buffer of a p2p HTTP stream, which bounds a request's head (line and headers).
+pub(crate) const P2P_MAX_HEAD: usize = 64 * 1024;
+
+/// Serve HTTP/1.1 on one p2p stream. The head must arrive within `header_timeout` and fit in
+/// [`P2P_MAX_HEAD`] (audit 2026-12-03, L23: neither was bounded, so a stranger could hold a
+/// stream open with a request line that never ends, buffering as it went, for as long as the
+/// connection lived). The answer to an oversized head is 431.
+pub(crate) async fn serve_http_stream<I>(io: I, router: Router, header_timeout: std::time::Duration)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .max_buf_size(P2P_MAX_HEAD)
+        .serve_connection(TokioIo::new(io), TowerToHyperService::new(router))
+        .with_upgrades()
+        .await;
+}
+
 struct Backend {
     router: Router,
     state: AppState,
@@ -251,13 +273,8 @@ impl HostBackend for Backend {
     fn serve_http(&self, peer: EndpointId, relayed: bool, io: BiStream) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         // The node id is the caller's identity for rate limiting (see `client_key.rs`).
         let peer = P2pPeer { node: peer.to_z32(), node_bytes: *peer.as_bytes(), relayed };
-        let svc = TowerToHyperService::new(self.router.clone().layer(Extension(peer)));
-        Box::pin(async move {
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(io), svc)
-                .with_upgrades()
-                .await;
-        })
+        let router = self.router.clone().layer(Extension(peer));
+        Box::pin(serve_http_stream(io, router, P2P_HEADER_TIMEOUT))
     }
 
     /// Asked at the voice hello, again for every LiveKit stream, and on a timer while media
@@ -358,6 +375,18 @@ async fn secret(state: &AppState, name: &str) -> Option<String> {
     v.and_then(|b| String::from_utf8(b).ok())
 }
 
+/// Loopback, private IPv4 (RFC 1918), link-local, or IPv6 unique-local: an address a
+/// LiveKit on this host or its container network has.
+pub(crate) fn local_address(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => local_address(std::net::IpAddr::V4(v4)),
+            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        },
+    }
+}
+
 /// The LiveKit this instance can bridge members to — only a LOCAL one: a plain `ws://` URL (host
 /// loopback / compose network) with a known single UDP port. A `wss://` URL (LiveKit Cloud or
 /// another public SFU) is not tunnelled; members connect to it themselves, as before.
@@ -366,6 +395,13 @@ pub async fn livekit_target(state: &AppState) -> Option<LiveKitTarget> {
     let authority = url.strip_prefix("ws://")?.split('/').next()?.to_string();
     let advertised_udp_port: u16 = secret(state, "livekit_udp_port").await?.parse().ok()?;
     let signal = tokio::net::lookup_host(&authority).await.ok()?.next()?;
+    // Loopback or a private network (a compose network) only, as P2P.md says: a misconfigured
+    // `ws://` URL to a public address must not become a tunnel from members' calls to the
+    // internet (audit 2026-12-03, L25).
+    if !local_address(signal.ip()) {
+        tracing::warn!("the configured LiveKit is not on loopback or a private network; members' calls are not tunnelled to it");
+        return None;
+    }
     // `SKWOD_LIVEKIT_UDP_ADDR`: where the server reaches LiveKit's UDP port when that differs from
     // `<signal host>:<advertised port>` (LiveKit behind a container port mapping).
     let udp = match std::env::var("SKWOD_LIVEKIT_UDP_ADDR").ok().and_then(|a| a.parse().ok()) {

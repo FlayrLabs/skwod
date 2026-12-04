@@ -178,6 +178,9 @@ Unless the Android maintainer asks for it in the task you were given:
     docs/GAMES.md): legal-move dots, check and mate, castling, en passant, promotion, a numbered move list to step
     through, optional clocks, resign, and the result on both sides. The board keeps the Android squares and glyphs.
 
+  - Holding a message highlights it and opens a compact menu directly under it, at the phone's own size whatever the
+    pinch zoom; the conversation scrolls up first so the menu always fits below (`MessageMenuPopup`, `MessageMenuRule`).
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

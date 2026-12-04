@@ -37,6 +37,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -182,9 +185,27 @@ fun MessageRow(
     var picker by remember { mutableStateOf(false) }
     var reactorsOf by remember { mutableStateOf<String?>(null) }
     var selecting by remember { mutableStateOf(false) }
+    // The menu opens once the conversation has scrolled to fit the message and the menu under it.
+    var menuShown by remember { mutableStateOf(false) }
+    var rowHeight by remember { mutableStateOf(0) }
+    val bring = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
+    val realDensity = phoneDensity()
+    LaunchedEffect(menu) {
+        if (!menu) { menuShown = false; return@LaunchedEffect }
+        val a = actions ?: return@LaunchedEffect
+        val count = 2 + (if (reactions.isNotEmpty()) 1 else 0) + (if (parsed.text.isNotBlank()) 2 else 0) + (if (a.onForward != null) 1 else 0) +
+            (if (mine) 1 + (if (parsed.attachment == null && parsed.music == null) 1 else 0)
+             else (if (a.onReport != null) 1 else 0) + (if (a.onBlock != null) 1 else 0))
+        val below = with(realDensity) { (MessageMenuRule.heightDp(count) + MessageMenuRule.MARGIN_DP).dp.toPx() }
+        runCatching { bring.bringIntoView(androidx.compose.ui.geometry.Rect(0f, 0f, 1f, rowHeight + below)) }
+        menuShown = true
+    }
     Column(
         Modifier.fillMaxWidth()
-            .then(if (mentionsMe) Modifier.background(skTone(Color(0xFFFFA726)).copy(alpha = 0.08f)) else Modifier)
+            .bringIntoViewRequester(bring)
+            .onSizeChanged { rowHeight = it.height }
+            .then(if (menu) Modifier.background(SkAccent.copy(alpha = 0.16f))
+                else if (mentionsMe) Modifier.background(skTone(Color(0xFFFFA726)).copy(alpha = 0.08f)) else Modifier)
             .messageLongPress(enabled = !isDeleted && actions != null, skip = { reactorsOf != null }) { menu = true }
             .semantics { if (!isDeleted && actions != null) onLongClick("Message actions") { menu = true; true } }
             .padding(start = ChatComfort.ROW_START, end = 6.dp).padding(top = if (grouped) 1.dp else 10.dp, bottom = 1.dp)
@@ -239,57 +260,27 @@ fun MessageRow(
         if (actions != null && reactorsOf != null) ReactorsDialog(reactions, reactorsOf!!, actions.whoName ?: { it.take(6) }) { reactorsOf = null }
         if (selecting) SelectTextDialog(parsed.text) { selecting = false }
         if (actions != null && picker) EmojiPickerSheet(onPick = { actions.onReact(it) }, onDismiss = { picker = false })
-        if (actions != null) {
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    for (e in quickReactions) {
-                        EmojiGlyph(e, 20.sp, modifier = Modifier
-                            .combinedClickable(onClick = { menu = false; actions.onReact(e) }, onLongClick = {})
-                            .padding(4.dp))
-                    }
-                    // Any other emoji: the full picker (build 49).
-                    Text("＋", fontSize = 20.sp, color = inkA(0.8f), modifier = Modifier
-                        .combinedClickable(onClick = { menu = false; picker = true }, onLongClick = {})
-                        .padding(4.dp))
-                }
-                DropdownMenuItem(text = { Text("Add a reaction") }, onClick = { menu = false; picker = true },
-                    leadingIcon = { Icon(Icons.Filled.AddReaction, null) })
-                if (reactions.isNotEmpty()) {
-                    DropdownMenuItem(text = { Text("See reactions") }, onClick = { menu = false; reactorsOf = ReactorRule.ALL },
-                        leadingIcon = { Icon(Icons.Filled.People, null) })
-                }
+        if (actions != null && menuShown) {
+            val items = buildList {
+                add(MessageMenuItem("Add a reaction", Icons.Filled.AddReaction) { menu = false; picker = true })
+                if (reactions.isNotEmpty()) add(MessageMenuItem("See reactions", Icons.Filled.People) { menu = false; reactorsOf = ReactorRule.ALL })
                 if (parsed.text.isNotBlank()) {
-                    DropdownMenuItem(text = { Text("Copy Text") }, onClick = {
-                        menu = false; clipboard.setText(AnnotatedString(parsed.text))
-                    }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
-                    DropdownMenuItem(text = { Text("Select Text…") }, onClick = { menu = false; selecting = true },
-                        leadingIcon = { Icon(Icons.Filled.TextFields, null) })
+                    add(MessageMenuItem("Copy Text", Icons.Filled.ContentCopy) { menu = false; clipboard.setText(AnnotatedString(parsed.text)) })
+                    add(MessageMenuItem("Select Text…", Icons.Filled.TextFields) { menu = false; selecting = true })
                 }
-                DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; actions.onReply() },
-                    leadingIcon = { Icon(Icons.Filled.Reply, null) })
-                actions.onForward?.let { forward ->
-                    DropdownMenuItem(text = { Text("Forward") }, onClick = { menu = false; forward() },
-                        leadingIcon = { Icon(Icons.Filled.Forward, null) })
-                }
+                add(MessageMenuItem("Reply", Icons.Filled.Reply) { menu = false; actions.onReply() })
+                actions.onForward?.let { f -> add(MessageMenuItem("Forward", Icons.Filled.Forward) { menu = false; f() }) }
                 if (!mine) {
-                    actions.onReport?.let { report ->
-                        DropdownMenuItem(text = { Text("Report…") }, onClick = { menu = false; report() },
-                            leadingIcon = { Icon(Icons.Filled.Flag, null) })
-                    }
-                    actions.onBlock?.let { block ->
-                        DropdownMenuItem(text = { Text("Block $author…") }, onClick = { menu = false; block() },
-                            leadingIcon = { Icon(Icons.Filled.Block, null) })
-                    }
+                    actions.onReport?.let { r -> add(MessageMenuItem("Report…", Icons.Filled.Flag) { menu = false; r() }) }
+                    actions.onBlock?.let { bl -> add(MessageMenuItem("Block $author…", Icons.Filled.Block, danger = true) { menu = false; bl() }) }
                 }
                 if (mine) {
-                    if (parsed.attachment == null && parsed.music == null) {
-                        DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; actions.onEdit() },
-                            leadingIcon = { Icon(Icons.Filled.Edit, null) })
-                    }
-                    DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; actions.onDelete() },
-                        leadingIcon = { Icon(Icons.Filled.Delete, null) })
+                    if (parsed.attachment == null && parsed.music == null) add(MessageMenuItem("Edit", Icons.Filled.Edit) { menu = false; actions.onEdit() })
+                    add(MessageMenuItem("Delete", Icons.Filled.Delete, danger = true) { menu = false; actions.onDelete() })
                 }
             }
+            MessageMenuPopup(quickReactions, onReact = { menu = false; actions.onReact(it) }, onMore = { menu = false; picker = true },
+                items = items, onDismiss = { menu = false })
         }
     }
 }

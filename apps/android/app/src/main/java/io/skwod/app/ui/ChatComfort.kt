@@ -90,6 +90,9 @@ object ChatComfort {
     const val PINCH_GAIN = 2.0f
 
     /** Space kept between the newest message and the message box. */
+    /** The chess board above a chat: at most half the room under the title, a quarter over the + panel. */
+    fun boardSide(width: Float, height: Float, panelOpen: Boolean): Float = minOf(width, height * (if (panelOpen) 0.25f else 0.5f))
+
     /** A reaction under a message, easy to make out; grows with the pinched text size. */
     const val REACTION_SP = 20
 

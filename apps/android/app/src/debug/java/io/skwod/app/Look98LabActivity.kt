@@ -43,6 +43,10 @@ class Look98LabActivity : ComponentActivity() {
                     }
                     "settings" -> AppSettingsScreen {}
                     "songprompt" -> { AppSettings.get(this@Look98LabActivity).let { s -> androidx.compose.runtime.LaunchedEffect(Unit) { s.songPrompt.value = SongPrompt.DUE } }; SongPromptOnce() }
+                    "chess" -> Column(Modifier.fillMaxSize()) {
+                        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) { ChessScreen(boardSide = ChatComfort.boardSide(maxWidth.value, maxHeight.value, intent.getBooleanExtra("small", false)).dp, onClose = {}) }
+                        Box(Modifier.fillMaxWidth().weight(1f).page98()) { Text("the conversation", color = SkInk) }
+                    }
                     "dialog" -> AlertDialog(onDismissRequest = {}, title = { Text("Sign out of Home?") },
                         text = { Text("Your messages and keys stay on this device, locked.") },
                         confirmButton = { TextButton({}) { Text("Sign out", color = skTone(Color(0xFFF87171))) } }, dismissButton = { TextButton({}) { Text("Cancel") } })

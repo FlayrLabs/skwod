@@ -319,16 +319,6 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         return
     }
     when (activeGame) {
-        "chess" -> {
-            Column(Modifier.fillMaxSize()) {
-                Row(Modifier.padding(start = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { activeGame = null }) { Icon(Icons.Filled.ArrowBack, "Back", tint = SkInk) }
-                    Text("Back to #${space.channelName}", color = inkA(0.6f))
-                }
-                ChessScreen(channelId = space.channelId)
-            }
-            return
-        }
         "whiteboard" -> {
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.padding(start = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -521,6 +511,10 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             IconButton(onClick = { showInvite = true }) { Icon(Icons.Filled.PersonAdd, "Invite", tint = SkOnTitle) }
         }
         AccentHairline(Modifier.padding(top = 2.dp, bottom = 6.dp))
+        // Chess sits above the conversation, which goes on underneath; smaller while the keyboard or the + panel is up.
+        if (activeGame == "chess") BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+            ChessScreen(space.channelId, boardSide = ChatComfort.boardSide(maxWidth.value, maxHeight.value, attachMenu).dp, onClose = { activeGame = null })
+        }
         // Index bodies so a reply can show a one-line preview of its parent.
         val bodyById = remember(visible) {
             visible.filter { !it.isDeleted && !it.isSystem && !it.isUndecryptable }.associate { it.messageId to

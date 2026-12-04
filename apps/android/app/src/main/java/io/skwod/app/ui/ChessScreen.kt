@@ -41,7 +41,7 @@ private fun cellToChar(cell: String): Char = when {
 }
 
 @Composable
-fun ChessScreen(channelId: String? = null) {
+fun ChessScreen(channelId: String? = null, boardSide: androidx.compose.ui.unit.Dp? = null, onClose: (() -> Unit)? = null) {
     val model = AppModel.get(LocalContext.current)
     val scope = rememberCoroutineScope()
     val me = if (channelId == null) null else model.current?.userId
@@ -131,21 +131,30 @@ fun ChessScreen(channelId: String? = null) {
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    fun reset() {
+        board = START.map { it.toCharArray() }.toTypedArray(); turn = true; sel = null
+        seq += 1; white = null; black = null
+        sync?.let { scope.launch { it.sendChess(snapshot()) } }
+    }
+    // Above a chat ([boardSide]): one slim line and the board, so the conversation stays in view.
+    val above = boardSide != null
+    Column(if (above) Modifier.fillMaxWidth() else Modifier.fillMaxSize().padding(12.dp),
+        horizontalAlignment = if (above) Alignment.CenterHorizontally else Alignment.Start) {
+        if (above) Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(statusLine, color = SkInk, style = MaterialTheme.typography.labelMedium, maxLines = 2, modifier = Modifier.weight(1f))
+            TextButton(onClick = { reset() }) { Text("Reset", color = SkAccent) }
+            onClose?.let { TextButton(onClick = it) { Text("Close", color = SkAccent) } }
+        } else Row(verticalAlignment = Alignment.CenterVertically) {
             ScreenTitle("Chess", subtitle = if (turn) "White to move" else "Black to move")
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = {
-                board = START.map { it.toCharArray() }.toTypedArray(); turn = true; sel = null
-                seq += 1; white = null; black = null
-                sync?.let { scope.launch { it.sendChess(snapshot()) } }
-            }) { Text("Reset") }
+            TextButton(onClick = { reset() }) { Text("Reset") }
         }
-        Spacer(Modifier.height(4.dp))
-        Text(statusLine, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
-        Spacer(Modifier.height(12.dp))
+        if (!above) Spacer(Modifier.height(4.dp))
+        if (!above) Text(statusLine, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+        if (!above) Spacer(Modifier.height(12.dp))
+        val glyphSize = boardSide?.let { with(androidx.compose.ui.platform.LocalDensity.current) { (it / 8 * 0.66f).toSp() } } ?: 30.sp
         for (r in 0..7) {
-            Row(Modifier.fillMaxWidth()) {
+            Row(boardSide?.let { Modifier.width(it) } ?: Modifier.fillMaxWidth()) {
                 for (f in 0..7) {
                     val dark = (r + f) % 2 == 1
                     val isSel = sel == (r to f)
@@ -180,7 +189,7 @@ fun ChessScreen(channelId: String? = null) {
                     ) {
                         val p = board[r][f]
                         if (p != '.') Text(
-                            glyph(p), fontSize = 30.sp, fontWeight = FontWeight.Bold,
+                            glyph(p), fontSize = glyphSize, lineHeight = glyphSize, fontWeight = FontWeight.Bold,
                             color = if (isWhite(p)) Color.White else Color.Black
                         )
                     }

@@ -528,7 +528,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
             onRefresh = { scope.launch { refreshingByPull = true; try { refreshOrRetry() } finally { refreshingByPull = false } } },
             modifier = Modifier.fillMaxSize(),
         ) {
-        ScaledChatText(textScale) {
+        ScaledChatText(textScale, moving = { listState.isScrollInProgress }) {
         LazyColumn(Modifier.fillMaxSize().page98().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
             // Bottom-up: row 0 is the newest ([showsNewest]). A short conversation still starts at the top.
             reverseLayout = true, verticalArrangement = Arrangement.Top,

@@ -129,6 +129,8 @@ Unless the Android maintainer asks for it in the task you were given:
 
   - Chess opens above the conversation, which stays usable underneath (`ChatComfort.boardSide`, `ChessScreen(boardSide)`).
 
+  - A message's menu needs a deliberate hold (`ChatComfort.HOLD_MS`, `LocalChatMoving`), so scrolling and resting a finger don't open it.
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

@@ -282,25 +282,27 @@ fun MessageRow(
  * link, which have taps of their own and used to swallow the press (a `combinedClickable` on the
  * row only sees what its children leave unconsumed). The press is watched in the Initial pass
  * WITHOUT consuming it, so the children's taps and the list's scrolling work as before; moving
- * past touch slop (a scroll, a swipe of the pager), lifting early or a second finger cancels it.
+ * a little (a scroll, a swipe of the pager), touching a conversation that is still gliding, lifting early or a second finger cancels it.
  * Once it fires, the rest of that gesture is consumed so the child does not also see a tap.
  */
 fun Modifier.messageLongPress(enabled: Boolean, onLongPress: () -> Unit): Modifier = composed {
     val latest by rememberUpdatedState(onLongPress)
     val haptic = LocalHapticFeedback.current
+    val moving by rememberUpdatedState(LocalChatMoving.current)
     if (!enabled) Modifier else Modifier.pointerInput(Unit) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (moving()) return@awaitEachGesture
             var cancelled = false
-            val finished = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+            val finished = withTimeoutOrNull(ChatComfort.holdMs(viewConfiguration.longPressTimeoutMillis)) {
                 while (!cancelled) {
                     val ev = awaitPointerEvent(PointerEventPass.Initial)
                     val c = ev.changes.firstOrNull { it.id == down.id }
                     if (c == null || !c.pressed || ev.changes.size > 1 ||
-                        (c.position - down.position).getDistance() > viewConfiguration.touchSlop) cancelled = true
+                        (c.position - down.position).getDistance() > viewConfiguration.touchSlop * ChatComfort.HOLD_DRIFT || moving()) cancelled = true
                 }
             }
-            if (finished != null || cancelled) return@awaitEachGesture
+            if (finished != null || cancelled || moving()) return@awaitEachGesture
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             latest()
             do {

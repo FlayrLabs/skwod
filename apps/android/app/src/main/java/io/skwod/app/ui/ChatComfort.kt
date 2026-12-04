@@ -93,6 +93,11 @@ object ChatComfort {
     /** The chess board above a chat: at most half the room under the title, a quarter over the + panel. */
     fun boardSide(width: Float, height: Float, panelOpen: Boolean): Float = minOf(width, height * (if (panelOpen) 0.25f else 0.5f))
 
+    /** A message's menu wants a deliberate hold: longer than the phone's own setting, and stiller. */
+    const val HOLD_MS = 700L
+    fun holdMs(system: Long): Long = maxOf(system, HOLD_MS)
+    const val HOLD_DRIFT = 0.7f
+
     /** A reaction under a message, easy to make out; grows with the pinched text size. */
     const val REACTION_SP = 20
 
@@ -197,15 +202,18 @@ fun Modifier.pinchToScaleText(scale: ChatTextScale): Modifier = composed {
 /** The pinched text size of the conversation on screen (1 = normal): profile pictures follow it. */
 val LocalChatTextScale = androidx.compose.runtime.compositionLocalOf { 1f }
 
+/** Whether the conversation is being scrolled or still gliding: a touch then stops it, and is no long press. */
+val LocalChatMoving = androidx.compose.runtime.staticCompositionLocalOf<() -> Boolean> { { false } }
+
 /** Draws [content] with its text (sp) scaled by the pinch; sizes in dp — pictures, spacing — stay. */
 @Composable
-fun ScaledChatText(scale: ChatTextScale, content: @Composable () -> Unit) {
+fun ScaledChatText(scale: ChatTextScale, moving: () -> Boolean = { false }, content: @Composable () -> Unit) {
     val d = LocalDensity.current
     // Linear on purpose: Android 14+ scales big text sizes "non-linearly" (a 2x font scale makes
     // 15sp only ~1.5x bigger), which made the pinch feel like it did almost nothing.
     val f = d.fontScale * scale.live
     val linear = remember(d.density, f) { LinearTextDensity(d.density, f) }
-    CompositionLocalProvider(LocalDensity provides linear, LocalChatTextScale provides scale.live) { content() }
+    CompositionLocalProvider(LocalDensity provides linear, LocalChatTextScale provides scale.live, LocalChatMoving provides moving) { content() }
 }
 
 /** A density whose sp → dp is exactly fontScale × sp, with no non-linear curve. */

@@ -156,7 +156,7 @@ private fun SongAppRow(settings: AppSettings) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Songs open in", color = SkInk)
-            Text(if (settings.songApp == SongApp.SPOTIFY) "When you tap a song, its title and artist are looked up at ListenBrainz (a free music database) to find it on Spotify. Not found: Spotify's search opens."
+            Text(if (settings.songApp == SongApp.SPOTIFY) "Spotify finds the song by its title and artist. Now and then it may pick another version, or not have it."
                 else "Songs shared in chats open in Apple Music.",
                 color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
         }

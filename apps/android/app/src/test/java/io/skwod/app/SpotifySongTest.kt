@@ -29,16 +29,6 @@ class SpotifySongTest {
         assertEquals(SongPrompt.ANSWERED, p.joined().answered().joined())
         assertEquals(SongPrompt.ANSWERED, p.answered().joined())
     }
-    @Test fun onlyATrackIdIsBelieved() {
-        assertEquals("131OLY5J8XyfGuSjXRiTRM", SpotifySong.parse("""[{"spotify_track_ids":["x:y/../z","131OLY5J8XyfGuSjXRiTRM"]}]"""))
-        for (bad in listOf("", "{}", "[]", "<html>", """[{"spotify_track_ids":[]}]""", """[{"spotify_track_ids":null}]""")) assertEquals(null, SpotifySong.parse(bad))
-    }
-    @Test fun askedAsWrittenThenWithoutGuests() {
-        assertEquals(listOf("A & B" to "Song (feat. C)", "A" to "Song"), SpotifySong.asks(t("Song (feat. C)", "A & B")))
-        assertEquals(listOf("Queen" to "X"), SpotifySong.asks(t("X", "Queen")))
-        assertEquals(emptyList<Pair<String, String>>(), SpotifySong.asks(t("X", "")))
-        assertTrue(SpotifySong.lookupUrl("a&b=c", "d#e").endsWith("artist_name=a%26b%3Dc&release_name=&track_name=d%23e"))
-    }
     @Test fun nothingToFind() { assertEquals("", SpotifySong.query(t(" ", ""))) }
     @Test fun appleUnlessChosen() { assertEquals(SongApp.APPLE, SongApp.of(null)); assertEquals(SongApp.SPOTIFY, SongApp.of("SPOTIFY")) }
 }

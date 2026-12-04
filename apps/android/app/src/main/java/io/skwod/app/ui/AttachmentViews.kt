@@ -305,10 +305,8 @@ private fun FileAttachment(a: ChatAttachment) {
 internal fun MusicContent(t: MusicTrack, playable: Boolean = false, clip: MusicClip? = null) {
     val ctx = LocalContext.current
     val openUrl = t.safeUrl
-    val scope = rememberCoroutineScope()
-    var finding by remember { mutableStateOf(false) }
     val spotify = AppSettings.get(ctx).songApp == SongApp.SPOTIFY
-    val open: (() -> Unit)? = if (spotify && SpotifySong.query(t).isNotEmpty()) ({ if (!finding) scope.launch { finding = true; try { SpotifySong.open(ctx, t) } finally { finding = false } } })
+    val open: (() -> Unit)? = if (spotify && SpotifySong.query(t).isNotEmpty()) ({ SpotifySong.open(ctx, t) })
         else openUrl?.let { url -> { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }; Unit } }
     Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)
         // The URL comes from the sender: it is offered only if it is on one of Apple's own
@@ -323,7 +321,7 @@ internal fun MusicContent(t: MusicTrack, playable: Boolean = false, clip: MusicC
                 Text(t.artist.ifBlank { if (spotify) "Song" else "Apple Music" }, color = inkA(0.5f),
                     style = MaterialTheme.typography.labelSmall)
                 if (spotify && open != null) Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (finding) "Finding it…" else "Open in Spotify", color = SkAccent, style = MaterialTheme.typography.labelSmall)
+                    Text("Open in Spotify", color = SkAccent, style = MaterialTheme.typography.labelSmall)
                     Text("Search", color = SkAccent, style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.clickable { SpotifySong.search(ctx, t) }.padding(horizontal = 14.dp, vertical = 8.dp))
                 }

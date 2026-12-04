@@ -27,10 +27,9 @@ Join code: SKWD-A7X2-M9K3
 a subcommand of that binary; it renders the interactive TUI and orchestrates Docker Compose. All
 logic lives in the one audited binary.
 
-Install (any of):
-- `curl -fsSL https://get.skwod.sh | sh` — downloads the signed binary for your platform (checksum-verified)
-- `brew install skwod`
-- download the release binary directly from GitHub Releases
+Install: build from source (see the top-level README), or use the official server image or the
+Unraid template (docs/UNRAID.md). There is no install script and no Homebrew formula: don't run
+any one-line install command that claims to be Skwod's.
 
 Then: `skwod init`.
 
@@ -62,7 +61,6 @@ Then: `skwod init`.
 - Docker-less path (`skwod-server run --data …`) is under consideration (ADR-008) for environments
   without Docker.
 
-> Status: `init` exists as a subcommand of the server binary (`server/src/init.rs`). The install
-> one-liner (`get.skwod.sh`) and the Homebrew formula are **not published**; build from source
-> (see the top-level README). The step names above are the design; check `skwod init --help` for
+> Status: `init` exists as a subcommand of the server binary (`server/src/init.rs`). There is no install
+> script and no Homebrew formula; build from source (see the top-level README). The step names above are the design; check `skwod init --help` for
 > the flags the binary actually takes.

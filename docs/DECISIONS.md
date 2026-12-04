@@ -126,8 +126,9 @@ mocked flow: check Docker → LiveKit setup (API key/secret) → start services 
 URL + join code. (Owner clarified it does **not** need to be `npx` — just simple.)
 
 **Decision.** Ship a **single self-contained Rust binary** with an `init` subcommand — no Node/`npx`,
-no runtime dependency. Install via a one-line `curl -fsSL https://get.skwod.sh | sh` (signed,
-checksum-verified) or `brew install skwod`, then run `skwod init`. The `init` subcommand renders the
+no runtime dependency. Install was planned as a signed, checksum-verified one-line script or a package-manager formula,
+then `skwod init`. (Neither was ever published. Superseded: install from source, the server image
+or the Unraid template.) The `init` subcommand renders the
 interactive TUI and orchestrates the bundled `docker-compose`. All logic lives in the one binary.
 
 **Init flow (matches the mock):**
@@ -142,7 +143,7 @@ interactive TUI and orchestrates the bundled `docker-compose`. All logic lives i
 **Flags:** `--data <volume>` (state location), `--domain <host>` (TLS/URL), `--postgres`, `--s3`,
 `--no-livekit`. Non-interactive `--yes` for scripted/VPS installs.
 
-**Consequences.** Requires publishing a `get.skwod.sh` install script + a Homebrew formula + signed
+**Consequences.** Would have required publishing an install script + a package-manager formula + signed
 prebuilt binaries per platform (GitHub Releases). No language runtime to ship.
 
 **Needs confirmation.** Whether Docker is required, or we also offer a Docker-less single-process

@@ -513,7 +513,8 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
         AccentHairline(Modifier.padding(top = 2.dp, bottom = 6.dp))
         // Chess sits above the conversation, which goes on underneath; smaller while the keyboard or the + panel is up.
         if (activeGame == "chess") BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
-            ChessScreen(space.channelId, boardSide = ChatComfort.boardSide(maxWidth.value, maxHeight.value, attachMenu).dp, onClose = { activeGame = null })
+            ChessScreen(space.channelId, boardSide = ChatComfort.boardSide(maxWidth.value, maxHeight.value, attachMenu).dp, onClose = { activeGame = null },
+                nameOf = { uid -> MemberLabel.of(model.contacts.shown(uid, memberNames[uid]), uid) })
         }
         // Index bodies so a reply can show a one-line preview of its parent.
         val bodyById = remember(visible) {

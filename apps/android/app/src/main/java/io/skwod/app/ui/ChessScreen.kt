@@ -41,7 +41,8 @@ private fun cellToChar(cell: String): Char = when {
 }
 
 @Composable
-fun ChessScreen(channelId: String? = null, boardSide: androidx.compose.ui.unit.Dp? = null, onClose: (() -> Unit)? = null) {
+fun ChessScreen(channelId: String? = null, boardSide: androidx.compose.ui.unit.Dp? = null, onClose: (() -> Unit)? = null,
+                nameOf: (String) -> String = { "Someone" }) {
     val model = AppModel.get(LocalContext.current)
     val scope = rememberCoroutineScope()
     val me = if (channelId == null) null else model.current?.userId
@@ -113,21 +114,14 @@ fun ChessScreen(channelId: String? = null, boardSide: androidx.compose.ui.unit.D
         }
     }
 
-    val seat = when {
-        me == null -> null
-        white == me -> true
-        black == me -> true
-        white == null -> true
-        black == null -> false
-        else -> null
-    }
+    val seat = ChessSeats.mine(white, black, me)
     val statusLine = when {
         channelId == null -> "Tap a piece, then a highlighted square."
         seat == null -> "Watching — both seats are taken."
         else -> {
-            val mine = (seat && turn) || (!seat && !turn)
-            if (mine) "Your move — you're ${if (seat) "White ♔" else "Black ♚"}"
-            else "You're ${if (seat) "White ♔" else "Black ♚"} — waiting for your opponent"
+            val mine = (seat && turn) || (!seat && !turn) || (white == me && black == me)
+            if (mine) "Your move"
+            else "Waiting for your opponent's move"
         }
     }
 
@@ -141,7 +135,13 @@ fun ChessScreen(channelId: String? = null, boardSide: androidx.compose.ui.unit.D
     Column(if (above) Modifier.fillMaxWidth() else Modifier.fillMaxSize().padding(12.dp),
         horizontalAlignment = if (above) Alignment.CenterHorizontally else Alignment.Start) {
         if (above) Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(statusLine, color = SkInk, style = MaterialTheme.typography.labelMedium, maxLines = 2, modifier = Modifier.weight(1f))
+            Column(Modifier.weight(1f)) {
+                // Black at the top, as on the board; the side to move is bold.
+                val seats = ChessSeats.of(white, black, me, seat)
+                ChessPlayer("Black", seats.black, me, !turn, nameOf)
+                ChessPlayer("White", seats.white, me, turn, nameOf)
+                Text(statusLine, color = inkA(0.7f), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            }
             TextButton(onClick = { reset() }) { Text("Reset", color = SkAccent) }
             onClose?.let { TextButton(onClick = it) { Text("Close", color = SkAccent) } }
         } else Row(verticalAlignment = Alignment.CenterVertically) {
@@ -196,6 +196,40 @@ fun ChessScreen(channelId: String? = null, boardSide: androidx.compose.ui.unit.D
                 }
             }
         }
+    }
+}
+
+/** Who sits where: a seat is taken by its first move; until then the open one shown to me is mine. */
+internal data class ChessSeats(val white: String?, val black: String?) {
+    companion object {
+        /** true = White, false = Black, null = watching. */
+        fun mine(white: String?, black: String?, me: String?): Boolean? = when {
+            me == null -> null
+            white == me -> true
+            black == me -> false
+            white == null -> true
+            black == null -> false
+            else -> null
+        }
+        fun of(white: String?, black: String?, me: String?, seat: Boolean?): ChessSeats = when {
+            me == null || me == white || me == black -> ChessSeats(white, black)
+            seat == true -> ChessSeats(me, black)
+            seat == false -> ChessSeats(white, me)
+            else -> ChessSeats(white, black)
+        }
+    }
+}
+
+@Composable
+private fun ChessPlayer(piece: String, id: String?, me: String?, toMove: Boolean, nameOf: (String) -> String) {
+    Row(Modifier.padding(vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(piece, color = inkA(0.7f), fontSize = 12.sp, modifier = Modifier.width(38.dp))
+        Spacer(Modifier.width(6.dp))
+        val label = when (id) { null -> "Nobody yet"; me -> "You"; else -> nameOf(id) }
+        if (id != null) { AvatarImage(AvatarStore.userKey(id), if (id == me) "You" else label, size = 20); Spacer(Modifier.width(6.dp)) }
+        Text(label, color = if (id == null) inkA(0.55f) else SkInk, fontSize = 14.sp, maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            fontWeight = if (toMove) FontWeight.Bold else FontWeight.Normal)
     }
 }
 

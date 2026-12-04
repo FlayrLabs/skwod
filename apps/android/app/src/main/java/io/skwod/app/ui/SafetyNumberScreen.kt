@@ -30,9 +30,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.skwod_core.ContactStatus
 
-private val Amber = Color(0xFFFFA726)
-private val Green = Color(0xFF4ADE80)
-private val Red = Color(0xFFF87171)
+private val Amber get() = skTone(Color(0xFFFFA726))
+private val Green get() = skTone(Color(0xFF4ADE80))
+private val Red get() = skTone(Color(0xFFF87171))
 
 private enum class ScanResult { MATCH, MISMATCH, NOT_A_SAFETY_NUMBER }
 
@@ -234,13 +234,13 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
                 Icon(if (verified) Icons.Filled.VerifiedUser else Icons.Filled.Shield, null,
                     tint = if (verified) Green else SkAccent, modifier = Modifier.size(44.dp))
                 Spacer(Modifier.height(8.dp))
-                Text(if (verified) "$peerName is verified" else "Verify $peerName", color = Color.White,
+                Text(if (verified) "$peerName is verified" else "Verify $peerName", color = SkInk,
                     style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(8.dp))
                 val devices = status?.devices?.toInt() ?: 0
                 val deviceNote = when { devices <= 0 -> ""; devices == 1 -> " (they have 1 device)"; else -> " (they have $devices devices)" }
                 Text("This is the one safety number you share with $peerName — it covers all of their devices and all of yours$deviceNote. If it is the same number on their screen, nobody is in the middle.",
-                    style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center, color = Color.White.copy(alpha = 0.65f))
+                    style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center, color = inkA(0.65f))
 
                 status?.takeIf { it.sendsHeld }?.let { s ->
                     Spacer(Modifier.height(14.dp))
@@ -254,14 +254,14 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
                         qr?.let { QrImage(it, sizeDp = 190); Spacer(Modifier.height(12.dp)) }
                         Surface(color = GlassCardTone, shape = RoundedCornerShape(14.dp)) {
                             Text(SafetyNumberFormat.grouped(n), fontFamily = FontFamily.Monospace, fontSize = 16.sp,
-                                fontWeight = FontWeight.Medium, color = Color.White, textAlign = TextAlign.Center, lineHeight = 24.sp,
+                                fontWeight = FontWeight.Medium, color = SkInk, textAlign = TextAlign.Center, lineHeight = 24.sp,
                                 modifier = Modifier.padding(14.dp).semantics { contentDescription = "Safety number $n" })
                         }
                         Spacer(Modifier.height(10.dp))
                         // The comparison only means something if it bypasses the thing being checked.
                         Text("Compare in person, or over a channel that is not this Skwod. Never compare using a number, screenshot or code sent in this conversation — that is exactly what someone in the middle could replace.",
-                            color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.fillMaxWidth().background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(12.dp)).padding(12.dp))
+                            color = inkA(0.75f), style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth().background(SkInk.copy(alpha = 0.06f), RoundedCornerShape(12.dp)).padding(12.dp))
                         scan?.let { r ->
                             Spacer(Modifier.height(10.dp))
                             val (tint, text) = when (r) {
@@ -287,7 +287,7 @@ fun SafetyNumberDialog(peerName: String, peerUserId: String, onChanged: () -> Un
                                 Text("I compared the digits myself…")
                             }
                             Text("Verifying covers every device $peerName has now.",
-                                style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.5f), textAlign = TextAlign.Center)
+                                style = MaterialTheme.typography.labelSmall, color = inkA(0.5f), textAlign = TextAlign.Center)
                         }
                     }
                     failed -> Text("Couldn't work out a safety number. $peerName may not have set up a device yet, or you're offline.",
@@ -320,14 +320,14 @@ private fun ChangedCard(peerName: String, s: ContactStatus, onAccept: () -> Unit
             Text(io.skwod.app.IdentityHold.title(peerName), color = Amber, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(8.dp))
-        Text(io.skwod.app.IdentityHold.body(peerName), color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.bodySmall)
+        Text(io.skwod.app.IdentityHold.body(peerName), color = inkA(0.8f), style = MaterialTheme.typography.bodySmall)
         io.skwod.app.IdentityHold.heldIncoming(s.heldIncoming.toInt(), peerName)?.let {
             Spacer(Modifier.height(6.dp))
-            Text(it, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+            Text(it, color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
         }
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) { Text(io.skwod.app.IdentityHold.ACCEPT) }
-        TextButton(onClick = onBlock) { Text(io.skwod.app.IdentityHold.BLOCK, color = Color.White.copy(alpha = 0.6f)) }
+        TextButton(onClick = onBlock) { Text(io.skwod.app.IdentityHold.BLOCK, color = inkA(0.6f)) }
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false },
         title = { Text(io.skwod.app.IdentityHold.acceptConfirmTitle(peerName)) },

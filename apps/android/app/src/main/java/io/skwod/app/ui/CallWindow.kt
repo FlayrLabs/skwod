@@ -37,7 +37,7 @@ fun CallWindow(onDismiss: () -> Unit, content: @Composable () -> Unit) {
             }
             onDispose {}
         }
-        content()
+        ClassicTheme(content)
     }
 }
 

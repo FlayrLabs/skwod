@@ -67,30 +67,30 @@ fun DmHomeView(chat: AppChat) {
         Spacer(Modifier.height(12.dp))
         ConversationNotices()
         if (dms.isEmpty() && groups.isEmpty() && invitations.isEmpty()) {
-            Text("No conversations yet — start an encrypted chat.", color = Color.White.copy(alpha = 0.5f))
+            Text("No conversations yet — start an encrypted chat.", color = inkA(0.5f))
         } else {
             LazyColumn {
                 items(invitations, key = { "invite|" + it.conversationId }) { g ->
                     ListItem(
-                        headlineContent = { Text(GroupRules.INVITATION_TITLE, color = Color.White, maxLines = 1) },
-                        supportingContent = { Text(GroupRules.invitationLine(g.others.size), color = Color.White.copy(alpha = 0.55f)) },
+                        headlineContent = { Text(GroupRules.INVITATION_TITLE, color = SkInk, maxLines = 1) },
+                        supportingContent = { Text(GroupRules.invitationLine(g.others.size), color = inkA(0.55f)) },
                         leadingContent = {
                             Box(Modifier.size(46.dp).clip(RoundedCornerShape(50)).background(SkAccent), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Filled.Groups, null, tint = Color.Black)
+                                Icon(Icons.Filled.Groups, null, tint = SkOnAccent)
                             }
                         },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         modifier = Modifier.clickable { inviteFor = g }
                     )
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                    HorizontalDivider(color = SkInk.copy(alpha = 0.06f))
                 }
                 items(groups, key = { "group|" + it.conversationId }) { g ->
                     ListItem(
-                        headlineContent = { Text(model.groups.title(g), color = Color.White, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                        headlineContent = { Text(model.groups.title(g), color = SkInk, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
                         supportingContent = { Text("${g.others.size + 1} people · encrypted", color = SkAccentWash) },
                         leadingContent = {
-                            Box(Modifier.size(46.dp).clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = 0.08f)), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Filled.Groups, "Group", tint = Color.White.copy(alpha = 0.8f))
+                            Box(Modifier.size(46.dp).clip(RoundedCornerShape(50)).background(SkInk.copy(alpha = 0.08f)), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Filled.Groups, "Group", tint = inkA(0.8f))
                             }
                         },
                         trailingContent = { Row(verticalAlignment = Alignment.CenterVertically) { MentionBadge(model.mentionCount(listOf("dm:${g.conversationId}"))); MutedMark(model, "dm:${g.conversationId}") } },
@@ -98,7 +98,7 @@ fun DmHomeView(chat: AppChat) {
                         modifier = Modifier.combinedClickable(onClick = { chat.selection = SidebarItem.Group(g) },
                             onLongClick = { muteFor = "dm:${g.conversationId}" })
                     )
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                    HorizontalDivider(color = SkInk.copy(alpha = 0.06f))
                 }
                 items(dms, key = { it.key }) { d ->
                     // Live presence dot + label (reads realtime.presence state → auto-recomposes).
@@ -109,15 +109,15 @@ fun DmHomeView(chat: AppChat) {
                     ListItem(
                         headlineContent = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(shown.name, color = if (shown.strong) Color(0xFFF87171) else Color.White, maxLines = 1)
+                                Text(shown.name, color = if (shown.strong) skTone(Color(0xFFF87171)) else SkInk, maxLines = 1)
                                 NameTrustMark(shown)
                             }
                         },
                         supportingContent = {
                             when {
-                                shown.impersonation -> Text("Looks like someone you know, but is a different account", color = Color(0xFFF87171))
-                                shown.strong -> Text("Don't rely on this name", color = Color(0xFFF87171))
-                                d.isSplit -> Text("Arrived inside someone else's conversation", color = Color(0xFFFFA726))
+                                shown.impersonation -> Text("Looks like someone you know, but is a different account", color = skTone(Color(0xFFF87171)))
+                                shown.strong -> Text("Don't rely on this name", color = skTone(Color(0xFFF87171)))
+                                d.isSplit -> Text("Arrived inside someone else's conversation", color = skTone(Color(0xFFFFA726)))
                                 else -> Text(if (status == "offline" || status == "unknown") "encrypted" else presenceLabel(status),
                                     color = if (status == "offline" || status == "unknown") SkAccentWash else presenceColor(status))
                             }
@@ -134,7 +134,7 @@ fun DmHomeView(chat: AppChat) {
                         modifier = Modifier.combinedClickable(onClick = { chat.selection = SidebarItem.Dm(d) },
                             onLongClick = { muteFor = "dm:${d.conversationId}" })
                     )
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                    HorizontalDivider(color = SkInk.copy(alpha = 0.06f))
                 }
             }
         }
@@ -586,7 +586,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                 Icon(Icons.Filled.Groups, null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(28.dp)); Spacer(Modifier.width(8.dp))
                 Text(peerName, color = Color.White, style = MaterialTheme.typography.titleMedium, maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                TextButton(onClick = { showPeople = true }) { Text("People", color = SkAccent) }
+                TextButton(onClick = { showPeople = true }) { Text("People", color = SkOnTitle) }
             } else {
                 TappableAvatar(AvatarStore.userKey(dm.peerUserId), peerName, size = 32); Spacer(Modifier.width(8.dp))
                 Text(peerName, color = if (shown.strong) Color(0xFFF87171) else Color.White, style = MaterialTheme.typography.titleMedium, maxLines = 1)
@@ -596,7 +596,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                     when {
                         sendsHeld -> Icon(Icons.Filled.GppMaybe, "Security key changed — messages on hold", tint = Color(0xFFFFA726))
                         verified -> Icon(Icons.Filled.VerifiedUser, "Verified — view safety number", tint = Color(0xFF4ADE80))
-                        else -> Icon(Icons.Filled.Shield, "View safety number", tint = SkAccent)
+                        else -> Icon(Icons.Filled.Shield, "View safety number", tint = SkOnTitle)
                     }
                 }
             }
@@ -605,13 +605,13 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         // An unverified name, or one that imitates someone the user knows: say so, and offer
         // the two ways to settle it (compare safety numbers; or vouch for the contact).
         (if (group == null) shown.warning else null)?.let { (text, strong) ->
-            val tone = if (strong) Color(0xFFF87171) else Color(0xFFFFA726)
+            val tone = if (strong) skTone(Color(0xFFF87171)) else skTone(Color(0xFFFFA726))
             Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)
                 .background(tone.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
                 .border(1.dp, tone.copy(alpha = 0.35f), RoundedCornerShape(12.dp)).padding(12.dp)) {
-                Text(text, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall)
+                Text(text, color = inkA(0.85f), style = MaterialTheme.typography.bodySmall)
                 Text("Account ${dm.peerUserId.take(8)}" + if (dm.bound) "" else " · listed by the server, no message from them on this device yet",
-                    color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall)
+                    color = inkA(0.5f), style = MaterialTheme.typography.labelSmall)
                 Row {
                     TextButton(onClick = { showVerify = true }) { Text("View safety number", color = tone) }
                     // Vouching is the user's own act — and is refused for a name that imitates a known contact.
@@ -629,7 +629,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
             modifier = Modifier.fillMaxSize(),
         ) {
         ScaledChatText(textScale) {
-        LazyColumn(Modifier.fillMaxSize().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
+        LazyColumn(Modifier.fillMaxSize().page98().pinchToScaleText(textScale).dismissKeyboardOnTapOrDrag(listState), state = listState,
             // Bottom-up: row 0 is the newest ([showsNewest]). A short conversation still starts at the top.
             reverseLayout = true, verticalArrangement = Arrangement.Top,
             contentPadding = PaddingValues(bottom = ChatComfort.BOTTOM_GAP)) {
@@ -698,7 +698,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
             }
             item {
                 Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-                    if (reachedStart) Text(if (group != null) "This is the beginning of this group" else "This is the beginning of your conversation with ${peerName}", color = Color.White.copy(alpha = 0.4f),
+                    if (reachedStart) Text(if (group != null) "This is the beginning of this group" else "This is the beginning of your conversation with ${peerName}", color = inkA(0.4f),
                         style = MaterialTheme.typography.labelSmall)
                     // Offered once the window is full: a short conversation is already all there.
                     else if (all.size >= HistoryWindow.PAGE) TextButton(onClick = { loadOlder() }) { Text("Load older messages", color = SkAccent) }
@@ -717,14 +717,14 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         (editing ?: replyingTo)?.let { target ->
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(if (editing != null) "Editing message" else "Replying: ${ChatTags.parse(target.content ?: "").text.take(60)}",
-                    color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    color = inkA(0.6f), style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
                 TextButton(onClick = { if (editing != null) draft = ""; editing = null; replyingTo = null }) { Text("Cancel", color = SkAccent) }
             }
         }
         // Build 55: messages with this contact are on hold until the user decides — what
         // happened, what it means and the ways forward; what their new key sent is ONE row.
         if (hold == IdentityHold.Banner.HELD) {
-            val amber = Color(0xFFFFA726)
+            val amber = skTone(Color(0xFFFFA726))
             Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)
                 .background(amber.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
                 .border(1.dp, amber.copy(alpha = 0.35f), RoundedCornerShape(12.dp)).padding(12.dp).testTag("key-hold-banner")) {
@@ -733,10 +733,10 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                     Text(IdentityHold.title(peerName), color = amber, style = MaterialTheme.typography.titleSmall)
                 }
                 Spacer(Modifier.height(6.dp))
-                Text(IdentityHold.body(peerName), color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.bodySmall)
+                Text(IdentityHold.body(peerName), color = inkA(0.75f), style = MaterialTheme.typography.bodySmall)
                 IdentityHold.heldIncoming((status?.heldIncoming ?: 0u).toInt(), peerName)?.let {
                     Spacer(Modifier.height(6.dp))
-                    Text(it, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("key-held-incoming"))
+                    Text(it, color = inkA(0.6f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("key-held-incoming"))
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -745,11 +745,11 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                     OutlinedButton(enabled = !accepting, onClick = { confirmAccept = true }) { Text(IdentityHold.ACCEPT) }
                     if (accepting) { Spacer(Modifier.width(8.dp)); CircularProgressIndicator(Modifier.size(18.dp), color = SkAccent) }
                 }
-                TextButton(enabled = !accepting, onClick = { decideKey(false) }) { Text(IdentityHold.BLOCK, color = Color.White.copy(alpha = 0.6f)) }
+                TextButton(enabled = !accepting, onClick = { decideKey(false) }) { Text(IdentityHold.BLOCK, color = inkA(0.6f)) }
             }
         } else if (hold == IdentityHold.Banner.KEY_BLOCKED) {
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(IdentityHold.blockedNote(peerName), color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                Text(IdentityHold.blockedNote(peerName), color = inkA(0.6f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                 TextButton(onClick = {
                     scope.launch {
                         val c = model.client
@@ -762,7 +762,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(4.dp)) }
         if (dm.isSplit) {
             Text("This arrived inside a conversation that belongs to someone else, so Skwod keeps it apart and you can't reply here. To write to this person, start a new chat with them.",
-                color = Color(0xFFFFA726), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
+                color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
         } else {
         // Typing "@…": this conversation's other people whose names match, to insert as a mention.
         MentionSuggestions(draft,
@@ -806,7 +806,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                 }
                 sendDraft()
             }, enabled = !sending && (draft.isNotBlank() || ((pasted != null || picks.isNotEmpty()) && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
-                Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
+                Icon(Icons.Filled.ArrowUpward, "Send", tint = SkButtonInk)
             }
         }
         if (attachMenu) AttachPanel(picks, { picks = it }, onClose = { attachMenu = false },

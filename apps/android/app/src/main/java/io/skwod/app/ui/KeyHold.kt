@@ -37,9 +37,9 @@ import kotlinx.coroutines.withContext
 @Composable
 fun KeyHoldNote(name: String, onClick: () -> Unit) {
     Row(Modifier.padding(start = 44.dp, top = 2.dp).clickable(onClick = onClick).testTag("key-held-note"), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Filled.GppMaybe, null, tint = Color(0xFFFFA726), modifier = Modifier.size(13.dp))
+        Icon(Icons.Filled.GppMaybe, null, tint = skTone(Color(0xFFFFA726)), modifier = Modifier.size(13.dp))
         Spacer(Modifier.width(4.dp))
-        Text(IdentityHold.channelNote(name), color = Color(0xFFFFA726).copy(alpha = 0.9f), fontSize = 11.sp)
+        Text(IdentityHold.channelNote(name), color = skTone(Color(0xFFFFA726)).copy(alpha = 0.9f), fontSize = 11.sp)
     }
 }
 
@@ -114,7 +114,7 @@ fun KeyHoldDialog(model: AppModel, userId: String, name: String, shown: String?,
             },
             dismissButton = {
                 Row {
-                    TextButton(onClick = { decide(false) }) { Text(IdentityHold.BLOCK, color = Color.White.copy(alpha = 0.6f)) }
+                    TextButton(onClick = { decide(false) }) { Text(IdentityHold.BLOCK, color = inkA(0.6f)) }
                     TextButton(onClick = onDone) { Text("Cancel") }
                 }
             })

@@ -35,12 +35,12 @@ fun ReportsDialog(onClose: () -> Unit) {
     Dialog(onDismissRequest = onClose) {
         Surface(color = GlassDialogTone, shape = RoundedCornerShape(20.dp)) {
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState())) {
-                Text("Reports", color = Color.White, style = MaterialTheme.typography.titleLarge)
+                Text("Reports", color = SkInk, style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(8.dp))
                 if (reports.isEmpty()) Text("No reports. When someone reports a person or a message in this skwod, it shows up here.",
-                    color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+                    color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
                 reports.forEach { r -> key(r.reportId) { ReportCard(r, onError = { message = it }) } }
-                if (message.isNotEmpty()) Text(message, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall)
+                if (message.isNotEmpty()) Text(message, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall)
                 TextButton(onClick = onClose, modifier = Modifier.align(Alignment.End)) { Text("Done") }
             }
         }
@@ -67,37 +67,37 @@ private fun ReportCard(r: AbuseReport, onError: (String) -> Unit) {
     val target = resolution as? ReportRules.Resolution.Target
     val match = model.reports.match(r, target)
 
-    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp).background(Color.White.copy(alpha = 0.05f), RoundedCornerShape(14.dp)).padding(12.dp)) {
-        Text(ReportRules.headline(reporter, claimedSubject), color = Color.White, fontWeight = FontWeight.SemiBold)
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp).background(SkInk.copy(alpha = 0.05f), RoundedCornerShape(14.dp)).padding(12.dp)) {
+        Text(ReportRules.headline(reporter, claimedSubject), color = SkInk, fontWeight = FontWeight.SemiBold)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(r.category, color = Color.Black, style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.background(Color(0xFFFFA726), RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 2.dp))
+            Text(r.category, color = SkOnAccent, style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.background(skTone(Color(0xFFFFA726)), RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 2.dp))
             Spacer(Modifier.width(8.dp))
-            Text(AccountDates.ago(r.receivedAt, System.currentTimeMillis()), color = Color.White.copy(alpha = 0.45f), style = MaterialTheme.typography.labelSmall)
+            Text(AccountDates.ago(r.receivedAt, System.currentTimeMillis()), color = inkA(0.45f), style = MaterialTheme.typography.labelSmall)
         }
         r.note?.takeIf { it.isNotBlank() }?.let { note ->
             Spacer(Modifier.height(8.dp))
-            Text("Their note", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
-            Text(note, color = Color.White, style = MaterialTheme.typography.bodySmall)
+            Text("Their note", color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
+            Text(note, color = SkInk, style = MaterialTheme.typography.bodySmall)
         }
         // What THIS device holds: the message itself, who really wrote it, where it really is.
         // Every action below acts on this — never on the person or server the report names.
         if (target != null) {
             Spacer(Modifier.height(8.dp))
-            Text("The message on this device", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+            Text("The message on this device", color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             Quote(ChatTags.parse(target.text).let { p -> p.text.ifBlank { if (p.attachment != null) "(an attachment)" else if (p.music != null) "(a song)" else "(no text)" } })
             Text("By ${if (target.authorIsMe) "you" else target.authorId?.let(::person) ?: "someone this device can't name"} · in ${serverName(target.serverId) ?: "a server"}",
-                color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelSmall)
-            target.warnings.forEach { Text(it, color = Color(0xFFF87171), style = MaterialTheme.typography.labelSmall) }
+                color = inkA(0.7f), style = MaterialTheme.typography.labelSmall)
+            target.warnings.forEach { Text(it, color = skTone(Color(0xFFF87171)), style = MaterialTheme.typography.labelSmall) }
         }
         r.excerpt?.takeIf { it.isNotBlank() }?.let { excerpt ->
             Spacer(Modifier.height(8.dp))
-            Text("Quoted message", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+            Text("Quoted message", color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             Quote(excerpt)
             Text(match.caption, style = MaterialTheme.typography.labelSmall, color = when (match) {
-                ReportRules.Match.MATCHES -> Color(0xFF4ADE80)
-                ReportRules.Match.DIFFERS -> Color(0xFFFFA726)
-                ReportRules.Match.UNKNOWN -> Color.White.copy(alpha = 0.5f)
+                ReportRules.Match.MATCHES -> skTone(Color(0xFF4ADE80))
+                ReportRules.Match.DIFFERS -> skTone(Color(0xFFFFA726))
+                ReportRules.Match.UNKNOWN -> inkA(0.5f)
             })
         }
         Spacer(Modifier.height(6.dp))
@@ -105,18 +105,18 @@ private fun ReportCard(r: AbuseReport, onError: (String) -> Unit) {
         FlowRow {
             if (target != null) {
                 // Offered only while the report agrees with what this device resolved.
-                if (target.canRemove) TextButton(enabled = !busy, onClick = { confirm = Pending("remove") }) { Text("Remove message", color = Color(0xFFF87171)) }
+                if (target.canRemove) TextButton(enabled = !busy, onClick = { confirm = Pending("remove") }) { Text("Remove message", color = skTone(Color(0xFFF87171))) }
                 if (target.canModerate) {
                     val name = person(target.authorId!!)
                     val server = serverName(target.serverId) ?: "this server"
-                    TextButton(enabled = !busy, onClick = { confirm = Pending("kick", name = name, server = server) }) { Text("Kick $name", color = Color(0xFFFACC15)) }
-                    TextButton(enabled = !busy, onClick = { confirm = Pending("ban", name = name, server = server) }) { Text("Ban $name", color = Color(0xFFFB923C)) }
+                    TextButton(enabled = !busy, onClick = { confirm = Pending("kick", name = name, server = server) }) { Text("Kick $name", color = skTone(Color(0xFFFACC15))) }
+                    TextButton(enabled = !busy, onClick = { confirm = Pending("ban", name = name, server = server) }) { Text("Ban $name", color = skTone(Color(0xFFFB923C))) }
                 }
             } else {
                 // Nothing on this device backs the report, so nothing is prefilled from it: the
                 // owner says which server and which person, and confirms both by name.
-                TextButton(enabled = !busy, onClick = { picking = false }) { Text("Kick someone…", color = Color(0xFFFACC15)) }
-                TextButton(enabled = !busy, onClick = { picking = true }) { Text("Ban someone…", color = Color(0xFFFB923C)) }
+                TextButton(enabled = !busy, onClick = { picking = false }) { Text("Kick someone…", color = skTone(Color(0xFFFACC15))) }
+                TextButton(enabled = !busy, onClick = { picking = true }) { Text("Ban someone…", color = skTone(Color(0xFFFB923C))) }
             }
             TextButton(enabled = !busy, onClick = { confirm = Pending("dismiss") }) { Text("Dismiss") }
         }
@@ -150,7 +150,7 @@ private fun ReportCard(r: AbuseReport, onError: (String) -> Unit) {
                         resolution = model.reports.resolve(r)
                         busy = false
                     }
-                }) { Text(label, color = if (pending.action == "dismiss") SkAccent else Color(0xFFF87171)) }
+                }) { Text(label, color = if (pending.action == "dismiss") SkAccent else skTone(Color(0xFFF87171))) }
             },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
             title = { Text(title) }, text = { Text(body) }
@@ -164,9 +164,9 @@ private data class Pending(val action: String, val name: String = "", val server
 @Composable
 private fun Quote(text: String) {
     Row(Modifier.padding(top = 2.dp).height(IntrinsicSize.Min)) {
-        Box(Modifier.width(3.dp).fillMaxHeight().background(Color.White.copy(alpha = 0.3f)))
+        Box(Modifier.width(3.dp).fillMaxHeight().background(inkA(0.3f)))
         Spacer(Modifier.width(8.dp))
-        Text(text.take(600), color = Color.White.copy(alpha = 0.85f), fontStyle = FontStyle.Italic, style = MaterialTheme.typography.bodySmall)
+        Text(text.take(600), color = inkA(0.85f), fontStyle = FontStyle.Italic, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -196,22 +196,22 @@ private fun ModerationPicker(ban: Boolean, hint: String?, onCancel: () -> Unit, 
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("This report doesn't point at a message on this device, so Skwod can't tell who it is about. Choose the server and the person yourself.",
                     style = MaterialTheme.typography.bodySmall)
-                hint?.let { Spacer(Modifier.height(6.dp)); Text(it, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall) }
+                hint?.let { Spacer(Modifier.height(6.dp)); Text(it, color = inkA(0.55f), style = MaterialTheme.typography.labelSmall) }
                 Spacer(Modifier.height(10.dp))
                 val picked = server
                 if (picked == null) {
-                    Text("Server", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                    Text("Server", color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
                     if (servers.isEmpty()) Text("You aren't in any server on this Skwod.", style = MaterialTheme.typography.bodySmall)
                     servers.forEach { g -> TextButton(onClick = { server = g }) { Text(g.name) } }
                 } else {
                     TextButton(onClick = { server = null }) { Text("‹ ${picked.name}") }
-                    Text("Person", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                    Text("Person", color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
                     val list = members
                     if (list == null) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = SkAccent)
                     else list.filter { it.userId != me }.forEach { m ->
                         val shown = model.contacts.shown(m.userId, m.username)
                         TextButton(onClick = { onPicked(picked.serverId, picked.name, m.userId, shown.label) }) {
-                            Text(shown.label, color = if (shown.strong) Color(0xFFF87171) else Color.White)
+                            Text(shown.label, color = if (shown.strong) skTone(Color(0xFFF87171)) else SkInk)
                         }
                     }
                 }

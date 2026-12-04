@@ -20,7 +20,7 @@ import androidx.compose.foundation.layout.size
 fun MutedMark(model: AppModel, key: String) {
     model.muteRevision.intValue                      // redraw when a mute changes
     if (model.muteHolds(key)) {
-        Icon(Icons.Filled.NotificationsOff, "Muted", tint = Color.White.copy(alpha = 0.4f), modifier = Modifier.size(16.dp))
+        Icon(Icons.Filled.NotificationsOff, "Muted", tint = inkA(0.4f), modifier = Modifier.size(16.dp))
     }
 }
 

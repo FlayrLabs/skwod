@@ -85,7 +85,7 @@ fun DeviceLinkDialog(onBack: () -> Unit) {
                         Text("Waiting for the other device…", style = MaterialTheme.typography.labelSmall)
                     }
                     error.isNotEmpty() -> {
-                        Text(error, color = Color(0xFFFB923C), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                        Text(error, color = skTone(Color(0xFFFB923C)), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
                         TextButton(onClick = { attempt++ }) { Text("Try again") }
                     }
                     else -> CircularProgressIndicator()
@@ -154,7 +154,7 @@ fun DeviceLinkApproveDialog(onClose: () -> Unit) {
                 Text("1. On the new device, open Skwod and log in to this Skwod with your username and password.\n2. It then shows a code. Scan it here, or type it.\n\nOnly link a device you are holding: it will be able to read your new messages.",
                     style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(6.dp))
-                Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB923C))
+                Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = skTone(Color(0xFFFB923C)))
                 Spacer(Modifier.height(12.dp))
                 if (!done) {
                     OutlinedButton(onClick = { scanning = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Scan the code") }
@@ -164,7 +164,7 @@ fun DeviceLinkApproveDialog(onClose: () -> Unit) {
                 }
                 if (message.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    Text(message, style = MaterialTheme.typography.labelSmall, color = if (done) Color(0xFF4ADE80) else Color(0xFFFB923C))
+                    Text(message, style = MaterialTheme.typography.labelSmall, color = if (done) skTone(Color(0xFF4ADE80)) else skTone(Color(0xFFFB923C)))
                 }
             }
         }
@@ -205,7 +205,7 @@ fun LicensesDialog(onClose: () -> Unit) {
                 entries.forEach { (name, license, note) ->
                     Text(name, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
                     Text(license, style = MaterialTheme.typography.labelSmall)
-                    Text(note, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.6f))
+                    Text(note, style = MaterialTheme.typography.labelSmall, color = inkA(0.6f))
                     Spacer(Modifier.height(8.dp))
                 }
             }
@@ -280,7 +280,7 @@ fun AddDeviceDialog(onClose: () -> Unit) {
                     cand != null -> {
                         Text(PairingCopy.PICK_TITLE, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
                         Spacer(Modifier.height(10.dp))
-                        Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB923C), textAlign = TextAlign.Center)
+                        Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = skTone(Color(0xFFFB923C)), textAlign = TextAlign.Center)
                         Spacer(Modifier.height(10.dp))
                         for (set in cand.choices) {
                             OutlinedButton(enabled = !busy, modifier = Modifier.fillMaxWidth(), onClick = {
@@ -324,7 +324,7 @@ fun AddDeviceDialog(onClose: () -> Unit) {
                             CopyButton(qr!!)
                         }
                         Spacer(Modifier.height(4.dp))
-                        Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB923C), textAlign = TextAlign.Center)
+                        Text(PairingCopy.NEVER_SEND, style = MaterialTheme.typography.labelSmall, color = skTone(Color(0xFFFB923C)), textAlign = TextAlign.Center)
                         Spacer(Modifier.height(10.dp))
                         Text("Waiting for the new device… No password is needed there: you approve it here. The code works once, for five minutes.",
                             style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
@@ -333,7 +333,7 @@ fun AddDeviceDialog(onClose: () -> Unit) {
                 }
                 if (error.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    Text(error, color = Color(0xFFFB923C), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                    Text(error, color = skTone(Color(0xFFFB923C)), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
                     TextButton(onClick = { attempt++ }) { Text("Make a new code") }
                 }
             }
@@ -426,13 +426,13 @@ fun PairNewDeviceDialog(offer: uniffi.skwod_core.PairingOffer, onClose: () -> Un
                 Spacer(Modifier.height(12.dp))
                 val e = emoji
                 when {
-                    error != null -> Text(error!!, color = Color(0xFFFB923C), style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
+                    error != null -> Text(error!!, color = skTone(Color(0xFFFB923C)), style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
                     !joined -> {
                         Text(PairingCopy.joinPrompt(mine?.name, shortKey, offer.username), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
                         Spacer(Modifier.height(8.dp))
                         Text(PairingCopy.JOIN_DETAIL, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
                     }
-                    approved -> Text(PairingCopy.approved(shortKey), color = Color(0xFF4ADE80), fontFamily = FontFamily.Monospace,
+                    approved -> Text(PairingCopy.approved(shortKey), color = skTone(Color(0xFF4ADE80)), fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                     !started -> { CircularProgressIndicator(); Spacer(Modifier.height(6.dp)); Text("Reaching the Skwod…", style = MaterialTheme.typography.labelSmall) }
                     e == null -> { CircularProgressIndicator(); Spacer(Modifier.height(6.dp)); Text(PairingCopy.WAITING_FOR_OTHER, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center) }

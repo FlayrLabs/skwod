@@ -70,21 +70,21 @@ fun MusicSearchDialog(onPick: (MusicTrack) -> Unit, onClose: () -> Unit) {
             Column {
                 OutlinedTextField(term, { term = it.take(MusicSearch.MAX_TERM) }, placeholder = { Text("Song or artist") },
                     singleLine = true, modifier = Modifier.fillMaxWidth().testTag("music-search"))
-                if (state.isNotEmpty()) Text(state, color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+                if (state.isNotEmpty()) Text(state, color = inkA(0.6f), fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
                 LazyColumn(Modifier.heightIn(max = 320.dp).padding(top = 8.dp)) {
                     items(results) { t ->
                         Row(Modifier.fillMaxWidth().clickable { onPick(t) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.MusicNote, null, tint = SkAccent)
                             Spacer(Modifier.width(10.dp))
                             Column {
-                                Text(t.title, color = Color.White, maxLines = 1)
-                                Text(t.artist, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, maxLines = 1)
+                                Text(t.title, color = SkInk, maxLines = 1)
+                                Text(t.artist, color = inkA(0.6f), fontSize = 12.sp, maxLines = 1)
                             }
                         }
                     }
                 }
                 Text("Results come from Apple's music catalogue. Searching sends what you type to Apple, not to your skwod.",
-                    color = Color.White.copy(alpha = 0.4f), fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
+                    color = inkA(0.4f), fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
             }
         },
         confirmButton = {},

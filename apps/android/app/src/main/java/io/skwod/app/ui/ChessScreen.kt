@@ -151,7 +151,7 @@ fun ChessScreen(channelId: String? = null) {
                     val isSel = sel == (r to f)
                     Box(
                         Modifier.weight(1f).aspectRatio(1f)
-                            .background(if (isSel) SkAccent.copy(alpha = 0.45f) else if (dark) Color(0xFF11151F) else Color(0xFF2A3142))
+                            .background(if (isSel) SkCyan.copy(alpha = 0.45f) else if (dark) Color(0xFF11151F) else Color(0xFF2A3142))
                             .clickable {
                                 val piece = board[r][f]
                                 if (sel != null) {

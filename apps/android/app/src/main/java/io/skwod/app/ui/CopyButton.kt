@@ -38,7 +38,7 @@ fun CopyButton(value: String, compact: Boolean = false, modifier: Modifier = Mod
         copied = true
     }
     val icon = if (copied) Icons.Filled.Check else Icons.Filled.ContentCopy
-    val tint = if (copied) Color(0xFF4ADE80) else Color.White
+    val tint = if (copied) skTone(Color(0xFF4ADE80)) else SkInk
     if (compact) {
         IconButton(onClick = onClick, modifier = modifier) { Icon(icon, if (copied) "Copied" else "Copy", tint = tint) }
     } else {

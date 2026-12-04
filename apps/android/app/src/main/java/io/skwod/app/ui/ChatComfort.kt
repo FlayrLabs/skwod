@@ -83,8 +83,8 @@ object BackRule {
 /** Pure rules (unit-tested in ChatComfortTest). */
 object ChatComfort {
     /** Smallest and largest text size the pinch allows, relative to the system text size. */
-    const val MIN_TEXT_SCALE = 0.7f
-    const val MAX_TEXT_SCALE = 3.0f
+    const val MIN_TEXT_SCALE = 0.8f
+    const val MAX_TEXT_SCALE = 2.4f
 
     /** How strongly the text follows the fingers (1 = one-to-one, which felt like nothing happened). */
     const val PINCH_GAIN = 2.0f
@@ -116,7 +116,8 @@ object ChatComfort {
 
     /** A stored value that is missing, broken or out of range reads as the default (1 = system size). */
     fun sanitize(stored: Float): Float =
-        if (stored.isNaN() || stored < MIN_TEXT_SCALE || stored > MAX_TEXT_SCALE) 1f else stored
+        if (stored.isNaN() || stored < 0.7f || stored > 3f) 1f   // 0.7–3 was the range before 0.54.6: those sizes move to the nearest end
+        else stored.coerceIn(MIN_TEXT_SCALE, MAX_TEXT_SCALE)
 
     /**
      * Does the reader still have the newest message in view? True at the very end, and also when
@@ -231,7 +232,7 @@ fun AvatarLarge(key: String?, name: String, onClose: () -> Unit) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 AvatarImage(key, name, size = 280)
                 Spacer(Modifier.height(14.dp))
-                Text(name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                Text(name, color = SkInk, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
             }
         }
     }
@@ -250,15 +251,15 @@ fun SlimMessageField(value: String, onValueChange: (String) -> Unit, placeholder
     BasicTextField(
         value = value, onValueChange = onValueChange, maxLines = maxLines,
         interactionSource = interaction,
-        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+        textStyle = TextStyle(color = SkInk, fontSize = 15.sp),
         cursorBrush = SolidColor(SkAccent),
         modifier = modifier.defaultMinSize(minHeight = ChatComfort.COMPOSER_MIN_HEIGHT)
-            .background(Color.Black.copy(alpha = 0.35f), shape)
+            .background(if (Skwod98.on) Skwod98.c.page else Color.Black.copy(alpha = 0.35f), shape)
             .bevel(raised = false)
             .border(1.dp, if (focused) SkAccent.copy(alpha = 0.45f) else Color.Transparent, shape),
         decorationBox = { inner ->
             Box(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) Text(placeholder, color = Color.White.copy(alpha = 0.4f), fontSize = 15.sp, maxLines = 1)
+                if (value.isEmpty()) Text(placeholder, color = inkA(0.4f), fontSize = 15.sp, maxLines = 1)
                 inner()
             }
         },
@@ -324,7 +325,7 @@ fun BoxScope.JumpToLatestArrow(listState: LazyListState, modifier: Modifier = Mo
     androidx.compose.animation.AnimatedVisibility(away, modifier, enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut()) {
         androidx.compose.material3.SmallFloatingActionButton(
             onClick = { scope.launch { listState.animateScrollToItem(0) } },
-            containerColor = Color(0xFF100E1C), contentColor = SkAccent, shape = androidx.compose.foundation.shape.CircleShape,
+            containerColor = SkPopupOf(Color(0xFF100E1C)), contentColor = SkAccent, shape = androidx.compose.foundation.shape.CircleShape,
         ) { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.KeyboardArrowDown, "Jump to newest message") }
     }
 }

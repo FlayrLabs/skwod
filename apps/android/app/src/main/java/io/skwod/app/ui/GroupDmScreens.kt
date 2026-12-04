@@ -61,11 +61,11 @@ fun GroupPickerDialog(title: String, confirm: String, fixed: List<String>, onCan
         title = { Text(title) },
         text = {
             Column {
-                Text(GroupRules.counter(total), color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelMedium)
+                Text(GroupRules.counter(total), color = inkA(0.6f), style = MaterialTheme.typography.labelMedium)
                 Spacer(Modifier.height(6.dp))
                 if (candidates.isEmpty()) {
                     Text("Nobody to add yet. Start a chat with someone, or join a server, and they will be listed here.",
-                        color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.bodySmall)
+                        color = inkA(0.55f), style = MaterialTheme.typography.bodySmall)
                 } else LazyColumn(Modifier.heightIn(max = 340.dp)) {
                     items(candidates, key = { it }) { id ->
                         val shown = model.groups.shown(id)
@@ -74,12 +74,12 @@ fun GroupPickerDialog(title: String, confirm: String, fixed: List<String>, onCan
                             .padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(on, onCheckedChange = null, enabled = on || total < GroupRules.MAX_OTHERS)
                             Spacer(Modifier.width(10.dp))
-                            Text(shown.name, color = if (shown.strong) Color(0xFFF87171) else Color.White, maxLines = 1)
+                            Text(shown.name, color = if (shown.strong) skTone(Color(0xFFF87171)) else SkInk, maxLines = 1)
                             NameTrustMark(shown, words = true)
                         }
                     }
                 }
-                error?.let { Text(it, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall) }
+                error?.let { Text(it, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall) }
             }
         }
     )
@@ -136,12 +136,12 @@ fun GroupPeopleDialog(group: GroupConversation, onClose: () -> Unit) {
         title = { Text("People") },
         text = {
             Column {
-                Text(GroupRules.SEALED_LINE, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+                Text(GroupRules.SEALED_LINE, color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
                 if (disagrees) {
                     Spacer(Modifier.height(6.dp))
                     Row {
-                        Icon(Icons.Filled.GppMaybe, null, tint = Color(0xFFFFA726), modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
-                        Text(GroupRules.SERVER_DISAGREES, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall)
+                        Icon(Icons.Filled.GppMaybe, null, tint = skTone(Color(0xFFFFA726)), modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
+                        Text(GroupRules.SERVER_DISAGREES, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -151,24 +151,24 @@ fun GroupPeopleDialog(group: GroupConversation, onClose: () -> Unit) {
                         Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 AvatarImage(AvatarStore.userKey(id), shown.name, size = 30); Spacer(Modifier.width(10.dp))
-                                Text(shown.name, color = if (shown.strong) Color(0xFFF87171) else Color.White, maxLines = 1)
+                                Text(shown.name, color = if (shown.strong) skTone(Color(0xFFF87171)) else SkInk, maxLines = 1)
                                 NameTrustMark(shown, words = true)
                             }
                             shown.warning?.let { (text, strong) ->
-                                Text(text, color = if (strong) Color(0xFFF87171) else Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall)
+                                Text(text, color = if (strong) skTone(Color(0xFFF87171)) else skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall)
                             }
                             Row {
                                 TextButton(onClick = { verify = id }) { Text("View safety number", color = SkAccent) }
                                 // Removing someone needs a group to be left over (at least two others).
                                 if (GroupRules.changed(group.others, removed = id) != null) {
-                                    TextButton(onClick = { removing = id }) { Text("Remove ${shown.name}…", color = Color(0xFFF87171)) }
+                                    TextButton(onClick = { removing = id }) { Text("Remove ${shown.name}…", color = skTone(Color(0xFFF87171))) }
                                 }
                             }
                         }
-                        HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                        HorizontalDivider(color = SkInk.copy(alpha = 0.06f))
                     }
                 }
-                error?.let { Text(it, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall) }
+                error?.let { Text(it, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall) }
             }
         }
     )
@@ -210,15 +210,15 @@ fun GroupInviteDialog(invitation: GroupConversation, onClose: () -> Unit, onJoin
         },
         dismissButton = {
             Row {
-                TextButton(onClick = { model.groups.decline(invitation); onClose() }) { Text("Ignore this group", color = Color(0xFFF87171)) }
+                TextButton(onClick = { model.groups.decline(invitation); onClose() }) { Text("Ignore this group", color = skTone(Color(0xFFF87171))) }
                 TextButton(onClick = onClose) { Text("Not now") }
             }
         },
         title = { Text(if (invitation.needsReview) GroupRules.REVIEW_TITLE else GroupRules.JOIN_TITLE) },
         text = {
             Column {
-                Text(if (invitation.needsReview) GroupRules.REVIEW_BODY else GroupRules.JOIN_BODY, color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
-                if (changed) Text(GroupRules.INVITATION_CHANGED, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall)
+                Text(if (invitation.needsReview) GroupRules.REVIEW_BODY else GroupRules.JOIN_BODY, color = inkA(0.7f), style = MaterialTheme.typography.bodySmall)
+                if (changed) Text(GroupRules.INVITATION_CHANGED, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall)
                 Spacer(Modifier.height(10.dp))
                 LazyColumn(Modifier.heightIn(max = 320.dp)) {
                     items(invitation.others, key = { it }) { id ->
@@ -226,11 +226,11 @@ fun GroupInviteDialog(invitation: GroupConversation, onClose: () -> Unit, onJoin
                         Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 AvatarImage(AvatarStore.userKey(id), shown.name, size = 28); Spacer(Modifier.width(10.dp))
-                                Text(shown.name, color = if (shown.strong) Color(0xFFF87171) else Color.White, maxLines = 1)
+                                Text(shown.name, color = if (shown.strong) skTone(Color(0xFFF87171)) else SkInk, maxLines = 1)
                                 NameTrustMark(shown, words = true)
                             }
                             shown.warning?.let { (text, strong) ->
-                                Text(text, color = if (strong) Color(0xFFF87171) else Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall)
+                                Text(text, color = if (strong) skTone(Color(0xFFF87171)) else skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
@@ -254,7 +254,7 @@ fun ConversationNotices() {
     @Composable
     fun row(text: String, action: String, run: () -> Unit) {
         Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-            Text(text, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelMedium)
+            Text(text, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelMedium)
             TextButton(onClick = run, contentPadding = PaddingValues(0.dp)) { Text(action, color = SkAccent) }
         }
     }
@@ -266,7 +266,7 @@ fun ConversationNotices() {
     }
     if (model.groups.ignored.isNotEmpty()) {
         TextButton(onClick = { showIgnored = true }, contentPadding = PaddingValues(0.dp)) {
-            Text("${GroupRules.IGNORED_TITLE} (${model.groups.ignored.size})", color = Color.White.copy(alpha = 0.55f))
+            Text("${GroupRules.IGNORED_TITLE} (${model.groups.ignored.size})", color = inkA(0.55f))
         }
     }
     if (showIgnored) {
@@ -276,12 +276,12 @@ fun ConversationNotices() {
             title = { Text(GroupRules.IGNORED_TITLE) },
             text = {
                 Column {
-                    Text(GroupRules.IGNORED_BODY, color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
+                    Text(GroupRules.IGNORED_BODY, color = inkA(0.7f), style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(8.dp))
                     // Only the conversation ids are kept of an ignored group, so that is what can be shown.
                     for (id in model.groups.ignored.toList()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Group ${id.take(8)}", color = Color.White, modifier = Modifier.weight(1f), maxLines = 1)
+                            Text("Group ${id.take(8)}", color = SkInk, modifier = Modifier.weight(1f), maxLines = 1)
                             TextButton(onClick = { scope.launch { model.groups.unignore(id); if (model.groups.ignored.isEmpty()) showIgnored = false } }) {
                                 Text("Stop ignoring", color = SkAccent)
                             }

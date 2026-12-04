@@ -62,10 +62,10 @@ sealed class ConnectionQuality {
 
     val color: Color
         get() = when (this) {
-            Server, is Direct -> Color(0xFF4ADE80)
-            is Relayed -> Color(0xFFFACC15)
-            Connecting, Reconnecting -> Color(0xFFFB923C)
-            Offline, NoNetwork -> Color(0xFFF87171)
+            Server, is Direct -> skTone(Color(0xFF4ADE80))
+            is Relayed -> skTone(Color(0xFFFACC15))
+            Connecting, Reconnecting -> skTone(Color(0xFFFB923C))
+            Offline, NoNetwork -> skTone(Color(0xFFF87171))
         }
 
     val isUsable: Boolean get() = this is Server || this is Direct || this is Relayed

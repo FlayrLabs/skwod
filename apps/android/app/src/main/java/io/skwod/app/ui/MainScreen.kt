@@ -1,5 +1,9 @@
 package io.skwod.app
 
+import androidx.lifecycle.repeatOnLifecycle
+import io.skwod.app.AppSettings
+import io.skwod.app.UpdateBannerRule
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -61,6 +65,16 @@ fun MainScreen(onSignOut: () -> Unit) {
     LaunchedEffect(pager.settledPage) {
         chat.chatPageVisible = pager.settledPage == 1
     }
+    // A chat that is being read has no notification left: cleared when it comes on screen and when
+    // the app comes back to it. (This screen exists only while the app is unlocked.)
+    val noticeCtx = LocalContext.current
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            snapshotFlow { if (pager.settledPage == 1) chat.topicOf(chat.selection) else null }
+                .collect { Notifications.seen(noticeCtx, it) }
+        }
+    }
     // Leaving a chat (the back arrow, the back gesture or a swipe) closes the keyboard with it:
     // it must not stay up over the main screen.
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
@@ -91,19 +105,20 @@ fun MainScreen(onSignOut: () -> Unit) {
     // Three contrast steps over the shared glass backdrop: chrome (rail, darkest) →
     // drawer (+1 lift) → chat (lightest). All translucent washes, so the glow reads through.
     Box(Modifier.fillMaxSize()) {
-        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.28f))) { page ->
+        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize().then(if (Skwod98.on) Modifier else Modifier.background(Color.Black.copy(alpha = 0.28f)))) { page ->
             if (page == 0) {
-                Box(Modifier.fillMaxSize()) {
-                    Row(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize()) {
+                    TitleStrip98()
+                    Row(Modifier.fillMaxWidth().weight(1f)) {
                         ServerRail(chat, onSignOut)
-                        Box(Modifier.weight(1f).fillMaxHeight().background(Color.White.copy(alpha = 0.05f))) {
+                        Box(Modifier.weight(1f).fillMaxHeight().then(if (Skwod98.on) Modifier.page98() else Modifier.background(SkInk.copy(alpha = 0.05f)))) {
                             DrawerList(chat, onSignOut)
                             MobileYouBar(onSignOut, Modifier.align(Alignment.BottomCenter))
                         }
                     }
                 }
             } else {
-                Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.085f))) {
+                Box(Modifier.fillMaxSize().then(if (Skwod98.on) Modifier else Modifier.background(SkInk.copy(alpha = 0.085f)))) {
                     DrawerChat(chat, inFront = pager.settledPage == 1)
                 }
             }
@@ -139,14 +154,14 @@ fun MainScreen(onSignOut: () -> Unit) {
             text = {
                 Column {
                     Text("Calls are ringing on more than one of your Skwods. Pick the one to answer.",
-                        color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+                        color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(8.dp))
                     model.ringChoices.forEach { choice ->
                         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { model.answerChoice(choice) }
                             .padding(horizontal = 8.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Call, null, tint = Color(0xFF22C55E))
                             Spacer(Modifier.width(12.dp))
-                            Text(choice.workspaceName, color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Text(choice.workspaceName, color = SkInk, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                             Text("Answer", color = SkAccent)
                         }
                     }
@@ -171,9 +186,24 @@ fun MainScreen(onSignOut: () -> Unit) {
 fun UpdateBanner(modifier: Modifier = Modifier) {
     val info = Updater.available ?: return
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val settings = AppSettings.get(ctx)
+    val dismissed by UpdateBannerRule.dismissed
+    LaunchedEffect(Unit) { UpdateBannerRule.dismissed.intValue = settings.updateDismissedBuild }
+    if (!UpdateBannerRule.shows(info.build, maxOf(dismissed, settings.updateDismissedBuild))) return
+    val busy = Updater.phase is Updater.Phase.Downloading || Updater.phase == Updater.Phase.Installing
+    fun dismiss() { settings.updateDismissedBuild = info.build; UpdateBannerRule.dismissed.intValue = info.build }
+    // Swiped to either side: gone until a newer build (Settings → App updates still has this one).
+    androidx.compose.runtime.key(info.build) {
+    val swipe = androidx.compose.material3.rememberSwipeToDismissBoxState(
+        confirmValueChange = { v -> if (v != androidx.compose.material3.SwipeToDismissBoxValue.Settled) dismiss(); true })
+    androidx.compose.material3.SwipeToDismissBox(
+        state = swipe, backgroundContent = {}, gesturesEnabled = !busy,
+        modifier = Modifier.semantics {
+            customActions = listOf(androidx.compose.ui.semantics.CustomAccessibilityAction("Not now") { dismiss(); true })
+        },
+    ) {
     Surface(
-        color = Color(0xFF1B1830).copy(alpha = 0.96f),
+        color = SkPopupOf(Color(0xFF1B1830)).copy(alpha = 0.96f),
         shape = RoundedCornerShape(16.dp),
         shadowElevation = 8.dp,
         modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp).fillMaxWidth()
@@ -184,7 +214,7 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text("App update available — Android ${info.version}",
-                    color = Color.White, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    color = SkInk, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                 val sub = when (val p = Updater.phase) {
                     is Updater.Phase.Downloading -> "Downloading… ${p.pct}%"
                     Updater.Phase.Installing -> "Opening installer…"
@@ -193,7 +223,7 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
                 }
                 if (sub.isNotEmpty()) {
                     val err = Updater.phase is Updater.Phase.Failed
-                    Text(sub, color = if (err) Color(0xFFF87171) else Color.White.copy(alpha = 0.6f),
+                    Text(sub, color = if (err) skTone(Color(0xFFF87171)) else inkA(0.6f),
                         style = MaterialTheme.typography.labelSmall, maxLines = 2)
                 }
             }
@@ -201,10 +231,12 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
             when (Updater.phase) {
                 is Updater.Phase.Downloading, Updater.Phase.Installing ->
                     CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = SkAccent)
-                else -> Button(onClick = { scope.launch { Updater.install(ctx) } },
+                else -> Button(onClick = { Updater.startInstall(ctx) },
                     colors = ButtonDefaults.buttonColors(containerColor = SkAccent)) { Text("Update") }
             }
         }
+    }
+    }
     }
 }
 
@@ -218,21 +250,21 @@ fun HostNewerBanner(modifier: Modifier = Modifier) {
     val model = AppModel.get(LocalContext.current)
     model.hostNewer ?: return
     // The regular banner takes over once the newer build is known.
-    if (Updater.available != null) return
+    if (Updater.available?.let { UpdateBannerRule.shows(it.build, AppSettings.get(LocalContext.current).updateDismissedBuild.coerceAtLeast(UpdateBannerRule.dismissed.intValue)) } == true) return
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var note by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    Surface(color = Color(0xFF2A1F0E).copy(alpha = 0.96f), shape = RoundedCornerShape(16.dp), shadowElevation = 8.dp,
+    Surface(color = SkPopupOf(Color(0xFF2A1F0E)).copy(alpha = 0.96f), shape = RoundedCornerShape(16.dp), shadowElevation = 8.dp,
         modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp).fillMaxWidth()) {
         Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Filled.SystemUpdateAlt, null, tint = Color(0xFFFFA726))
+            Icon(Icons.Filled.SystemUpdateAlt, null, tint = skTone(Color(0xFFFFA726)))
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text("This Skwod's host is newer — update Skwod", color = Color.White,
+                Text("This Skwod's host is newer — update Skwod", color = SkInk,
                     style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                 Text(note ?: "You're still signed in. Messages stay on this phone until the app is updated.",
-                    color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall, maxLines = 3)
+                    color = inkA(0.6f), style = MaterialTheme.typography.labelSmall, maxLines = 3)
             }
             Spacer(Modifier.width(8.dp))
             if (busy) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = SkAccent)
@@ -240,7 +272,7 @@ fun HostNewerBanner(modifier: Modifier = Modifier) {
                 busy = true; note = null
                 scope.launch {
                     val found = Updater.available ?: Updater.check(manual = true)
-                    if (found != null) Updater.install(ctx)
+                    if (found != null) Updater.startInstall(ctx)
                     else note = "No newer Skwod is published yet. Try again later, or ask your host which version they run."
                     busy = false
                 }
@@ -278,12 +310,12 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
         }
         Spacer(Modifier.height(8.dp))
         RailTile(active = chat.selection is SidebarItem.Feed, onClick = { chat.homeMode = false; chat.selection = SidebarItem.Feed }) {
-            Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.Newspaper, "Feed", tint = Color.White.copy(alpha = 0.85f))
+            Box(Modifier.fillMaxSize().background(SkInk.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Newspaper, "Feed", tint = inkA(0.85f))
             }
         }
         Spacer(Modifier.height(8.dp))
-        Box(Modifier.width(32.dp).height(2.dp).background(Color.White.copy(alpha = 0.12f)))
+        Box(Modifier.width(32.dp).height(2.dp).background(SkInk.copy(alpha = 0.12f)))
         Spacer(Modifier.height(8.dp))
 
         key(tick) {
@@ -304,14 +336,14 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
             }
             if (model.canCreateServers) {
                 RailTile(active = false, onClick = { showCreate = true }) {
-                    Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxSize().background(SkInk.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
                         Icon(Icons.Filled.Add, "Create a server", tint = SkAccent)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
             }
 
-            Box(Modifier.width(32.dp).height(2.dp).background(Color.White.copy(alpha = 0.12f)))
+            Box(Modifier.width(32.dp).height(2.dp).background(SkInk.copy(alpha = 0.12f)))
             Spacer(Modifier.height(8.dp))
 
             // SKWODS (bottom): one tile per connected skwod (host). Tapping switches host; the servers
@@ -329,7 +361,7 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
                         AvatarTile(w.instanceId?.let { AvatarStore.skwodKey(it) }, w.displayName, size = 44, corner = 14)
                         if (w.isSignedOut) Box(Modifier.align(Alignment.BottomEnd).size(16.dp).background(Color.Black.copy(alpha = 0.75f), CircleShape),
                             contentAlignment = Alignment.Center) {
-                            Icon(Icons.Filled.Lock, null, tint = Color.White, modifier = Modifier.size(10.dp))
+                            Icon(Icons.Filled.Lock, null, tint = SkInk, modifier = Modifier.size(10.dp))
                         }
                     }
                     SkwodActionsMenu(skwodMenuFor == w.localId, w, onDismiss = { skwodMenuFor = null },
@@ -340,7 +372,7 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
                 Spacer(Modifier.height(8.dp))
             }
             RailTile(active = false, onClick = { showAdd = true }) {
-                Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().background(SkInk.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
                     Icon(Icons.Filled.Layers, "Join or host a Skwod", tint = SkAccent)
                 }
             }
@@ -348,8 +380,8 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
         // App settings: the cog at the bottom left, level with the you-bar (Android maintainer's layout).
         Spacer(Modifier.weight(1f))
         RailTile(active = false, onClick = { showAppSettings = true }) {
-            Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.Settings, "Settings", tint = Color.White.copy(alpha = 0.85f))
+            Box(Modifier.fillMaxSize().background(SkInk.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Settings, "Settings", tint = inkA(0.85f))
             }
         }
         Spacer(Modifier.height(14.dp))
@@ -405,7 +437,7 @@ private fun ServerRail(chat: AppChat, onSignOut: () -> Unit) {
 private fun RailTile(active: Boolean, onClick: () -> Unit, onLongClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
     Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
         // Selection pill hugging the left edge.
-        Box(Modifier.width(4.dp).height(if (active) 40.dp else 0.dp).clip(RoundedCornerShape(50)).background(Color.White))
+        Box(Modifier.width(4.dp).height(if (active) 40.dp else 0.dp).clip(RoundedCornerShape(50)).background(SkInk))
         Spacer(Modifier.weight(1f))
         Box(Modifier.size(48.dp).clip(RoundedCornerShape(16.dp)).combinedClickable(onClick = onClick, onLongClick = onLongClick)) { content() }
         Spacer(Modifier.weight(1f))
@@ -466,7 +498,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically) {
                     if (chat.inChannelsMode) {
                         IconButton(onClick = { chat.showServers() }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Filled.ChevronLeft, "Back to servers", tint = Color.White.copy(alpha = 0.85f))
+                            Icon(Icons.Filled.ChevronLeft, "Back to servers", tint = inkA(0.85f))
                         }
                         Spacer(Modifier.width(4.dp))
                     }
@@ -474,10 +506,10 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                         // Unread reports show on the menu they are in.
                         if (model.reports.list.isNotEmpty()) { ReportsBadge(model.reports.list.size); Spacer(Modifier.width(6.dp)) }
                         Text(if (chat.inChannelsMode) (chat.currentServer()?.name ?: model.current?.displayName ?: "Skwod")
-                             else SkwodMenu.heading(model.current?.displayName ?: "Skwod"), color = Color.White,
+                             else SkwodMenu.heading(model.current?.displayName ?: "Skwod"), color = SkInk,
                             style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.width(6.dp))
-                        Icon(Icons.Filled.ChevronRight, null, tint = Color.White.copy(alpha = 0.5f))
+                        Icon(Icons.Filled.ChevronRight, null, tint = inkA(0.5f))
                     }
                 }
                 if (chat.inChannelsMode) chat.currentServer()?.let { g ->
@@ -515,12 +547,12 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
             // A join in flight (or one that hit a problem) is never invisible: what it is
             // waiting for is said here until the server's channels appear.
             model.joins.status?.let { st ->
-                val tone = if (st.problem) Color(0xFFFFA726) else Color.White
+                val tone = if (st.problem) skTone(Color(0xFFFFA726)) else SkInk
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)
                     .clip(RoundedCornerShape(12.dp)).background(tone.copy(alpha = 0.10f)).padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     if (st.problem) Icon(Icons.Filled.Info, null, tint = tone, modifier = Modifier.size(16.dp))
-                    else CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
+                    else CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = SkInk)
                     Spacer(Modifier.width(8.dp))
                     Text(st.text, color = tone.copy(alpha = 0.9f), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                     if (st.problem) IconButton(onClick = { model.joins.status = null }, modifier = Modifier.size(22.dp)) {
@@ -537,7 +569,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                     shape = RoundedCornerShape(50))
                 Spacer(Modifier.width(8.dp))
                 IconButton(onClick = { inviteSpace?.let { inviteFor = it } }, enabled = inviteSpace != null) {
-                    Icon(Icons.Filled.PersonAdd, "Invite", tint = Color.White.copy(alpha = 0.8f))
+                    Icon(Icons.Filled.PersonAdd, "Invite", tint = inkA(0.8f))
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -546,9 +578,9 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                 if (chat.provisioning) {
                     Row(verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = SkInk)
                         Spacer(Modifier.width(8.dp))
-                        Text("Setting up your channels…", color = Color.White.copy(alpha = 0.55f),
+                        Text("Setting up your channels…", color = inkA(0.55f),
                             style = MaterialTheme.typography.bodySmall)
                     }
                 } else {
@@ -556,23 +588,23 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                     // action was otherwise buried in the header dropdown.
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Filled.Groups, null, tint = Color.White.copy(alpha = 0.4f), modifier = Modifier.size(40.dp))
+                        Icon(Icons.Filled.Groups, null, tint = inkA(0.4f), modifier = Modifier.size(40.dp))
                         Spacer(Modifier.height(10.dp))
                         val servers = chat.serversState()
                         if (servers == ServerRecovery.State.LOADING || servers == ServerRecovery.State.WAITING_FOR_KEYS) {
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = SkInk)
                             Spacer(Modifier.height(8.dp))
                         }
-                        Text(servers.title, color = Color.White, style = MaterialTheme.typography.titleMedium,
+                        Text(servers.title, color = SkInk, style = MaterialTheme.typography.titleMedium,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                         Spacer(Modifier.height(4.dp))
                         if (servers.detail.isNotEmpty()) Text(servers.detail,
-                            color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.bodySmall,
+                            color = inkA(0.55f), style = MaterialTheme.typography.bodySmall,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                         Spacer(Modifier.height(14.dp))
                         if (servers == ServerRecovery.State.FAILED) OutlinedButton(onClick = { model.launchIO { chat.recoverMemberships() } }) { Text("Retry") }
                         if (servers == ServerRecovery.State.NONE) Button(onClick = { showJoin = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
+                            colors = ButtonDefaults.buttonColors(containerColor = skFace(Color.White), contentColor = SkButtonInk)) {
                             Icon(Icons.Filled.ConfirmationNumber, null); Spacer(Modifier.width(6.dp))
                             Text("Join with a code", fontWeight = FontWeight.SemiBold)
                         }
@@ -587,7 +619,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
             } else if (chat.inChannelsMode) {
                 // Inside a server: its channels.
                 chat.currentServer()?.let { group ->
-                    Text(group.name.uppercase(), color = Color.White.copy(alpha = 0.55f),
+                    Text(group.name.uppercase(), color = inkA(0.55f),
                         style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                     val q = query.trim()
@@ -607,7 +639,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
 
                     // Voice Channels — one E2EE room for the skwod. Gated on the host wiring LiveKit.
                     Spacer(Modifier.height(6.dp))
-                    Text("VOICE CHANNELS", color = Color.White.copy(alpha = 0.55f),
+                    Text("VOICE CHANNELS", color = inkA(0.55f),
                         style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                     val voiceServerId = group.serverId
@@ -641,9 +673,9 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                             .padding(horizontal = 14.dp, vertical = 13.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Filled.VolumeUp, null, tint = Color.White.copy(alpha = if (inVoice.isEmpty()) 0.6f else 0.9f))
+                        Icon(Icons.Filled.VolumeUp, null, tint = SkInk.copy(alpha = if (inVoice.isEmpty()) 0.6f else 0.9f))
                         Spacer(Modifier.width(12.dp))
-                        Text("General", color = Color.White.copy(alpha = 0.8f), modifier = Modifier.weight(1f))
+                        Text("General", color = inkA(0.8f), modifier = Modifier.weight(1f))
                         if (inVoice.isNotEmpty()) {
                             // Who is in it folds away; the count stays.
                             Row(Modifier.clip(RoundedCornerShape(8.dp))
@@ -652,12 +684,12 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 if (folded) {
-                                    Icon(Icons.Filled.People, null, tint = Color.White.copy(alpha = 0.55f), modifier = Modifier.size(14.dp))
+                                    Icon(Icons.Filled.People, null, tint = inkA(0.55f), modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(3.dp))
-                                    Text("${inVoice.size}", color = Color.White.copy(alpha = 0.55f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("${inVoice.size}", color = inkA(0.55f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                 }
                                 Icon(if (folded) Icons.Filled.ChevronRight else Icons.Filled.ExpandMore, null,
-                                    tint = Color.White.copy(alpha = 0.55f), modifier = Modifier.size(18.dp))
+                                    tint = inkA(0.55f), modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -665,7 +697,7 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                 }
             } else {
                 // Skwod overview: the list of servers. Tapping one opens its channels.
-                Text("SERVERS", color = Color.White.copy(alpha = 0.55f),
+                Text("SERVERS", color = inkA(0.55f),
                     style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                 chat.serverGroups().forEach { g ->
@@ -719,14 +751,14 @@ private fun ChannelRow(model: AppModel, muteKey: String, name: String, selected:
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .background(if (selected) Color.White.copy(alpha = 0.11f) else Color.White.copy(alpha = 0.045f))
+                .background(if (selected) SkInk.copy(alpha = 0.11f) else SkInk.copy(alpha = 0.045f))
                 .combinedClickable(onClick = onClick, onLongClick = { menu = true })
                 .padding(horizontal = 14.dp, vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Filled.Tag, null, tint = if (selected) Color.White else Color.White.copy(alpha = 0.5f))
+            Icon(Icons.Filled.Tag, null, tint = if (selected) SkInk else inkA(0.5f))
             Spacer(Modifier.width(12.dp))
-            Text(name, color = if (selected) Color.White else Color.White.copy(alpha = 0.8f),
+            Text(name, color = if (selected) SkInk else inkA(0.8f),
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
             Spacer(Modifier.weight(1f))
             MentionBadge(model.mentionCount(listOf(muteKey)))
@@ -735,7 +767,7 @@ private fun ChannelRow(model: AppModel, muteKey: String, name: String, selected:
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             MuteMenuItem(model, muteKey, onPick = { muting = true }, onDone = { menu = false })
             DropdownMenuItem(text = { Text("Clear all messages") }, onClick = { menu = false; confirmClear = true },
-                leadingIcon = { Icon(Icons.Filled.ClearAll, null, tint = Color(0xFFF87171)) })
+                leadingIcon = { Icon(Icons.Filled.ClearAll, null, tint = skTone(Color(0xFFF87171))) })
             DropdownMenuItem(text = { Text("Remove from list") }, onClick = { menu = false; onRemove() },
                 leadingIcon = { Icon(Icons.Filled.VisibilityOff, null) })
         }
@@ -746,7 +778,7 @@ private fun ChannelRow(model: AppModel, muteKey: String, name: String, selected:
             onDismissRequest = { confirmClear = false },
             confirmButton = {
                 TextButton(onClick = { confirmClear = false; onClear() }) {
-                    Text("Clear messages", color = Color(0xFFF87171))
+                    Text("Clear messages", color = skTone(Color(0xFFF87171)))
                 }
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },
@@ -763,31 +795,31 @@ private fun ServerRow(name: String, channels: Int, onClick: () -> Unit, onLongCl
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(Color.White.copy(alpha = 0.045f))
+            .background(SkInk.copy(alpha = 0.045f))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(seededColor(name)),
             contentAlignment = Alignment.Center) {
-            Text(name.firstOrNull()?.uppercaseChar()?.toString() ?: "?", color = Color.White, fontWeight = FontWeight.Bold)
+            Text(name.firstOrNull()?.uppercaseChar()?.toString() ?: "?", color = SkInk, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(name, color = Color.White, fontWeight = FontWeight.SemiBold)
+            Text(name, color = SkInk, fontWeight = FontWeight.SemiBold)
             Text("$channels channel${if (channels == 1) "" else "s"}",
-                color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.bodySmall)
+                color = inkA(0.5f), style = MaterialTheme.typography.bodySmall)
         }
         if (inVoice > 0) {
             Row(verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.semantics { contentDescription = VoiceRoster.countLabel(inVoice) ?: "" }) {
-                Icon(Icons.Filled.VolumeUp, null, tint = Color(0xFF4ADE80), modifier = Modifier.size(14.dp))
+                Icon(Icons.Filled.VolumeUp, null, tint = skTone(Color(0xFF4ADE80)), modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(3.dp))
-                Text("$inVoice", color = Color(0xFF4ADE80), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("$inVoice", color = skTone(Color(0xFF4ADE80)), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.width(8.dp))
         }
-        Icon(Icons.Filled.ChevronRight, null, tint = Color.White.copy(alpha = 0.35f))
+        Icon(Icons.Filled.ChevronRight, null, tint = inkA(0.35f))
     }
 }
 
@@ -813,14 +845,14 @@ private fun VoiceParticipantRow(p: VoiceParticipant, serverId: String, onOpen: (
             .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(Modifier.size(24.dp).border(2.dp, if (talking) Color(0xFF4ADE80) else Color.Transparent, CircleShape),
+        Box(Modifier.size(24.dp).border(2.dp, if (talking) skTone(Color(0xFF4ADE80)) else Color.Transparent, CircleShape),
             contentAlignment = Alignment.Center) {
             AvatarImage(AvatarStore.userKey(p.userId), label, size = 20)
         }
         Spacer(Modifier.width(8.dp))
-        Text(label, color = Color.White.copy(alpha = if (talking) 0.95f else 0.72f), fontSize = 14.sp, maxLines = 1,
+        Text(label, color = SkInk.copy(alpha = if (talking) 0.95f else 0.72f), fontSize = 14.sp, maxLines = 1,
             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        val dim = Color.White.copy(alpha = 0.5f)
+        val dim = inkA(0.5f)
         if (p.screen) Icon(Icons.Filled.ScreenShare, null, tint = dim, modifier = Modifier.size(14.dp).padding(start = 2.dp))
         if (p.video) Icon(Icons.Filled.Videocam, null, tint = dim, modifier = Modifier.size(14.dp).padding(start = 2.dp))
         if (p.muted) Icon(Icons.Filled.MicOff, null, tint = dim, modifier = Modifier.size(14.dp).padding(start = 2.dp))
@@ -828,6 +860,28 @@ private fun VoiceParticipantRow(p: VoiceParticipant, serverId: String, onOpen: (
 }
 
 /** The floating user pill: avatar + presence, name + status, and a menu. */
+/** My picture, my name on a line of its own, and below it my status with the connection bubble at the bottom right. */
+@Composable
+internal fun YouBarRow(avatarKey: String?, name: String, status: String, pill: @Composable () -> Unit) {
+    Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box {
+            AvatarImage(avatarKey, name, size = 36)
+            Box(Modifier.align(Alignment.BottomEnd).size(11.dp).clip(RoundedCornerShape(50)).background(presenceColor(status)))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, color = SkInk, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(presenceLabel(status), color = presenceColor(status), style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                pill()
+            }
+        }
+    }
+}
+
 @Composable
 private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
     val model = AppModel.get(LocalContext.current)
@@ -849,23 +903,10 @@ private fun MobileYouBar(onSignOut: () -> Unit, modifier: Modifier = Modifier) {
     // keeps running no matter which screen is shown — so opening a chat no longer flips us offline.
 
     Box(modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-        Surface(color = GlassCardTone.copy(alpha = 0.95f), shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth().clickable { menu = true }) {
-            Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box {
-                    AvatarImage(model.session?.userId?.let { AvatarStore.userKey(it) }, myName, size = 36)
-                    Box(Modifier.align(Alignment.BottomEnd).size(11.dp).clip(RoundedCornerShape(50))
-                        .background(presenceColor(status)))
-                }
-                Spacer(Modifier.width(10.dp))
-                Column {
-                    Text(myName, color = Color.White, fontWeight = FontWeight.SemiBold)
-                    Text(presenceLabel(status), color = presenceColor(status), style = MaterialTheme.typography.labelSmall)
-                }
-                Spacer(Modifier.weight(1f))
-                // How we're connected, honestly and simply: directly, through a relay, or not at all.
-                ConnectionPill()
-            }
+        Surface(color = GlassCardTone.copy(alpha = if (Skwod98.on) 1f else 0.95f), shape = RoundedCornerShape(if (Skwod98.on) 0.dp else 16.dp),
+            modifier = Modifier.fillMaxWidth().then(if (Skwod98.on) Modifier.window98() else Modifier).clickable { menu = true }) {
+            // How we're connected, honestly and simply: directly, through a relay, or not at all.
+            YouBarRow(model.session?.userId?.let { AvatarStore.userKey(it) }, myName, status) { ConnectionPill() }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             // Server-accepted values only; "offline" is presented as "Invisible" (matches iOS).
@@ -922,13 +963,13 @@ private fun LandingPane(chat: AppChat) {
     }
     Column(Modifier.fillMaxSize().padding(40.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         if (place is Landing.Place.Loading || place is Landing.Place.Channel) {
-            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = SkInk)
             Spacer(Modifier.height(10.dp))
         }
-        Text(title, color = Color.White.copy(alpha = 0.5f))
-        if (detail.isNotEmpty()) Text(detail, color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.bodySmall)
+        Text(title, color = inkA(0.5f))
+        if (detail.isNotEmpty()) Text(detail, color = inkA(0.5f), style = MaterialTheme.typography.bodySmall)
         if (place is Landing.Place.Closed) {
-            if (draft.isNotEmpty()) androidx.compose.foundation.text.selection.SelectionContainer { Text(draft, color = Color.White.copy(alpha = 0.7f)) }
+            if (draft.isNotEmpty()) androidx.compose.foundation.text.selection.SelectionContainer { Text(draft, color = inkA(0.7f)) }
             if (chat.spaces.isNotEmpty()) OutlinedButton(onClick = { chat.openAnother() }) { Text("Open a channel") }
         }
     }
@@ -960,7 +1001,7 @@ private fun JoinWithCodeDialog(chat: AppChat, onClose: () -> Unit) {
         title = { Text("Join with a code") },
         text = {
             Column {
-                Text("Paste an invite code or link from a host.", color = Color.White.copy(alpha = 0.55f),
+                Text("Paste an invite code or link from a host.", color = inkA(0.55f),
                     style = MaterialTheme.typography.labelSmall)
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(code, { code = it }, label = { Text("Invite code or link") }, singleLine = true)
@@ -1032,7 +1073,7 @@ fun ProfileScreen(onSignOut: () -> Unit) {
         }
         Spacer(Modifier.height(20.dp))
 
-        Text("Your Skwods", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        Text("Your Skwods", color = SkInk, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(8.dp))
         key(tick) {
             model.workspaces.forEach { w ->
@@ -1043,11 +1084,11 @@ fun ProfileScreen(onSignOut: () -> Unit) {
                     Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Monogram(w.displayName, size = 32); Spacer(Modifier.width(12.dp))
                         Column {
-                            Text(WorkspaceLabel.of(w, model.workspaces), color = Color.White)
-                            WorkspaceLabel.state(w)?.let { Text(it, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall) }
+                            Text(WorkspaceLabel.of(w, model.workspaces), color = SkInk)
+                            WorkspaceLabel.state(w)?.let { Text(it, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall) }
                             // A p2p skwod's address is its host's key; show the short form, never a URL.
                             Text(w.nodeId?.let { "Host key ${InviteLink.shortKey(it)}" } ?: w.server,
-                                color = Color.White.copy(alpha = 0.45f), style = MaterialTheme.typography.labelSmall)
+                                color = inkA(0.45f), style = MaterialTheme.typography.labelSmall)
                         }
                         Spacer(Modifier.weight(1f))
                         if (w.id == model.current?.id) Icon(Icons.Filled.CheckCircle, null, tint = SkAccent)
@@ -1061,7 +1102,7 @@ fun ProfileScreen(onSignOut: () -> Unit) {
         OutlinedButton(onClick = { showAdd = true }) { Icon(Icons.Filled.Add, null); Spacer(Modifier.width(6.dp)); Text("Add a Skwod") }
 
         Spacer(Modifier.height(24.dp))
-        Text("Games", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        Text("Games", color = SkInk, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(8.dp))
         PlayCard("Whiteboard", "Sketch with friends", Icons.Filled.Brush) { game = "whiteboard" }
         PlayCard("Chess", "Pass-and-play 8×8", Icons.Filled.GridOn) { game = "chess" }
@@ -1079,18 +1120,18 @@ fun ProfileScreen(onSignOut: () -> Unit) {
         }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(onClick = { showErase = true }, modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFF87171))) { Text("Erase this device…") }
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = skTone(Color(0xFFF87171)))) { Text("Erase this device…") }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(onClick = { confirmDeleteAll = true }, modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFF87171))) {
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = skTone(Color(0xFFF87171)))) {
             Text("Delete my account & all data")
         }
-        deleteError?.let { Text(it, color = Color(0xFFF87171), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 6.dp)) }
+        deleteError?.let { Text(it, color = skTone(Color(0xFFF87171)), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 6.dp)) }
 
         // Skwod icon — the instance owner (host) can set it.
         if (isOwner && model.current?.instanceId != null) {
             Spacer(Modifier.height(20.dp))
-            Text("Skwod icon", color = Color.White, style = MaterialTheme.typography.titleMedium)
+            Text("Skwod icon", color = SkInk, style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.clickable { showSkwodIconPicker = true }) {
@@ -1113,7 +1154,7 @@ fun ProfileScreen(onSignOut: () -> Unit) {
                         val err = withContext(Dispatchers.IO) { model.deleteMyAccount() }
                         if (err == null) { tick++; onSignOut() } else deleteError = err
                     }
-                }) { Text("Delete everything", color = Color(0xFFF87171)) }
+                }) { Text("Delete everything", color = skTone(Color(0xFFF87171))) }
             },
             dismissButton = { TextButton(onClick = { confirmDeleteAll = false }) { Text("Cancel") } },
             title = { Text("Delete your account and all data?") },
@@ -1176,8 +1217,8 @@ private fun PlayCard(title: String, subtitle: String, icon: androidx.compose.ui.
             Icon(icon, null, tint = SkAccent)
             Spacer(Modifier.width(14.dp))
             Column {
-                Text(title, color = Color.White)
-                Text(subtitle, color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                Text(title, color = SkInk)
+                Text(subtitle, color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             }
         }
     }

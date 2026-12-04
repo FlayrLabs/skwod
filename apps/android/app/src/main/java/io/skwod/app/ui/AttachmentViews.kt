@@ -72,19 +72,19 @@ private fun AttachmentContent(a: ChatAttachment) {
 @Composable
 private fun UploadingAttachment(a: ChatAttachment) {
     val row = UploadRules.progressFor(a.blobId, Uploads.progress.values)
-    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
+    Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
         Column(Modifier.padding(12.dp)) {
-            Text(a.name, color = Color.White, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
+            Text(a.name, color = SkInk, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(6.dp))
             if (row != null) {
                 LinearProgressIndicator(progress = { UploadRules.fraction(row) }, modifier = Modifier.fillMaxWidth(), color = SkAccent)
                 Spacer(Modifier.height(4.dp))
-                Text(UploadRules.line(row, AttachmentService::formattedSize), color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                Text(UploadRules.line(row, AttachmentService::formattedSize), color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             } else {
                 // Not started yet (offline, or queued behind another send).
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = SkAccent)
                 Spacer(Modifier.height(4.dp))
-                Text("Waiting to upload · ${AttachmentService.formattedSize(a.size)}", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall)
+                Text("Waiting to upload · ${AttachmentService.formattedSize(a.size)}", color = inkA(0.55f), style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -126,7 +126,7 @@ private fun ImageAttachment(a: ChatAttachment) {
     }
     val shown = sharp ?: thumb
     if (shown != null) {
-        Box(Modifier.clip(RoundedCornerShape(2.dp)).border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(2.dp)).clickable {
+        Box(Modifier.clip(RoundedCornerShape(2.dp)).border(1.dp, SkInk.copy(alpha = 0.12f), RoundedCornerShape(2.dp)).clickable {
             showFull = true
             scope.launch { fetch(ctx, a, loader) }
         }) {
@@ -219,7 +219,7 @@ private fun AudioAttachment(a: ChatAttachment) {
     var playing by remember { mutableStateOf(false) }
     DisposableEffect(Unit) { onDispose { player?.release() } }
 
-    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
+    Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = {
                 if (playing) { player?.pause(); playing = false; return@IconButton }
@@ -250,8 +250,8 @@ private fun AudioAttachment(a: ChatAttachment) {
             }
             Spacer(Modifier.width(8.dp))
             Column {
-                Text(a.name, color = Color.White, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
-                Text(AttachmentService.formattedSize(a.size), color = Color.White.copy(alpha = 0.5f),
+                Text(a.name, color = SkInk, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
+                Text(AttachmentService.formattedSize(a.size), color = inkA(0.5f),
                     style = MaterialTheme.typography.labelSmall)
             }
         }
@@ -263,18 +263,18 @@ private fun FileAttachment(a: ChatAttachment) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val loader = rememberLoader()
-    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
+    Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.InsertDriveFile, null, tint = SkAccent.copy(alpha = 0.8f), modifier = Modifier.size(26.dp))
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(a.name, color = Color.White, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
-                Text(AttachmentService.formattedSize(a.size), color = Color.White.copy(alpha = 0.5f),
+                Text(a.name, color = SkInk, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
+                Text(AttachmentService.formattedSize(a.size), color = inkA(0.5f),
                     style = MaterialTheme.typography.labelSmall)
                 if (remember(a.name, a.mime) { AttachmentOpenPolicy.isInstallable(a.name, a.mime) }) {
-                    Text("App package — Skwod won't open or install it.", color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall)
+                    Text("App package — Skwod won't open or install it.", color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall)
                 }
-                loader.error?.let { Text(it, color = Color(0xFFFFA726), style = MaterialTheme.typography.labelSmall) }
+                loader.error?.let { Text(it, color = skTone(Color(0xFFFFA726)), style = MaterialTheme.typography.labelSmall) }
             }
             Spacer(Modifier.width(8.dp))
             if (loader.busy) {
@@ -286,11 +286,11 @@ private fun FileAttachment(a: ChatAttachment) {
                 val openable = remember(file) { viewMime(file, a) != null }
                 if (openable) {
                     IconButton(onClick = { openFile(ctx, file, a) }) {
-                        Icon(Icons.Filled.OpenInNew, "Open", tint = Color.White.copy(alpha = 0.75f))
+                        Icon(Icons.Filled.OpenInNew, "Open", tint = inkA(0.75f))
                     }
                 }
                 IconButton(onClick = { shareFile(ctx, file) }) {
-                    Icon(Icons.Filled.Share, "Save or share", tint = Color.White.copy(alpha = 0.75f))
+                    Icon(Icons.Filled.Share, "Save or share", tint = inkA(0.75f))
                 }
             } else {
                 IconButton(onClick = { scope.launch { fetch(ctx, a, loader) } }) {
@@ -305,7 +305,7 @@ private fun FileAttachment(a: ChatAttachment) {
 internal fun MusicContent(t: MusicTrack, playable: Boolean = false, clip: MusicClip? = null) {
     val ctx = LocalContext.current
     val openUrl = t.safeUrl
-    Surface(color = Color.White.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)
+    Surface(color = SkInk.copy(alpha = 0.05f), shape = RoundedCornerShape(6.dp), modifier = Modifier.widthIn(max = 300.dp)
         // The URL comes from the sender: it is offered only if it is on one of Apple's own
         // hosts (https, no credentials, default port) — the same allowlist as the Apple app.
         .then(openUrl?.let { url -> Modifier.clickable { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } } } ?: Modifier)
@@ -314,8 +314,8 @@ internal fun MusicContent(t: MusicTrack, playable: Boolean = false, clip: MusicC
             Icon(Icons.Filled.MusicNote, null, tint = Color(0xFFFA57A5), modifier = Modifier.size(26.dp))
             Spacer(Modifier.width(12.dp))
             Column {
-                Text(t.title, color = Color.White, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
-                Text(t.artist.ifBlank { "Apple Music" }, color = Color.White.copy(alpha = 0.5f),
+                Text(t.title, color = SkInk, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
+                Text(t.artist.ifBlank { "Apple Music" }, color = inkA(0.5f),
                     style = MaterialTheme.typography.labelSmall)
             }
             // A post's song plays here (build 55), the part its author chose.

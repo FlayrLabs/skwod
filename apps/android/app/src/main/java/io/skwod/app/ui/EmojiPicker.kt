@@ -54,7 +54,7 @@ fun EmojiPickerSheet(onPick: (String) -> Unit, onDismiss: () -> Unit) {
                         modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { EmojiCatalog.noteUsed(ctx, e); onPick(e); onDismiss() }.padding(vertical = 8.dp))
                 }
                 fun header(t: String) = item(span = { GridItemSpan(maxLineSpan) }) {
-                    Text(t.uppercase(), color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(vertical = 6.dp))
+                    Text(t.uppercase(), color = inkA(0.5f), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(vertical = 6.dp))
                 }
                 if (query.isNotBlank()) cells(EmojiCatalog.search(query))
                 else {

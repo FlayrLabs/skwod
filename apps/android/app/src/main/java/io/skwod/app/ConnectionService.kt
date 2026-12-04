@@ -38,12 +38,15 @@ class ConnectionService : Service() {
         } catch (_: Exception) {
             // Started from a state where a foreground service isn't allowed (Android 12+
             // background start). Nothing to keep alive; the next app open starts it again.
-            stopSelf(); return START_NOT_STICKY
+            if (intent != null) gate.delivered()
+            stopSelf(startId); return START_NOT_STICKY
         }
+        // Only now, shown as a foreground service, may it be stopped ([StartGate]).
+        if (intent != null && gate.delivered()) { stopSelf(startId); return START_NOT_STICKY }
         running = true
         // Started by boot / app update / a sticky restart with no activity: bring the session up.
         model.launchIO {
-            if (!model.restoreOnce()) { stopSelf() }
+            if (!model.restoreOnce()) { stopSelf(startId) }
         }
         return START_STICKY
     }
@@ -65,7 +68,7 @@ class ConnectionService : Service() {
             // off, not registered) it runs exactly as before.
             val wanted = PushRules.keepConnection(AppSettings.get(app).keepConnected, AppModel.get(app).workspaces.isNotEmpty(), FcmPush.active(app))
             if (!wanted) { stop(app); return }
-            try { ContextCompat.startForegroundService(app, Intent(app, ConnectionService::class.java)) } catch (_: Exception) {}
+            start(app)
         }
 
         /** Used at boot, before the model has loaded anything: start and let the service decide. */
@@ -74,10 +77,19 @@ class ConnectionService : Service() {
             if (!AppSettings.get(app).keepConnected) return
             // Push carries the wakes ([FcmPush]): nothing to keep open.
             if (FcmPush.active(app)) return
-            try { ContextCompat.startForegroundService(app, Intent(app, ConnectionService::class.java)) } catch (_: Exception) {}
+            start(app)
+        }
+
+        private val gate = StartGate()
+
+        private fun start(app: Context) {
+            gate.asked()
+            try { ContextCompat.startForegroundService(app, Intent(app, ConnectionService::class.java)) }
+            catch (_: Exception) { gate.refused() }
         }
 
         fun stop(ctx: Context) {
+            if (!gate.mayStop()) return       // on its way up: it stops itself once it has started
             try { ctx.applicationContext.stopService(Intent(ctx.applicationContext, ConnectionService::class.java)) } catch (_: Exception) {}
         }
 
@@ -141,6 +153,27 @@ class CallService : Service() {
             try { ctx.applicationContext.stopService(Intent(ctx.applicationContext, CallService::class.java)) } catch (_: Exception) {}
         }
     }
+}
+
+/**
+ * Android kills an app whose foreground service is stopped between startForegroundService() and
+ * startForeground(). A stop in that gap is kept and carried out when the start arrives; a newer
+ * start takes it back. (Unit-tested in StartGateTest.)
+ */
+internal class StartGate {
+    private var pending = 0
+    private var stopWanted = false
+    @Synchronized fun asked() { pending++; stopWanted = false }
+    /** The start could not even be asked for. */
+    @Synchronized fun refused() { if (pending > 0) pending-- }
+    /** A start arrived and is in the foreground; true: the last one, and a stop is waiting. */
+    @Synchronized fun delivered(): Boolean {
+        if (pending > 0) pending--
+        if (pending > 0 || !stopWanted) return false
+        stopWanted = false
+        return true
+    }
+    @Synchronized fun mayStop(): Boolean { if (pending == 0) return true; stopWanted = true; return false }
 }
 
 /** Bring the connection back after a reboot or an app update (both may start a foreground service). */

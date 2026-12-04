@@ -78,7 +78,7 @@ fun FeedView(chat: AppChat) {
 
     if (!feed.hasSpace) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("Join a server to see its feed.", color = Color.White.copy(alpha = 0.5f))
+            Text("Join a server to see its feed.", color = inkA(0.5f))
         }
         return
     }
@@ -88,29 +88,29 @@ fun FeedView(chat: AppChat) {
         return
     }
     storyView?.let { story ->
-        StoryViewer(story, onClose = { storyView = null }, onDelete = { scope.launch { feed.delete(story.id, story.channelId) } })
+        ClassicTheme { StoryViewer(story, onClose = { storyView = null }, onDelete = { scope.launch { feed.delete(story.id, story.channelId) } }) }
         return
     }
     if (showStoryEditor) {
         // photo-app style editor: photo + filters + draggable/recolorable text, flattened to one image.
-        StoryEditorScreen(square = false, onClose = { showStoryEditor = false },
+        ClassicTheme { StoryEditorScreen(square = false, onClose = { showStoryEditor = false },
             onDone = { bytes, music, clip ->
                 showStoryEditor = false
                 // A story may be only a song. Progress and failure show in the feed (the ring).
                 if (bytes != null || music != null) scope.launch { feed.postStory(bytes, music, clip) }
-            })
+            }) }
         return
     }
     if (showPostEditor) {
-        StoryEditorScreen(square = true, initialImage = pending, onClose = { showPostEditor = false },
-            onDone = { bytes, _, _ -> showPostEditor = false; if (bytes != null) pending = bytes })
+        ClassicTheme { StoryEditorScreen(square = true, initialImage = pending, onClose = { showPostEditor = false },
+            onDone = { bytes, _, _ -> showPostEditor = false; if (bytes != null) pending = bytes }) }
         return
     }
 
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         item {
             Spacer(Modifier.height(12.dp))
-            Text("Feed", color = Color.White, fontWeight = FontWeight.Bold,
+            Text("Feed", color = SkInk, fontWeight = FontWeight.Bold,
                 style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(12.dp))
             // Stories row.
@@ -119,8 +119,8 @@ fun FeedView(chat: AppChat) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(end = 12.dp)) {
                         val sendingStory = feed.sending?.takeIf { it.story }
                         val failedStory = sendingStory == null && feed.failedDraft?.story == true
-                        Box(Modifier.size(62.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.08f))
-                            .then(if (failedStory) Modifier.border(2.dp, Color(0xFFFB923C), CircleShape) else Modifier)
+                        Box(Modifier.size(62.dp).clip(CircleShape).background(SkInk.copy(alpha = 0.08f))
+                            .then(if (failedStory) Modifier.border(2.dp, skTone(Color(0xFFFB923C)), CircleShape) else Modifier)
                             // A story that failed: the ring sends it again. While one is going up, nothing.
                             .clickable(enabled = !posting) { if (failedStory) scope.launch { feed.retryFailed() } else showStoryEditor = true }
                             .testTag("feed-my-story"), contentAlignment = Alignment.Center) {
@@ -128,16 +128,16 @@ fun FeedView(chat: AppChat) {
                                 sendingStory != null -> {
                                     // The ring fills as the story encrypts and uploads.
                                     CircularProgressIndicator(progress = { sendingStory.fraction }, modifier = Modifier.fillMaxSize(),
-                                        color = SkAccent, trackColor = Color.White.copy(alpha = 0.15f), strokeWidth = 3.dp)
-                                    if (sendingStory.stage == FeedSend.Stage.UPLOADING) Text("${sendingStory.percent}%", color = Color.White,
+                                        color = SkAccent, trackColor = SkInk.copy(alpha = 0.15f), strokeWidth = 3.dp)
+                                    if (sendingStory.stage == FeedSend.Stage.UPLOADING) Text("${sendingStory.percent}%", color = SkInk,
                                         style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                                 }
-                                failedStory -> Icon(Icons.Filled.Refresh, "Send your story again", tint = Color(0xFFFB923C))
+                                failedStory -> Icon(Icons.Filled.Refresh, "Send your story again", tint = skTone(Color(0xFFFB923C)))
                                 else -> Icon(Icons.Filled.Add, "Add story", tint = SkAccent)
                             }
                         }
                         Text(if (sendingStory != null) "Sending…" else if (failedStory) "Try again" else "Your story",
-                            color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall)
+                            color = inkA(0.6f), style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 items(feed.stories) { s ->
@@ -149,7 +149,7 @@ fun FeedView(chat: AppChat) {
                             if (bmp != null) Image(bmp.asImageBitmap(), s.author, Modifier.fillMaxSize().clip(CircleShape), contentScale = ContentScale.Crop)
                             else Monogram(s.author, size = 58)
                         }
-                        Text(s.author, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        Text(s.author, color = inkA(0.6f), style = MaterialTheme.typography.labelSmall, maxLines = 1)
                     }
                 }
             }
@@ -158,27 +158,27 @@ fun FeedView(chat: AppChat) {
             // What is on its way out, and how far along.
             feed.sending?.let { s ->
                 Column(Modifier.fillMaxWidth().testTag("feed-sending")) {
-                    Text(s.label, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.bodySmall)
+                    Text(s.label, color = inkA(0.6f), style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(6.dp))
                     if (s.stage == FeedSend.Stage.UPLOADING) LinearProgressIndicator(progress = { s.uploaded.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(), color = SkAccent, trackColor = Color.White.copy(alpha = 0.15f))
-                    else LinearProgressIndicator(Modifier.fillMaxWidth(), color = SkAccent, trackColor = Color.White.copy(alpha = 0.15f))
+                        modifier = Modifier.fillMaxWidth(), color = SkAccent, trackColor = SkInk.copy(alpha = 0.15f))
+                    else LinearProgressIndicator(Modifier.fillMaxWidth(), color = SkAccent, trackColor = SkInk.copy(alpha = 0.15f))
                 }
                 Spacer(Modifier.height(10.dp))
             }
             feed.error?.let { msg ->
-                Surface(color = Color(0xFFF87171).copy(alpha = 0.12f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Surface(color = skTone(Color(0xFFF87171)).copy(alpha = 0.12f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                     Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.ErrorOutline, null, tint = Color(0xFFF87171), modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.ErrorOutline, null, tint = skTone(Color(0xFFF87171)), modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(msg, color = Color.White, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        Text(msg, color = SkInk, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                         if (feed.failedDraft?.story == true) {
                             // Nothing was lost: the same story can go out again. (A post that
                             // failed is still in the composer below.)
                             TextButton(onClick = { scope.launch { feed.retryFailed() } }, enabled = !posting, modifier = Modifier.testTag("feed-retry")) { Text("Try again") }
-                            TextButton(onClick = { feed.discardFailed() }) { Text("Discard", color = Color.White.copy(alpha = 0.6f)) }
+                            TextButton(onClick = { feed.discardFailed() }) { Text("Discard", color = inkA(0.6f)) }
                         } else IconButton(onClick = { feed.discardFailed() }, modifier = Modifier.size(24.dp)) {
-                            Icon(Icons.Filled.Close, "Dismiss", tint = Color.White.copy(alpha = 0.6f), modifier = Modifier.size(16.dp))
+                            Icon(Icons.Filled.Close, "Dismiss", tint = inkA(0.6f), modifier = Modifier.size(16.dp))
                         }
                     }
                 }
@@ -197,13 +197,13 @@ fun FeedView(chat: AppChat) {
                     val servers = feed.servers
                     if (servers.size > 1) {
                         Box {
-                            Row(Modifier.clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = 0.08f))
+                            Row(Modifier.clip(RoundedCornerShape(50)).background(SkInk.copy(alpha = 0.08f))
                                 .clickable { serverMenu = true }.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
-                                Text("Post to", color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelMedium)
+                                Text("Post to", color = inkA(0.55f), style = MaterialTheme.typography.labelMedium)
                                 Spacer(Modifier.width(6.dp))
-                                Text(feed.targetServer?.second ?: "", color = Color.White, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                                Icon(Icons.Filled.ArrowDropDown, "Choose a server", tint = Color.White.copy(alpha = 0.7f))
+                                Text(feed.targetServer?.second ?: "", color = SkInk, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                Icon(Icons.Filled.ArrowDropDown, "Choose a server", tint = inkA(0.7f))
                             }
                             DropdownMenu(expanded = serverMenu, onDismissRequest = { serverMenu = false }) {
                                 servers.forEach { (sid, name) ->
@@ -237,10 +237,10 @@ fun FeedView(chat: AppChat) {
                             }
                         }
                         IconButton(onClick = { showMusic = true }) {
-                            Icon(Icons.Filled.MusicNote, "Add a song", tint = if (song != null) Color(0xFF4ADE80) else SkAccent)
+                            Icon(Icons.Filled.MusicNote, "Add a song", tint = if (song != null) skTone(Color(0xFF4ADE80)) else SkAccent)
                         }
                         song?.let { s ->
-                            Text("${s.title} ✕", color = Color.White.copy(alpha = 0.8f), maxLines = 1, style = MaterialTheme.typography.labelMedium,
+                            Text("${s.title} ✕", color = inkA(0.8f), maxLines = 1, style = MaterialTheme.typography.labelMedium,
                                 modifier = Modifier.weight(1f, fill = false).clickable { song = null })
                         }
                         Spacer(Modifier.weight(1f))
@@ -267,7 +267,7 @@ fun FeedView(chat: AppChat) {
             Spacer(Modifier.height(16.dp))
         }
         if (feed.posts.isEmpty()) item {
-            Text("No posts yet — be the first.", color = Color.White.copy(alpha = 0.5f),
+            Text("No posts yet — be the first.", color = inkA(0.5f),
                 modifier = Modifier.padding(24.dp))
         }
     }
@@ -281,11 +281,11 @@ private fun PostCard(post: FeedItem, comments: Int, onLike: () -> Unit, onCommen
             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Monogram(post.author, size = 34)
                 Spacer(Modifier.width(10.dp))
-                Text(post.author, color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text(post.author, color = SkInk, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.weight(1f))
                 // My own post: delete it for everyone.
                 if (post.mine) Box {
-                    IconButton(onClick = { menu = true }, modifier = Modifier.testTag("feed-post-menu")) { Icon(Icons.Filled.MoreVert, "Post options", tint = Color.White.copy(alpha = 0.7f)) }
+                    IconButton(onClick = { menu = true }, modifier = Modifier.testTag("feed-post-menu")) { Icon(Icons.Filled.MoreVert, "Post options", tint = inkA(0.7f)) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(text = { Text("Delete post") }, onClick = { menu = false; onDelete() },
                             leadingIcon = { Icon(Icons.Filled.Delete, null) })
@@ -297,21 +297,21 @@ private fun PostCard(post: FeedItem, comments: Int, onLike: () -> Unit, onCommen
             }
             // A shared song — also when it is the whole post.
             post.music?.let { Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { MusicContent(it, playable = true, clip = post.clip) } }
-            if (post.serverName.isNotEmpty()) Text(post.serverName, color = Color.White.copy(alpha = 0.4f),
+            if (post.serverName.isNotEmpty()) Text(post.serverName, color = inkA(0.4f),
                 style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 12.dp, top = 6.dp))
             Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onLike) {
                     Icon(if (post.liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, "Like",
-                        tint = if (post.liked) Color(0xFFF87171) else Color.White.copy(alpha = 0.8f))
+                        tint = if (post.liked) skTone(Color(0xFFF87171)) else inkA(0.8f))
                 }
-                if (post.likes > 0) Text("${post.likes}", color = Color.White.copy(alpha = 0.8f))
+                if (post.likes > 0) Text("${post.likes}", color = inkA(0.8f))
                 Spacer(Modifier.width(6.dp))
                 IconButton(onClick = onComment) {
-                    Icon(Icons.Filled.ChatBubbleOutline, "Comments", tint = Color.White.copy(alpha = 0.8f))
+                    Icon(Icons.Filled.ChatBubbleOutline, "Comments", tint = inkA(0.8f))
                 }
-                if (comments > 0) Text("$comments", color = Color.White.copy(alpha = 0.8f))
+                if (comments > 0) Text("$comments", color = inkA(0.8f))
             }
-            if (post.text.isNotBlank()) Text(post.text, color = Color.White,
+            if (post.text.isNotBlank()) Text(post.text, color = SkInk,
                 modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp))
         }
     }
@@ -326,10 +326,10 @@ private fun CommentSheet(feed: FeedModel, post: FeedItem, onClose: () -> Unit) {
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = Color.White) }
-            Text("Comments", color = Color.White, style = MaterialTheme.typography.titleMedium)
+            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, "Back", tint = SkInk) }
+            Text("Comments", color = SkInk, style = MaterialTheme.typography.titleMedium)
         }
-        if (post.text.isNotBlank()) Text(post.text, color = Color.White.copy(alpha = 0.7f), modifier = Modifier.padding(8.dp))
+        if (post.text.isNotBlank()) Text(post.text, color = inkA(0.7f), modifier = Modifier.padding(8.dp))
         Spacer(Modifier.height(8.dp))
         LazyColumn(Modifier.weight(1f)) {
             items(comments) { c ->
@@ -337,16 +337,16 @@ private fun CommentSheet(feed: FeedModel, post: FeedItem, onClose: () -> Unit) {
                     Monogram(c.author, size = 28); Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(c.author, color = seededColor(c.author), style = MaterialTheme.typography.labelMedium)
-                        Text(c.text, color = Color.White)
+                        Text(c.text, color = SkInk)
                     }
                     // My own comment: delete it for everyone.
                     if (c.mine) IconButton(onClick = { scope.launch { feed.delete(c.id, post.channelId) } }) {
-                        Icon(Icons.Filled.Delete, "Delete comment", tint = Color.White.copy(alpha = 0.5f))
+                        Icon(Icons.Filled.Delete, "Delete comment", tint = inkA(0.5f))
                     }
                 }
             }
             if (comments.isEmpty()) item {
-                Text("No comments yet.", color = Color.White.copy(alpha = 0.5f), modifier = Modifier.padding(12.dp))
+                Text("No comments yet.", color = inkA(0.5f), modifier = Modifier.padding(12.dp))
             }
         }
         feed.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(4.dp)) }
@@ -359,7 +359,7 @@ private fun CommentSheet(feed: FeedModel, post: FeedItem, onClose: () -> Unit) {
                 sending = true; draft = ""
                 scope.launch { if (!feed.comment(post, t)) draft = t; sending = false }
             }, enabled = !sending && draft.isNotBlank(), shape = CircleShape) {
-                Icon(Icons.Filled.ArrowUpward, "Send", tint = Color.Black)
+                Icon(Icons.Filled.ArrowUpward, "Send", tint = SkButtonInk)
             }
         }
     }

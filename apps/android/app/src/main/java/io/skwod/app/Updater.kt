@@ -391,7 +391,24 @@ object Updater {
      * tap Update again). An apk that fails integrity or the publisher-signature gate is deleted and
      * never handed to the installer.
      */
-    suspend fun install(ctx: Context) {
+    /**
+     * Download and open the installer, for as long as the app runs: never tied to the screen it was
+     * tapped on (leaving Settings used to stop it right after the download, showing 100% forever).
+     * One at a time.
+     */
+    fun startInstall(ctx: Context) {
+        if (installJob?.isActive == true) return
+        val app = ctx.applicationContext
+        installJob = installScope.launch {
+            try { install(app) }
+            catch (e: Exception) { phase = Phase.Failed("The update didn't finish. Tap Update to try again.") }
+        }
+    }
+
+    private val installScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate)
+    private var installJob: kotlinx.coroutines.Job? = null
+
+    private suspend fun install(ctx: Context) {
         val info = available ?: return
         // A device without an Ed25519 verifier learned only the build number (parseManifest).
         if (info.url.isEmpty() && info.sig == null) { phase = Phase.Failed(Verify.Unsupported.message); return }
@@ -456,7 +473,9 @@ object Updater {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (ctx !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        // Opened: back to idle, so "Update" is there again if the installer is cancelled.
         runCatching { ctx.startActivity(intent) }
+            .onSuccess { phase = Phase.Idle }
             .onFailure { phase = Phase.Failed("Couldn't open the installer.") }
     }
 

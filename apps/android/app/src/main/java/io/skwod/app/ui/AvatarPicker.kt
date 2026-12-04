@@ -61,7 +61,7 @@ fun AvatarPickerDialog(
         Surface(color = GlassDialogTone, shape = RoundedCornerShape(20.dp),
             modifier = Modifier.padding(24.dp).clickable(enabled = false) {}) {
             Column(Modifier.padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text(title, color = SkInk, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(18.dp))
                 // Preview: newly picked, else current avatar, else monogram.
                 if (pickedBmp != null) {
@@ -72,13 +72,13 @@ fun AvatarPickerDialog(
                 }
                 Spacer(Modifier.height(16.dp))
                 Text("Square images look best — we'll center-crop and encrypt it. Only members who share a server with you can see it.",
-                    color = Color.White.copy(alpha = 0.55f), style = MaterialTheme.typography.labelSmall,
+                    color = inkA(0.55f), style = MaterialTheme.typography.labelSmall,
                     textAlign = TextAlign.Center)
                 Spacer(Modifier.height(18.dp))
                 Button(onClick = { launcher.launch("image/*") }, modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.1f))) {
+                    colors = ButtonDefaults.buttonColors(containerColor = SkInk.copy(alpha = 0.1f))) {
                     Icon(Icons.Filled.PhotoLibrary, null, tint = SkAccent); Spacer(Modifier.width(8.dp))
-                    Text(if (picked == null) "Choose a photo" else "Choose a different photo", color = Color.White)
+                    Text(if (picked == null) "Choose a photo" else "Choose a different photo", color = SkInk)
                 }
                 if (onRemove != null && currentKey != null && model.avatars.bitmap(currentKey) != null) {
                     Spacer(Modifier.height(8.dp))
@@ -86,7 +86,7 @@ fun AvatarPickerDialog(
                         busy = true
                         scope.launch { onRemove(); busy = false; onClose() }
                     }, modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFF87171))) {
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = skTone(Color(0xFFF87171)))) {
                         Text("Remove current photo")
                     }
                 }

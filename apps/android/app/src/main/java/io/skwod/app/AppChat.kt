@@ -156,14 +156,17 @@ class AppChat(private val model: AppModel) {
     var chatPageVisible = false
         set(v) { field = v; refocus() }
 
+    /** The topic a selection's messages are announced under; null when it is no conversation. */
+    fun topicOf(v: SidebarItem?): String? = when (v) {
+        is SidebarItem.Space -> "channel:${v.space.channelId}"
+        is SidebarItem.Dm -> "dm:${v.dm.conversationId}"
+        is SidebarItem.Group -> "dm:${v.group.conversationId}"
+        else -> null
+    }
+
     /** Tell the relay which chat is on screen — its messages shouldn't notify. */
     private fun refocus() {
-        model.realtime.focusedTopic = if (!chatPageVisible) null else when (val v = selection) {
-            is SidebarItem.Space -> "channel:${v.space.channelId}"
-            is SidebarItem.Dm -> "dm:${v.dm.conversationId}"
-            is SidebarItem.Group -> "dm:${v.group.conversationId}"
-            else -> null
-        }
+        model.realtime.focusedTopic = if (!chatPageVisible) null else topicOf(selection)
     }
 
     /** The page the pager is to show (0 list, 1 chat) and a counter: each request is acted on once,

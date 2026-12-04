@@ -38,6 +38,9 @@ enum FeedTags {
 struct FeedItem: Identifiable, Hashable {
     var id: String            // channel message id
     var author: String
+    /// The author's account (`StoryTray.authorKey`): what stories are grouped by. Never the
+    /// display name above, which two people can share.
+    var authorKey: String = ""
     var mine: Bool
     var text: String
     var music: MusicTrack?
@@ -434,6 +437,7 @@ final class FeedModel: ObservableObject {
         return FeedItem(
             id: m.messageId,
             author: author,
+            authorKey: StoryTray.authorKey(authorId: m.authorId, me: me, messageId: m.messageId),
             mine: mine,
             text: p.text ?? "",
             music: p.music,
@@ -468,6 +472,16 @@ struct FeedPhoto: View {
     @State private var full: Image?
     /// The user asked for a picture that is not fetched on its own.
     @State private var requested = false
+    /// Open full screen, zoomable (`FullPhotoView`).
+    @State private var showFull = false
+
+    /// What opens full screen: the full picture once it is here, or the inline one when there is
+    /// nothing more to fetch. Never a fetch of its own.
+    private var expandable: Image? {
+        if let full { return full }
+        if attachment == nil, let thumb { return Image(data: thumb) }
+        return nil
+    }
 
     /// Never unasked in the feed; an opened story is the reader asking — within the size gate.
     private var auto: Bool {
@@ -506,6 +520,20 @@ struct FeedPhoto: View {
                             .padding(8).background(.black.opacity(0.55), in: Capsule())
                     }
                 }
+            }
+        }
+        // A tap on a picture that is here opens it full screen to zoom into (a story's picture
+        // takes no taps: tapping there is for the story).
+        .overlay {
+            if expandable != nil {
+                Button { showFull = true } label: { Color.clear.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("View photo full screen")
+            }
+        }
+        .sheet(isPresented: $showFull) {
+            if let img = expandable {
+                DismissableSheet { FullPhotoView(image: img) }
             }
         }
         #if DEBUG

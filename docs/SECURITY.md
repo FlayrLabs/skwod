@@ -308,6 +308,72 @@ What still goes straight to Apple, from the device of the person doing it:
   keystroke of what a member looks for, which is worse than Apple seeing a search.
 - **"Open in Apple Music"** opens Apple's app or site, on a tap.
 
+## Link previews (what a site, and which services, learn)
+
+A link preview (the card under a message with a link: title, a line of text, a small picture) is
+made on the **sender's** device, and only when the sender taps "Add preview" in the composer
+(per-device setting "Link previews", on by default; the first tap explains what it does). The
+card travels **inside the end-to-end encrypted message**: recipients never fetch the page, the
+picture or anything else, and the host never sees the link or the card. Typing, pasting or
+sending a link fetches nothing.
+
+**How the sender's device fetches** (Apple `LinkPreviewFetcher`, Android `LinkPreviewFetcher`):
+
+- https only, the default port, no credentials in the address. The name is resolved once and
+  **every** address it gives must be public: not private, loopback, link-local, CGNAT, multicast,
+  documentation or benchmarking ranges; for IPv6 global unicast only, with Teredo (2001::/32),
+  6to4 (2002::/16) and documentation refused, and a mapped or NAT64 (64:ff9b::/96) address judged
+  as the IPv4 address it carries. The connection goes to that vetted address (no second lookup),
+  its remote endpoint is checked again before a byte is sent, and every redirect hop (at most 3,
+  https only) is vetted the same way.
+- One plain request: a fixed generic user agent (`Mozilla/5.0 (compatible; LinkPreview)`, nothing
+  about the app, device or user), `Accept`, identity encoding. No cookies, no cache, no
+  `Accept-Language`, no TLS session resumption or tickets (nothing links one preview to another).
+- Never through or around a proxy: with any proxy configured, Apple fetches nothing; Android
+  fetches nothing and its client uses no proxy.
+- Limits: 8 seconds for the whole preview (every request, picture included); at most 512 KB of a
+  page (cut), 128 KB of a provider's JSON answer and 1 MB of picture (refused past that). The
+  picture must be JPEG, PNG, WebP or GIF (Apple also HEIC) by its own header, within a pixel cap,
+  and is redrawn on the device as a small JPEG with no metadata before it goes into the message.
+
+**Which hosts are contacted.** For most links, only the link's own site (its page, then the
+picture the page names). The site sees the sender's IP address and the link, exactly as if the
+sender had opened it, plus the generic user agent.
+
+Some big sites don't describe their posts to a plain request (measured: YouTube's page is built by
+script, Reddit answers with a script challenge, TikTok's page has no tags). For links to these
+sites, and only these, the device asks a fixed list of endpoints instead, each address rebuilt from
+the post's id, so a share link's own tracking query (`?si=`, `?igsh=`, `?s=…&t=…`, `?_t=`) is never
+sent. The list is in code (`LinkPreviewProviders.endpointHosts` / `ENDPOINT_HOSTS`) and nothing else
+is ever asked on a provider's behalf; a provider's redirect may lead only to another listed host.
+
+| Link | Asked, in order (stops once it has text and a picture) | Who sees the sender's IP and the post |
+|---|---|---|
+| X (`x.com`, `twitter.com`) status | `x.com/<user>/status/<id>` (the page); only if it gives no text or picture: `api.fxtwitter.com/<user>/status/<id>`; then `publish.x.com/oembed` (text only) | X; **fxtwitter, a third party** (a public, open-source service run independently of X), only when X's page gave nothing usable |
+| YouTube (`youtube.com`, `youtu.be`, shorts) | `www.youtube.com/oembed?url=https://www.youtube.com/watch?v=<id>` | YouTube (Google) |
+| Reddit post (`reddit.com/r/<sub>/comments/…`; a `redd.it` or `/comments/<id>` link without its subreddit gets no preview, as neither endpoint answers for it) | `www.reddit.com/oembed` (title, author), `embed.reddit.com/…/comments/<id>/` (the picture) | Reddit |
+| Reddit share link (`reddit.com/r/…/s/…`) | one request to it; only its redirect (a post on Reddit) is used, then as above | Reddit |
+| TikTok video (`tiktok.com/@…/video/<id>`) | `www.tiktok.com/@<user>/video/<id>` (title and cover from the page's own data) | TikTok |
+| TikTok short link (`vm.tiktok.com`, `vt.tiktok.com`, `tiktok.com/t/…`) | one request to it; only its redirect (a TikTok video) is used, then as above | TikTok |
+| Instagram post or reel | `www.instagram.com/p/<code>/` (its `og:` tags) | Instagram (Meta) |
+
+For these links the picture (from a provider's answer, or from X's or Instagram's own page) is used only on that provider's own image hosts, and so is every redirect it gives (audit L36)
+(`pbs.twimg.com`; `i.ytimg.com`; `i.redd.it`, `preview.redd.it`, `external-preview.redd.it`;
+`*.tiktokcdn.com`, `*.tiktokcdn-us.com`; `*.cdninstagram.com`, `*.fbcdn.net`), which then see the
+sender's IP too, as they would when the post is opened. A big site's own page title (on a login
+wall or bot check, just the site's name) is never used as a card.
+
+**The user agent.** It is generic and is not any company's crawler: the app does not impersonate
+another service to get a site's preview tags, and does not imitate a browser's fingerprint. Where
+a site serves nothing useful to it, the provider endpoints above are used instead.
+
+**What the in-app explanation says.** The one-time explanation reads "that site (or, for some big sites, its preview service) sees your IP address", which covers the provider endpoints in the table, fxtwitter included.
+
+**Turning it off.** "Link previews" off: no chip, this device never fetches anything for a preview,
+and sends none. Received previews still show (they were made by the sender). Someone who doesn't
+want a site, or fxtwitter for an X link, to see their address should leave it off or not tap "Add
+preview".
+
 ## Multiple devices
 
 Each device has its own libsignal identity. A device is added to an account only by **linking**:
@@ -472,6 +538,26 @@ that carries the contact book, the core's verifications and the avatar cache.
   rename through the host (it checks MANAGE_SERVER), but a host colluding with any member could
   serve a member-sealed name. Binding renames to a device signature of an authorised member is
   the follow-up.
+- **Device names are bound to their device (next version, audit L3).** A device name is sealed
+  under the account key with AAD `skwod/device-name-v2|<identity key>`: the identity key of the
+  device it names. A name counts as verified only when it opens bound to the key THIS device
+  holds for that device (itself, a verified sibling, a restored sibling not confirmed yet) —
+  never a key the host lists. So the host can no longer show one device's name on another ("remove
+  the stolen laptop" removes the device that is named so). Everything else is shown marked "Name
+  not verified": a name in the old form (constant AAD, 0.54), or a name on a row this device
+  holds no key for (bound only to the key the host lists, which proves nothing). A row listed
+  under a key held here for ANOTHER device shows no name at all. Once a device has put up a bound
+  name, a name in the old form is never shown for it again (remembered in the state and the
+  backup), and old-form names are shown at all only for 90 days from the first time this build
+  lists the devices; after that they read as unnamed. Each device seals its own name again the
+  first time it sees it in the old form. **Limits:** the host can still serve a device's own older
+  bound name (no version), and a sibling still on 0.54 cannot read the new form and shows such a
+  device as unnamed until it updates.
+- **Channel, role and space names are not bound to their object (audit L4, residual).** They
+  share one AAD under the space key, so a host can swap names between objects of one space. The
+  object's id is assigned by the server when it is created, after the name is sealed; binding
+  needs a create-then-seal step that both apps and older builds understand, and is the
+  follow-up (renamed server names are already bound: v2 above).
 - **History is not transferred (yet).** See `docs/HISTORY-TRANSFER.md` for the design.
 - **Tracked residuals for build 51** (with history transfer):
   - **M2 — legacy server names are not bound.** A name in the creation-time (legacy) form is
@@ -483,6 +569,74 @@ that carries the contact book, the core's verifications and the avatar cache.
   object user id → {name, level, known?}; `avatars.v1` a JSON array of {key, img?, ts}.
 - **Server names** also refuse Unicode format characters (Cf: zero-width, direction marks, tags)
   and blank-looking fillers, in the core and in both apps' validators alike.
+
+### Read markers between our own devices (next version)
+
+A conversation read on one device stops showing as new on the account's others. The markers
+are `reads.v1` (`b49.rs`): a JSON object of conversation id → {message id, time}, at most 500
+entries — ids only, never text, never people.
+
+- **Not through the sealed mailbox.** A sealed envelope wakes every recipient device (the host
+  wakes for every envelope alike, and senders are not listened to on that), so markers sent that
+  way would put "New activity" / "New message" on the user's phone each time. Instead each
+  device keeps ONE slot on the host (`user_devices.reads_ciphertext`, `PUT
+  /api/e2ee/devices/:id/reads`, `GET /api/e2ee/sibling-reads`): written by that device over its
+  own signed-in session (last writer wins), read by the account's devices on their normal sync
+  (at most once a minute; never by the notification extension). Nothing is published and nothing
+  wakes: no event, no push, nothing shown.
+- **Sealed to our own devices, signed by the device that wrote it.** The slot is AEAD-sealed
+  under the account key — the key that already seals device names, which only the account's
+  verified devices hold — with AAD `skwod/reads-v1|<device id>`, and padded to 2 KiB buckets: the
+  host cannot read it. Inside, the content is signed with the writing device's identity key (a
+  device operation `reads-slot` over the account, the device id and a counter, covering that
+  device's identity-key fingerprint, its generation and the body). A reader takes a slot only if
+  the signature verifies under the identity key it holds for that device as a verified sibling
+  (not removed, not tombstoned), for the generation the server lists for it now (a re-keyed or
+  restored device's old install is refused), and with a counter above the last one it accepted
+  from that device (persisted across restarts, bounded to 64 devices).
+- **What the host learns.** That this account's device wrote an opaque, bucketed blob at that
+  time — the same as any signed-in call (a fetch, a presence ping) already tells it — and nothing
+  of what was read. Unlike most calls it is also kept: the time of each device's last write
+  (`reads_updated_at`) is stored with the slot, so it is on disk and in the host's snapshots until
+  the next write or the device's removal. No sealed-sender path is involved, so nothing on the
+  anonymous path is linked to the account. Writes are rare (`ReadsSyncRule`: only when something was read; on the Mac on a
+  jittered timer, never at the moment focus changes; on iOS when the app goes inactive; at most
+  every 5 minutes, 20 while in front), capped at 64 KiB and rate-limited (20 writes per device
+  per hour); the core has its own budget of 6 per 10 minutes. The user can turn it off (Privacy →
+  "Sync what I've read").
+- **What it can do.** Only a current sibling's own key can produce a slot that is taken, and an
+  older slot cannot be served again, so a removed device that kept the account key — even with
+  the host's help — cannot write one, and the host cannot roll a device's markers back. Within a
+  genuine slot a receiver still moves a marker only FORWARD and ignores one dated more than 10
+  minutes ahead. The host can also withhold a slot or serve the last one again; the latter is
+  refused, the former only delays read sync. A device's generation only ever goes UP on a
+  reader (audit L2, next version): a host that lists a lower one again cannot make the install
+  a restore replaced count as current.
+- **A removed device loses the account key.** When a device leaves the account (removed here,
+  removed by a sibling, or no longer listed), every remaining device replaces the account key
+  with a fresh random one at the next *epoch* and sends it, sealed, to the remaining verified
+  siblings only (`AccountKeyEpoch`, and inside `SiblingSync`, below); each puts its device name
+  up again under it, and writes its next read slot under it. Between two keys the higher epoch wins, at the same epoch the
+  smaller key, so concurrent rotations converge. A key is taken only from a current verified
+  sibling, never one more than 2^20 epochs ahead. The last two keys are kept for *opening*
+  names and slots written before a sibling caught up, for 7 days after they were replaced;
+  nothing is ever sealed with them, and after that nothing sealed under them is opened.
+  **Limits:** what was written before the removal stays readable to that device (and the
+  host); so does what a sibling writes in the window before it gets the new key. Within the
+  7 days the removed device (with the host) can also plant a device name under an old key
+  (slots are signed, so it cannot plant one).
+  **A sibling still on 0.54** cannot read `AccountKeyEpoch`. It takes the new key only if it
+  happens to be smaller (about half the time at the first rotation, less after each one it
+  takes); otherwise it shows the updated devices as unnamed at once, and it keeps sealing its device name under
+  the old key until it updates, so the removed device (with the host) can go on reading that
+  one device's name. After 7 days the updated devices stop showing that name (it reads as
+  unnamed) rather than show what the removed device can read. 0.54 writes no read slots, and
+  chats never use this key, so nothing else is exposed. An install a restore replaced (same
+  device, new install) is not treated as a removal and keeps the key.
+- **Compatibility.** A host before this version has no slot and answers 404: read sync is simply
+  off there, quietly. A 0.54 client never reads or writes the slot and is unaffected.
+- **Story seen-state and the feed's "new posts" are NOT synced:** they stay in each device's
+  encrypted cache (`FeedUnread`), per skwod and account.
 
 ## Key backup (opt-in)
 
@@ -631,7 +785,7 @@ connection whose TLS proved the host's key — never from anything the host says
 ones only from sessions without relays, for 3 days. Everything but RFC 1918 / unique local addresses
 (port 1024 and up) and globally routable ones is refused. A private one is kept with the member's own
 address at the time (IPv4 exactly, IPv6 its /64), for 14 days, and tried only while the system's own
-address towards it is still that one: not on another network, a VPN or a mobile network, and not on a
+address towards it is still that one: not on another network, a tunnel or a mobile network, and not on a
 look-alike network with the same subnet unless it also gave this device the same address. What such a
 first packet carries: the protocol name `skwod/1` (QUIC Initial keys are public) and the sender's address
 and port, not the host's node id (iroh sends no SNI) and not who we are (our certificate goes out only
@@ -639,7 +793,8 @@ after the host's key is proved). They are kept in the device-only Keychain / the
 on sign-out, removal and erase, and are in no backup, log, link or sync. Turning relays off revokes
 first; the routes are read afterwards, from a sample already taken. *Residual:* a host can have its
 members send a few packets to addresses it names, as with any iroh host: its NAT-traversal candidates
-over a live connection are not filtered (its DHT record is, to globally routable addresses). And a host
+over a live connection are not filtered (its DHT record is, to globally routable addresses and, from the
+next version, to the allow-listed public relays an invite may name: audit 2026-12-03, L24). And a host
 that held an address for a while can give it up: whoever has it next may receive a first packet.
 
 ## The loopback front and other local processes (build 51)
@@ -680,9 +835,11 @@ re-arms a session a sign-out ended.
 **What a local process can and cannot do.**
 
 - *Guess or flood.* A connection must name the secret in its first request line within 3 s (1 s
-  when the waiting queue is three-quarters full) or it is closed; it is matched byte by byte as
-  it arrives and closed at the first byte that cannot start `METHOD /<secret>` (an oversized line
-  gets 431). At most 64 connections may wait to name the secret; a newcomer always gets in,
+  when the waiting queue is three-quarters full) or it is closed. The request line's shape is
+  checked byte by byte as it arrives, and the connection is closed at the first byte that cannot
+  belong to a well-formed `METHOD /<path>` line (an oversized line gets 431); the secret itself
+  is compared once, whole, without an early exit, when the line is complete
+  (`core/skwod-net/src/proxy.rs`, `strip_secret`). At most 64 connections may wait to name the secret; a newcomer always gets in,
   evicting the oldest idle one, else the oldest still-incomplete one. Only connections that named
   the secret count against the 256-connection cap. A refused or evicted connection, an EOF, a
   reset or an unanswered challenge is never a verdict on the port (it is "slow", and retried).
@@ -765,6 +922,12 @@ subscribes and `GET /api/servers/:id/voice-state`. A private voice channel's par
 therefore never sent to members who cannot see it. A permission change applies from the next
 event and the next subscribe: a client that just lost access keeps what it was already shown
 until it reconnects. Media, media keys and who is speaking never pass through the server.
+The same look also removes from a room anyone who may no longer be in it (no longer a member,
+or no longer holding Connect on the channel through an override, a role or a channel change),
+within one poll (2 s while a call is going on). Kick and ban did this at once already; until
+the next version any other loss of access left the person in the call until they hung up
+(audit 2026-12-03, L19). Losing Speak alone does not remove anyone: the token minted before
+still lets them publish until it expires (10 minutes).
 Identities the SFU lists that are not members of the server are dropped.
 
 **Where a call may connect (build 52).** The call server's address comes from the host, and a
@@ -776,6 +939,9 @@ host says (its voice settings included) as an allowance:
 - the address is read by a standard (WHATWG) URL parser; anything ambiguous — non-ASCII,
   whitespace, backslashes, percent-encoding or a user name in the host part — is refused;
 - the core's own tunnel address (the p2p call path) is accepted as it is;
+- anything else must be TLS (`wss` / `https`; next version, audit L9): a cleartext address would
+  carry the call token and the signalling past every network on the way. The one exception is the
+  Mac's own loopback call server, below;
 - an IP address is accepted only when it is global unicast (the transport's own rule; every
   IPv6 form with an IPv4 address inside it, other than `::ffff:a.b.c.d`, is refused). The one
   exception: a Mac signed in to the server it hosts itself, at `127.0.0.1`, reaches that
@@ -825,7 +991,9 @@ requests to addresses it chooses.
     rows may be announced under each — are Keychain items under the cache key's rule (build 45
     kept them in the app-group preferences, a plain plist), and are deleted while app lock is on
     or previews are off, when nothing reads them. The app-group preferences hold settings,
-    message ids and timestamps only.
+    message ids and timestamps, and (audit L34) the ids of conversations — as notification
+    thread keys and in the per-conversation sound memory — which for a direct message include
+    the contact's user id. No names, no text.
   - **One value is readable before first unlock**: until when *every* signed-in skwod is muted
     as a whole (a time in an unprotected file — no skwod, no conversation). Only while it runs
     does a restarted phone nobody has unlocked show the passive line; a single muted skwod or
@@ -856,6 +1024,22 @@ requests to addresses it chooses.
   Group / keychain group shared with the notification service extension, and nowhere else.
 - **Android:** the SQLCipher key lives in `EncryptedSharedPreferences` under an Android Keystore
   master key (StrongBox when available, else TEE).
+- **A cache that does not open is never deleted (next version, audit M2).** Only SQLite's "file
+  is not a database" under the stored key counts as a wrong key; then the file (with its side
+  files) is moved aside to `<cache>.unreadable`, or `<cache>.unreadable-<n>` when that is taken —
+  an earlier set-aside copy is never replaced — and the app tells the user. A cache that is
+  busy or locked (the notification extension holds it), an I/O error or a damaged journal fails
+  the open instead, and it is tried again later: nothing is set aside. Erasing the device (or a
+  skwod) deletes every set-aside copy too, since each still holds a keyed identity, and they are
+  kept out of backups like the cache.
+- **A saved state that does not parse is never overwritten (next version, audit M3).** A state
+  from a newer build, a downgrade or damage is copied, inside the same encrypted cache, to a
+  side slot of its own (`engine-state.unreadable`, then `-1`, `-2`…, never replaced) before
+  anything else can be stored, and the reset is recorded so the app tells the user that this
+  device starts again (link or restore). If the copy cannot be made, the cache is not used.
+- **What the apps may keep beside the core.** The apps' own key-value calls share the cache's
+  table with the core, but cannot read or replace the core's backup-key configuration or its
+  `trust|` pins (next version, audit L10).
 
 ## Upgrading from builds ≤ 40
 
@@ -881,7 +1065,7 @@ Android):
   the device can revoke it at the gateway without the server's cooperation. `docs/PUSH.md` is
   the contract. The row is tied to the session: logout, session expiry, account deletion
   (cascade) and device removal delete it. Removing a device removes that device's rows only.
-- **Transition (builds ≤ 45).** Older apps hand the server their raw tokens
+- **Transition (builds ≤ 44).** Older apps hand the server their raw tokens
   (`apns_token`, `voip_token`, `topic`, optional `wake_tag`) and the server wakes with them.
   Both shapes are accepted until the steps in `docs/PUSH.md` "Plan to drop raw tokens" are
   done. While that lasts, three things from the 2026-11 audit stay true for raw rows: the same
@@ -898,11 +1082,18 @@ Android):
   at registration, at startup and again each time a wake is about to be sent.
 - A wake is `POST <gateway>/v1/wake {"credential","kind"}` and nothing else: no server
   identity, sender, channel, message id or content, no identifying header. (For a raw row:
-  `{"token","kind","topic"}` plus the optional `tag` the device chose.) A failed wake is
-  retried once after a jittered pause.
-- **Android through FCM.** The FCM path is in the gateway; the Android app turns it on in a later
-  app update, and until then every Android phone uses its persistent connection and nothing
-  about Skwod goes through Google. When on, the gateway sends a *data-only* FCM message (no
+  `{"token","kind","topic"}` plus the optional `tag` the device chose; the publisher's gateway
+  refuses that shape with `410` since the 2026-12-03 audit, M9.) A failed wake is retried once
+  after a jittered pause; the gateway does not count a wake the provider did not take, so the
+  retry is not refused by the burst limit (audit L27, from the gateway deploy that carries it).
+- **Android through FCM: on by default in the official build (0.54 and later).** The published
+  APK is the FCM build. On the first foreground with a Skwod open, the app creates an FCM token
+  and a Firebase Installation, with no prompt, and registers with the gateway. **To turn it
+  off:** Preferences, "Push through Google (FCM)": every credential is revoked, the FCM token and
+  the Firebase Installation are deleted, and the app keeps its persistent connection instead.
+  Signing out of a Skwod revokes only that Skwod's credential; the FCM token and the
+  Installation stay until the switch is off. Builds made without the Firebase values (your own,
+  or F-Droid-style) contain no Firebase code. The gateway sends a *data-only* FCM message (no
   `notification` block, no collapse key) carrying only `kind` and `skwod_cred`; the device's
   `tag` stays sealed in the credential. The app decrypts and builds the notification itself.
   Google sees the FCM token, the package, priority, TTL and time of each message, and its data:
@@ -932,7 +1123,10 @@ Android):
   0–750 ms (a call: 0–150 ms); then comes a quiet period (20 s / 5 s), and whatever arrived
   during it is ONE more wake after a random 1.5–6 s (a call: ≤ 0.4 s). So one registration is
   woken at most about every 21–26 s while a chat is busy — some 23–28 times in ten minutes —
-  which is under the gateway's budget for one credential (30 per ten minutes).
+  which is under the gateway's budget for one credential (30 per ten minutes). This is the
+  gateway path. A host that set its own APNs/FCM keys and has devices registered with direct
+  tokens (no shipped app registers that way) sends those one push per message, at once, with
+  no coalescing or jitter (`server/src/messages.rs`; audit 2026-12-03, L20).
 - **A device is not woken for an event it is handed in-band and reads.** *Handed*: a socket
   of that install is subscribed to the event's topic — an open socket that is not (a
   conversation it has not subscribed to yet, or a socket that subscribed to nothing) silences
@@ -969,12 +1163,17 @@ Android):
 ## The host admin page
 
 A separate listener (default `127.0.0.1:3477`), not part of the API router — it cannot be reached
-over p2p or through a reverse proxy in front of the API. In containers it listens on the LAN
-behind a one-time token printed to the container log. It can start/stop hosting, show and mint
+over p2p or through a reverse proxy in front of the API. In containers it binds `0.0.0.0:3477`,
+but who may use it is `SKWOD_ADMIN_ACCESS`: `local` (the default) refuses every peer that is not
+on the machine itself, whatever the bind or port publishing, and lets it in with a one-time token
+printed to the container log (or the admin password); `lan` lets anyone who can reach the port
+try, and then only with the admin password (12+ characters, required; there is no one-time token
+in that mode). It can start/stop hosting, show and mint
 invites (friend invites it mints still need the owner's approval in the app), switch local
 discovery, and show counts. It cannot read content (nobody can) and shows no member identities.
-On a LAN it is plain HTTP: someone sniffing that LAN while you type the token could take over the
-page — and with it, before the owner has signed up, the owner invite. Claim the server right away.
+In `lan` mode it is plain HTTP: someone sniffing that LAN while you type the password could take
+over the page — and with it, before the owner has signed up, the owner invite. Claim the server
+right away.
 
 ### What a message looks like to the server
 
@@ -994,6 +1193,10 @@ What the server can still tell about channel traffic, beyond the routing metadat
 - **Size and timing** of each envelope. Pairwise and channel messages alike are padded to
   160-byte buckets before encryption (`skwod-crypto/src/padding.rs`, applied in `store.rs` to both
   the sealed-sender and the sender-key path), so a length reveals a bucket, not a message length.
+- **What a sent file says about itself (sender's choice, audit L32).** Photos and videos are
+  re-encoded or scrubbed before they leave. Any other file (a PDF, a document, an archive) is
+  sent as it is: its name, and whatever its own format records inside it (author, software,
+  edit history), go to the recipients — inside the encryption, so never to the host.
 - **That a message has attachments, how many, and their sizes.** A channel send names the blob
   ids it refers to so the server can link them — that link is what lets other members download
   the file, lets access follow channel permissions, and lets the file be deleted with the
@@ -1013,6 +1216,10 @@ What the server can still tell about channel traffic, beyond the routing metadat
   them, so their channel pictures are simply not fetched; that reveals nothing the host lacks. Own messages,
   system rows, rows this device could not decrypt and deleted ones are never prefetched, whoever
   wrote them (`AttachmentPrefetchRule`).
+- **Which videos a device downloads, and when** (Android). A video up to 30 MB is fetched when it
+  comes on screen, never on a metered connection or with Data Saver on (a tap still plays it), so
+  its download tells the host roughly when someone looked. That is the owner's choice
+  (`MediaPreview.videoLoadsOnSight`). Larger videos wait for a tap.
 - **Edits, deletions and reactions** are separate API calls and visible as such (the emoji is
   sealed; its keyed tag lets the server count equal reactions without learning which emoji).
 - **Which device of the author** sealed a message or an edit (`author_device_id`; readers need
@@ -1053,11 +1260,11 @@ itself went back to v2. Rows already in the local cache keep what was stored wit
 
 | Data | Kept until |
 |---|---|
-| Channel/DM message ciphertext, attachments (ciphertext), reactions | deleted by author/moderator, purged by a moderator, or the space/account is deleted |
-| Sealed mailbox envelopes | the device acknowledges them (deleted at once); undelivered: 30 days |
+| Channel/DM message ciphertext (and any mention list stored with it), attachments (ciphertext), reactions | deleted by author/moderator, purged by a moderator, or the space/account is deleted |
+| Sealed mailbox envelopes | the device acknowledges them (deleted at once from the live database; see the snapshot row below); undelivered: 30 days |
 | Sessions (token hash) | logout, or expiry: 30 days after the last use, at most 1 year after sign-in — swept every 5 minutes. A rotated token's predecessor: 5 minutes |
 | Attachment uploads never finished, or finished and never referenced (no channel link, no download token) | 24 hours |
-| Push registrations / tokens (gateway credentials, raw tokens of builds ≤ 45, direct tokens) | logout, session expiry, removal of that device, account deletion, or the gateway reporting the credential or token dead. Direct tokens: at most 8 per account |
+| Push registrations / tokens (gateway credentials, raw tokens of builds ≤ 44, direct tokens) | logout, session expiry, removal of that device, account deletion, or the gateway reporting the credential or token dead. Direct tokens: at most 8 per account |
 | Presence (`status`, `last_seen_at`) | the last socket closing sets offline at once; a heartbeat older than 3 minutes is cleared by the sweep and the timestamp erased |
 | Typing indicators | never stored (relayed in memory) |
 | Read states | while the user is in that space; orphaned rows are swept |
@@ -1066,7 +1273,8 @@ itself went back to v2. Rows already in the local cache keep what was stored wit
 | Used one-time prekeys | next sweep |
 | Dead invites (expired/revoked) | 7 days after they died |
 | Resolved join requests and abuse reports | 90 days |
-| Rate-limit keys (IP or node id) | in memory only, ≤ 1 hour, never logged |
+| Local database snapshots (`<data>/snapshots`, SQLite only, unencrypted, 0600 in the 0700 data folder) | daily copies: the newest 7 (one a day while the server runs); the copy taken before a migration: 30 days (until the next version, with no age limit: audit 2026-12-03, L18). Whatever was deleted on the live database, acknowledged sealed mail included, can remain in them that long |
+| Rate-limit keys (IP or node id) | in memory only, ≤ 1 hour, never logged; one exception: a source's share of a crowded mailbox (`sealed_src:<source>:<recipient device>`) is kept 24 hours |
 | Membership, roles, channel structure, public keys, usernames | while they exist (the social graph is server-visible — gap 2 below) |
 
 **Logs.** At the default level the server logs lifecycle events and errors only: no IP address,
@@ -1082,8 +1290,13 @@ they are connected to. Releases are published in one public place, the GitHub re
 `…/releases/latest/download/appcast.xml` on macOS (Sparkle) and `…/manifest.json` on Android. iOS
 updates through TestFlight / the App Store.
 
-**What GitHub is trusted for: availability, nothing else.** An update installs only if it carries
-the publisher's signature, made on the release machine with keys GitHub never holds:
+**What GitHub is trusted for: availability of updates, and first installs.** An update installs
+only if it carries the publisher's signature, made on the release machine with keys GitHub never
+holds (below). A **first install** is different: the site's download buttons fetch `Skwod.dmg`
+and `skwod.apk` from the same releases repository, and nothing the app already trusts can check
+them, because there is no app yet. Check a first download yourself against the signing
+identities under "Checking a first install" below, which are published here, in the source
+repository, not in the releases repository.
 
 - macOS: an EdDSA signature over the archive, checked against `SUPublicEDKey` in the app before
   anything is unpacked, plus Developer ID signing and Apple notarization.
@@ -1116,31 +1329,62 @@ host and port again on every hop.
 - *Freshness is bounded, not proven.* An old signed build that is still newer than yours can be
   served again ("you are being held back" looks like "nothing new"). On Android and iOS the
   signed statement expires after 120 days, and a manual check then says it cannot confirm you
-  are up to date; Sparkle has no such expiry on the Mac. Android below 13 cannot verify the
+  are up to date. Sparkle's feed has no expiry, so the Mac (next version, audit M13) also reads
+  the signed statement, which names the macOS build, on the same daily schedule and remembers
+  the newest one it has seen: an expired statement, one issued before or naming an older build
+  than one already seen, one that does not verify, or one naming a newer build that the feed
+  does not offer, shows "Can't confirm Skwod is up to date" — on automatic checks too. Android below 13 cannot verify the
   statement at all and is only told that a newer build exists.
 - *The signing keys are online.* They are files on the release machine and values in a secret
   store, not a hardware token or an offline signer; whoever steals them can sign an update.
 - *Builds are not reproducible.* A release names the commit it was built from inside the signed
-  statement, but nobody else can rebuild it and compare.
-- *Self-hosted Docker images are not published or signed yet.* Build the image yourself, or pin
-  a published one by digest and verify it (`docs/SELF-HOSTING.md`); never run a `:main` tag.
+  statement, but nobody else can rebuild it and compare. That commit is the publisher's private
+  monorepo commit; the public source of the same build is the `skwod-v<n>` tag of
+  `FlayrLabs/skwod` (the export of that commit), which the release notes name.
+- *Self-hosted Docker images are published and cosign-signed* (`ghcr.io/flayrlabs/skwod-server`,
+  keyless, by the source repository's release workflow). A tag is only a name the registry can
+  move: pin by digest and check the signature with `deploy/verify-image.sh`
+  (`docs/SELF-HOSTING.md`, `docs/UNRAID.md`), or build the image yourself. Anyone with write
+  access to the image package could push a tag; only the release workflow can produce a
+  signature that check accepts.
+
+**Checking a first install.** The official signing identities, as published here:
+
+| What | Identity |
+|---|---|
+| Android apk signing certificate, SHA-256 | `5a:a6:3f:f4:af:89:29:87:e3:1a:e7:80:c0:76:f7:83:bd:e8:98:68:4a:6e:a2:cc:86:95:8b:85:ef:34:05:1f` |
+| Apple Developer ID (Mac app and DMG) | `Developer ID Application: Flayr Labs LLC (NRNU83UJ68)`, Team ID `NRNU83UJ68` |
+
+- Android: `apksigner verify --print-certs skwod.apk` must show exactly one signer with that
+  SHA-256 (Android's own installer then refuses any update with another certificate). The same
+  value is in `web/site.config.js` and the site's `assetlinks.json`.
+- Mac: `codesign -dv --verbose=2 /Applications/Skwod.app 2>&1 | grep TeamIdentifier` must say
+  `NRNU83UJ68`, and `spctl --assess -vv /Applications/Skwod.app` must say "Notarized Developer
+  ID". Gatekeeper alone accepts any Developer ID, so the Team ID is the check that matters.
 
 **What an update check reveals.** A check is one anonymous download of a public file. It sends no
 account, device identifier, Skwod address or anything about what the app is used for — but, like
 any request, it shows GitHub (and whoever watches the network path) **the device's IP address and
 that it runs Skwod**, with the app's user agent, which on macOS includes the installed version.
-With automatic checks on this happens **once a day** (plus, on Android, when the app is opened
-while a newer build is already known). Downloading an update is a second request of the same kind.
+With automatic checks on this happens **once a day** (on the Mac, two such downloads: the feed
+and the signed statement). On Android, with the self-updater in the
+build, opening the app also checks when an hour has passed since the last check, and whenever a
+newer build is already known. Downloading an update is a second request of the same kind.
 
 **Turning it off.** "Check for updates automatically" (Profile on macOS, Settings on Android) is
 on by default; switching it off stops all background contact with GitHub. Nothing is then fetched
 until the user chooses "Check for updates". Someone who does not want GitHub to see their address
-at all should switch it off and fetch releases over a VPN or Tor; a build that is never updated
+at all should switch it off and fetch releases over Tor; a build that is never updated
 does not get security fixes, so this is a trade to make deliberately.
 
 ## Non-negotiable invariants
 
-1. No code path sends plaintext content or private key material to the server.
+1. No code path sends plaintext content or private key material to the server. One stated
+   exception: an abuse report's optional **note** (text the reporter writes for the person who
+   runs the skwod) is sealed to the instance owner's devices when this device has a verified
+   owner, and otherwise stored by the server as typed (`skwod-sync/src/engine/content.rs`,
+   `report`). A reported message's text is never sent that way: without a verified owner it is
+   left out, and the app says so.
 2. Voice/video fails closed.
 3. No session without a post-quantum KEM.
 4. Notifications never carry plaintext.
@@ -1152,6 +1396,18 @@ does not get security fixes, so this is a trade to make deliberately.
    deletes what this device holds or changes whom it trusts.
 
 ## What the server cannot do to local state (build 45)
+
+Next version (shipping audit, 2026-12-03):
+
+- **Backdate a direct message.** A reply (like a plain direct message) is filed by when it
+  arrived on this device; the time its sender claims is kept beside it and shown, but cannot move
+  it up the history (audit L7).
+- **Fill the screen with its own text.** When a send fails, the host's own sentence is shown as
+  one line of at most 160 characters, with no control or direction-changing characters
+  (audit L8).
+- **Point a member at a local service through a moved address.** A signed address record must
+  name a public origin: an IP literal must be global unicast, however it is written, and a name
+  must not be single-label or under a local suffix (audit L10).
 
 Each of these was possible in build 44 (the audit's High and Medium findings):
 
@@ -1170,7 +1426,17 @@ Each of these was possible in build 44 (the audit's High and Medium findings):
 - **Bring back a removed device.** A removal is enforced when it arrives: the device stops being a
   sibling (or a contact's live device) at once, and its identity is not re-admitted by a re-listed
   row, a replayed link signature, a sibling's old set or a link bundle. Removals are re-sent to
-  every sibling until acknowledged. (To a contact they are sent once; a host that drops that
+  every sibling until acknowledged — and the acknowledgement covers ALL of it (audit M1, next
+  version): the sibling set, the removals and the account key at its epoch travel in ONE
+  envelope (`SiblingSync`), answered by `SiblingSyncAck` carrying a digest of exactly that
+  content. Only an acknowledgement matching what the device would send now ends the re-sends; a
+  stale one (from before a further removal or key change) ends nothing, and the old
+  `SiblingsAck` (which a host could let through while dropping the rest of the burst) ends
+  nothing at all. There is no attempt cap: re-sends back off from 2 minutes to every 6 hours
+  and stop only on that acknowledgement or when the sibling leaves the account. (A sibling still
+  on 0.54 cannot read `SiblingSync`; it is sent the old messages too, and is re-sent every few
+  hours until it updates.) A restored device that removes a sibling it has not confirmed yet
+  replaces the account key as for any other departure (audit L5). (To a contact they are sent once; a host that drops that
   deposit leaves the contact relying on the directory rules — the device is held as unvouched
   once its row has been seen missing.)
 - **Erase channel history.** A channel clear, and the deletion of a message a device already
@@ -1274,7 +1540,13 @@ Stated plainly; none of these is hidden by the design above.
   and the host has not approved it, or it was removed from everywhere — reaches only its own
   account and devices, its own mailbox, invite redemption and the instance's public identity
   (`server/src/admission.rs`, deny by default). No lookup, no conversations, no key directory,
-  no sender certificate, no push registration, no storage.
+  no sender certificate, no push registration, no storage. To draw an empty home screen it may
+  also read (GET only) its server, conversation, block and ring lists, the instance limits and
+  update notes, all of which are empty or public for it. It keeps a WebSocket, because that is
+  where `join_approved` arrives, but may subscribe only to its own `user:` topic, and a frame
+  from it may be at most 4 KiB (64 KiB for a member; anything larger closes the socket, judged
+  from the frame header before the payload is read). Until the next version the WebSocket took
+  axum's defaults, 64 MiB a message, from any signed-in account (audit 2026-12-03, M4).
 - **Invites are used up by signups.** One account per use; and at most
   `SKWOD_INVITE_PENDING_SIGNUPS` (10) accounts created with one invite may be unadmitted at once.
 - **Lookup, conversations and keys need a relationship**: a shared server, or a conversation in
@@ -1286,6 +1558,79 @@ Stated plainly; none of these is hidden by the design above.
   group conversation from non-contacts is held as an invitation; a 1:1 message from any account
   the host delivers is listed (name marked unverified) and notified. On an honest host the
   rules above mean such a message can only come from someone who shares a server with you.
+- **A removed author keeps no hold on what they posted (next version).** Editing, attaching to
+  and deleting one's own channel message all need current membership: a kicked or banned author
+  can no longer tombstone the messages a moderator acted on (until this version, delete checked
+  authorship only).
+- **Blocks hold on every legacy DM write (next version).** On the conversation REST routes a
+  block between the two sides of a 1:1 refuses edits and reactions as it refused sends, and an
+  edit needs the author to still be in the conversation. A group conversation can be left
+  (`POST /api/dms/:id/leave`); afterwards nothing in it is listed for, delivered to or taken
+  from the one who left (audit 2026-12-03, L14). The shipped apps carry DM content in the
+  sealed mailbox, so this governs stored rows and other clients.
+
+## The apps' connection to the host: plaintext and redirects
+
+The core refuses to send anything over plain `http://` to a host that is not a loopback
+literal (`skwod-sync/src/client.rs`, and `ws://` likewise in `realtime.rs`). That check is made
+on the server address, so from the next version the core's HTTP client also **follows no
+redirects**: a skwod answers every route itself and sends none, and a followed redirect sent
+the request on to wherever the `Location` header pointed, an `http://` address included,
+without that check (a `307`/`308` repeats the method and body, which at sign-in is the
+password). A `3xx` is now an error. (Test: `a_redirect_is_never_followed_so_nothing_reaches_its_target`.)
+The **Apple app's own direct requests to a host** follow no redirect either from the next version
+(`NoRedirects`: `RawSink.data`, the attachment store, the local host's owner calls, the realtime
+socket). Measured (`NoRedirectsTests`): URLSession drops `Authorization` when it follows a
+redirect, but keeps the request's other headers (a DM attachment's download token, the rotation
+key at logout) and, for a `307`/`308`, the method and body; Apple's App Transport Security
+refuses plain `http://` except on the local network. The Android app's direct requests
+(`HttpURLConnection`, the realtime `OkHttpClient`) still follow redirects, by their documented
+defaults (read, not measured): within the same scheme for `HttpURLConnection`, across
+`http`/`https` for OkHttp, dropping `Authorization` when the host changes but keeping the other
+headers. Refusing them is requested of its maintainer
+(`apps/android/CHANGES-FOR-MAINTAINER-NEXT.md`). Requests that are not to a host (the public
+update manifest, the music search) are unchanged.
+
+**The session token travels in the `Authorization` header only.** Until the next version the
+WebSocket upgrade (`server/src/ws.rs`), the one route that did, also took it as a `?token=`
+query parameter, and a token in a URL lands in reverse-proxy and access logs. The server now
+ignores a query token and refuses the upgrade without the header (401). Every client has sent
+the header since July 2026 (the Apple and Android apps, the core's realtime client; builds older
+than `MIN_BUILD` 43 cannot use the server at all), and no REST route ever took a query token.
+(Test: `a_token_in_the_query_string_is_not_accepted`.)
+
+The **held queue's "read once" memory** (`peeked`, build 55). What it is for: a message from a
+listed but unvouched device is read for the hold by `sealed_peek`, which then undoes everything
+(no session, no identity, no consumed one-time or Kyber prekey, nothing in the last-resort replay
+memory). libsignal's own replay protection therefore never saw it, and without this memory the
+host could deliver it again to be held again, and, once the device is accepted, have it read a
+second time through the ordinary path (a duplicate message, a new session, and the re-sent
+sender keys a "replaced" session triggers). For everything read through the ordinary path,
+libsignal itself refuses a replay: a `SignalMessage` whose counter was used, or a PreKey message
+for a session it already holds, is a duplicate (`CryptoError::Duplicate`), which the engine
+drops without a repair or resend request.
+
+From the next version the memory is keyed on what libsignal **authenticates**, not on wire bytes
+(`OpenedEnvelope::replay_digest`): the sender and key the certificate names, the inner message's
+type and the inner `PreKeySignalMessage` / `SignalMessage` bytes, all decrypted from the sealed
+layer's authenticated ciphertext. A host can re-encode the outer layer without libsignal noticing
+(the low nibble of the version byte, protobuf field order, unknown or repeated fields,
+non-minimal varints); every such copy has the same digest. The check is made right after the
+outer layer is opened, which changes nothing, and before anything else happens: no directory
+look-up, key-change notice, hold, decrypt, repair or resend. (Tests:
+`a_held_envelope_stays_spent_however_its_outer_layer_is_re_encoded`,
+`a_re_encoded_envelope_has_the_same_replay_digest`.)
+
+Limits, stated plainly: entries written by earlier builds are digests of the wire bytes (all of
+them, or all but the version nibble) and still match only those bytes; they are looked up, never
+written any more. The memory keeps the newest 1024 entries, so a replay of a message held longer
+ago than that is read again (held, or delivered once more after acceptance).
+
+Not covered by this: the id a "couldn't decrypt" placeholder and its resend request name an
+envelope by (`envelope_id`) is a hash of its wire bytes, because the sender derives the same id
+from what it sent. A host that re-encodes an envelope that genuinely failed to decrypt can make
+another placeholder and another resend request for it; the sender does not know that id and
+resends nothing. Fixing it needs a change in what both sides name.
 
 ## Second audit pass (build 45): what changed, and what needs the apps
 
@@ -1298,7 +1643,11 @@ an older generation, or to a device that is gone, is refused on **every** authen
 re-check, and at once when the account's devices change), for blob downloads, voice and p2p
 standing. It reaches only what explains or repairs: `GET /api/auth/me`, its own device list,
 `bind`, `rekey` (which is then a recovery request), the link-request routes and `register`
-(`server/src/auth.rs`, `stopped_install_allows`, deny by default). On a re-key the old
+(`server/src/auth.rs`, `stopped_install_allows`, deny by default), plus update notes and the
+instance's public identity routes (the same short list as the waiting room's; until the next
+version every `GET /api/instance/*`, the LAN-discovery key included: audit 2026-12-03, L13).
+A removed device's open WebSocket is closed as the removal is announced, not at the next
+60-second re-check (tested from the next version, audit L21). On a re-key the old
 install's push registrations are deleted, and `device_rekeyed` (with the new `generation`,
 which the device directory now lists) goes to the account's devices, the members of its
 servers and its DM partners.
@@ -1313,6 +1662,10 @@ servers and its DM partners.
   password alone then reaches only link / restore / bind). Build-45 apps bind before their
   first request (`bind_session`). `SKWOD_REQUIRE_BOUND_SESSIONS=0` is the operator's way out
   while members are on older builds: update the host first, then everyone, then remove it.
+  While it is off, and also while the account has a `legacy_unbound` device or no device a
+  session could be bound to, a session bound to no device reaches everything and is tied to no
+  device, so removing a device does not end it (audit 2026-12-03, L21, not changed: the server
+  cannot tell which install holds such a session). It ends with a password change or sign-out.
 
 **The approval gate (server H-2).** A denial is final for that invite (asking again answers
 409 and notifies nobody). Join requests and approvals count against `max_uses` and the
@@ -1352,7 +1705,11 @@ swept every minute. An upload chunk is refused from its headers before its body 
 attachment needs a live message, participation and no block. Backup history keeps the newest
 8 contents per recovery key and at most 24 MiB per account (over that an upload is refused,
 never evicting an older key's blobs). An unauthenticated sealed deposit stops looking up after
-16 misses.
+16 misses. A recipient device takes 600 deposits a minute from everyone together and at most
+150 of them from any one source (network address or p2p node); a refused deposit counts
+against neither. Until the next version one anonymous depositor holding the delivery key
+could take all 600, and its refused attempts kept the bucket full, so honest senders were
+answered "busy" (audit 2026-12-03, L17). *Residual:* four or more sources together still can.
 
 **Sign-in lockout (p2p P6).** The per-account window (10 a minute) counts failed attempts
 only, so the owner's own sign-ins never use it up. *Accepted residual:* ten wrong passwords a
@@ -1360,9 +1717,15 @@ minute against a name still hold that name's NEW sign-ins off for that minute �
 protects the password; existing sessions are unaffected. The proof-of-work difficulty rises
 one bit per doubling of the spent-stamp record beyond 1/64 full (20 → 26 bits); the host says
 how much in `x-skwod-pow-bits`. A build that cannot do more than 20 bits cannot sign in over
-p2p while a flood lasts.
+p2p while a flood lasts. Password and PIN hashing (sign-up, sign-in, password change, the
+registration-lock PIN) runs on the blocking pool, at most as many at once as the machine has
+cores (capped at 4); a request that waits more than 10 s for a slot is answered 429. Until the
+next version it ran on the async workers with no ceiling, so on a host reachable over TCP a
+sign-in flood from many addresses could slow every other request (audit 2026-12-03, L15).
 
-**p2p admission (P1–P3).** See [P2P.md](P2P.md#abuse-limits-without-ips).
+**p2p admission (P1–P3).** See [P2P.md](P2P.md#abuse-limits-without-ips). The connection
+stamp stays at 18 bits; from the next version a full record of spent connection stamps gives
+way instead of refusing newcomers (audit 2026-12-03, M7; the residual is in P2P.md).
 
 **A host cannot reach outside its skwod through the loopback proxy (P5).** The proxy drops
 `Set-Cookie` and `Cookie` and keeps a `Location` only when it is a path on the same skwod.

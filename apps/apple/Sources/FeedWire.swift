@@ -15,6 +15,12 @@ struct MusicTrack: Identifiable, Hashable, Codable {
     var artworkURL: URL?
     var previewURL: URL?
     var appleMusicURL: URL?
+    /// The explicit edition of a song (the "E" badge). Optional on the wire and written only
+    /// when true, so a clean or unrated song's JSON is exactly what it was, and older apps
+    /// (both platforms ignore keys they don't know) read the card as before.
+    var explicit: Bool? = nil
+
+    var isExplicit: Bool { explicit == true }
 }
 
 /// A music card arrives inside a MESSAGE, so its three URLs are whatever the sender typed. Loading

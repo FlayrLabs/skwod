@@ -752,6 +752,36 @@ async fn a_group_dm_of_three_reaches_every_device_of_every_member() {
     assert!(!dm_texts(&w.phone, &group).await.contains(&"just for carol".to_string()));
 }
 
+/// The owner's report (0.54): the Mac open on the desk, the phone in a pocket shows nothing.
+/// Alice's Mac is online and syncs everything as it arrives; her phone only runs what the
+/// notification extension runs (`process_notification_inbox`, then reads). A DM and a channel
+/// message from Bob must come back readable on the phone all the same: nothing the Mac fetched,
+/// acknowledged or read takes them away from the phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phones_extension_reads_new_messages_while_the_mac_is_online() {
+    let Some(w) = world().await else { return };
+    let convo = w.bobs.open_dm(w.alice.clone()).await.unwrap();
+    let dm = w.bobs.send_dm(convo.clone(), w.alice.clone(), String::new(), "are you there?".into()).await.unwrap();
+    let post = w.bobs.send_channel_message(w.channel.clone(), "meeting moved to 3".into()).await.unwrap();
+    // The Mac, in front: it takes its mail, its DMs and the channel at once.
+    for _ in 0..2 {
+        let _ = w.mac.process_control_inbox(w.alice.clone()).await;
+        let _ = w.mac.sync_dms().await;
+        let _ = w.mac.fetch_channel_messages(w.channel.clone(), w.alice.clone()).await;
+    }
+    assert!(dm_texts(&w.mac, &convo).await.contains(&"are you there?".to_string()));
+    assert!(texts(&chat(&w.mac, &w.channel, &w.alice).await).contains(&"meeting moved to 3".to_string()));
+    // The phone, woken: the extension's path only.
+    w.phone.process_notification_inbox().await.expect("the extension syncs the mailbox");
+    let row = w.phone.history(format!("dm:{convo}")).await.into_iter().find(|m| m.message_id == dm);
+    assert_eq!(row.as_ref().and_then(|m| m.content.as_deref()), Some("are you there?"), "the DM is on the phone: {row:?}");
+    assert!(!row.unwrap().is_undecryptable);
+    let rows = w.phone.fetch_channel_messages(w.channel.clone(), w.alice.clone()).await.expect("fetch");
+    let row = rows.iter().find(|m| m.message_id == post);
+    assert_eq!(row.and_then(|m| m.content.as_deref()), Some("meeting moved to 3"), "the channel message is readable on the phone: {row:?}");
+    assert!(skwod_core::message_notifies("meeting moved to 3".into()) && skwod_core::message_notifies("are you there?".into()));
+}
+
 // ---- 4. channel clear ----
 
 #[tokio::test(flavor = "multi_thread")]

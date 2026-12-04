@@ -104,20 +104,22 @@ struct GameSync {
     }
 }
 
-// MARK: - Chess wire model
+// MARK: - Chess
 
-/// A full board snapshot — chess sends the whole state on each move (tiny, and last-write-wins by
-/// `seq` makes the rare double-move race resolve deterministically). Seats carry real user ids so
-/// each device knows which color it may move.
-struct ChessSnapshot: Codable {
-    var seq: Int
-    var cells: [String]     // 64 entries row-major, "" empty or e.g. "wp","bk"
-    var turn: String        // "white" | "black"
-    var white: String?      // user id in the white seat (nil = open)
-    var black: String?      // user id in the black seat (nil = open)
-    /// Who produced this snapshot (the mover's user id) — a device-consistent tiebreak so two
-    /// clients that reach the same `seq` from a simultaneous move converge on the SAME winner.
-    var by: String?
+// The chess wire model (`ChessSnapshot`, v1 and v2) and the rules that turn received snapshots
+// into one agreed game live in ChessWire.swift (Foundation only, so the logic tests compile them).
+
+extension GameSync {
+    /// Every chess snapshot on the channel, with its authenticated author: the core marks this
+    /// account's own rows "__me__", which is `me` here. Never the snapshot's own `by` claim.
+    func fetchChess() async -> [ChessEvent] {
+        guard let me = app.session?.userId else { return [] }
+        return await fetch(ChessSnapshot.self).compactMap { m in
+            guard m.event.cells.count == 64 else { return nil }
+            let author = m.mine ? me : m.authorId
+            return author.isEmpty ? nil : ChessEvent(snapshot: m.event, author: author)
+        }
+    }
 }
 
 // MARK: - Whiteboard wire model

@@ -448,6 +448,28 @@ pub async fn evict_from_server_rooms(state: &AppState, server_id: &str, user_id:
     }
 }
 
+/// Remove each (room, identity) from the SFU now (`RoomService/RemoveParticipant`). Best effort:
+/// the voice-state reconciler calls this for whoever is in a room without Connect on its channel
+/// any more (audit 2026-12-03, L19), and asks again at its next look if one did not take.
+pub(crate) async fn remove_participants(state: &AppState, who: &[(String, String)]) {
+    let Some((api_key, api_secret, url)) = livekit_admin(state).await else { return };
+    let Some(base) = livekit_http_base(&url) else { return };
+    let mut builder = crate::outbound::client().timeout(std::time::Duration::from_secs(5));
+    if url.starts_with("ws://") {
+        builder = builder.no_proxy();
+    }
+    let Ok(http) = builder.build() else { return };
+    for (room, identity) in who {
+        let admin = admin_token(&api_key, &api_secret, json!({ "room": room, "roomAdmin": true }));
+        let _ = http
+            .post(format!("{base}/twirp/livekit.RoomService/RemoveParticipant"))
+            .bearer_auth(admin)
+            .json(&json!({ "room": room, "identity": identity }))
+            .send()
+            .await;
+    }
+}
+
 /// LiveKit API key, secret and signaling URL, when voice is configured (and, for the managed
 /// LiveKit, currently up).
 pub(crate) async fn livekit_admin(state: &AppState) -> Option<(String, String, String)> {

@@ -185,6 +185,21 @@ async fn fake_livekit(room: String, people: std::sync::Arc<std::sync::Mutex<Vec<
                 }
             }),
         )
+        .route("/twirp/livekit.RoomService/RemoveParticipant", {
+            let (room, people) = (room.clone(), people.clone());
+            post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let (room, people) = (room.clone(), people.clone());
+                async move {
+                    match grant(&headers).await {
+                        Some(g) if g["roomAdmin"] == true && g["room"] == room.as_str() && body["room"] == room.as_str() => {
+                            people.lock().unwrap().retain(|p| p["identity"] != body["identity"]);
+                            (StatusCode::OK, axum::Json(json!({})))
+                        }
+                        _ => (StatusCode::UNAUTHORIZED, axum::Json(json!({ "code": "unauthenticated" }))),
+                    }
+                }
+            })
+        })
         .route(
             "/twirp/livekit.RoomService/ListParticipants",
             post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
@@ -208,7 +223,7 @@ async fn fake_livekit(room: String, people: std::sync::Arc<std::sync::Mutex<Vec<
     addr
 }
 
-async fn put_secret(state: &AppState, name: &str, value: &str) {
+pub(crate) async fn put_secret(state: &AppState, name: &str, value: &str) {
     sqlx::query(
         "INSERT INTO instance_secrets (name, value, created_at) VALUES ($1, $2, 0)
          ON CONFLICT (name) DO UPDATE SET value = excluded.value",
@@ -243,7 +258,7 @@ async fn the_list_comes_from_the_sfus_room_service_and_a_new_socket_gets_it_at_o
 
     // A member's socket subscribing to the server's topic is handed the list right away.
     let addr = crate::basics_tests::serve(&state).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={}", w.owner)).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &w.owner)).await.unwrap();
     ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({ "type": "subscribe", "topic": format!("server:{}", w.server) }).to_string()))
         .await
         .unwrap();
@@ -263,7 +278,7 @@ async fn the_list_comes_from_the_sfus_room_service_and_a_new_socket_gets_it_at_o
     assert_eq!(got["topic"], format!("server:{}", w.server));
     assert_eq!(ids(&got["payload"]), vec![w.member_id.clone()]);
     // An outsider cannot subscribe to that topic at all (so is never handed it).
-    let (mut other, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={}", w.outsider)).await.unwrap();
+    let (mut other, _) = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &w.outsider)).await.unwrap();
     other
         .send(tokio_tungstenite::tungstenite::Message::Text(json!({ "type": "subscribe", "topic": format!("server:{}", w.server) }).to_string()))
         .await
@@ -353,7 +368,7 @@ async fn who_is_in_a_private_voice_channel_reaches_only_those_who_may_see_it() {
 
     // Replay on subscribe: the member is handed the open room only.
     let addr = crate::basics_tests::serve(&state).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={}", w.member)).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &w.member)).await.unwrap();
     ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({ "type": "subscribe", "topic": format!("server:{}", w.server) }).to_string()))
         .await
         .unwrap();
@@ -403,4 +418,29 @@ async fn the_channel_list_says_which_channels_the_member_may_read() {
     // Reading it really is refused.
     let (status, _) = send(&w.app, "GET", &format!("/api/channels/{staff}/messages"), Some(&w.member), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Audit 2026-12-03, L19: losing Connect on a voice channel (not by a kick or ban) left a member
+/// in the call until they hung up.
+#[tokio::test]
+async fn losing_connect_takes_a_member_out_of_the_call() {
+    let state = test_state().await;
+    let w = world(&state).await;
+    let people = std::sync::Arc::new(std::sync::Mutex::new(vec![participant(&w.member_id, "3", json!([])), participant(&w.owner_id, "2", json!([]))]));
+    let lk = fake_livekit(format!("skwod-{}", w.channel), people.clone()).await;
+    put_secret(&state, "livekit_api_key", "lk_testkey").await;
+    put_secret(&state, "livekit_api_secret", "test-secret-value").await;
+    put_secret(&state, "livekit_url", &format!("ws://{lk}")).await;
+    assert!(reconcile_once(&state).await);
+    assert_eq!(people.lock().unwrap().len(), 2, "both may be there");
+    // The server's default role loses Connect: the member (no other role) may not be in the call.
+    sqlx::query("UPDATE roles SET permissions = permissions & $1 WHERE server_id = $2 AND is_default = 1")
+        .bind(!crate::perms::CONNECT_VOICE)
+        .bind(&w.server)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    reconcile_once(&state).await;
+    let left: Vec<String> = people.lock().unwrap().iter().map(|p| p["identity"].as_str().unwrap().to_string()).collect();
+    assert_eq!(left, vec![w.owner_id.clone()], "the member is removed from the room; the owner stays");
 }

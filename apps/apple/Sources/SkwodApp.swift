@@ -9,7 +9,10 @@ final class AppState: ObservableObject {
     /// All workspaces the user has joined (persisted, tokens in Keychain).
     @Published private(set) var workspaces: [Workspace] = []
     /// The workspace currently in view.
-    @Published private(set) var current: Workspace?
+    @Published private(set) var current: Workspace? {
+        // A call is carried by the skwod it was started in, and by no other (`VoiceCallState`).
+        didSet { if call.inCall { perform(call.skwodChanged(to: current?.id, signedOut: current?.isSignedOut ?? true)) } }
+    }
     @Published var deviceId: String?
     @Published var restoring = true
     /// A security event the user must see: a contact's safety number changed, this device moved to
@@ -153,6 +156,7 @@ final class AppState: ObservableObject {
     /// and how far (unverified / known / verified).
     let contacts = ContactBook()
     private var contactsCancellable: AnyCancellable?
+    private var lockCancellable: AnyCancellable?
     // Live-sync bookkeeping (see LiveSync.swift).
     /// channel id → message ids announced by `message` events that still have to be fetched,
     /// decrypted and (if they turn out to be chat from someone else) notified about.
@@ -170,6 +174,7 @@ final class AppState: ObservableObject {
     /// `@EnvironmentObject app` recompose when an avatar arrives/changes.
     private var nestedCancellable: AnyCancellable?
     private var waitingCancellable: AnyCancellable?
+    private var openChatObserver: NSObjectProtocol?
 
     init() {
         reads.app = self
@@ -183,6 +188,36 @@ final class AppState: ObservableObject {
         E2E.startAccountDriver(self)
         #endif
         CallCoordinator.shared.app = self
+        // While locked nothing of the app is mounted, and neither is a call (`VoiceCallState`).
+        // A call answered while locked (the system call screen) connects once unlocked, as when
+        // the call lived in its view.
+        lockCancellable = AppLock.shared.$isLocked.removeDuplicates().sink { [weak self] locked in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                if locked { self.perform(self.call.appLocked()) }
+                else if let room = self.call.target, CallCoordinator.shared.session == nil {
+                    CallCoordinator.shared.startCall(room)
+                }
+            }
+        }
+        #if os(macOS)
+        // Every window closed (the app runs on in the menu bar): no call without a surface.
+        VoiceWindowRule.install(self)
+        #endif
+        // Next version: the "new" indicators and the dock badge; on the Mac, what "in front" means
+        // for notifications (`MacFocus`). A clicked notification is followed from here, not from a
+        // view: on the Mac every window may be closed while the app runs in the menu bar.
+        UnreadCenter.shared.bind(self)
+        #if os(macOS)
+        DispatchQueue.main.async { [weak self] in if let self { MacFocus.shared.bind(self) } }
+        #endif
+        openChatObserver = NotificationCenter.default.addObserver(forName: .skwodOpenChat, object: nil, queue: .main) { [weak self] note in
+            let info = note.userInfo as? [String: String] ?? [:]
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                Task { await self.openFromNotification(workspaceId: info["workspace"] ?? "", tag: info["tag"] ?? "", scope: info["scope"] ?? "", token: info["token"] ?? "") }
+            }
+        }
         store.takeDown = { [weak self] in
             self?.reconnectTask?.cancel()
             self?.stopInboxSync()
@@ -224,8 +259,15 @@ final class AppState: ObservableObject {
             .sink { [weak self] in self?.objectWillChange.send() }
         // The connection indicator reads P2PManager through `connection`.
         DirectRoutes.mayKeep = { [weak self] id in self?.workspaces.contains { $0.id == id && !$0.isSignedOut } == true }
-        p2pCancellable = P2PManager.shared.objectWillChange
-            .sink { [weak self] in self?.objectWillChange.send() }
+        // Only a change of state (direct, relayed, reconnecting, …) redraws the app: the health
+        // probe re-reads the latency every 5 s, and forwarding that redrew every view observing
+        // the app — the open conversation's rows among them — mid-scroll. The pill shows the
+        // latency itself (`ConnectionPill` observes P2PManager).
+        p2pCancellable = P2PManager.shared.$quality
+            .map { $0.mapValues(\.withoutLatency) }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
         networkObserver = NotificationCenter.default.addObserver(
             forName: .skwodNetworkChanged, object: nil, queue: .main
         ) { [weak self] _ in Task { @MainActor in await self?.connectionMayHaveChanged() } }
@@ -334,6 +376,10 @@ final class AppState: ObservableObject {
     /// the user unlocks; the conversation is there behind it.)
     func openFromNotification(workspaceId: String, tag: String, scope: String, token: String = "") async {
         var (workspaceId, scope) = (workspaceId, scope)
+        #if os(macOS)
+        // Clicked with every window closed (the app runs on in the menu bar): bring one back.
+        MacFocus.ensureMainWindow()
+        #endif
         // A redacted notification (app lock, previews off) carries only a token: resolved
         // once the app is unlocked, and an unknown one just leaves the app open.
         if !token.isEmpty {
@@ -358,30 +404,70 @@ final class AppState: ObservableObject {
 
     /// Who is in each server's voice room (build 47; `VoiceRoster`, fed by `voice_state`).
     @Published var voiceRoster = VoiceRoster()
-    @Published var activeCall: CallTarget? {
-        didSet {
-            if activeCall != nil, oldValue == nil { callWorkspaceId = current?.id }
-            if activeCall == nil, oldValue != nil {
-                callWorkspaceId = nil
-                CallCoordinator.shared.callSheetClosed()
-                #if os(iOS)
-                // The call that kept this install in-band is over and the app is not in
-                // front: from now on it is pushed — and the background steps a call skipped run
-                // now (the cache let go, socket closed, fronts suspect).
-                store.callMayHaveEnded()
-                if !appActive || store.phase != .active {
-                    pushPhase(.background)
-                    realtime.suspend()
-                    P2PManager.shared.suspendAll()
-                }
-                #endif
-                // A re-key the call delayed is done now.
-                if appActive { Task { @MainActor in await self.checkConnection(urgent: true) } }
-            }
+    /// The voice call this device is in, and whether its full view is up (`VoiceCallState`: the
+    /// call is app state and outlives every view; the "voice connected" panel / bar shows it).
+    @Published private(set) var call = VoiceCallState()
+    /// The room of the call that is on (connecting, connected or failed). nil = no call.
+    var activeCall: CallTarget? { call.target }
+    /// The full call view (a sheet). Closing it minimizes; it never ends the call.
+    var callViewShown: Bool {
+        get { call.fullView }
+        set { if newValue { call.openFull() } else { call.viewDisappeared() } }
+    }
+
+    /// Join a server's voice room (the Voice row; `showFull` for an answered ring). Already in
+    /// it: the full view opens. In another room: the user is asked first (`pendingCallMove`).
+    func joinVoice(serverId: String, showFull: Bool = false) {
+        guard !serverId.isEmpty else { return }
+        perform(call.join(CallTarget(serverId: serverId), workspaceId: current?.id, showFull: showFull))
+    }
+    /// "Move" / "Stay" in the confirmation that a join in another room asks.
+    func confirmCallMove(to room: CallTarget) { perform(call.confirmMove(to: room)) }
+    func cancelCallMove() { call.cancelMove() }
+    /// Leave the call (every surface's red button, the system call screen, a failed call closed).
+    func leaveCall() { perform(call.leave()) }
+    /// The call failed while the user may not be looking: the reason is shown, or — the app not
+    /// in front — the call is let go of.
+    func callFailed() {
+        #if os(iOS)
+        perform(call.failed(appInFront: appActive))
+        #else
+        // (The Mac keeps running behind other apps: the reason waits in the window.)
+        perform(call.failed(appInFront: true))
+        #endif
+    }
+
+    private func perform(_ effect: VoiceCallState.Effect) {
+        switch effect {
+        case .none, .askToMove: break
+        case .start(let room):
+            // Locked (a call answered on the system call screen): nothing connects, and no
+            // microphone opens, until the app is unlocked (the lock sink starts it then).
+            if !AppLock.shared.isLocked { CallCoordinator.shared.startCall(room) }
+        case .move(let room): CallCoordinator.shared.moveCall(to: room)
+        case .end: callEnded()
         }
     }
+
+    /// The call is over: disconnect now, and run what the call held off.
+    private func callEnded() {
+        CallCoordinator.shared.callEnded()
+        #if os(iOS)
+        // The call that kept this install in-band is over and the app is not in
+        // front: from now on it is pushed — and the background steps a call skipped run
+        // now (the cache let go, socket closed, fronts suspect).
+        store.callMayHaveEnded()
+        if !appActive || store.phase != .active {
+            pushPhase(.background)
+            realtime.suspend()
+            P2PManager.shared.suspendAll()
+        }
+        #endif
+        // A re-key the call delayed is done now.
+        if appActive { Task { @MainActor in await self.checkConnection(urgent: true) } }
+    }
     /// The workspace whose front carries `activeCall`.
-    private var callWorkspaceId: String?
+    private var callWorkspaceId: String? { call.workspaceId }
     func callIsIn(_ workspaceId: String) -> Bool { callWorkspaceId == nil || callWorkspaceId == workspaceId }
     /// `ForegroundRule`: the front that carries a connected call with a live audio session.
     private var callFrontExempt: String? {
@@ -418,6 +504,8 @@ final class AppState: ObservableObject {
         // delivering in-band to a process that is no longer listening — no push, no wake. An
         // explicit goodbye makes this install push-wakeable immediately. (A call keeps the
         // process running in the background, and with it the socket.)
+        // (A call that failed is over: it keeps nothing running behind.)
+        if CallCoordinator.shared.session?.phase == .failed { leaveCall() }
         if activeCall == nil { realtime.suspend() }
         // (A call carries on in the background: its connection is still watched.)
         stopInboxSync(keepWatch: activeCall != nil)
@@ -732,7 +820,10 @@ final class AppState: ObservableObject {
     /// This install was removed from the account, or stopped because the account was restored
     /// elsewhere. Drives `DeviceStoppedView` in place of the app.
     enum StoppedState: Equatable { case removed, superseded }
-    @Published var stopped: StoppedState?
+    @Published var stopped: StoppedState? {
+        // Not a device of the account any more: nothing of it, a call included, goes on.
+        didSet { if stopped != nil { leaveCall() } }
+    }
     /// A restore onto this install is waiting (an approval, the PIN, or the hold). Drives
     /// `RecoveryWaitingSheet`.
     @Published var recoveryWaiting = false
@@ -2127,6 +2218,7 @@ final class AppState: ObservableObject {
         AttachmentPrefetch.shared.cancelAll(); AttachmentCache.wipe(); MusicPreviewAudio.clear()   // decrypted copies never outlive the session that made them
         Log.app.info("signed out; this device's keys and messages stay")
         guard let liveId, targets.contains(where: { $0.id == liveId }) else { return }
+        UnreadCenter.shared.clear()
         stopInboxSync()
         reconnectTask?.cancel()
         realtime.disconnect()
@@ -2223,11 +2315,10 @@ final class AppState: ObservableObject {
 
 
     /// The encrypted cache AND its SQLite side files (`-wal`, `-shm`, `-journal`), which hold
-    /// recent pages of the same data.
+    /// recent pages of the same data, and every copy the core set aside (`CacheFiles`).
     private func removeCache(of w: Workspace) {
-        let path = cachePath(for: w)
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            try? FileManager.default.removeItem(atPath: path + suffix)
+        for path in CacheFiles.all(cachePath: cachePath(for: w)) {
+            try? FileManager.default.removeItem(atPath: path)
         }
     }
 
@@ -2255,6 +2346,8 @@ final class AppState: ObservableObject {
         // (`WorkspaceItems`), so nothing stored per skwod outlives it.
         WorkspaceItems.wipe(workspaceId: w.id, deleteSecret: Keychain.delete, defaults: .standard, shared: SharedContainer.defaults)
         MuteCenter.shared.forget(workspaceId: w.id)
+        ReadsSync.forget(workspaceId: w.id)
+        if UnreadCenter.shared.workspaceId == w.id { UnreadCenter.shared.clear() }
         UploadLimit.forget(workspace: w.id)
         realtime.forgetNotificationTargets(workspaceId: w.id)
         AttachmentPrefetch.shared.cancelAll(); AttachmentCache.wipe(); MusicPreviewAudio.clear()
@@ -2448,10 +2541,6 @@ struct SkwodApp: App {
                     app.pushPhase(.locked)
                 }
                 #endif
-                .onReceive(NotificationCenter.default.publisher(for: .skwodOpenChat)) { note in
-                    let info = note.userInfo as? [String: String] ?? [:]
-                    Task { await app.openFromNotification(workspaceId: info["workspace"] ?? "", tag: info["tag"] ?? "", scope: info["scope"] ?? "", token: info["token"] ?? "") }
-                }
                 .onChange(of: scenePhase) { _, phase in
                     app.setInFront(phase == .active)
                     // Back in front: the network may have changed while we were away and a p2p
@@ -2477,10 +2566,14 @@ struct SkwodApp: App {
                     // socket dies; going offline eagerly here just makes it instant.
                     #if os(iOS)
                     app.setActive(phase != .background)
+                    // Leaving the app: a good moment to tell this account's other devices what
+                    // was read here (`ReadsSyncRule`; best effort before the background).
+                    if phase == .inactive { Task { await ReadsSync.flush(app, trigger: .leftApp) } }
                     #else
                     // macOS: focus DOES gate notifications (a message in the focused chat while
-                    // you're in another app must still notify) — but never presence.
-                    app.realtime.appActive = (phase == .active)
+                    // you're in another app must still notify) — but never presence. Decided by
+                    // `MacFocus` from the app's activation and its windows, not the scene phase
+                    // (a closed window reports nothing more).
                     #endif
                 }
         }
@@ -2503,7 +2596,13 @@ struct SkwodApp: App {
     /// The app lock replaces everything: while locked, none of the app is mounted (so no sheet
     /// or alert of it can be up either), only the lock screen.
     @ViewBuilder private var root: some View {
-        if appLock.isLocked {
+        #if DEBUG
+        // The perf harness (`PerfChatHarness`) runs on a fresh simulator with no lock to answer.
+        let perfHarness = E2E.env("SKWOD_SCREEN") == "perfchat"
+        #else
+        let perfHarness = false
+        #endif
+        if appLock.isLocked && !perfHarness {
             AppLockScreen(onUnlock: {})
         } else {
             unlockedRoot
@@ -2791,6 +2890,7 @@ private struct DebugScreen: View {
         case "linkapprove": DeviceLinkApproveSheet()
         case "backup": KeyBackupSetupSheet {}
         case "chatpreview": ChatSurfacePreview()
+        case "perfchat": PerfChatHarness()
         case "drawerchat": MainView()   // the chat preview inside the iPhone pager (MainView.DrawerChat)
         case "profile": ProfileView()
         case "feed": FeedView().environmentObject(ChatModel())

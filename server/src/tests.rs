@@ -1022,6 +1022,66 @@ mod keydir {
 
     }
 
+    /// Next version: a device stores its sealed read markers for its own account's other devices
+    /// (`reads.v1`). Only the device itself writes its row, the size is capped, writes are
+    /// rate-limited, every device of the account reads them — and nothing is published or woken.
+    #[tokio::test]
+    async fn sibling_read_markers_are_one_quiet_row_per_device() {
+        let state = test_state().await;
+        let app = crate::api::router(state.clone());
+        let (user_id, token) = signup(&app, "readsowner").await;
+        let (first, payload) = device_payload(1);
+        let first_dev = register(&app, &token, payload).await;
+        let (second, second_dev) = register_linked(&app, &token, &user_id, &first, &first_dev).await;
+        // (`token` now speaks for the second device.)
+        let put = |dev: &str, blob: &[u8]| (format!("/api/e2ee/devices/{dev}/reads"), json!({ "ciphertext": b64(blob) }));
+        let mut bus = state.rt.subscribe();
+        let (path, body) = put(&second_dev, &[1u8; 2048]);
+        let (status, answer) = send(&app, "PUT", &path, Some(&token), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(bus.try_recv().is_err(), "storing read markers announces nothing");
+        assert_eq!(state.waker.pending_len(), 0, "and wakes nobody");
+
+        // Another device's row: refused. Empty or oversized: refused. No session: refused.
+        let (path, body) = put(&first_dev, &[2u8; 64]);
+        assert_eq!(send(&app, "PUT", &path, Some(&token), Some(body)).await.0, StatusCode::FORBIDDEN);
+        for size in [0, 64 * 1024 + 1] {
+            let (path, body) = put(&second_dev, &vec![3u8; size]);
+            assert_eq!(send(&app, "PUT", &path, Some(&token), Some(body)).await.0, StatusCode::BAD_REQUEST, "size {size}");
+        }
+        let (path, body) = put(&second_dev, &[4u8; 64]);
+        assert_eq!(send(&app, "PUT", &path, None, Some(body.clone())).await.0, StatusCode::UNAUTHORIZED);
+
+        // Last writer wins; the first device reads it (and only this account's rows exist for it).
+        let (path, body) = put(&second_dev, &[5u8; 4096]);
+        assert_eq!(send(&app, "PUT", &path, Some(&token), Some(body)).await.0, StatusCode::OK);
+        bind_as(&app, &token, &first, &user_id, &first_dev).await;
+        let (status, got) = send(&app, "GET", "/api/e2ee/sibling-reads", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        let rows = got["devices"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0]["device_id"].as_str(), unb64(&rows[0]["ciphertext"])), (Some(second_dev.as_str()), vec![5u8; 4096]));
+        let (_, other) = signup(&app, "readsstranger").await;
+        let (_, stranger) = send(&app, "GET", "/api/e2ee/sibling-reads", Some(&other), None).await;
+        assert!(stranger["devices"].as_array().is_none_or(|d| d.is_empty()), "{stranger}");
+
+        // Rate limit on writes (per device).
+        bind_as(&app, &token, &second, &user_id, &second_dev).await;
+        let mut refused = false;
+        for _ in 0..30 {
+            let (path, body) = put(&second_dev, &[6u8; 64]);
+            if send(&app, "PUT", &path, Some(&token), Some(body)).await.0 == StatusCode::TOO_MANY_REQUESTS {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "writes are rate-limited");
+        // A deleted device's row goes with it.
+        assert_eq!(delete_device(&app, &token, &second, &user_id, &second_dev).await, StatusCode::OK);
+        let left: i64 = sqlx::query_scalar(&crate::tests::pg("SELECT CAST(count(*) AS BIGINT) FROM user_devices WHERE reads_ciphertext IS NOT NULL")).fetch_one(&state.db).await.unwrap();
+        assert_eq!(left, 0);
+    }
+
     /// The bypasses a bare session token used to have around linking: empty the device list and
     /// register as a "first device", or ask for a forced reset. "First device" is a durable
     /// per-account fact; deletion needs a signature from a device on the account; a reset needs
@@ -1398,15 +1458,17 @@ mod keydir {
         let cancel = cancel_reset(&app, &token, &device, &user_id, &device_id);
         let complete = send(&app, "POST", "/api/e2ee/devices/register", Some(&token), Some(reset.clone()));
         let (cancel_status, (complete_status, _)) = tokio::join!(cancel, complete);
-        assert_eq!(cancel_status, StatusCode::OK);
         let (_, listing) = send(&app, "GET", "/api/e2ee/devices", Some(&token), None).await;
         let ids: Vec<&str> = listing["devices"].as_array().unwrap().iter().map(|d| d["device_id"].as_str().unwrap()).collect();
         if complete_status == StatusCode::OK {
-            // The completion won the race outright (it claimed the request before the cancel).
+            // The completion won the race outright (it claimed the request before the cancel). The
+            // cancel then came from a device that no longer exists, so it is refused.
+            assert_ne!(cancel_status, StatusCode::OK, "a cancel after the completion must not succeed");
             assert_eq!(ids.len(), 1);
             assert_ne!(ids[0], device_id);
             return;
         }
+        assert_eq!(cancel_status, StatusCode::OK);
         assert_eq!(ids, [device_id.as_str()], "cancel won: the original device is untouched");
 
         // Two racing completions of one expired request: exactly one device results.
@@ -2372,7 +2434,7 @@ mod ws {
     }
 
     async fn connect(url: &str, token: &str) -> WsClient {
-        let (client, _) = connect_async(format!("{url}?token={token}")).await.expect("ws connect");
+        let (client, _) = connect_async(crate::ws::authed(url, token)).await.expect("ws connect");
         client
     }
 
@@ -2398,7 +2460,21 @@ mod ws {
     async fn rejects_bad_or_missing_token() {
         let (_app, url) = ws_world().await;
         assert!(connect_async(&url).await.is_err(), "no token");
-        assert!(connect_async(format!("{url}?token=bogus")).await.is_err(), "bad token");
+        assert!(connect_async(crate::ws::authed(&url, "bogus")).await.is_err(), "bad token");
+    }
+
+    /// Audit lead 8: a token is taken from the `Authorization` header only. A valid token in the
+    /// query string (where it would land in proxy and access logs) opens nothing: 401, and the
+    /// same token in the header opens the socket.
+    #[tokio::test]
+    async fn a_token_in_the_query_string_is_not_accepted() {
+        let (app, url) = ws_world().await;
+        let (_, token) = signup(&app, "wsquery").await;
+        let refused = connect_async(format!("{url}?token={token}")).await;
+        assert!(matches!(refused, Err(tokio_tungstenite::tungstenite::Error::Http(ref r)) if r.status() == 401), "{refused:?}");
+        let refused = connect_async(crate::ws::authed(&format!("{url}?token={token}"), "bogus")).await;
+        assert!(matches!(refused, Err(tokio_tungstenite::tungstenite::Error::Http(ref r)) if r.status() == 401), "a bad header with a good query: {refused:?}");
+        assert!(connect_async(crate::ws::authed(&url, &token)).await.is_ok(), "the header still works");
     }
 
     #[tokio::test]
@@ -4259,6 +4335,9 @@ mod security_batch {
         let low_row = roles["roles"].as_array().unwrap().iter().find(|r| r["role_id"] == low.as_str()).unwrap().clone();
         assert_eq!((low_row["position"].as_i64(), low_row["color"].is_null()), (Some(4), true));
 
+        // assign_role: not to a member at or above you either, even a role that is below you
+        // (audit 2026-12-03, L12: a role can carry channel denials).
+        assert_eq!(assign(&app, &moderator, &server_id, &senior_id, &low).await, StatusCode::FORBIDDEN, "assigned a role to a higher-ranked member");
         // remove_role: not from a member at or above you, even a role that is below you.
         assert_eq!(assign(&app, &owner, &server_id, &senior_id, &low).await, StatusCode::OK);
         let (status, _) = send(&app, "DELETE", &format!("/api/servers/{server_id}/members/{senior_id}/roles/{low}"), Some(&moderator), None).await;
@@ -4356,6 +4435,70 @@ mod security_batch {
         assert_eq!(status, StatusCode::FORBIDDEN, "a kicked author reached the attach path");
         let (_, body) = send(&app, "GET", &format!("/api/channels/{channel_id}/messages"), Some(&owner), None).await;
         assert_eq!(B64.decode(body["messages"][0]["ciphertext"].as_str().unwrap()).unwrap(), b"a normal edit");
+    }
+
+    /// Audit 2026-12-03 (D18): a kicked or banned author could still delete (tombstone) their
+    /// own messages — the evidence a moderator acted on. Only a current member deletes their own.
+    #[tokio::test]
+    async fn removed_author_cannot_delete_their_messages() {
+        let (app, _db) = test_app().await;
+        let (_, owner) = signup(&app, "rmdowner").await;
+        let (member_id, member) = signup(&app, "rmdmember").await;
+        let (server_id, channel_id) = server_with(&app, &owner, &[&member]).await;
+        let post = |text: &'static [u8]| {
+            let (app, path, member) = (app.clone(), format!("/api/channels/{channel_id}/messages"), member.clone());
+            async move { send(&app, "POST", &path, Some(&member), Some(json!({ "ciphertext": b64(text) }))).await.1["message_id"].as_str().unwrap().to_string() }
+        };
+        let own = post(b"deleted while still a member").await;
+        let evidence = post(b"what the moderator acted on").await;
+        // A member deletes their own message.
+        assert_eq!(send(&app, "DELETE", &format!("/api/messages/{own}"), Some(&member), None).await.0, StatusCode::OK);
+
+        assert_eq!(send(&app, "DELETE", &format!("/api/servers/{server_id}/members/{member_id}"), Some(&owner), None).await.0, StatusCode::OK);
+        let (status, _) = send(&app, "DELETE", &format!("/api/messages/{evidence}"), Some(&member), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a kicked author deleted their message");
+        let (_, body) = send(&app, "GET", &format!("/api/channels/{channel_id}/messages"), Some(&owner), None).await;
+        let row = body["messages"].as_array().unwrap().iter().find(|m| m["message_id"] == evidence.as_str() || m["id"] == evidence.as_str()).cloned().unwrap_or_default();
+        assert_eq!(B64.decode(row["ciphertext"].as_str().unwrap_or_default()).unwrap_or_default(), b"what the moderator acted on", "{body}");
+    }
+
+    /// Audit 2026-12-03 (D6), pinned: a MANAGE_ROLES holder cannot make themselves administrator —
+    /// not by creating an ADMINISTRATOR role, not by taking one that exists, not by adding the
+    /// bit to their own role or to @everyone, and not with a channel override.
+    #[tokio::test]
+    async fn a_manage_roles_holder_cannot_become_administrator() {
+        use crate::perms::{ADMINISTRATOR, BAN_MEMBERS, MANAGE_ROLES};
+        let (app, _db) = test_app().await;
+        let (_, owner) = signup(&app, "d6owner").await;
+        let (mod_id, moderator) = signup(&app, "d6mod").await;
+        let (outsider_id, outsider) = signup(&app, "d6target").await;
+        let (server_id, channel_id) = server_with(&app, &owner, &[&moderator, &outsider]).await;
+        let (_, mod_role) = role(&app, &owner, &server_id, MANAGE_ROLES, 10).await;
+        let (_, admin_role) = role(&app, &owner, &server_id, ADMINISTRATOR, 5).await;
+        assert_eq!(assign(&app, &owner, &server_id, &mod_id, &mod_role).await, StatusCode::OK);
+
+        // Create a role with a bit the moderator does not hold — ADMINISTRATOR, or any other.
+        for bits in [ADMINISTRATOR, BAN_MEMBERS, MANAGE_ROLES | ADMINISTRATOR] {
+            assert_eq!(role(&app, &moderator, &server_id, bits, 1).await.0, StatusCode::FORBIDDEN, "created a role with bits {bits}");
+        }
+        // Take the existing ADMINISTRATOR role (below the moderator's rank, so only the ceiling stops it).
+        assert_eq!(assign(&app, &moderator, &server_id, &mod_id, &admin_role).await, StatusCode::FORBIDDEN);
+        // Raise a role they hold or can edit: their own (at their rank), a fresh low one, @everyone.
+        let (status, low) = role(&app, &moderator, &server_id, 0, 1).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(assign(&app, &moderator, &server_id, &mod_id, &low).await, StatusCode::OK);
+        let (_, roles) = send(&app, "GET", &format!("/api/servers/{server_id}/roles"), Some(&owner), None).await;
+        let everyone = roles["roles"].as_array().unwrap().iter().find(|r| r["is_default"] == true).unwrap()["role_id"].as_str().unwrap().to_string();
+        for target in [&mod_role, &low, &everyone] {
+            let (status, _) = send(&app, "PATCH", &format!("/api/roles/{target}"), Some(&moderator), Some(json!({ "permissions": ADMINISTRATOR }))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "added ADMINISTRATOR to role {target}");
+        }
+        // A channel override that allows ADMINISTRATOR, on a role they hold.
+        let (status, _) = send(&app, "PUT", &format!("/api/channels/{channel_id}/overrides"), Some(&moderator), Some(json!({ "role_id": low, "allow": ADMINISTRATOR, "deny": 0 }))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // ...and they are not an administrator: BAN_MEMBERS (which ADMINISTRATOR implies) is refused.
+        let (status, _) = send(&app, "POST", &format!("/api/servers/{server_id}/bans/{outsider_id}"), Some(&moderator), Some(json!({}))).await;
+        assert_ne!(status, StatusCode::OK, "the moderator could ban: they hold more than MANAGE_ROLES");
     }
 
     /// M3 (server half): a client-chosen message id is honoured exactly; a duplicate — of any
@@ -4571,7 +4714,7 @@ mod security_batch {
             axum::serve(listener, served).await.unwrap();
         });
         let (_, token) = signup(&app, "wslogout").await;
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={token}")).await.expect("ws connect");
+        let (mut ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &token)).await.expect("ws connect");
         // Still open while the session is live (two re-check periods).
         assert!(tokio::time::timeout(std::time::Duration::from_millis(2300), ws.next()).await.is_err(), "closed a live session's socket");
         let (status, _) = send(&app, "POST", "/api/auth/logout", Some(&token), None).await;

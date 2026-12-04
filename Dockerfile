@@ -28,7 +28,11 @@ COPY deploy ./deploy
 # Empty = no built-in list (the operator sets SKWOD_PUSH_GATEWAYS, or the owner's app decides).
 ARG SKWOD_DEFAULT_PUSH_GATEWAY=""
 ENV SKWOD_DEFAULT_PUSH_GATEWAY=${SKWOD_DEFAULT_PUSH_GATEWAY}
-RUN cargo build --release --locked --manifest-path server/Cargo.toml
+# Run from server/: rustup finds rust-toolchain.toml by walking up from the CURRENT directory, so
+# building from /build with --manifest-path used the image's own compiler instead of the pinned
+# one (audit 2026-12-03, L47). The version is printed so the build log shows which one ran.
+WORKDIR /build/server
+RUN rustc --version && cargo build --release --locked
 
 # LiveKit: download the pinned release for this architecture and verify it before use.
 FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f AS livekit
@@ -80,7 +84,9 @@ ENV SKWOD_RUN_AS=1000:1000 \
 USER 1000
 VOLUME /data
 # 3000  the API (plain HTTP — publish it only behind a TLS reverse proxy; p2p hosts never do)
-# 3477  the host admin page, when SKWOD_ADMIN_LISTEN=0.0.0.0:3477 (LAN only, one-time token)
+# 3477  the host admin page, when SKWOD_ADMIN_LISTEN=0.0.0.0:3477. SKWOD_ADMIN_ACCESS=local (default)
+#       still refuses every peer not on this machine (one-time token in the log); lan admits
+#       the network, with the admin password only (server/src/admin.rs)
 EXPOSE 3000 3477
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["skwod", "healthcheck"]
 # Run it hardened: --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges.
@@ -96,7 +102,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["skw
 #
 # `run` applies embedded migrations on boot. For a home/NAS host set
 #   SKWOD_ADMIN_LISTEN=0.0.0.0:3477  SKWOD_WAIT_FOR_START=true
-# and open http://<host>:3477: the one-time admin token is printed in this container's log.
+# and open http://127.0.0.1:3477 on the host (an SSH tunnel from elsewhere): the one-time admin
+# token is printed in this container's log. To open it from the LAN instead, set
+# SKWOD_ADMIN_ACCESS=lan and SKWOD_ADMIN_PASSWORD (12+ characters).
 # Without those, a FRESH volume is initialized at boot and the one-time join code (+ p2p invite)
 # is printed to stdout, as before. The p2p endpoint (docs/P2P.md) needs outbound UDP;
 # SKWOD_NO_P2P=true turns it off.

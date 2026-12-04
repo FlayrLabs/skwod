@@ -3,12 +3,6 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Which voice room the call sheet is open on.
-struct CallTarget: Identifiable, Equatable {
-    let serverId: String
-    var id: String { serverId }
-}
-
 /// Who is speaking in the call THIS device is in (build 47): the green ring around a name in
 /// the sidebar's voice list. Nobody else's call is known here — the server never sees speech.
 @MainActor
@@ -48,18 +42,23 @@ struct IncomingCall: Equatable {
 ///   in-app banner — so the only thing that can appear over a locked screen is the system call UI.
 /// - **macOS:** an in-app banner with a ring sound. Nothing is posted to Notification Center.
 ///
-/// Answering opens the call sheet on the ring's server (`AppState.activeCall`).
+/// Answering joins the ring's room and opens the full call view (`AppState.joinVoice`).
+///
+/// The call itself is owned here (`session`), not by any view: it runs while the user chats
+/// anywhere in the app (`VoiceCallState`), and ends only through `AppState.leaveCall` and the
+/// rules listed there.
 @MainActor
-final class CallCoordinator {
+final class CallCoordinator: ObservableObject {
     static let shared = CallCoordinator()
 
     /// How long an unanswered call rings (same as Android).
     static let ringSeconds: TimeInterval = 45
 
     weak var app: AppState?
-    /// The call that is up, if any. Ended here when the call sheet closes for any reason — the
-    /// microphone must never outlive the call's UI, whatever SwiftUI does with the view.
-    weak var session: CallSession?
+    /// The call that is up, if any (`AppState.activeCall` names its room). Started and ended
+    /// only from `AppState`'s call effects. While it is up a call surface is always on screen —
+    /// the voice panel / bar or the full call view — so the microphone never runs unseen.
+    @Published private(set) var session: CallSession?
     private var timeout: Task<Void, Never>?
     #if os(macOS)
     private var ringer: Task<Void, Never>?
@@ -143,6 +142,16 @@ final class CallCoordinator {
             CallManager.shared.ringArrived(call, seconds: seconds)
             #else
             startRinger()
+            // Next version: with the app not in front, the ring is also a notification (the
+            // banner is inside the window). Its words follow the preview rule outside the app.
+            if CallAlert.notifies(inFront: app.realtime.appActive, callsRing: true, callerBlocked: BlockList.shared.contains(from)) {
+                let outside = await self.label(serverId: serverId, from: from, outsideApp: true)
+                if app.incomingCall == call {
+                    let line = CallAlert.text(label: outside)
+                    app.realtime.notify(title: line.title, body: line.body, privacy: outside == CallLabel.generic ? .fixed : .personal,
+                                        thread: "call", id: CallAlert.identifier(channelId: channelId, serverId: serverId), sound: true)
+                }
+            }
             timeout?.cancel()
             timeout = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(seconds))
@@ -230,7 +239,8 @@ final class CallCoordinator {
     }
 
     private func show(_ found: (workspace: Workspace, ring: RingInfo)) async {
-        guard let app else { return }
+        // (In a call already: no ring is shown, and the skwod is not switched under the call.)
+        guard let app, app.activeCall == nil else { return }
         if app.current?.id != found.workspace.id { await app.activate(found.workspace) }
         ringReceived(serverId: found.ring.serverId, channelId: found.ring.channelId, from: found.ring.fromUserId,
                      ringId: found.ring.ringId, expiresAt: found.ring.expiresAt)
@@ -240,7 +250,7 @@ final class CallCoordinator {
     /// contact book's (`ContactTrust.authorLabel`): the server's member list is only a claim,
     /// so a server cannot ring as "Mom" — and with app lock on or previews off the call screen
     /// (shown on the lock screen) names nobody (`CallLabel`).
-    private func label(serverId: String, from: String) async -> String {
+    private func label(serverId: String, from: String, outsideApp: Bool = false) async -> String {
         // (With no client — behind the front, before the call is answered — by what is in memory.)
         guard let app, let workspaceId = app.current?.id else { return CallLabel.generic }
         let asked = app.bindTicket()
@@ -258,8 +268,11 @@ final class CallCoordinator {
                               appLock: AppLock.shared.enabled || NotificationState.appLockEnabled,
                               previews: NotificationState.showPreviews)
         #else
-        // The Mac's banner is drawn inside the app, behind its own lock.
-        return CallLabel.text(caller: who, server: server, appLock: false, previews: true)
+        // The Mac's banner is drawn inside the app, behind its own lock; a notification is not.
+        guard outsideApp else { return CallLabel.text(caller: who, server: server, appLock: false, previews: true) }
+        return CallLabel.text(caller: who, server: server,
+                              appLock: AppLock.shared.enabled || NotificationState.appLockEnabled,
+                              previews: NotificationState.showPreviews)
         #endif
     }
 
@@ -269,15 +282,21 @@ final class CallCoordinator {
         open(serverId: call.serverId)
     }
 
-    /// Open the call sheet on a server's voice room and stop anything that is ringing.
+    /// Join a server's voice room with the full call view up, and stop anything that is ringing.
     func open(serverId: String) {
+        #if os(macOS)
+        if let call = app?.incomingCall { app?.realtime.removeDelivered(id: CallAlert.identifier(channelId: call.channelId, serverId: call.serverId)) }
+        #endif
         stopRinging()
         app?.incomingCall = nil
-        app?.activeCall = CallTarget(serverId: serverId)
+        app?.joinVoice(serverId: serverId, showFull: true)
     }
 
     /// The user declined, or the ring ran out.
     func ringEnded() {
+        #if os(macOS)
+        if let call = app?.incomingCall { app?.realtime.removeDelivered(id: CallAlert.identifier(channelId: call.channelId, serverId: call.serverId)) }
+        #endif
         stopRinging()
         pushTag = nil
         app?.ringChoices = []
@@ -305,10 +324,39 @@ final class CallCoordinator {
         #endif
     }
 
-    /// `AppState.activeCall` became nil: the call sheet is closing. Disconnect now rather than
-    /// waiting for the view to be torn down.
-    func callSheetClosed() {
+    /// `AppState` started a call: connect to the room.
+    func startCall(_ room: CallTarget) {
+        guard let app else { return }
         session?.end()
+        let call = CallSession()
+        session = call
+        Task { await call.start(app: app, serverId: room.serverId) }
+    }
+
+    /// `AppState` moved the call to another room (the user confirmed): the old room is left — and
+    /// its disconnect waited for, so two rooms never share the audio session — then the new one
+    /// is joined.
+    func moveCall(to room: CallTarget) {
+        guard let app else { return }
+        let old = session
+        let call = CallSession()
+        session = call
+        Task {
+            await old?.endAndWait()
+            await call.start(app: app, serverId: room.serverId)
+        }
+    }
+
+    /// `AppState` ended the call: disconnect now.
+    func callEnded() {
+        session?.end()
+        session = nil
+    }
+
+    /// The call failed (could not connect, or the room went away).
+    func sessionFailed(_ call: CallSession) {
+        guard session === call else { return }
+        app?.callFailed()
     }
 
     /// The call view went away (the user left, or the room ended).
@@ -318,11 +366,11 @@ final class CallCoordinator {
         #endif
     }
 
-    /// The system call UI ended the call: close the call sheet (which disconnects the room).
+    /// The system call UI ended the call: leave it.
     func endedBySystem() {
         stopRinging()
         app?.incomingCall = nil
-        app?.activeCall = nil
+        app?.leaveCall()
     }
 
     private func stopRinging() {

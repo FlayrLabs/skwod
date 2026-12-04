@@ -15,6 +15,8 @@ use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {
+    /// SQLite said "file is not a database" under this key: the key is wrong (or the header is
+    /// gone). Busy, locked and I/O failures are [`CacheError::Db`], never this.
     #[error("wrong cache key or corrupt database")]
     BadKey,
     #[error("database error: {0}")]
@@ -182,10 +184,15 @@ impl Cache {
         let conn = Connection::open(path)?;
         // Keying must happen before any other statement touches the file.
         conn.pragma_update(None, "key", format!("x'{}'", hex::encode(key)))?;
-        // Probe: with the wrong key this fails ("file is not a database").
+        // Probe: with the wrong key this fails with "file is not a database". ONLY that is a wrong
+        // key (audit M2): a file that is busy (another process holds a lock: the notification
+        // extension), an I/O error or a damaged journal is an error the caller retries later,
+        // never a reason to set the file aside as if its key were lost.
         let probe: Result<i64, _> = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0));
-        if probe.is_err() {
-            return Err(CacheError::BadKey);
+        match probe {
+            Ok(_) => {}
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => return Err(CacheError::BadKey),
+            Err(e) => return Err(e.into()),
         }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let has_messages: bool =
@@ -785,6 +792,28 @@ mod tests {
         }
         // Original key still works.
         assert_eq!(Cache::open(&path, &key(1)).unwrap().kv_get("secret").unwrap().as_deref(), Some("value"));
+    }
+
+    /// Audit M2: a cache another connection holds locked is BUSY, not "wrong key". It must not
+    /// come back as `BadKey` (which sets the file aside), and it opens once the lock is gone.
+    #[test]
+    fn a_locked_cache_is_busy_not_a_wrong_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        Cache::open(&path, &key(3)).unwrap().kv_set("secret", "value").unwrap();
+        let holder = Cache::open(&path, &key(3)).unwrap();
+        holder.conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        match Cache::open(&path, &key(3)) {
+            Err(CacheError::Db(e)) => assert!(
+                matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)),
+                "{e:?}"
+            ),
+            Err(CacheError::BadKey) => panic!("a busy cache was taken for a wrong key"),
+            Err(other) => panic!("unexpected {other:?}"),
+            Ok(_) => panic!("the exclusive lock should have blocked the open"),
+        }
+        holder.conn.execute_batch("COMMIT").unwrap();
+        assert_eq!(Cache::open(&path, &key(3)).unwrap().kv_get("secret").unwrap().as_deref(), Some("value"));
     }
 
     #[test]

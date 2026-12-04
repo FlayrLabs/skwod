@@ -42,6 +42,7 @@ pub fn routes() -> Router<AppState> {
         .route("/messages/:message_id/reactions/:emoji_hash", delete(remove_reaction))
         .route("/dms", post(create_dm).get(list_dms))
         .route("/dms/:conversation_id/messages", post(send_dm).get(list_dm_messages))
+        .route("/dms/:conversation_id/leave", post(leave_dm))
         .route("/dm-messages/:message_id", axum::routing::patch(edit_dm).delete(delete_dm))
         .route("/dm-messages/:message_id/reactions", post(add_dm_reaction))
         .route("/dm-messages/:message_id/reactions/:emoji_hash", delete(remove_dm_reaction))
@@ -64,6 +65,29 @@ fn message_ciphertext(b64: &str) -> Result<Vec<u8>, ApiError> {
         return Err(ApiError::PayloadTooLarge("that message is too big to send"));
     }
     Ok(ciphertext)
+}
+
+/// Most user ids one message may name in `mention_user_ids`.
+pub(crate) const MAX_MENTIONS: usize = 64;
+/// Longest id accepted in `mention_user_ids`, `reply_to_id` and a DM's `author_device_id`.
+pub(crate) const MAX_REF_ID: usize = 64;
+
+/// The plaintext fields a send stores beside its ciphertext, bounded (audit 2026-12-03, M5):
+/// they were stored at any size the body limit allowed and outside the storage quota. Returns
+/// the mentions as stored (a JSON array) — the caller charges its length with the ciphertext.
+/// (The shipped apps send none of these; they are routing metadata for other clients.)
+fn checked_refs(req: &SendMessage) -> Result<Option<String>, ApiError> {
+    let too_long = |id: &Option<String>| id.as_ref().is_some_and(|id| id.len() > MAX_REF_ID);
+    if too_long(&req.reply_to_id) || too_long(&req.author_device_id) {
+        return Err(ApiError::BadRequest("ids are at most 64 characters"));
+    }
+    match &req.mention_user_ids {
+        None => Ok(None),
+        Some(ids) if ids.len() > MAX_MENTIONS || ids.iter().any(|id| id.len() > MAX_REF_ID) => {
+            Err(ApiError::BadRequest("at most 64 mentions of at most 64 characters each"))
+        }
+        Some(ids) => Ok(Some(serde_json::to_string(ids).expect("string vec"))),
+    }
 }
 
 /// A reaction's two fields, size-checked; the limiter and the quota are charged here too, so
@@ -164,9 +188,9 @@ async fn send_message(
     state.limiter.check(&format!("msg_send:{}", auth.user_id), SENDS_PER_MINUTE, crate::limiter::MINUTE)?;
     require_channel_permission(&state, &channel_id, &auth.user_id, perms::SEND_MESSAGES).await?;
     let ciphertext = message_ciphertext(&req.ciphertext)?;
-    crate::storage::charge(&state, &auth.user_id, ciphertext.len()).await?;
+    let mentions = checked_refs(&req)?;
+    crate::storage::charge(&state, &auth.user_id, ciphertext.len() + mentions.as_ref().map_or(0, String::len)).await?;
     require_author_device(&state, &auth, req.author_device_id.as_deref()).await?;
-    let mentions = req.mention_user_ids.map(|m| serde_json::to_string(&m).expect("string vec"));
     // Honour a client-chosen id exactly: it must be a canonical UUID, and one that is already
     // taken (by ANY message, deleted or not) is refused with 409 — never silently replaced by an
     // id of ours, and never allowed to shadow an existing message.
@@ -487,13 +511,20 @@ async fn delete_message(
     let (channel_id, author) = message_meta(&state, &message_id).await?;
     if author.as_deref() != Some(auth.user_id.as_str()) {
         require_channel_permission(&state, &channel_id, &auth.user_id, perms::MANAGE_MESSAGES).await?;
+    } else {
+        // The author may delete their own message only while they are still a member (audit
+        // 2026-12-03, D18): a kicked or banned author used to be able to tombstone everything
+        // they had posted — the very messages a moderator acted on. `effective_permissions`
+        // refuses a non-member. (Losing SEND_MESSAGES does not take this away.)
+        let server_id = channel_server(&state, &channel_id).await?;
+        effective_permissions(&state, &server_id, &auth.user_id, None).await?;
     }
     // Tombstone: keep the row for ordering/references, drop the payload (empty blob bound, not the
     // SQLite-only `x''` literal which Postgres reads as a bit-string). The attachment links and
     // the deleter's own no-longer-referenced blobs go in the same transaction (`blobs.rs`).
     let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
-    sqlx::query("UPDATE messages SET ciphertext = $1, deleted_at = $2, updated_at = $3 WHERE id = $4")
+    sqlx::query("UPDATE messages SET ciphertext = $1, mention_user_ids = NULL, deleted_at = $2, updated_at = $3 WHERE id = $4")
         .bind(Vec::<u8>::new())
         .bind(now)
         .bind(now)
@@ -669,6 +700,33 @@ async fn list_reactions(
 
 /// For a 1:1 conversation, the OTHER participant's user id; None for group DMs (or if `user_id`
 /// somehow has no counterpart). Used for block enforcement, which is pairwise by design.
+/// A 1:1 conversation whose two sides have blocked each other (either way) takes nothing more
+/// from either: no send, edit or reaction (audit 2026-12-03, L14 — the send was refused, an
+/// edit or a reaction still reached the blocker). Group conversations are left alone: a member
+/// who wants out of one leaves it (`leave_dm`).
+async fn refuse_if_blocked(state: &AppState, conversation_id: &str, user_id: &str) -> Result<(), ApiError> {
+    if let Some(peer) = dm_peer(state, conversation_id, user_id).await? {
+        if crate::safety::pair_blocked(state, user_id, &peer).await? {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+/// Leave a group conversation: the caller's participant row goes, so nothing more in it is
+/// delivered to, listed for or accepted from them (audit 2026-12-03, L14: there was no way
+/// out of a group). A 1:1 conversation has no leave; blocking is the way out of that.
+async fn leave_dm(State(state): State<AppState>, auth: AuthUser, Path(conversation_id): Path<String>) -> Result<Json<Value>, ApiError> {
+    require_dm_participant(&state, &conversation_id, &auth.user_id).await?;
+    let is_group: Option<i64> = sqlx::query_scalar("SELECT is_group FROM dm_conversations WHERE id = $1").bind(&conversation_id).fetch_optional(&state.db).await?;
+    if is_group != Some(1) {
+        return Err(ApiError::BadRequest("only a group conversation can be left"));
+    }
+    sqlx::query("DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2").bind(&conversation_id).bind(&auth.user_id).execute(&state.db).await?;
+    state.rt.publish(&format!("dm:{conversation_id}"), "dm_participant_left", json!({ "conversation_id": conversation_id, "user_id": auth.user_id }));
+    Ok(Json(json!({ "success": true })))
+}
+
 pub(crate) async fn dm_peer(state: &AppState, conversation_id: &str, user_id: &str) -> Result<Option<String>, ApiError> {
     let is_group: Option<i64> = sqlx::query_scalar("SELECT is_group FROM dm_conversations WHERE id = $1")
         .bind(conversation_id)
@@ -852,8 +910,8 @@ async fn send_dm(
         }
     }
     let ciphertext = message_ciphertext(&req.ciphertext)?;
-    crate::storage::charge(&state, &auth.user_id, ciphertext.len()).await?;
-    let mentions = req.mention_user_ids.map(|m| serde_json::to_string(&m).expect("string vec"));
+    let mentions = checked_refs(&req)?;
+    crate::storage::charge(&state, &auth.user_id, ciphertext.len() + mentions.as_ref().map_or(0, String::len)).await?;
     let id = new_id();
     let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
@@ -950,10 +1008,13 @@ async fn edit_dm(
     Path(message_id): Path<String>,
     Json(req): Json<EditMessage>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, author) = dm_message_meta(&state, &message_id).await?;
+    let (conversation_id, author) = dm_message_meta(&state, &message_id).await?;
     if author.as_deref() != Some(auth.user_id.as_str()) {
         return Err(ApiError::Forbidden);
     }
+    // Still in the conversation, and not blocked in it.
+    require_dm_participant(&state, &conversation_id, &auth.user_id).await?;
+    refuse_if_blocked(&state, &conversation_id, &auth.user_id).await?;
     state.limiter.check(&format!("msg_send:{}", auth.user_id), SENDS_PER_MINUTE, crate::limiter::MINUTE)?;
     let ciphertext = message_ciphertext(&req.ciphertext)?;
     crate::storage::charge(&state, &auth.user_id, ciphertext.len()).await?;
@@ -976,7 +1037,7 @@ async fn delete_dm(
     if author.as_deref() != Some(auth.user_id.as_str()) {
         return Err(ApiError::Forbidden);
     }
-    sqlx::query("UPDATE dm_messages SET ciphertext = $1, deleted_at = $2, updated_at = $3 WHERE id = $4")
+    sqlx::query("UPDATE dm_messages SET ciphertext = $1, mention_user_ids = NULL, deleted_at = $2, updated_at = $3 WHERE id = $4")
         .bind(Vec::<u8>::new())
         .bind(now_ms())
         .bind(now_ms())
@@ -994,6 +1055,7 @@ async fn add_dm_reaction(
 ) -> Result<Json<Value>, ApiError> {
     let (conversation_id, _) = dm_message_meta(&state, &message_id).await?;
     require_dm_participant(&state, &conversation_id, &auth.user_id).await?;
+    refuse_if_blocked(&state, &conversation_id, &auth.user_id).await?;
     let emoji = checked_reaction(&state, &auth.user_id, &req).await?;
     let insert = sqlx::query(
         "INSERT INTO dm_reactions (id, dm_message_id, user_id, emoji_hash, emoji_ciphertext, created_at) VALUES ($1, $2, $3, $4, $5, $6)",

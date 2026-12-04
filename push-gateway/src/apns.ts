@@ -150,10 +150,13 @@ export function sendChallenge(token: string, topic: string, challenge: string, e
 async function send(push: Push, env: Env, nowMs: number): Promise<Outcome> {
   try {
     const jwt = await providerJwt(env, nowMs);
-    let res = await post(new URL(env.APNS_HOST || APNS_PROD).origin, push, jwt);
+    // APNS_HOST / APNS_SANDBOX_HOST are for tests and count only with APNS_TEST_ENDPOINTS = "1"
+    // (audit L30), like the FCM overrides: a stray var in production never redirects a wake.
+    const test = env.APNS_TEST_ENDPOINTS === "1";
+    let res = await post(new URL((test && env.APNS_HOST) || APNS_PROD).origin, push, jwt);
     if (isBadDeviceToken(res)) {
       // Production answers BadDeviceToken for tokens issued to dev-signed builds.
-      res = await post(new URL(env.APNS_SANDBOX_HOST || APNS_SANDBOX).origin, push, jwt);
+      res = await post(new URL((test && env.APNS_SANDBOX_HOST) || APNS_SANDBOX).origin, push, jwt);
       if (isBadDeviceToken(res)) return "gone";
     }
     if (res.status === 200) return "accepted";

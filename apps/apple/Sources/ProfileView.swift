@@ -68,6 +68,9 @@ struct ProfileView: View {
                     if app.isInstanceOwner || !app.reports.isEmpty { reportsCard }
                     e2eeCard
                     privacyCard
+                    #if os(iOS)
+                    ChatTextSizeSettings()
+                    #endif
                     aboutCard
                     if let current = app.current {
                         Button { confirmSignOutOne = true } label: {
@@ -463,6 +466,14 @@ struct ProfileView: View {
                 }
             }
             .accessibilityIdentifier("privacy.linkPreviews")
+            Toggle(isOn: Binding(get: { ReadsSync.enabled }, set: { ReadsSync.enabled = $0; previewsTick += 1 })) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Sync what I've read").foregroundStyle(.white)
+                    Text("What you read here stops showing as new on your other devices. Kept on the host encrypted for your own devices only, updated now and then; the host can't read it. It never wakes or notifies your other devices: they pick it up on their next sync. Off: each device keeps its own.")
+                        .font(.skMicro).foregroundStyle(.white.opacity(0.45))
+                }
+            }
+            .accessibilityIdentifier("privacy.syncReads")
             Toggle(isOn: Binding(get: { SoundSettings.received }, set: { SoundSettings.received = $0; previewsTick += 1 })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Sound for new messages").foregroundStyle(.white)
@@ -603,11 +614,16 @@ struct ProfileView: View {
                 .buttonStyle(.plain)
                 .disabled(!sparkle.canCheckForUpdates)
             }
+            if sparkle.staleFeed {
+                // Audit M13: the signed release statement is out of date, replayed, or names a
+                // build the feed does not offer.
+                Text(Updater.staleMessage).font(.skMicro).foregroundStyle(.orange)
+            }
             if SparkleUpdater.enabled {
                 Toggle(isOn: Binding(get: { sparkle.automaticChecks }, set: { sparkle.setAutomaticChecks($0) })) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Check for updates automatically").foregroundStyle(.white)
-                        Text("Once a day Skwod asks GitHub, where its releases are published, whether a new version is out, and installs it when you quit. While this Mac is hosting a Skwod it asks before any install that would restart the server. GitHub sees your IP address and nothing else.")
+                        Text("Once a day Skwod asks GitHub, where its releases are published, whether a new version is out (and reads the signed release statement that says which one is the latest), and installs it when you quit. While this Mac is hosting a Skwod it asks before any install that would restart the server. GitHub sees your IP address and nothing else.")
                             .font(.skMicro).foregroundStyle(.white.opacity(0.45))
                     }
                 }

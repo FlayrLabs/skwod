@@ -86,6 +86,7 @@ n0, inc.) when no direct path exists; see `docs/P2P.md`.
 | ZXing core (QR decoding and drawing) | Apache-2.0 |
 | Tink (via androidx.security) | Apache-2.0 |
 | JNA (Android, for UniFFI) | Apache-2.0 OR LGPL-2.1-or-later |
+| Chess piece artwork, the "cburnett" set (Wikimedia Commons user Cburnett; Apple app, `apps/apple/Resources/Assets.xcassets/Chess`) | BSD-3-Clause (offered as GFDL / BSD / GPL); full text in `apps/apple/Resources/LICENSE-chess-pieces.txt` |
 
 ## Host tray app (`host/`, Windows and Linux)
 

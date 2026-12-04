@@ -127,7 +127,7 @@ fun rememberComposerLinkPreview(draft: String, enabled: Boolean, conversation: S
 }
 
 /** What a site sees when a preview is added: shown once, before the first fetch ever. */
-const val LINK_PREVIEW_EXPLAINER = "Adding a preview loads the page from this device, so that site sees your IP address. The people you send it to never load it."
+const val LINK_PREVIEW_EXPLAINER = "Adding a preview loads the page from this device, so that site (or, for some big sites, its preview service) sees your IP address. The people you send it to never load it."
 
 /**
  * Above the composer: the added card with its ×, or the "Add preview" chip. The first tap ever

@@ -52,10 +52,47 @@ const SWEPT: &str = "swept:held-rows";
 const MAX_PENDING_DELIVERIES: usize = 2_000;
 /// Deliveries retried per mailbox pass.
 const DELIVERIES_PER_PASS: usize = 25;
-/// Times a sibling is re-sent our sibling set before we stop waiting for its acknowledgement
-/// (a build that predates acknowledgements never answers).
-const SIBLING_SYNC_ATTEMPTS: u32 = 20;
+/// The first re-send of a sibling sync comes this long after the last; each one after waits
+/// twice as long, up to [`SIBLING_SYNC_MAX_INTERVAL_MS`]. There is no attempt cap (audit M1):
+/// the re-sends end only when the sibling acknowledges exactly what it was sent, or leaves the
+/// account. (A 0.54 sibling never sends that acknowledgement: it is re-sent every few hours.)
 pub(super) const SIBLING_SYNC_INTERVAL_MS: i64 = 2 * 60 * 1000;
+pub(super) const SIBLING_SYNC_MAX_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// When the next re-send of a sibling sync is due after `attempts` sends.
+pub(super) fn sibling_sync_backoff_ms(attempts: u32) -> i64 {
+    (SIBLING_SYNC_INTERVAL_MS << attempts.saturating_sub(1).min(16)).min(SIBLING_SYNC_MAX_INTERVAL_MS)
+}
+
+/// What a `SiblingSyncAck` names: a digest of everything one `SiblingSync` carried, so an
+/// acknowledgement covers the sibling set, the removals and the account key at its epoch at
+/// once, and a stale one (for an older sync) ends nothing.
+pub(super) fn sibling_sync_digest(devices: &[(String, Vec<u8>)], tombstones: &[Vec<u8>], epoch: u64, account_key: Option<&[u8; 32]>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"skwod/sibling-sync/v1");
+    let field = |h: &mut Sha256, bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    };
+    h.update((devices.len() as u64).to_be_bytes());
+    for (device, identity) in devices {
+        field(&mut h, device.as_bytes());
+        field(&mut h, identity);
+    }
+    h.update((tombstones.len() as u64).to_be_bytes());
+    for identity in tombstones {
+        field(&mut h, identity);
+    }
+    h.update(epoch.to_be_bytes());
+    match account_key {
+        Some(key) => {
+            h.update([1]);
+            h.update(key);
+        }
+        None => h.update([0]),
+    }
+    h.finalize().into()
+}
 /// One-time prekey private halves kept per kind.
 pub(super) const ONE_TIME_PREKEYS_KEPT: usize = 300;
 /// Tombstones of our OWN account (and erase claims) kept; at the cap the OLDEST goes.
@@ -147,7 +184,10 @@ pub(super) struct AccountsState {
     pub superseded: bool,
     /// The server said this device is no longer on the account.
     pub removed: bool,
-    /// Seals device names; shared among the account's verified devices only.
+    /// Seals device names and read-marker slots; shared among the account's verified devices
+    /// only. The CURRENT key: the only one anything is sealed with. Replaced by a fresh one
+    /// whenever a device leaves the account (`key_ring`: its epoch, and the keys it replaced,
+    /// kept for opening only).
     pub account_key: Option<[u8; 32]>,
     /// What this device calls itself (the app supplies a default; the user may change it).
     pub device_name: Option<String>,
@@ -204,6 +244,122 @@ pub(super) struct AccountsState {
     /// complete by itself (unix ms; 0 = not asked yet). Until then this install is not the
     /// device.
     pub recovery_pending: Option<i64>,
+    /// The epoch of `account_key` and the keys it replaced. Persisted in a section of its own
+    /// (`SECTION_ACCOUNT_KEY`), not in this postcard layout (postcard structs never grow).
+    #[serde(skip)]
+    pub key_ring: AccountKeyRing,
+    /// Which devices have put up a name bound to them, and until when a name in the old, unbound
+    /// form is still shown (audit L3). Persisted in a section of its own (`SECTION_NAME_BINDING`).
+    #[serde(skip)]
+    pub names: NameBinding,
+}
+
+/// State and backup section holding [`NameBinding`] (next version). Skipped by an older build.
+pub(super) const SECTION_NAME_BINDING: u8 = 0xA7;
+/// Identity keys remembered as having put up a bound name, at most.
+const MAX_BOUND_NAMES: usize = 256;
+/// How long names in the old, unbound form (what 0.54 seals) are still shown, counted from the
+/// first time this build lists the account's devices: long enough for every device of the
+/// account to update. After it an unbound name reads as no name.
+pub(super) const LEGACY_NAME_WINDOW_MS: i64 = 90 * 24 * 3_600_000;
+
+/// Device-name binding (audit L3): the identity keys of devices whose name was seen bound to
+/// them — a name in the old form is never shown for those again — and the end of the window in
+/// which old-form names are shown at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct NameBinding {
+    pub bound: BTreeSet<Vec<u8>>,
+    pub legacy_until_ms: Option<i64>,
+}
+
+impl NameBinding {
+    pub(super) fn export(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("engine state serialization is infallible")
+    }
+
+    pub(super) fn import(body: Option<&[u8]>) -> Self {
+        let mut n: Self = body.and_then(|b| postcard::from_bytes(b).ok()).unwrap_or_default();
+        while n.bound.len() > MAX_BOUND_NAMES {
+            n.bound.pop_last();
+        }
+        n
+    }
+
+    /// Merge what a backup carried (more bound devices; the earlier window end).
+    pub(super) fn merge(&mut self, other: NameBinding) {
+        for id in other.bound {
+            if self.bound.len() < MAX_BOUND_NAMES {
+                self.bound.insert(id);
+            }
+        }
+        self.legacy_until_ms = match (self.legacy_until_ms, other.legacy_until_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
+/// State and backup section holding [`AccountKeyRing`] (next version). Skipped by a build that
+/// does not know it; absent, the key is at epoch 0 with nothing kept from before.
+pub(super) const SECTION_ACCOUNT_KEY: u8 = 0xA6;
+/// Keys an account key replaced that are kept for OPENING (names and read slots sealed before
+/// every sibling had the new one), newest first. Never used to seal.
+pub(super) const MAX_PREVIOUS_ACCOUNT_KEYS: usize = 2;
+/// …and only this long after it was replaced. Past it, a name or slot still sealed under the old
+/// key (a sibling that never caught up: one still on 0.54, one offline for a week) is not opened
+/// any more: what the departed device can still read is not shown here as if it were private.
+pub(super) const PREVIOUS_ACCOUNT_KEY_GRACE_MS: i64 = 7 * 24 * 3_600_000;
+/// An `AccountKeyEpoch` more than this far above our own epoch is refused: no device can push
+/// the epoch to where later rotations could no longer climb above it.
+pub(super) const MAX_ACCOUNT_KEY_EPOCH_JUMP: u64 = 1 << 20;
+
+/// The account key's epoch (next version). A device that leaves the account keeps the key it
+/// had, so every remaining device replaces it by a fresh one at `epoch + 1` and hands that to the
+/// remaining verified siblings (`Content::AccountKeyEpoch`). Between two keys the higher epoch
+/// wins; at the same epoch the smaller key (which is also how two devices of an older account
+/// that each made one converge).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AccountKeyRing {
+    /// The epoch of the current `account_key`. 0: never rotated (every key from before rotation).
+    pub epoch: u64,
+    /// Keys the current one replaced and when (this device's clock, unix ms), newest first, at
+    /// most [`MAX_PREVIOUS_ACCOUNT_KEYS`]: for opening only, and only for
+    /// [`PREVIOUS_ACCOUNT_KEY_GRACE_MS`] after they were replaced.
+    pub previous: Vec<([u8; 32], i64)>,
+    /// A device left the account and the key has not been replaced yet (the notification
+    /// extension makes no keys; the app does it on its next pass).
+    pub rotate_due: bool,
+    /// The key changed here since the name was last put up under it: upload it on the next
+    /// sibling sync (once; a failure is retried at the next bind, as before). Memory only.
+    #[serde(skip)]
+    pub name_due: bool,
+}
+
+impl AccountKeyRing {
+    /// Keep `old` for opening (once, newest first, bounded).
+    fn keep(&mut self, old: [u8; 32]) {
+        self.previous.retain(|(k, _)| *k != old);
+        self.previous.insert(0, (old, now_ms() as i64));
+        self.previous.truncate(MAX_PREVIOUS_ACCOUNT_KEYS);
+    }
+
+    /// The replaced keys still inside their grace window at `now`. One replaced "in the future"
+    /// (the clock was set back since) is not opened: a wrong clock never extends the window.
+    pub(super) fn openable(&self, now: i64) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.previous.iter().filter(move |(_, at)| (0..PREVIOUS_ACCOUNT_KEY_GRACE_MS).contains(&now.saturating_sub(*at))).map(|(k, _)| *k)
+    }
+
+    /// What goes in the persisted state (the due flag included).
+    pub(super) fn export(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("engine state serialization is infallible")
+    }
+
+    /// From a persisted state or a backup section; absent or unreadable: epoch 0, nothing kept.
+    pub(super) fn import(body: Option<&[u8]>) -> Self {
+        let mut ring: Self = body.and_then(|b| postcard::from_bytes(b).ok()).unwrap_or_default();
+        ring.previous.truncate(MAX_PREVIOUS_ACCOUNT_KEYS);
+        ring
+    }
 }
 
 /// State section holding [`NoticeLedger`] (0.53.1). Skipped by a build that does not know it.
@@ -366,6 +522,10 @@ pub struct DeviceInfo {
     pub is_this_device: bool,
     /// Vouched for by this device's link chain (this device itself counts).
     pub verified: bool,
+    /// The name is bound to the identity key THIS device holds for that device (this device, a
+    /// verified or a restored sibling). `false`: a name in the old unbound form, or one on a row
+    /// this device holds no key for: what the host says, to be shown as unverified.
+    pub name_verified: bool,
 }
 
 /// What the approving device hands a new device with its approval (see
@@ -525,11 +685,83 @@ impl Engine {
 
     // ---- device names ----
 
-    const NAME_AAD: &'static [u8] = b"skwod/device-name";
+    /// What names were sealed with up to 0.54: the same for every device, so the host could
+    /// show one device's name on another (audit L3). Still OPENED, for a name a sibling put up
+    /// before it had this build; a device re-seals its own the first time it sees it so.
+    const LEGACY_NAME_AAD: &'static [u8] = b"skwod/device-name";
 
-    fn seal_device_name(&self) -> Option<String> {
+    /// A device name is bound to the identity key of the device it names (known before the
+    /// device has an id): the host cannot move a name to another device.
+    fn device_name_aad(identity_key: &[u8]) -> Vec<u8> {
+        let mut aad = b"skwod/device-name-v2|".to_vec();
+        aad.extend_from_slice(identity_key);
+        aad
+    }
+
+    pub(super) fn seal_device_name(&self) -> Option<String> {
         let (key, name) = (self.acct.account_key.as_ref()?, self.acct.device_name.as_ref()?);
-        Some(B64.encode(aead::seal(key, Self::NAME_AAD, name.as_bytes())))
+        Some(B64.encode(aead::seal(key, &Self::device_name_aad(&self.store.identity_key()), name.as_bytes())))
+    }
+
+    /// Open a device's sealed name: bound to `identity_key` first, then the old unbound form.
+    /// `(name, bound)`.
+    pub(super) fn open_device_name(keys: &[[u8; 32]], identity_key: Option<&[u8]>, sealed: &[u8]) -> Option<(String, bool)> {
+        let bound = identity_key.and_then(|id| {
+            let aad = Self::device_name_aad(id);
+            keys.iter().find_map(|k| aead::open(k, &aad, sealed))
+        });
+        let (plain, is_bound) = match bound {
+            Some(plain) => (plain, true),
+            None => (keys.iter().find_map(|k| aead::open(k, Self::LEGACY_NAME_AAD, sealed))?, false),
+        };
+        String::from_utf8(plain).ok().map(|n| (n, is_bound))
+    }
+
+    /// The identity key THIS device holds for `device_id` (this device, a verified sibling, a
+    /// restored sibling not confirmed yet): local trust state, never what the host lists.
+    fn held_identity(&self, device_id: &str, is_this_device: bool) -> Option<Vec<u8>> {
+        if is_this_device {
+            return Some(self.store.identity_key());
+        }
+        self.siblings.get(device_id).or_else(|| self.unconfirmed_siblings.get(device_id)).cloned()
+    }
+
+    /// The name to show for one listed device, and whether it is verified (audit L3):
+    ///
+    /// - With a key held for it: bound to that key = verified (and remembered: from then on a
+    ///   name in the old unbound form is never shown for it). The old form only while
+    ///   `legacy_open` and the device never put up a bound one, shown as unverified.
+    /// - With no key held (a device nobody here approved): bound to the key the host lists, or
+    ///   the old form within the window, both unverified; and nothing at all when that listed
+    ///   key is one this device holds for ANOTHER device (a name moved from it).
+    pub(super) fn device_name_for(&mut self, device_id: &str, is_this_device: bool, listed_identity_b64: Option<&str>, sealed: Option<&[u8]>, legacy_open: bool) -> (Option<String>, bool) {
+        let Some(sealed) = sealed else { return (None, false) };
+        let keys = self.account_keys_to_open();
+        if let Some(held) = self.held_identity(device_id, is_this_device) {
+            return match Self::open_device_name(&keys, Some(&held), sealed) {
+                Some((name, true)) => {
+                    if self.acct.names.bound.len() < MAX_BOUND_NAMES {
+                        self.acct.names.bound.insert(held);
+                    }
+                    (Some(name), true)
+                }
+                Some((name, false)) if legacy_open && !self.acct.names.bound.contains(&held) => (Some(name), false),
+                _ => (None, false),
+            };
+        }
+        let listed = listed_identity_b64.and_then(|k| B64.decode(k).ok());
+        if let Some(listed) = &listed {
+            let mine = self.store.identity_key() == *listed;
+            let elsewhere = self.siblings.iter().chain(self.unconfirmed_siblings.iter()).any(|(id, k)| id != device_id && k == listed);
+            if mine || elsewhere {
+                return (None, false);
+            }
+        }
+        match Self::open_device_name(&keys, listed.as_deref(), sealed) {
+            Some((name, true)) => (Some(name), false),
+            Some((name, false)) if legacy_open && listed.as_ref().is_none_or(|l| !self.acct.names.bound.contains(l)) => (Some(name), false),
+            _ => (None, false),
+        }
     }
 
     /// The name to register with (sealing it needs an account key: the first device of an
@@ -597,29 +829,35 @@ impl Engine {
         let _ = self.ensure_bound().await;
         let _ = self.refresh_siblings(true).await;
         let v = self.api.get("/api/e2ee/devices").await?;
-        let key = self.acct.account_key;
-        let devices = v["devices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(MAX_SERVER_ARRAY)
-            .filter_map(|d| {
-                let device_id = d["device_id"].as_str()?.to_string();
-                let name = key.as_ref().and_then(|k| {
-                    let sealed = B64.decode(d["device_name_ciphertext"].as_str()?).ok()?;
-                    String::from_utf8(aead::open(k, Self::NAME_AAD, &sealed)?).ok()
-                });
-                let is_this_device = self.device_id.as_deref() == Some(device_id.as_str());
-                Some(DeviceInfo {
-                    verified: is_this_device || self.siblings.contains_key(&device_id),
-                    is_this_device,
-                    name,
-                    created_at: d["created_at"].as_i64().unwrap_or_default(),
-                    last_active_at: d["last_active_at"].as_i64().unwrap_or_default(),
-                    device_id,
-                })
-            })
-            .collect();
+        // The current key first; one it replaced still opens a name a sibling put up before it
+        // had the new one.
+        let now = now_ms() as i64;
+        let legacy_open = now < *self.acct.names.legacy_until_ms.get_or_insert(now + LEGACY_NAME_WINDOW_MS);
+        let mut own_name_unbound = false;
+        let mut devices = Vec::new();
+        for d in v["devices"].as_array().into_iter().flatten().take(MAX_SERVER_ARRAY) {
+            let Some(device_id) = d["device_id"].as_str().map(str::to_string) else { continue };
+            let is_this_device = self.device_id.as_deref() == Some(device_id.as_str());
+            let sealed = d["device_name_ciphertext"].as_str().and_then(|s| B64.decode(s).ok());
+            let (name, name_verified) = self.device_name_for(&device_id, is_this_device, d["identity_key"].as_str(), sealed.as_deref(), legacy_open);
+            if is_this_device && name.is_some() && !name_verified {
+                own_name_unbound = true;
+            }
+            devices.push(DeviceInfo {
+                verified: is_this_device || self.siblings.contains_key(&device_id),
+                is_this_device,
+                name,
+                name_verified,
+                created_at: d["created_at"].as_i64().unwrap_or_default(),
+                last_active_at: d["last_active_at"].as_i64().unwrap_or_default(),
+                device_id,
+            });
+        }
+        if own_name_unbound {
+            // Put up in the old, unbound form: sealed again, bound to this device.
+            self.acct.name_uploaded = false;
+            self.upload_name_if_needed().await;
+        }
         Ok((devices, v["max_devices"].as_u64().unwrap_or(5) as u32))
     }
 
@@ -684,7 +922,27 @@ impl Engine {
         if !self.acct.device_generations.contains_key(&key) && self.acct.device_generations.len() >= MAX_KNOWN_GENERATIONS {
             return false;
         }
-        self.acct.device_generations.insert(key, generation).is_some_and(|known| generation > known)
+        self.raise_generation(key, generation)
+    }
+
+    /// Note the generation the directory lists for one of OUR devices; `true` when it rose since
+    /// this device last looked (it was restored onto another install).
+    pub(super) fn note_sibling_generation(&mut self, device: &str, generation: i64) -> bool {
+        self.raise_generation(device.to_string(), generation)
+    }
+
+    /// A device's generation only ever goes UP here (audit L2): a host that lists a lower one
+    /// again cannot make this device accept what the install a restore replaced still signs
+    /// (its read slot, `b49`). `true` when it rose.
+    fn raise_generation(&mut self, key: String, generation: i64) -> bool {
+        match self.acct.device_generations.get(&key) {
+            Some(&known) if generation <= known => false,
+            known => {
+                let rose = known.is_some();
+                self.acct.device_generations.insert(key, generation);
+                rose
+            }
+        }
     }
 
     /// A device of `peer`'s account (or our own) is gone from the directory: drop what it gave
@@ -692,6 +950,13 @@ impl Engine {
     pub(super) fn device_gone(&mut self, peer: &DeviceAddress) {
         // A removed device keeps the delivery key it was handed; it must stop working.
         self.delivery_key_exposed();
+        // One of OUR devices keeps the account key too: every remaining device replaces it.
+        // This is the one place a sibling leaving the account passes through (removed by us,
+        // removed by a sibling and tombstoned here, or no longer listed); a listed device whose
+        // key does not match what was vouched for is not a departure and does not come here.
+        if self.user_id.as_deref() == Some(peer.user_id.as_str()) {
+            self.account_key_exposed();
+        }
         let dropped: Vec<String> = self.recv_keys.iter().filter(|(_, r)| &r.sender == peer).map(|(id, _)| id.clone()).collect();
         for id in dropped {
             self.recv_keys.remove(&id);
@@ -781,13 +1046,26 @@ impl Engine {
     /// acknowledges it — a set that got lost would leave the newcomer ignoring its siblings.
     pub(super) async fn sync_siblings(&mut self) {
         let Ok(local) = self.local() else { return };
+        // A removal noted by the extension (or while the key was missing) is acted on here;
+        // after a change of key the name goes up again under the new one.
+        self.rotate_account_key_if_due();
+        if self.acct.key_ring.name_due && !self.passive {
+            self.acct.key_ring.name_due = false;
+            self.upload_name_if_needed().await;
+        }
         let now = now_ms() as i64;
-        self.acct.sibling_sync.retain(|device, (attempts, _)| self.siblings.contains_key(device) && *attempts < SIBLING_SYNC_ATTEMPTS);
+        // No attempt cap (audit M1): only the sibling's acknowledgement of what it was sent, or
+        // its leaving the account, ends the re-sends.
+        self.acct.sibling_sync.retain(|device, _| self.siblings.contains_key(device));
         let due: Vec<String> = self.acct.sibling_sync.iter().filter(|(_, (_, next))| *next <= now).map(|(d, _)| d.clone()).collect();
         if due.is_empty() {
             return;
         }
         let targets: Vec<DeviceAddress> = due.iter().map(|d| DeviceAddress::new(local.user_id.clone(), d.clone())).collect();
+        // Everything that must not be lost, in ONE envelope the sibling acknowledges by digest.
+        let bundle = self.sibling_sync_content();
+        let _ = self.send_content(&targets, &bundle).await;
+        // The same, the old way, for a 0.54 sibling (which cannot decode `SiblingSync`).
         let devices: Vec<(String, Vec<u8>)> = self.siblings.iter().map(|(d, k)| (d.clone(), k.clone())).collect();
         let _ = self.send_content(&targets, &Content::Siblings { devices }).await;
         if let Some(account_key) = self.acct.account_key {
@@ -803,19 +1081,165 @@ impl Engine {
         }
         for device in due {
             if let Some((attempts, next)) = self.acct.sibling_sync.get_mut(&device) {
-                *attempts += 1;
-                *next = now + SIBLING_SYNC_INTERVAL_MS;
+                *attempts = attempts.saturating_add(1);
+                *next = now + sibling_sync_backoff_ms(*attempts);
             }
         }
     }
 
-    /// A verified sibling shared the account key. Two devices of an older account may each have
-    /// made one: the smaller wins on both, so they converge.
-    pub(super) fn adopt_account_key(&mut self, key: [u8; 32]) {
-        if self.acct.account_key.is_none_or(|mine| key < mine) {
-            self.acct.account_key = Some(key);
-            self.acct.name_uploaded = false;
+    /// The `SiblingSync` this device would send now.
+    pub(super) fn sibling_sync_content(&self) -> Content {
+        Content::SiblingSync {
+            devices: self.siblings.iter().map(|(d, k)| (d.clone(), k.clone())).collect(),
+            tombstones: self.acct.tombstones.clone(),
+            epoch: self.acct.key_ring.epoch,
+            account_key: self.acct.account_key,
         }
+    }
+
+    /// The digest an acknowledgement must name to end the re-sends: that of the `SiblingSync`
+    /// this device would send now (a removal or a new key since makes an older ack stale).
+    pub(super) fn sibling_sync_digest_now(&self) -> [u8; 32] {
+        let devices: Vec<(String, Vec<u8>)> = self.siblings.iter().map(|(d, k)| (d.clone(), k.clone())).collect();
+        sibling_sync_digest(&devices, &self.acct.tombstones, self.acct.key_ring.epoch, self.acct.account_key.as_ref())
+    }
+
+    /// Removals of our own account from a verified sibling (`Tombstones`, `SiblingSync`).
+    pub(super) fn on_own_tombstones(&mut self, identities: Vec<Vec<u8>>) {
+        for identity in identities.into_iter().take(MAX_TOMBSTONES) {
+            self.tombstone(identity);
+        }
+    }
+
+    /// A verified sibling's sibling set (`Siblings`, `SiblingSync`): devices it verified that we
+    /// do not know yet become siblings here (never one that was removed, whoever lists it).
+    pub(super) fn on_sibling_set(&mut self, local: &DeviceAddress, devices: Vec<(String, Vec<u8>)>) {
+        for (device_id, identity) in devices.into_iter().take(16) {
+            if device_id != local.device_id && !self.siblings.contains_key(&device_id) && !self.own_tombstoned(&identity) {
+                // (A restored sibling still unconfirmed is confirmed by this — the set of a
+                // verified sibling, audit M2.)
+                let confirmed = self.unconfirmed_siblings.remove(&device_id).is_some_and(|k| k == identity);
+                self.siblings.insert(device_id.clone(), identity);
+                if confirmed {
+                    continue;
+                }
+                self.notices.push(SecurityNotice { kind: "device_linked".into(), user_id: local.user_id.clone(), device_id, at_ms: now_ms(), was_verified: false });
+            }
+        }
+    }
+
+    /// A verified sibling's account key at `epoch` (`AccountKeyEpoch`, `SiblingSync`).
+    pub(super) async fn on_account_key_epoch(&mut self, sender: &DeviceAddress, epoch: u64, account_key: [u8; 32]) {
+        // Only from a CURRENT verified sibling under the key vouched for (a removed or
+        // tombstoned identity is not a sibling), never from anyone else.
+        if self.siblings.get(&sender.device_id).is_none_or(|k| self.own_tombstoned(k)) {
+            return;
+        }
+        if self.adopt_account_key_epoch(epoch, account_key) {
+            if self.acct.key_ring.name_due && !self.passive {
+                self.acct.key_ring.name_due = false;
+                self.upload_name_if_needed().await;
+            }
+        } else if self.account_key_behind(epoch, &account_key) {
+            // It missed a rotation: it is sent ours again (until it acknowledges it).
+            self.acct.sibling_sync.entry(sender.device_id.clone()).or_insert((0, now_ms() as i64));
+        }
+    }
+
+    /// A verified sibling shared the account key the old way (`AccountSync`, no epoch: what a
+    /// 0.54 device sends, and what this build still sends for those). Two devices of an older
+    /// account may each have made one: the smaller wins on both, so they converge. Taken as
+    /// epoch 0 only: once this device is past epoch 0 a key without an epoch is ignored, so a
+    /// device that never heard of a rotation (or a removed one) cannot bring an old key back.
+    pub(super) fn adopt_account_key(&mut self, key: [u8; 32]) {
+        if self.acct.key_ring.epoch == 0 {
+            self.adopt_account_key_epoch(0, key);
+        }
+    }
+
+    /// A verified sibling shared the account key at `epoch` (`AccountKeyEpoch`). The higher
+    /// epoch wins; at the same epoch, the smaller key. `true` when it was taken (or only its
+    /// epoch, for the key this device already holds). An epoch implausibly far above ours is
+    /// refused, so nobody can park the epoch where later rotations could not climb above it.
+    pub(super) fn adopt_account_key_epoch(&mut self, epoch: u64, key: [u8; 32]) -> bool {
+        let ring = &self.acct.key_ring;
+        if epoch > ring.epoch.saturating_add(MAX_ACCOUNT_KEY_EPOCH_JUMP) {
+            return false;
+        }
+        match self.acct.account_key {
+            Some(mine) if mine == key => {
+                // The key we hold, at a higher epoch (a newly linked device learning the epoch
+                // of the key its approval carried): only the epoch changes.
+                if epoch > ring.epoch {
+                    self.acct.key_ring.epoch = epoch;
+                    return true;
+                }
+                false
+            }
+            Some(mine) if epoch < ring.epoch || (epoch == ring.epoch && key > mine) => false,
+            mine => {
+                if let Some(old) = mine {
+                    self.acct.key_ring.keep(old);
+                }
+                self.acct.account_key = Some(key);
+                self.acct.key_ring.epoch = epoch;
+                self.acct.name_uploaded = false;
+                self.acct.key_ring.name_due = true;
+                true
+            }
+        }
+    }
+
+    /// Is (`epoch`, `key`) older than what this device holds (a sibling that missed a rotation)?
+    pub(super) fn account_key_behind(&self, epoch: u64, key: &[u8; 32]) -> bool {
+        self.acct.account_key.is_some_and(|mine| epoch < self.acct.key_ring.epoch || (epoch == self.acct.key_ring.epoch && *key > mine))
+    }
+
+    /// A device left our account (`device_gone`): it keeps the account key it had. Replace it —
+    /// now, unless this is the notification extension (then the app does on its next pass).
+    pub(super) fn account_key_exposed(&mut self) {
+        self.acct.key_ring.rotate_due = true;
+        self.rotate_account_key_if_due();
+    }
+
+    /// Replace the account key by a fresh one at the next epoch, if a removal asked for it: the
+    /// old one is kept for opening only, the name goes up again under the new one, and every
+    /// REMAINING verified sibling is sent it (`sync_siblings`, until it acknowledges). Local
+    /// only, no request; the extension (passive) rotates nothing. `true` when it rotated.
+    pub(super) fn rotate_account_key_if_due(&mut self) -> bool {
+        if self.passive || !self.acct.key_ring.rotate_due {
+            return false;
+        }
+        self.acct.key_ring.rotate_due = false;
+        // No key yet: the one made later is fresh anyway.
+        let Some(old) = self.acct.account_key else { return false };
+        let Some(epoch) = self.acct.key_ring.epoch.checked_add(1) else { return false };
+        self.acct.key_ring.keep(old);
+        self.acct.key_ring.epoch = epoch;
+        self.acct.account_key = Some(skwod_crypto::random_bytes());
+        self.acct.name_uploaded = false;
+        self.acct.key_ring.name_due = true;
+        let now = now_ms() as i64;
+        for device in self.siblings.keys() {
+            self.acct.sibling_sync.insert(device.clone(), (0, now));
+        }
+        true
+    }
+
+    /// Send our account key (with its epoch) to `targets`, our own verified devices: the old
+    /// `AccountSync` for a 0.54 sibling (which applies smaller-wins to it, and cannot decode the
+    /// new message), then `AccountKeyEpoch`.
+    pub(super) async fn send_account_key(&mut self, targets: &[DeviceAddress]) {
+        let Some(account_key) = self.acct.account_key else { return };
+        let epoch = self.acct.key_ring.epoch;
+        let _ = self.send_content(targets, &Content::AccountSync { account_key }).await;
+        let _ = self.send_content(targets, &Content::AccountKeyEpoch { epoch, account_key }).await;
+    }
+
+    /// The account keys to OPEN with: the current one first, then the ones it replaced that are
+    /// still inside their grace window.
+    pub(super) fn account_keys_to_open(&self) -> Vec<[u8; 32]> {
+        self.acct.account_key.into_iter().chain(self.acct.key_ring.openable(now_ms() as i64)).collect()
     }
 
     /// A restore answered `recovery_key_consumed`: the key that made it was a replaced one's
@@ -853,7 +1277,13 @@ impl Engine {
         }
         Self::remember_bounded(&mut self.acct.tombstones, identity.clone());
         // A restored sibling still waiting for confirmation that turns out to be removed: gone.
+        // It was a sibling when the backup was made, so it holds the account key from then:
+        // that key is replaced like for any other departure (audit L5).
+        let unconfirmed = self.unconfirmed_siblings.len();
         self.unconfirmed_siblings.retain(|_, k| *k != identity);
+        if self.unconfirmed_siblings.len() != unconfirmed {
+            self.account_key_exposed();
+        }
         // Enforced at once, not only against a later re-admission: a device with this identity
         // that is a sibling RIGHT NOW (the server kept, or put back, its row) stops being one.
         // Nothing more is sent to it or accepted from it, and what it held of ours rotates.
@@ -1613,6 +2043,13 @@ impl Engine {
         // Build 55: the key-change decisions (Blocks), as the verified marks travel in the
         // contacts above. A build-54 restore skips the section: a blocked key is held again.
         write_section(&mut out, super::keyhold::SECTION_KEYHOLD, &self.keyhold_for_backup());
+        // Next version: the account key's epoch and the keys it replaced (the key itself is in
+        // `BackupExt`). An older restore skips the section; restored without it, the key is at
+        // epoch 0 and a sibling hands over the current one.
+        let ring = AccountKeyRing { epoch: self.acct.key_ring.epoch, previous: self.acct.key_ring.previous.clone(), rotate_due: false, name_due: false };
+        write_section(&mut out, SECTION_ACCOUNT_KEY, &ring.export());
+        // Next version (audit L3): which devices put up bound names, and the old-name window.
+        write_section(&mut out, SECTION_NAME_BINDING, &self.acct.names.export());
         out
     }
 
@@ -1631,13 +2068,17 @@ impl Engine {
         if let Some((_, body)) = sections.iter().find(|(t, _)| *t == super::keyhold::SECTION_KEYHOLD) {
             self.keyhold = super::keyhold::KeyHoldState::import(Some(body));
         }
-        let Some(ext) = sections.into_iter().find(|(t, _)| *t == SECTION_ACCOUNTS).and_then(|(_, b)| postcard::from_bytes::<BackupExt>(b).ok()) else {
+        let Some(ext) = sections.iter().find(|(t, _)| *t == SECTION_ACCOUNTS).and_then(|(_, b)| postcard::from_bytes::<BackupExt>(b).ok()) else {
             return;
         };
         self.contacts = ext.contacts;
         // Only for pins the backup itself carries.
         self.owner_sources = ext.owner_sources.into_iter().filter(|(server, _)| self.expected_provisioner.contains_key(server)).collect();
         self.acct.account_key = ext.account_key;
+        let ring = AccountKeyRing::import(sections.iter().find(|(t, _)| *t == SECTION_ACCOUNT_KEY).map(|(_, b)| *b));
+        self.acct.key_ring = AccountKeyRing { rotate_due: false, name_due: false, ..ring };
+        let names = NameBinding::import(sections.iter().find(|(t, _)| *t == SECTION_NAME_BINDING).map(|(_, b)| *b));
+        self.acct.names.merge(names);
         self.acct.device_name = ext.device_name;
         // Our own backup, authenticated by the recovery key: taken as written (bounded).
         self.acct.tombstones = ext.tombstones.into_iter().rev().take(MAX_TOMBSTONES).rev().collect();

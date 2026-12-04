@@ -1157,7 +1157,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={token}")).await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &token)).await.unwrap();
         ws.send(Message::Text(json!({"type":"subscribe","topic":format!("user:{user_id}")}).to_string())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await; // the server has subscribed it
         (state, user_id, crate::auth::token_hash(&token), ws)
@@ -1513,4 +1513,215 @@ mod tests {
         assert_eq!(seen.0.lock().unwrap().len(), 2);
         assert_eq!(state.waker.pending_len(), 0);
     }
+
+    /// The owner's report (0.54): the Mac app open on the desk, the iPhone in a pocket gets no
+    /// notification. One account, two installs: A (the Mac) has an open socket subscribed to
+    /// everything the app subscribes to and answers every probe; B (the phone) is asleep, with
+    /// only its gateway registration. A message from someone else in a channel, in a direct
+    /// conversation, and sealed mail on the account's own topic must each wake B — and never A,
+    /// which has the event in-band. Whether a socket stands in for a wake is per install.
+    #[tokio::test]
+    async fn a_sibling_install_that_is_online_never_silences_the_sleeping_phone() {
+        sibling_online_case(false).await;
+    }
+
+    /// The same, with both installs reaching the skwod PEER TO PEER, as the owner's do (a host
+    /// with no web address): their sockets go through each one's loopback front and a member
+    /// connection to the host's p2p endpoint, and the host promotes their nodes to the account.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn over_p2p_a_sibling_install_that_is_online_never_silences_the_sleeping_phone() {
+        sibling_online_case(true).await;
+    }
+
+    /// The owner posts from the Mac: none of the owner's installs is woken for their OWN post
+    /// (the phone would only show "New activity", and the wake would open a quiet period that
+    /// holds back the next real one). A reply from someone else right after wakes the phone as
+    /// the FIRST wake of a burst — within the first-wake jitter, not after a quiet period.
+    ///
+    /// (This holds for what the server can attribute: channel posts and the plain DM route are
+    /// authenticated. A sealed deposit — every E2EE DM and the copies a device sends its
+    /// siblings — names only its recipient, by design: the server cannot tell an own copy from
+    /// anyone else's envelope, and is not told.)
+    #[tokio::test]
+    async fn the_owners_own_post_wakes_none_of_their_installs_and_holds_back_no_reply() {
+        use base64::Engine;
+        let (url, seen) = fake_gateway(StatusCode::ACCEPTED).await;
+        let mut state = test_state().await;
+        // A quiet period long enough to tell a first wake from a trailing one under load.
+        state.waker = Waker::new(Policy { allowed_hosts: None, insecure_loopback: true }, Timing { message_quiet: Duration::from_secs(3), ..fast() });
+        let app = crate::api::router(state.clone());
+        let (_owner_id, phone) = signup(&app, "owner").await;
+        let mac = crate::tests::login(&app, "owner").await;
+        let phone_cred = format!("w1.{}", "Ph0n3_".repeat(20));
+        let body = json!({ "provider": "gateway", "gateway": url, "wake_credential": phone_cred });
+        assert_eq!(send(&app, "POST", "/api/push/register", Some(&phone), Some(body)).await.0, StatusCode::OK);
+        let (_, friend) = signup(&app, "friend").await;
+        let envelope = base64::engine::general_purpose::STANDARD.encode(b"envelope");
+        let (_, body) = send(&app, "POST", "/api/servers", Some(&mac), Some(json!({ "name_ciphertext": envelope }))).await;
+        let server_id = body["server_id"].as_str().unwrap().to_string();
+        let (_, body) = send(&app, "POST", &format!("/api/servers/{server_id}/invites"), Some(&mac), Some(json!({ "kind": "token" }))).await;
+        let code = body["code"].as_str().unwrap().to_string();
+        send(&app, "POST", &format!("/api/invites/{code}/accept"), Some(&friend), None).await;
+        let (_, body) = send(&app, "POST", &format!("/api/servers/{server_id}/channels"), Some(&mac), Some(json!({ "name_ciphertext": envelope }))).await;
+        let channel_id = body["channel_id"].as_str().unwrap().to_string();
+        let woken_phone = || seen.0.lock().unwrap().iter().filter(|(_, _, b)| b["credential"] == phone_cred.as_str()).count();
+        // Whatever the set-up itself woke (the friend joining) has gone out and its burst is over.
+        for _ in 0..200 {
+            if state.waker.pending_len() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(state.waker.pending_len(), 0);
+        let before = woken_phone();
+
+        // The owner, from the Mac.
+        let (status, body) = send(&app, "POST", &format!("/api/channels/{channel_id}/messages"), Some(&mac), Some(json!({ "ciphertext": envelope }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        settle().await;
+        assert_eq!(woken_phone(), before, "the owner's own post wakes none of the owner's installs");
+        assert_eq!(state.waker.pending_len(), 0, "and opens no burst for them");
+
+        // The friend replies at once: the first wake of a fresh burst (first-wake jitter 30–60 ms
+        // here; a burst left open by the owner's post would hold it for the 3 s quiet period).
+        let started = std::time::Instant::now();
+        let (status, body) = send(&app, "POST", &format!("/api/channels/{channel_id}/messages"), Some(&friend), Some(json!({ "ciphertext": envelope }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut arrived = None;
+        for _ in 0..1000 {
+            if woken_phone() > before {
+                arrived = Some(started.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let arrived = arrived.expect("the reply wakes the phone");
+        assert!(arrived < Duration::from_millis(1500), "as the first wake of a burst: {arrived:?}");
+        assert_eq!(woken_phone(), before + 1);
+    }
+
+    async fn sibling_online_case(over_p2p: bool) {
+        use base64::Engine;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+        const MAC_APNS: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+        let (url, seen) = fake_gateway(StatusCode::ACCEPTED).await;
+        let mut state = test_state().await;
+        state.waker = Waker::new(Policy { allowed_hosts: None, insecure_loopback: true }, fast());
+        state.ws_ack = Duration::from_millis(300);
+        state.ws_ack_jitter = Duration::from_millis(50);
+        let app = crate::api::router(state.clone());
+        let (owner_id, phone) = signup(&app, "owner").await;
+        let mac = crate::tests::login(&app, "owner").await;
+        assert_ne!(crate::auth::token_hash(&phone), crate::auth::token_hash(&mac), "two installs, two sessions");
+        // The phone registers the way a current build does: a wake credential, no token. (The
+        // Mac app registers nothing today; a second registration shows it is not woken either.)
+        let phone_cred = format!("w1.{}", "Ph0n3_".repeat(20));
+        for (token, body) in [
+            (&phone, json!({ "provider": "gateway", "gateway": url, "wake_credential": phone_cred })),
+            (&mac, json!({ "provider": "gateway", "gateway": url, "apns_token": MAC_APNS, "topic": "io.skwod.app" })),
+        ] {
+            let (status, res) = send(&app, "POST", "/api/push/register", Some(token), Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{res}");
+        }
+        let (_author_id, author) = signup(&app, "author").await;
+        let envelope = base64::engine::general_purpose::STANDARD.encode(b"envelope");
+        let (_, body) = send(&app, "POST", "/api/servers", Some(&mac), Some(json!({ "name_ciphertext": envelope }))).await;
+        let server_id = body["server_id"].as_str().unwrap().to_string();
+        let (_, body) = send(&app, "POST", &format!("/api/servers/{server_id}/invites"), Some(&mac), Some(json!({ "kind": "token" }))).await;
+        let code = body["code"].as_str().unwrap().to_string();
+        send(&app, "POST", &format!("/api/invites/{code}/accept"), Some(&author), None).await;
+        let (_, body) = send(&app, "POST", &format!("/api/servers/{server_id}/channels"), Some(&mac), Some(json!({ "name_ciphertext": envelope }))).await;
+        let channel_id = body["channel_id"].as_str().unwrap().to_string();
+        let (status, dm) = send(&app, "POST", "/api/dms", Some(&author), Some(json!({ "participant_ids": [owner_id] }))).await;
+        assert!(status.is_success(), "{dm}");
+        let conversation = dm["conversation_id"].as_str().unwrap().to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = app.clone();
+        tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+        // Over p2p: the host's endpoint (loopback only), and one member + front per install. The
+        // front takes a credential and puts the token in (here the credential names it).
+        let mut kept = Vec::new();
+        let mut host_kept = None;
+        let mut fronts: Vec<(String, String)> = Vec::new();
+        if over_p2p {
+            let local = |mut cfg: skwod_net::NetConfig| {
+                cfg.public_fallback = false;
+                cfg.discovery = skwod_net::Discovery::None;
+                cfg.portmapper = false;
+                cfg
+            };
+            let host = crate::p2p::start_with(state.clone(), app.clone(), &local(skwod_net::NetConfig::host(skwod_net::SecretKey::generate()))).await.unwrap();
+            for token in [&phone, &mac] {
+                let member = skwod_net::Member::connect(&local(skwod_net::NetConfig::member()), host.loopback_addr()).await.unwrap();
+                let tokens: skwod_net::proxy::TokenSource = Arc::new(|_, credential| credential.strip_prefix("front-").map(str::to_string));
+                let proxy = skwod_net::LocalProxy::start_with_tokens(member.clone(), tokens).await.unwrap();
+                fronts.push((token.clone(), proxy.base_url().replacen("http://", "ws://", 1)));
+                kept.push((member, proxy));
+            }
+            host_kept = Some(host);
+        }
+        let topics = [crate::rt::user_topic(&owner_id), crate::rt::server_topic(&server_id), crate::rt::channel_topic(&channel_id), crate::rt::dm_topic(&conversation)];
+        let open = |token: String, first: Value| {
+            let topics = topics.clone();
+            let front = fronts.iter().find(|(t, _)| *t == token).map(|(_, base)| base.clone());
+            async move {
+                let (url, bearer) = match front {
+                    Some(base) => (format!("{base}/api/ws"), format!("front-{token}")),
+                    None => (format!("ws://{addr}/api/ws"), token),
+                };
+                let mut req = url.into_client_request().unwrap();
+                req.headers_mut().insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+                let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+                ws.send(Message::Text(json!({"type":"presence","status":"online"}).to_string())).await.unwrap();
+                ws.send(Message::Text(first.to_string())).await.unwrap();
+                for topic in topics {
+                    ws.send(Message::Text(json!({"type":"subscribe","topic":topic}).to_string())).await.unwrap();
+                }
+                say(&mut ws, json!({"type":"ping"})).await;
+                ws
+            }
+        };
+        // The phone was in front a moment ago, then went to the background the way the iOS
+        // app does: `push: background`, then the socket is closed.
+        let mut ws = open(phone.clone(), json!({"type":"push","state":"active"})).await;
+        say(&mut ws, json!({"type":"push","state":"background"})).await;
+        ws.close(None).await.unwrap();
+        // The Mac: an open socket, in front, subscribed like the app, reading every frame. (The
+        // macOS app sends no `push` frames; presence `online` is what keeps it in-band.)
+        let mut ws = open(mac.clone(), json!({"type":"presence","status":"online"})).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mac_hash = crate::auth::token_hash(&mac);
+        let phone_hash = crate::auth::token_hash(&phone);
+        assert!(state.session_handed(&mac_hash, &[crate::rt::channel_topic(&channel_id)]), "the Mac has the channel in-band");
+        assert!(!state.session_handed(&phone_hash, &[crate::rt::channel_topic(&channel_id)]), "…the phone does not");
+        // Reading (and so answering every probe, as a live app does) for the rest of the test.
+        tokio::spawn(async move { while ws.next().await.is_some() {} });
+
+        let woken_phone = || seen.0.lock().unwrap().iter().filter(|(_, _, b)| b["credential"] == phone_cred.as_str()).count();
+        let woken = |token: &str| seen.0.lock().unwrap().iter().filter(|(_, _, b)| b["token"] == token).count();
+        let (status, body) = send(&app, "POST", &format!("/api/channels/{channel_id}/messages"), Some(&author), Some(json!({ "ciphertext": envelope }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        settle().await;
+        assert_eq!(woken_phone(), 1, "a channel message wakes the phone while the Mac is online");
+        let (status, body) = send(&app, "POST", &format!("/api/dms/{conversation}/messages"), Some(&author), Some(json!({ "ciphertext": envelope }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        settle().await;
+        assert_eq!(woken_phone(), 2, "a direct message wakes the phone while the Mac is online");
+        deliver(&state, &owner_id).await;
+        settle().await;
+        assert_eq!(woken_phone(), 3, "sealed mail on the account's own topic wakes the phone while the Mac is online");
+        assert_eq!(woken(MAC_APNS), 0, "the Mac, in front and handed every event, is never woken");
+        if let Some(host) = host_kept {
+            // Both installs reached it over p2p: their nodes are the owner's on the host.
+            for (member, _) in &kept {
+                assert_eq!(state.p2p_authenticated.user(member.id().as_bytes()).as_deref(), Some(owner_id.as_str()));
+            }
+            drop(kept);
+            host.shutdown().await;
+        }
+    }
+
 }

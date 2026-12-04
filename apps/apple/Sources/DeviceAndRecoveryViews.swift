@@ -278,6 +278,11 @@ struct DevicesView: View {
                 }
                 Text("Added \(AccountDates.day(d.createdAt)) · \(AccountDates.active(d.lastActiveAt))")
                     .font(.skCaption).foregroundStyle(.white.opacity(0.55))
+                if d.name != nil, !d.nameVerified, !d.isThisDevice {
+                    // Audit L3: the name is not bound to a key this device holds for it (an old
+                    // build's name, or a device nobody here approved): the host's word.
+                    Text("Name not verified").font(.skCaption).foregroundStyle(.orange)
+                }
                 if unconfirmed.contains(d.deviceId) {
                     // Restored from a backup that may be older than the account (audit M2):
                     // it gets nothing until the user, or a device they confirmed, says so.

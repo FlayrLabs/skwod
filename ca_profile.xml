@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<CommunityApplications>
+  <Profile>Templates for Skwod, a private, end-to-end encrypted group chat with voice and video calls that you host yourself. The server needs no domain, no port forwarding and no account anywhere: friends reach it by its key. Source: https://github.com/FlayrLabs/skwod. Support: the [Support] Skwod thread on the Unraid forums, or GitHub issues.</Profile>
+  <Icon>https://raw.githubusercontent.com/FlayrLabs/skwod/main/web/public/skwod-icon.png</Icon>
+  <WebPage>https://github.com/FlayrLabs/skwod</WebPage>
+</CommunityApplications>

@@ -76,7 +76,7 @@ async fn h1_a_restore_cuts_the_old_install_off_from_every_route_and_the_socket()
     }
     // The old install is connected, and registered for push wakes.
     let addr = serve(app.clone()).await;
-    let (mut old_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={old_token}")).await.unwrap();
+    let (mut old_ws, _) = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &old_token)).await.unwrap();
     old_ws.send(Message::Text(json!({"type":"subscribe","topic":format!("channel:{channel}")}).to_string())).await.unwrap();
     assert!(hears(&mut old_ws, "subscribed", Duration::from_secs(2)).await);
     sqlx::query("INSERT INTO push_registrations (id, user_id, session_hash, device_id, gateway, apns_token, topic, created_at, updated_at) VALUES ('r1', $1, $2, $3, 'https://gw.example', '', 'io.skwod.app', 0, 0)")
@@ -101,7 +101,7 @@ async fn h1_a_restore_cuts_the_old_install_off_from_every_route_and_the_socket()
     // …its open socket is closed at once, told why, and hears nothing posted afterwards…
     assert!(hears(&mut old_ws, "device superseded", Duration::from_secs(2)).await, "the open socket is told and closed");
     // …a new socket is refused, with the same typed answer…
-    let refused = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={old_token}")).await;
+    let refused = tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &old_token)).await;
     match refused {
         Err(tokio_tungstenite::tungstenite::Error::Http(res)) => assert_eq!(res.status().as_u16(), 409),
         other => panic!("the superseded install opened a socket: {:?}", other.map(|_| ())),
@@ -189,7 +189,7 @@ async fn h1_strict_mode_gives_a_password_only_session_nothing_but_the_way_in() {
         assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("device bind required")), "{path}: {body}");
     }
     let addr = serve(app.clone()).await;
-    assert!(tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?token={password_only}")).await.is_err(), "no socket either");
+    assert!(tokio_tungstenite::connect_async(crate::ws::authed(&format!("ws://{addr}/api/ws"), &password_only)).await.is_err(), "no socket either");
     // Binding (the device's signature AND its install secret) is the way in.
     let (status, body) = crate::accounts_tests::bind(&app, &store, &crate::accounts_tests::secret(&store), &user_id, &device, &password_only).await;
     assert_eq!(status, StatusCode::OK, "{body}");

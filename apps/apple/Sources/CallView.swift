@@ -13,14 +13,28 @@ import AVFoundation
 ///
 /// For a p2p skwod `voiceToken` returns a loopback LiveKit URL: signaling and media both travel
 /// through the p2p session to the host.
+///
+/// The view only shows the call: `CallCoordinator` owns it, and the view going away (minimized,
+/// re-created, navigated from) leaves it running behind the voice panel (`VoiceCallState`).
 struct CallView: View {
-    /// The server whose voice room to join; nil = the server currently in view.
-    var serverId: String?
+    @ObservedObject private var calls = CallCoordinator.shared
 
+    var body: some View {
+        if let call = calls.session {
+            CallRoomView(call: call)
+        } else {
+            ZStack {
+                SkwodBackground()
+                Text("You're not in a call.").font(.skSubhead).foregroundStyle(.white.opacity(0.6))
+            }
+        }
+    }
+}
+
+private struct CallRoomView: View {
     @EnvironmentObject private var app: AppState
     @EnvironmentObject private var chat: ChatModel
-    @Environment(\.dismiss) private var dismiss
-    @StateObject private var call = CallSession()
+    @ObservedObject var call: CallSession
 
     var body: some View {
         ZStack {
@@ -30,8 +44,6 @@ struct CallView: View {
                 .frame(minWidth: 620, minHeight: 520)
             #endif
         }
-        .task { await call.start(app: app, serverId: serverId ?? chat.currentServer?.serverId) }
-        .onDisappear { call.end() }
     }
 
     private var platformPadding: CGFloat {
@@ -57,7 +69,8 @@ struct CallView: View {
                 Image(systemName: "lock.trianglebadge.exclamationmark").font(.system(size: 50)).foregroundStyle(.orange)
                 Text(call.errorText).font(.skSubhead).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.75))
                     .padding(.horizontal, 20)
-                Button("Close") { dismiss() }.controlSize(.large).buttonStyle(.glass)
+                Button("Close") { app.leaveCall() }.controlSize(.large).buttonStyle(.glass)
+                    .accessibilityIdentifier("call.close")
                 Spacer()
             case .connected:
                 grid
@@ -77,7 +90,8 @@ struct CallView: View {
 
     private var header: some View {
         VStack(spacing: 5) {
-            Text("Call · General").font(.skTitle3.bold()).foregroundStyle(.white)
+            Text(VoicePanelText.title(server: chat.serverGroups.first(where: { $0.serverId == call.serverId })?.name))
+                .font(.skTitle3.bold()).foregroundStyle(.white).lineLimit(1)
             Label("End-to-end encrypted", systemImage: "lock.fill").font(.skCaption).foregroundStyle(.green)
             if call.phase == .connected {
                 Text("In the call · \(call.room.remoteParticipants.count + 1) connected")
@@ -124,6 +138,9 @@ struct CallView: View {
         HStack(spacing: 16) {
             CallButton(icon: call.micOn ? "mic.fill" : "mic.slash.fill", label: call.micOn ? "Mute" : "Unmute",
                        active: call.micOn, id: "call.mic") { Task { await call.toggleMic() } }
+            CallButton(icon: call.deafened ? "speaker.slash.fill" : "headphones",
+                       label: call.deafened ? "Undeafen" : "Deafen",
+                       active: !call.deafened, id: "call.deafen") { Task { await call.toggleDeafen() } }
             CallButton(icon: call.camOn ? "video.fill" : "video.slash.fill",
                        label: call.camOn ? "Turn camera off" : "Turn camera on",
                        active: call.camOn, id: "call.camera") { Task { await call.toggleCamera() } }
@@ -137,7 +154,7 @@ struct CallView: View {
                        label: call.speakerOn ? "Use the earpiece" : "Use the speaker",
                        active: call.speakerOn, id: "call.speaker") { call.toggleSpeaker() }
             #endif
-            Button { call.end(); dismiss() } label: {
+            Button { app.leaveCall() } label: {
                 Image(systemName: "phone.down.fill").font(.skTitle3).foregroundStyle(.white)
                     .frame(width: 54, height: 54).background(Circle().fill(Color.red))
             }
@@ -230,7 +247,7 @@ private struct ParticipantTile: View {
 // MARK: - The call itself
 
 /// One call: the LiveKit room, its E2EE key provider, and what the controls do. Owned by
-/// `CallView`; ends when the view goes away.
+/// `CallCoordinator` (app state), never by a view; ends through `AppState.leaveCall`.
 @MainActor
 final class CallSession: NSObject, ObservableObject {
     enum Phase { case preparing, connecting, connected, failed }
@@ -252,6 +269,12 @@ final class CallSession: NSObject, ObservableObject {
     /// A participant is publishing media that is not end-to-end encrypted. This device never
     /// subscribes to such a track (see `admitEncryptedTracks`).
     @Published private(set) var blockedUnencrypted = false
+    /// Nothing of the call is heard on this device (every remote audio track at volume 0), and
+    /// the microphone is off. Undeafening turns the microphone back on if it was on before.
+    @Published private(set) var deafened = false
+    private var micBeforeDeafen = true
+    /// This device's link to the call, as the call server measures it (the voice panel).
+    @Published private(set) var quality: VoiceLinkQuality = .unknown
     /// Remote track sids this device has asked to receive.
     private var admitted: Set<String> = []
 
@@ -260,7 +283,8 @@ final class CallSession: NSObject, ObservableObject {
     private var keyProvider: BaseKeyProvider?
     private(set) var channelId = ""
     private var workspaceId = ""
-    private var serverId = ""
+    private(set) var serverId = ""
+    private var disconnecting: Task<Void, Never>?
     private var myUserId = ""
     private var callSalt: String?
     private var refresh: Task<Void, Never>?
@@ -291,9 +315,10 @@ final class CallSession: NSObject, ObservableObject {
     // MARK: Joining
 
     func start(app: AppState, serverId: String?) async {
-        guard !started else { return }
+        guard !started, !ended else { return }
         started = true
         self.app = app
+        self.serverId = serverId ?? ""
         // (The skwod the call was started in; its client, and no other's, for as long as it lasts.)
         guard let bound = app.bound, app.callIsIn(bound.workspaceId), let me = app.session?.userId, let serverId else {
             fail("You're not in a server."); return
@@ -303,7 +328,6 @@ final class CallSession: NSObject, ObservableObject {
         self.serverId = serverId
         myUserId = me
         room.add(delegate: self)
-        CallCoordinator.shared.session = self
         #if DEBUG
         CallDebug.session = self
         CallDebug.lastError = nil
@@ -423,17 +447,30 @@ final class CallSession: NSObject, ObservableObject {
         if CallDebug.session === self { CallDebug.session = nil }
         #endif
         let room = room
-        Task { await room.disconnect() }
+        if disconnecting == nil { disconnecting = Task { await room.disconnect() } }
         VoiceSpeaking.shared.update(serverId: serverId, speaking: [])
-        if CallCoordinator.shared.session === self { CallCoordinator.shared.session = nil }
         CallCoordinator.shared.callViewClosed()
+    }
+
+    /// `end`, and wait until the room is really left (a move to another room: two rooms never
+    /// share the audio session).
+    func endAndWait() async {
+        end()
+        await disconnecting?.value
     }
 
     private func fail(_ message: String) {
         errorText = message
         phase = .failed
+        // Nothing of a failed call stays connected while the user chats on: no room, no key
+        // refresh, no speaking marks.
+        refresh?.cancel()
+        let room = room
+        if disconnecting == nil { disconnecting = Task { await room.disconnect() } }
+        VoiceSpeaking.shared.update(serverId: serverId, speaking: [])
         // (It may have been the only reason the cache is held behind the front.)
         app?.store.callMayHaveEnded()
+        CallCoordinator.shared.sessionFailed(self)
     }
 
     /// Microphone permission, asked with the system prompt the first time.
@@ -513,9 +550,39 @@ final class CallSession: NSObject, ObservableObject {
 
     func toggleMic() async {
         let want = !micOn
-        micOn = want
-        _ = try? await room.localParticipant.setMicrophone(enabled: want)
+        // Speaking again means hearing again.
+        if want, deafened { deafened = false; applyDeafen() }
+        await setMic(want)
+    }
+
+    private func setMic(_ on: Bool) async {
+        micOn = on
+        _ = try? await room.localParticipant.setMicrophone(enabled: on)
         revision &+= 1
+    }
+
+    func toggleDeafen() async {
+        if deafened {
+            deafened = false
+            applyDeafen()
+            if micBeforeDeafen, !micOn { await setMic(true) }
+        } else {
+            micBeforeDeafen = micOn
+            deafened = true
+            applyDeafen()
+            if micOn { await setMic(false) }
+        }
+    }
+
+    /// Every remote audio track at the volume deafening asks for (new tracks are set as they come).
+    private func applyDeafen() {
+        let volume: Double = deafened ? 0 : 1
+        for participant in room.remoteParticipants.values {
+            for pub in participant.audioTracks {
+                guard let track = pub.track as? RemoteAudioTrack, track.volume != volume else { continue }
+                track.volume = volume
+            }
+        }
     }
 
     func toggleCamera() async {
@@ -664,8 +731,26 @@ final class CallSession: NSObject, ObservableObject {
 extension CallSession: RoomDelegate {
     nonisolated private func bump() {
         Task { @MainActor [weak self] in
-            self?.admitEncryptedTracks()
-            self?.revision &+= 1
+            guard let self else { return }
+            self.admitEncryptedTracks()
+            if self.deafened { self.applyDeafen() }
+            self.revision &+= 1
+        }
+    }
+
+    /// How this device's own link is doing (the voice panel's bars).
+    nonisolated func room(_ room: Room, participant: Participant, didUpdateConnectionQuality quality: LiveKit.ConnectionQuality) {
+        guard participant is LocalParticipant else { return }
+        let measured: VoiceLinkQuality = switch quality {
+        case .excellent: .excellent
+        case .good: .good
+        case .poor: .poor
+        case .lost: .lost
+        default: .unknown
+        }
+        Task { @MainActor [weak self] in
+            guard let self, !self.ended, self.quality != measured else { return }
+            self.quality = measured
         }
     }
 

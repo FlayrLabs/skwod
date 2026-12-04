@@ -291,7 +291,10 @@ pub(crate) fn stopped_install_allows(method: &axum::http::Method, path: &str) ->
     let path = path.trim_end_matches('/');
     if method == Method::GET {
         return matches!(path, "/api/auth/me" | "/api/e2ee/devices" | "/api/e2ee/trust-root")
-            || path.starts_with("/api/instance/")
+            // The instance's public identity only, named one by one like the waiting room's:
+            // a removed or superseded install used to read every `/api/instance/*` route, the
+            // LAN-discovery key included (audit 2026-12-03, L13).
+            || path.strip_prefix("/api/instance/").is_some_and(|name| crate::admission::PUBLIC_INSTANCE_ROUTES.contains(&name))
             || path.starts_with("/api/updates/")
             || path.strip_prefix("/api/e2ee/link-requests/").is_some_and(|id| !id.is_empty() && !id.contains('/'));
     }
@@ -427,6 +430,50 @@ pub(crate) fn hash_secret(password: &str) -> Result<String, ApiError> {
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
         .map_err(|_| ApiError::Internal)
+}
+
+/// Argon2 hashes (19 MiB, t=2 each) computed at once by the account routes, process-wide:
+/// the machine's cores, at most 4 (audit 2026-12-03, L15: sign-in hashing had no ceiling and
+/// ran on the async workers, so a flood of sign-ins from many addresses could starve every
+/// other request). The admin page has its own slots (`admin.rs`).
+fn hash_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS
+        .get_or_init(|| {
+            let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            std::sync::Arc::new(tokio::sync::Semaphore::new(cores.clamp(1, 4)))
+        })
+        .clone()
+}
+
+/// How long a request waits for an Argon2 slot before it is answered "busy" (429).
+const HASH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run `work` (an Argon2 hash) on the blocking pool under one of [`hash_slots`]. The slot is
+/// held by the blocking task itself, so a client that hangs up does not free it early.
+async fn hashing<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    let slot = tokio::time::timeout(HASH_WAIT, hash_slots().acquire_owned()).await.map_err(|_| ApiError::RateLimited)?.map_err(|_| ApiError::Internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        work()
+    })
+    .await
+    .map_err(|_| ApiError::Internal)
+}
+
+/// [`hash_secret`] off the async workers, under the process-wide ceiling.
+pub(crate) async fn hash_secret_async(password: String) -> Result<String, ApiError> {
+    hashing(move || hash_secret(&password)).await?
+}
+
+/// [`verify_secret`] off the async workers, under the process-wide ceiling.
+pub(crate) async fn verify_secret_async(password: String, phc: String) -> Result<bool, ApiError> {
+    hashing(move || verify_secret(&password, &phc)).await
+}
+
+#[cfg(test)]
+pub(crate) fn hash_slots_for_tests() -> std::sync::Arc<tokio::sync::Semaphore> {
+    hash_slots()
 }
 
 pub(crate) fn verify_secret(password: &str, phc: &str) -> bool {
@@ -692,7 +739,7 @@ async fn signup(
     }
 
     let user_id = new_id();
-    let phc = hash_secret(&req.password)?;
+    let phc = hash_secret_async(req.password.clone()).await?;
     let now = now_ms();
 
     let mut tx = crate::state::begin_write(&state.db).await?;
@@ -786,7 +833,14 @@ async fn login(
         Some((id, phc)) => (Some(id.as_str()), phc.as_str()),
         None => (None, DUMMY_PHC),
     };
-    let verified = verify_secret(&req.password, phc);
+    // No slot (the host is busy): the attempt was never judged, so it is given back.
+    let verified = match verify_secret_async(req.password.clone(), phc.to_string()).await {
+        Ok(verified) => verified,
+        Err(e) => {
+            state.limiter.refund(&failures);
+            return Err(e);
+        }
+    };
     let Some(user_id) = user_id.filter(|_| verified) else { return Err(ApiError::Unauthorized) };
     state.limiter.refund(&failures);
     // The session is made under the account lock, and only while the password is still the one
@@ -892,7 +946,7 @@ async fn change_password(
         return Err(ApiError::BadRequest("password too long"));
     }
     let phc: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1").bind(&auth.user_id).fetch_one(&state.db).await?;
-    if !verify_secret(&req.old_password, &phc) {
+    if !verify_secret_async(req.old_password.clone(), phc.clone()).await? {
         return Err(ApiError::Forbidden);
     }
     let devices: i64 = sqlx::query_scalar("SELECT count(*) FROM user_devices WHERE user_id = $1").bind(&auth.user_id).fetch_one(&state.db).await?;
@@ -900,7 +954,7 @@ async fn change_password(
         // Proof by a device AND this session being that device's current install.
         crate::keydir::device_authority(&state, &auth, &headers, "password", "", req.new_password.as_bytes()).await?;
     }
-    let new_phc = hash_secret(&req.new_password)?;
+    let new_phc = hash_secret_async(req.new_password.clone()).await?;
     let mut tx = crate::state::begin_write(&state.db).await?;
     if !lock_account(&mut tx, &auth.user_id).await? {
         return Err(ApiError::Unauthorized);

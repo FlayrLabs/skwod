@@ -185,34 +185,10 @@ object LinkPreviewRules {
     fun proxyConfigured(selected: List<java.net.Proxy>?, property: (String) -> String?): Boolean =
         selected == null || selected.any { it.type() != java.net.Proxy.Type.DIRECT } ||
             listOf("http.proxyHost", "https.proxyHost", "socksProxyHost").any { !property(it).isNullOrBlank() }
-
-    /**
-     * Sites that hide their preview tags from anything but a full browser but publish an official
-     * preview endpoint (oEmbed) instead: the endpoint for [url], or null for an ordinary page.
-     */
-    fun oEmbedEndpoint(url: String): String? {
-        val u = try { URI(url) } catch (_: Exception) { return null }
-        val host = u.host?.lowercase() ?: return null
-        val q = java.net.URLEncoder.encode(url, "UTF-8")
-        return when {
-            host == "youtu.be" || host == "youtube.com" || host.endsWith(".youtube.com") ->
-                "https://www.youtube.com/oembed?format=json&url=$q"
-            (host == "reddit.com" || host.endsWith(".reddit.com")) && (u.path ?: "").contains("/comments/") ->
-                "https://www.reddit.com/oembed?format=json&url=$q"
-            else -> null
-        }
-    }
-
-    /** What an oEmbed answer says (a title is required; its picture only from a [fetchable] address). */
-    fun parseOEmbed(json: String): Page? = try {
-        val o = org.json.JSONObject(json)
-        fun tidy(k: String) = o.optString(k).split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
-        val title = tidy("title").take(LinkPreview.MAX_TITLE)
-        if (title.isEmpty()) null else Page(title, tidy("author_name").take(LinkPreview.MAX_SUMMARY),
-            tidy("provider_name").take(LinkPreview.MAX_SITE), o.optString("thumbnail_url").takeIf { fetchable(it) })
-    } catch (_: Exception) { null }
-
-    const val TIMEOUT_MS = 5_000
+    /** The whole preview — every request, picture included (5 s until 0.54; a big site may take two small requests first). */
+    const val TIMEOUT_MS = 8_000
+    /** A provider's answer (oEmbed, a post's JSON) larger than this is refused. */
+    const val MAX_JSON_BYTES = 128 * 1024
     const val USER_AGENT = "Mozilla/5.0 (compatible; LinkPreview)"
 
     data class Page(val title: String = "", val summary: String = "", val site: String = "", val image: String? = null)
@@ -313,7 +289,7 @@ object LinkPreviewRules {
     private fun wordChar(c: Char) = c.isLetterOrDigit() || c == '_'
 
     /** Where the next `<name` tag starts at or after [from] (the name ends there), or -1. */
-    private fun tagAt(s: String, name: String, from: Int): Int {
+    internal fun tagAt(s: String, name: String, from: Int): Int {
         var i = from
         while (true) {
             val at = s.indexOf(name, i, ignoreCase = true)
@@ -359,8 +335,32 @@ object LinkPreviewRules {
         return out
     }
 
-    /** Title, description, site and picture address: og: first, then twitter:, then <title>/description. */
-    fun page(html: String, base: String): Page {
+    /** Where the tag whose attributes start at [from] ends: the first `>` not inside a quoted value; -1 if it never closes. */
+    internal fun tagEnd(s: String, from: Int, to: Int = s.length): Int {
+        var i = from
+        var afterEquals = false
+        while (i < to) {
+            val c = s[i]
+            if (c == '>') return i
+            if (c == '=') { afterEquals = true; i++; continue }
+            if (afterEquals && (c == '"' || c == '\'')) {
+                val k = s.indexOf(c, i + 1)
+                if (k < 0 || k >= to) return -1
+                i = k + 1; afterEquals = false; continue
+            }
+            if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u000C')) afterEquals = false
+            i++
+        }
+        return -1
+    }
+
+    /**
+     * Title, description, site and picture address: og: first, then twitter:, then
+     * <title>/description, then `<link rel="image_src">`. [metaOnly] (a big site's page,
+     * [LinkPreviewProviders]): only its og:/twitter: tags count, never its <title> (on a login wall
+     * or a bot check that is just the site's name, a junk card).
+     */
+    fun page(html: String, base: String, metaOnly: Boolean = false): Page {
         val capped = if (html.length > MAX_PARSED_CHARS) html.substring(0, MAX_PARSED_CHARS) else html
         val bodyAt = tagAt(capped, "<body", 0)
         val head = if (bodyAt >= 0) capped.substring(0, bodyAt) else capped
@@ -369,18 +369,29 @@ object LinkPreviewRules {
         while (true) {
             val m = tagAt(head, "<meta", at)
             if (m < 0) break
-            val close = head.indexOf('>', m + 5)
+            val close = tagEnd(head, m + 5)
             if (close < 0) break
             val attrs = attributes(head.substring(m + 5, close))
             at = close + 1
-            val key = (attrs["property"] ?: attrs["name"])?.lowercase() ?: continue
             val content = attrs["content"] ?: continue
-            metas.putIfAbsent(key, decodeEntities(content))
+            // `property` (Open Graph) and `name` (Twitter cards, description): either, in either
+            // order; a tag naming both is read under both.
+            for (key in listOfNotNull(attrs["property"], attrs["name"])) metas.putIfAbsent(key.lowercase(), decodeEntities(content))
+        }
+        var imageSrc: String? = null
+        at = 0
+        while (imageSrc == null) {
+            val l = tagAt(head, "<link", at)
+            if (l < 0) break
+            val close = tagEnd(head, l + 5)
+            if (close < 0) break
+            val attrs = attributes(head.substring(l + 5, close))
+            at = close + 1
+            if (attrs["rel"]?.lowercase()?.split(' ')?.contains("image_src") == true) imageSrc = attrs["href"]?.let(::decodeEntities)
         }
         fun first(keys: List<String>) = keys.firstNotNullOfOrNull { k -> metas[k]?.takeIf { it.isNotBlank() } } ?: ""
-        fun tidy(s: String) = s.split(' ', '\t', '\n', '\r', '\u000B', '\u000C').filter { it.isNotEmpty() }.joinToString(" ")
         var title = first(listOf("og:title", "twitter:title"))
-        if (title.isEmpty()) {
+        if (title.isEmpty() && !metaOnly) {
             // The first `<title`, the next `>`, the next `</title>` — nothing else is tried.
             val t = tagAt(head, "<title", 0)
             val gt = if (t >= 0) head.indexOf('>', t + 6) else -1
@@ -388,15 +399,21 @@ object LinkPreviewRules {
             if (end >= 0) title = decodeEntities(head.substring(gt + 1, end))
         }
         val image = first(listOf("og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"))
-            .trim().takeIf { it.isNotEmpty() }
-            ?.let { runCatching { URI(base).resolve(it).toString() }.getOrNull() }
-            ?.takeIf(::fetchable)
-        return Page(tidy(title), tidy(first(listOf("og:description", "twitter:description", "description"))),
-            tidy(first(listOf("og:site_name"))), image)
+            .ifEmpty { imageSrc ?: "" }
+        val summary = first(if (metaOnly) listOf("og:description", "twitter:description") else listOf("og:description", "twitter:description", "description"))
+        return Page(tidy(title), tidy(summary), tidy(first(listOf("og:site_name"))), resolvedImage(image, base))
     }
 
+    internal fun tidy(s: String) = s.split(' ', '\t', '\n', '\r', '\u000B', '\u000C').filter { it.isNotEmpty() }.joinToString(" ")
+
+    /** A picture address as written on a page, resolved against the page's address; null unless fetchable. */
+    fun resolvedImage(raw: String, base: String): String? = raw.trim().takeIf { it.isNotEmpty() }
+        ?.let { runCatching { URI(base).resolve(it).toString() }.getOrNull() }
+        ?.takeIf(::fetchable)
+
     private val NAMED = mapOf("amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'", "nbsp" to " ",
-        "ndash" to "–", "mdash" to "—", "hellip" to "…", "rsquo" to "’", "lsquo" to "‘", "rdquo" to "”", "ldquo" to "“", "middot" to "·")
+        "ndash" to "–", "mdash" to "—", "hellip" to "…", "rsquo" to "’", "lsquo" to "‘", "rdquo" to "”", "ldquo" to "“", "middot" to "·",
+        "bull" to "•", "laquo" to "«", "raquo" to "»", "copy" to "©", "reg" to "®", "trade" to "™")
 
     fun decodeEntities(s: String): String {
         if (!s.contains('&')) return s

@@ -213,6 +213,40 @@ pub(crate) async fn apply_listing(state: &AppState, listing: Listing) -> bool {
     !state.voice_states.rooms().is_empty()
 }
 
+/// Who is in one of this instance's voice rooms without the right to be: no longer a member of
+/// its server, or no longer holding Connect on its channel (an override, a role or a channel
+/// change). Kick and ban removed people at once; any other loss of access left them in the call
+/// until they hung up (audit 2026-12-03, L19). (room, identity) pairs.
+pub(crate) async fn unauthorized(state: &AppState, listing: &Listing) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (room, participants) in listing {
+        let Some(channel_id) = room.strip_prefix(ROOM_PREFIX) else { continue };
+        let Ok(server_id) = crate::structure::channel_server(state, channel_id).await else { continue };
+        for p in participants.iter().take(MAX_LISTED * 2) {
+            let Some(m) = parse_participant(p) else { continue };
+            // Only a definite "no" evicts: a database error must not throw people out of a
+            // live call (the reconciler asks again in 2 s).
+            let member: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar("SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2")
+                .bind(&server_id)
+                .bind(&m.user_id)
+                .fetch_optional(&state.db)
+                .await;
+            let allowed = match member {
+                Ok(None) => false,
+                Ok(Some(_)) => match crate::structure::effective_permissions(state, &server_id, &m.user_id, Some(channel_id)).await {
+                    Ok(perms) => crate::perms::has_permission(perms, crate::perms::CONNECT_VOICE),
+                    Err(_) => true,
+                },
+                Err(_) => true,
+            };
+            if !allowed {
+                out.push((room.clone(), m.user_id));
+            }
+        }
+    }
+    out
+}
+
 /// May `user_id` see who is in voice channel `channel_id`: a member of its server with Read
 /// Messages (seeing the channel) and Connect (could join it) there. Fails closed.
 pub(crate) async fn may_see(state: &AppState, user_id: &str, channel_id: &str) -> bool {
@@ -288,7 +322,13 @@ async fn fetch_listing(state: &AppState) -> Result<Option<Listing>, ()> {
 /// Returns whether any room is non-empty.
 pub(crate) async fn reconcile_once(state: &AppState) -> bool {
     match fetch_listing(state).await {
-        Ok(Some(listing)) => apply_listing(state, listing).await,
+        Ok(Some(listing)) => {
+            let evict = unauthorized(state, &listing).await;
+            if !evict.is_empty() {
+                crate::voice::remove_participants(state, &evict).await;
+            }
+            apply_listing(state, listing).await
+        }
         Ok(None) => apply_listing(state, Vec::new()).await,
         Err(()) => !state.voice_states.rooms().is_empty(),
     }

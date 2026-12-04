@@ -45,8 +45,8 @@ enum CallDebug {
     /// factory option `ignoreLoopbackNetworkAdapter = NO`.
     ///
     /// Why a test run needs it: on iOS the engine only uses the interfaces the system's path
-    /// monitor calls available. With a full-tunnel VPN on the Mac that is the VPN interface
-    /// alone, and a socket bound to the VPN address cannot exchange packets with `127.0.0.1` —
+    /// monitor calls available. With a full tunnel on the Mac that is the tunnel interface
+    /// alone, and a socket bound to the tunnel address cannot exchange packets with `127.0.0.1` —
     /// which is where a local SFU (and the p2p tunnel's forwarder) listens.
     static func gatherLoopbackCandidates() {
         guard let factory = NSClassFromString("LKRTCPeerConnectionFactory"),

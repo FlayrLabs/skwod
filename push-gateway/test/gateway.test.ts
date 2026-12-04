@@ -6,7 +6,7 @@ import type { Env } from "../src/env";
 import worker from "../src/index";
 import wranglerToml from "../wrangler.toml?raw";
 import { CHALLENGE_TTL_MS, mint as mintCredential, mintChallenge } from "../src/creds";
-import { DEFAULT_LIMITS, credentialKeyInput, cutoffKeyInput, destKeyInput, deviceKeyInput, limiterKey, liveKeyInput, mintKeyInput, sourceKeyInput, sourceOf } from "../src/ratelimit";
+import { DEFAULT_LIMITS, credentialKeyInput, cutoffKeyInput, destKeyInput, deviceKeyInput, limiterKey, liveKeyInput, mintKeyInput, sourceKeyInput, sourceOf, sourceShardName, SOURCE_SHARDS } from "../src/ratelimit";
 
 const TOPIC = "com.example.skwod";
 const KEY_ID = "TESTKEYID1";
@@ -51,6 +51,10 @@ function testEnv(overrides: Partial<Env> = {}): Env {
     APNS_TEAM_ID: TEAM_ID,
     APNS_HOST: PROD,
     APNS_SANDBOX_HOST: SANDBOX,
+    APNS_TEST_ENDPOINTS: "1",
+    // The legacy raw shape is OFF by default (audit M9); most tests here use it as the simplest
+    // wake, so they turn it on. The default is tested on its own.
+    LEGACY_RAW_WAKES: "1",
     ...overrides,
   };
 }
@@ -67,6 +71,7 @@ function wakeRequest(body: unknown, init: RequestInit = {}): Request {
 const wake = (body: unknown, overrides: Partial<Env> = {}) => worker.fetch(wakeRequest(body), testEnv(overrides));
 
 const limiterStub = () => baseEnv.RATE_LIMITER.get(baseEnv.RATE_LIMITER.idFromName("global"));
+const sourceStub = (sourceKey: string) => baseEnv.RATE_LIMITER.get(baseEnv.RATE_LIMITER.idFromName(sourceShardName(sourceKey)));
 
 const storedRows = () =>
   runInDurableObject(limiterStub(), (_instance, state) =>
@@ -425,6 +430,17 @@ describe("APNs request", () => {
       `https://api.sandbox.push.apple.com/3/device/${token}`,
     ]);
   });
+
+  // Audit L30: like the FCM overrides, the APNs ones need the test switch.
+  it("ignores APNS_HOST / APNS_SANDBOX_HOST without APNS_TEST_ENDPOINTS = \"1\"", async () => {
+    respond = apnsError(400, "BadDeviceToken");
+    const token = randomToken();
+    await wake({ token, kind: "message", topic: TOPIC }, { APNS_TEST_ENDPOINTS: undefined });
+    expect(seen.map((s) => s.url)).toEqual([
+      `https://api.push.apple.com/3/device/${token}`,
+      `https://api.sandbox.push.apple.com/3/device/${token}`,
+    ]);
+  });
 });
 
 describe("APNs response mapping", () => {
@@ -589,17 +605,21 @@ describe("rate limiting", () => {
     expect((await wake({ token: dead, kind: "message", topic: TOPIC }, overrides)).status).toBe(410);
     expect(await storedRows()).toEqual([]); // nothing counted
     const asked = seen.length;
-    // Repeats for the dead token: 410 again (also for the other kind), APNs not contacted.
+    // Repeats for the dead token: 410 again, APNs not contacted.
     expect((await wake({ token: dead, kind: "message", topic: TOPIC }, overrides)).status).toBe(410);
-    expect((await wake({ token: dead, kind: "call", topic: TOPIC }, overrides)).status).toBe(410);
     expect(seen).toHaveLength(asked);
+    // A call to the same string is a VoIP push with its own dead mark (audit L29): asked once.
+    expect((await wake({ token: dead, kind: "call", topic: TOPIC }, overrides)).status).toBe(410);
+    expect(seen).toHaveLength(asked + 1);
+    expect((await wake({ token: dead, kind: "call", topic: TOPIC }, overrides)).status).toBe(410);
+    expect(seen).toHaveLength(asked + 1);
     // A live token is unaffected.
     respond = () => new Response(null, { status: 200 });
     expect((await wake({ token: randomToken(), kind: "message", topic: TOPIC }, overrides)).status).toBe(202);
 
     // The mark holds only the HMAC, and expires.
     const marks = await runInDurableObject(limiterStub(), (_i, state) => state.storage.sql.exec("SELECT * FROM dead").toArray());
-    expect(marks).toHaveLength(7);
+    expect(marks).toHaveLength(8);
     expect(JSON.stringify(marks)).not.toContain(dead);
     expect(marks.map((m) => m["h"])).toContain(await limiterKey(dead, SALT));
     await runInDurableObject(limiterStub(), (_i, state) => {
@@ -752,7 +772,7 @@ describe("rate limiting", () => {
       expect(res.status).toBe(429);
       expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
     }
-    // Refused before the body is read: not even a malformed request gets a 400…
+    // Refused before the route reads the body: not even a malformed request gets a 400…
     expect((await from(flooder, "/v1/wake", "not json")).status).toBe(429);
     expect(seen).toHaveLength(asked); // …and Apple was not asked again.
 
@@ -770,29 +790,75 @@ describe("rate limiting", () => {
     expect((await from("2001:db8:1:2::b", "/v1/wake", junk())).status).toBe(429);
     expect((await from("2001:db8:1:3::b", "/v1/wake", junk())).status).toBe(202);
 
-    // What is stored: HMACs under the salt, and nothing that contains an address.
+    // What is stored: HMACs under the salt, in the caller's shard, and nothing that contains an
+    // address. The main object holds no per-caller row at all (audit M8).
+    const keys = [
+      await limiterKey(sourceKeyInput("wake", flooder), SALT),
+      await limiterKey(sourceKeyInput("device", flooder), SALT),
+      await limiterKey(sourceKeyInput("wake", "2001:db8:1:2"), SALT),
+    ];
+    const shardRows = (key: string) =>
+      runInDurableObject(sourceStub(key), (_i, state) => state.storage.sql.exec<{ h: string; ts: number }>("SELECT * FROM source").toArray());
+    for (const key of keys) expect((await shardRows(key)).map((r) => r.h)).toContain(key);
+    for (const key of keys) for (const row of await shardRows(key)) expect(Object.keys(row).sort()).toEqual(["h", "ts"]);
     const dump = await runInDurableObject(limiterStub(), (_i, state) => ({
       source: state.storage.sql.exec<{ h: string; ts: number }>("SELECT * FROM source").toArray(),
       everything: ["hits", "dest", "dead", "mints", "pending", "source"].map((t) => state.storage.sql.exec(`SELECT * FROM ${t}`).toArray()),
     }));
-    expect(dump.source.map((r) => r.h)).toContain(await limiterKey(sourceKeyInput("wake", flooder), SALT));
-    expect(dump.source.map((r) => r.h)).toContain(await limiterKey(sourceKeyInput("device", flooder), SALT));
-    expect(dump.source.map((r) => r.h)).toContain(await limiterKey(sourceKeyInput("wake", "2001:db8:1:2"), SALT));
-    for (const row of dump.source) expect(Object.keys(row).sort()).toEqual(["h", "ts"]);
-    const stored = JSON.stringify(dump);
+    expect(dump.source).toEqual([]);
+    const stored = JSON.stringify([dump, ...(await Promise.all(keys.map(shardRows)))]);
     for (const address of [flooder, "198.51.100.8", "2001:db8", "203.0.113"]) expect(stored).not.toContain(address);
     // The rows go after a minute.
-    await runInDurableObject(limiterStub(), (_i, state) => {
-      state.storage.sql.exec("UPDATE source SET ts = ?", Date.now() - 60_001);
-    });
-    await runDurableObjectAlarm(limiterStub());
-    expect(await runInDurableObject(limiterStub(), (_i, state) => state.storage.sql.exec("SELECT * FROM source").toArray())).toEqual([]);
+    for (const key of keys) {
+      await runInDurableObject(sourceStub(key), (_i, state) => {
+        state.storage.sql.exec("UPDATE source SET ts = ?", Date.now() - 60_001);
+      });
+      await runDurableObjectAlarm(sourceStub(key));
+      expect(await shardRows(key)).toEqual([]);
+    }
     expect((await from(flooder, "/v1/wake", junk())).status).toBe(202);
     // No address (not behind Cloudflare), or the limit switched off: not limited.
     for (let i = 0; i < 8; i++) expect((await wake(junk(), { RL_SOURCE_WAKE_PER_MINUTE: "5" })).status).toBe(202);
     expect(sourceOf(null)).toBeNull();
     expect(sourceOf("not an address")).toBeNull();
     expect(sourceOf("::1")).toBe("0:0:0:0");
+  });
+
+  // Audit M8: the per-caller check must not run in the one object every wake needs.
+  it("refuses header-only junk with no limiter call, and keeps per-caller rows out of the main object", async () => {
+    const env = testEnv({ RL_SOURCE_WAKE_PER_MINUTE: "2" });
+    const ip = "203.0.113.90";
+    const bare = (init: RequestInit) => worker.fetch(new Request("https://gateway.test/v1/wake", { method: "POST", ...init, headers: { "cf-connecting-ip": ip, ...(init.headers ?? {}) } }), env);
+    // Body-less, wrongly typed and oversized POSTs: refused on the headers, never counted, however many.
+    for (let i = 0; i < 10; i++) {
+      expect((await bare({})).status).toBe(415);
+      expect((await bare({ headers: { "content-type": "text/plain" }, body: "x" })).status).toBe(415);
+      expect((await bare({ headers: { "content-type": "application/json", "content-length": "99999" }, body: "{}" })).status).toBe(413);
+    }
+    const key = await limiterKey(sourceKeyInput("wake", sourceOf(ip)!), SALT);
+    expect(await runInDurableObject(sourceStub(key), (_i, state) => state.storage.sql.exec("SELECT * FROM source").toArray())).toEqual([]);
+    // So the caller's real requests still go through.
+    respond = () => new Response(null, { status: 200 });
+    expect((await bare({ headers: { "content-type": "application/json" }, body: JSON.stringify({ token: randomToken(), kind: "message", topic: TOPIC }) })).status).toBe(202);
+    // Shards: a fixed number, never the main object's name, and spread by the key.
+    expect(sourceShardName(key)).toMatch(/^source\/\d+$/);
+    const names = new Set<string>();
+    for (let i = 0; i < 400; i++) names.add(sourceShardName(await limiterKey(sourceKeyInput("wake", `198.51.100.${i % 256}.${i}`), SALT)));
+    expect(names.size).toBeGreaterThan(SOURCE_SHARDS / 2);
+    expect(names.size).toBeLessThanOrEqual(SOURCE_SHARDS);
+    expect(names.has("global")).toBe(false);
+  });
+
+  // Audit L27: a wake the provider did not take is not counted, so the server's retry works.
+  it("a wake that fails upstream spends no budget: the server's one retry goes through", async () => {
+    const token = randomToken();
+    respond = () => new Response("oops", { status: 503 });
+    expect((await wake({ token, kind: "message", topic: TOPIC })).status).toBe(503);
+    expect(await storedRows()).toEqual([]);
+    respond = () => new Response(null, { status: 200 });
+    expect((await wake({ token, kind: "message", topic: TOPIC })).status).toBe(202);
+    // The burst rule still holds for wakes that WERE delivered.
+    expect((await wake({ token, kind: "message", topic: TOPIC })).status).toBe(429);
   });
 
   // Audit A1: a cap shared by unauthenticated callers is a switch any one of them can flip.
@@ -957,6 +1023,17 @@ describe("wake credentials", () => {
     expect((await credWake(reg.credential, "call")).status).toBe(410); // from the dead mark
     // The skwod keeps its row on a call 410 — and is right to: the alert token is alive.
     expect((await credWake(reg.credential, "message")).status).toBe(202);
+  });
+
+  // Audit L29: a VoIP token is not proven, so a credential may name another phone's ALERT token
+  // there. Apple calling it dead for a VoIP push must not silence that phone's alerts.
+  it("a ring to someone's alert token, answered dead, never marks their alerts dead", async () => {
+    const victim = await registerDevice();
+    const stranger = await registerDevice({ voip_token: victim.apns });
+    respond = (req) => (req.headers["apns-topic"]?.endsWith(".voip") ? Response.json({ reason: "BadDeviceToken" }, { status: 400 }) : new Response(null, { status: 200 }));
+    expect((await credWake(stranger.credential, "call")).status).toBe(410);
+    expect((await credWake(stranger.credential, "call")).status).toBe(410); // from its own mark
+    expect((await credWake(victim.credential, "message")).status).toBe(202);
   });
 
   it.each<[string, Record<string, unknown>]>([
@@ -1311,7 +1388,7 @@ describe("wake credentials", () => {
     expect(seen).toHaveLength(3);
   });
 
-  it("without WAKE_CRED_SECRET (or with a short one): 503 for credentials, raw wakes still work", async () => {
+  it("without WAKE_CRED_SECRET (or with a short one): 503 for credentials; raw wakes (when turned on) still work", async () => {
     const reg = await registerDevice();
     for (const secret of [undefined, "", "too-short"]) {
       const off = { WAKE_CRED_SECRET: secret };
@@ -1330,21 +1407,50 @@ describe("wake credentials", () => {
     expect(rows.cutoff).toEqual([]);
   });
 
-  it("LEGACY_RAW_WAKES=0 refuses the raw shape and leaves credentials working", async () => {
+  // Audit M9: raw wakes are off unless the operator writes exactly "1"; the shipped config says "0".
+  it("the raw shape is refused by default (unset, \"0\", anything but \"1\") and credentials keep working", async () => {
     const reg = await registerDevice();
-    const off = { LEGACY_RAW_WAKES: "0" };
-    for (const body of [
-      { token: reg.apns, kind: "message", topic: TOPIC },
-      { token: reg.voip, kind: "call", topic: TOPIC, tag: TAG },
-    ]) {
-      const res = await wake(body, withSecret(off));
-      expect(res.status).toBe(410);
-      expect(await res.json()).toEqual({ ok: false, error: "gone" });
+    for (const off of [{ LEGACY_RAW_WAKES: undefined }, { LEGACY_RAW_WAKES: "0" }, { LEGACY_RAW_WAKES: "" }, { LEGACY_RAW_WAKES: "true" }]) {
+      for (const body of [
+        { token: reg.apns, kind: "message", topic: TOPIC },
+        { token: reg.voip, kind: "call", topic: TOPIC, tag: TAG },
+      ]) {
+        const res = await wake(body, withSecret(off));
+        expect(res.status).toBe(410);
+        expect(await res.json()).toEqual({ ok: false, error: "gone" });
+      }
+      expect(seen).toHaveLength(0);
+      expect(await storedRows()).toEqual([]);
     }
-    expect(seen).toHaveLength(0);
-    expect((await credWake(reg.credential, "message", off)).status).toBe(202);
-    // Default and "1": accepted.
+    expect((await credWake(reg.credential, "message", { LEGACY_RAW_WAKES: undefined })).status).toBe(202);
+    // Only "1" turns it back on.
     expect((await wake({ token: randomToken(), kind: "message", topic: TOPIC }, withSecret({ LEGACY_RAW_WAKES: "1" }))).status).toBe(202);
+    expect(wranglerToml).toMatch(/^LEGACY_RAW_WAKES = "0"$/m);
+  });
+
+  // Audit L26: junk from a shared address must not lock out the requests that verify.
+  it("junk from an address never uses up what its verified wakes and revokes need", async () => {
+    const reg = await registerDevice();
+    const other = await registerDevice();
+    const ip = "198.51.100.200";
+    const from = (path: string, body: unknown) =>
+      worker.fetch(
+        new Request(`https://gateway.test${path}`, { method: "POST", headers: { "content-type": "application/json", "cf-connecting-ip": ip }, body: JSON.stringify(body) }),
+        testEnv(withSecret({ RL_SOURCE_WAKE_PER_MINUTE: "3", RL_SOURCE_DEVICE_PER_MINUTE: "2" })),
+      );
+    // Fill both unverified rows: made-up tokens, a forged credential, a forged revoke token.
+    respond = apnsError(410, "Unregistered");
+    for (let i = 0; i < 3; i++) await from("/v1/wake", { token: randomToken(), kind: "message", topic: TOPIC });
+    expect((await from("/v1/wake", { credential: `w1.${"A".repeat(60)}`, kind: "message" })).status).toBe(429);
+    for (let i = 0; i < 2; i++) await from("/v1/revoke", { revoke: `r1.${"A".repeat(75)}` });
+    expect((await from("/v1/revoke", { revoke: `r1.${"B".repeat(75)}` })).status).toBe(429);
+    // The real credential and revoke token still get through from the same address…
+    respond = () => new Response(null, { status: 200 });
+    expect((await from("/v1/wake", { credential: reg.credential, kind: "message" })).status).toBe(202);
+    expect((await from("/v1/revoke", { revoke: other.revoke })).status).toBe(200);
+    // …and are bounded too: their own row has the wake allowance.
+    expect((await from("/v1/wake", { credential: reg.credential, kind: "call" })).status).toBe(202);
+    expect((await from("/v1/wake", { credential: reg.credential, kind: "call" })).status).toBe(429);
   });
 
   describe("proof of possession", () => {

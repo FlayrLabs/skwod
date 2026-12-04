@@ -49,9 +49,12 @@ RL_CALL_PER_MINUTE = "6"
 # number here only as a last-resort brake, well above your real peak.
 RL_GLOBAL_PER_MINUTE = "0"
 
-# Per CALLER (source address; IPv6 by /64), per sliding minute, checked before the body is
-# read: wakes, and the four device routes together. Only an HMAC of the address is stored, for
-# one minute. "0" = off.
+# Per CALLER (source address; IPv6 by /64), per sliding minute, checked after the header-only
+# refusals and before any route runs: wakes, and the four device routes together. A wake whose
+# credential opens, or a revoke whose revoke token opens, is counted in a third row with the wake
+# number, so junk from a shared address cannot use up what verified requests need. The rows are
+# spread over 64 limiter objects by the HMAC (never the main one), so one address cannot slow
+# the gateway for everyone. Only an HMAC of the address is stored, for one minute. "0" = off.
 RL_SOURCE_WAKE_PER_MINUTE = "120"
 RL_SOURCE_DEVICE_PER_MINUTE = "10"
 
@@ -75,20 +78,23 @@ RL_CHALLENGE_PER_10MIN = "3"
 RL_CHALLENGE_PER_DAY = "10"
 # Lifetime of a wake credential. The app renews when under a third of it remains.
 CRED_TTL_DAYS = "30"
-# The legacy wake shape { token, kind, topic } that build-44 servers send with build-44 apps'
-# raw tokens. A raw token cannot be revoked, so a host the user left can still wake a build-44
-# phone through it. Build-45 apps register no raw tokens and never ring (or dial a host) for a
-# wake without a `skwod_cred` they registered, so this matters only to build-44 phones, which
-# still depend on it.
-# TURN OFF ("0") ONCE NO BUILD-44 CLIENTS REMAIN — raw wakes then answer 410, which makes a
-# server drop the registration. See docs/PUSH.md "Plan to drop raw tokens", step (3).
-LEGACY_RAW_WAKES = "1"
+# The legacy wake shape { token, kind, topic } that build-43/44 servers send with build-43/44
+# iPhone apps' raw tokens. OFF (audit M9): a raw token cannot be revoked, so whoever kept one (a
+# host the user left, a copy of its database) could alert or ring that phone for good. Raw wakes
+# answer 410, which makes a server drop the registration. Who loses push: only iPhones still on
+# build 43 or 44 (the oldest builds a current server admits, server/src/oldbuilds.rs MIN_BUILD)
+# until they update; build 45 and later never register a raw token (apps/apple
+# PushRegistration.swift, allowLegacyRawPushRegistration = false, released in build 45), and
+# Android never had a raw path. "1" turns the shape back on; anything else, or unset, keeps it
+# off. See docs/PUSH.md "Plan to drop raw tokens", step (3).
+LEGACY_RAW_WAKES = "0"
 
-# APNS_HOST / APNS_SANDBOX_HOST override Apple's endpoints (tests only). FCM_HOST / FCM_OAUTH_URL
+# APNS_HOST / APNS_SANDBOX_HOST override Apple's endpoints only together with APNS_TEST_ENDPOINTS = "1"
+# (tests only; never set it here). FCM_HOST / FCM_OAUTH_URL
 # override Google's only together with FCM_TEST_ENDPOINTS = "1" (tests only; never set it here).
 # Secrets (wrangler secret put): APNS_KEY_P8, APNS_KEY_ID, APNS_TEAM_ID, WAKE_CRED_SECRET
 # (seals wake credentials and signs registration challenges; without it the credential routes
-# answer 503 and only the legacy shape works), and RATE_KEY_SALT (>= 16 characters; keys every
+# answer 503), and RATE_KEY_SALT (>= 16 characters; keys every
 # stored row — REQUIRED: without it every route but /health answers 503), and for Android
 # FCM_SERVICE_ACCOUNT_JSON (the Firebase project's service-account key file, a role that can
 # only send FCM messages; without it Android routes answer 503 and iOS is unaffected).

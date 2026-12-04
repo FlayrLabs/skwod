@@ -197,7 +197,8 @@ struct DMChatView: View {
             home = chat.spacesWorkspaceId
             if let draftKey { draft = chat.draft(for: draftKey) }
         }
-        .onChange(of: draft) { _, now in if editing == nil, let draftKey { chat.keepDraft(now, for: draftKey) } }
+        // Observed in a child: this body never reads the draft (`onDraftChange`).
+        .onDraftChange($draft) { now in if editing == nil, let draftKey { chat.keepDraft(now, for: draftKey) } }
         .onChange(of: app.clientTurn) { _, _ in if sendError == Compose.opening { sendError = nil } }
         .onReceive(NotificationCenter.default.publisher(for: .skwodCatchUp)) { _ in Task { await refresh() } }
         // Queued / delivered / failed, or a block: redraw from the cache.

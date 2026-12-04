@@ -99,6 +99,26 @@ enum SafeImage {
         return (out as Data, outType)
     }
 
+    /// A square, center-cropped JPEG of `side` px (an avatar), drawn through `neutralColor`:
+    /// pixels only, and only a generic colour profile (audit L31 — the Mac's avatar path drew
+    /// through AppKit, which tags the result with the display's own profile).
+    static func squareJPEG(_ data: Data, side: Int, quality: CGFloat) -> Data? {
+        guard side > 0, let decoded = decode(data, maxEdge: max(side * 4, 1024)) else { return nil }
+        let s = min(decoded.width, decoded.height)
+        guard s > 0, let cropped = decoded.cropping(to: CGRect(x: (decoded.width - s) / 2, y: (decoded.height - s) / 2, width: s, height: s)),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let square = ctx.makeImage(), let cg = neutralColor(square) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
     /// The same pixels drawn into a generic colour space — sRGB, or Display P3 for a wide-gamut
     /// source — so the encoder embeds that standard profile and never the source's own (build
     /// 54 review, M5). A screenshot or an edited photo carries the ICC profile of the display

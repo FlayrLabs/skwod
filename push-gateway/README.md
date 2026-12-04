@@ -14,8 +14,8 @@ channel or message content, and a server is never given the device's tokens.
 iOS and Android. **With FCM, Google sees WHEN an Android phone is woken and an opaque
 per-registration id (`skwod_cred`) with each wake — enough to count how many Skwods wake that
 phone and tell their wakes apart, never which Skwods, content or sender.** The FCM path is
-built here; the Android app turns it on in a later app update (until then Android phones use
-their persistent connection). In exchange the Android app needs
+built here, and the official Android build (0.54 and later) uses it by default; Preferences,
+"Push through Google (FCM)" turns it off, and the phone then keeps its persistent connection. In exchange the Android app needs
 no permanent "connected" notification and uses far less battery. An Android phone without Google
 Play services cannot get an FCM token; the app then keeps its persistent connection as before
 and does not use this gateway. The Android side is described under "Android (FCM)" below.
@@ -185,10 +185,14 @@ host (tokens from development-signed builds).
 
 Responses (JSON, no CORS headers, `cache-control: no-store`):
 
-It is accepted while `LEGACY_RAW_WAKES` is not `"0"`, and budgeted per **token** in rows no
-credential shares — so whoever holds a raw token can spend the raw budget and nothing else.
-The tag is not part of the budget key (a caller could invent tags for fresh budgets). With
-`LEGACY_RAW_WAKES = "0"` the shape answers `410 gone`.
+**It is off by default** (audit M9): it is accepted only while `LEGACY_RAW_WAKES` is exactly
+`"1"`, and the shipped `wrangler.toml` says `"0"`. Off (unset, `"0"` or anything else), the
+shape answers `410 gone`, which makes a server drop the registration. Only iPhones on builds 43
+and 44 ever registered raw tokens (build 45 and later register a credential, and Android never
+had a raw shape), so turning it off ends push for those builds only, until they update. When
+on, it is budgeted per **token** in rows no credential shares, so whoever holds a raw token can
+spend the raw budget and nothing else. The tag is not part of the budget key (a caller could
+invent tags for fresh budgets).
 
 | Status | Body | Meaning for the caller |
 |---|---|---|
@@ -352,13 +356,17 @@ toward the cap until evicted or expired, and wakes nothing).
 | `LIVE_CREDENTIALS_PER_TOKEN` | `16` | outstanding credentials per APNs token; one more evicts the oldest |
 | `RL_CHALLENGE_PER_10MIN` / `RL_CHALLENGE_PER_DAY` | `3` / `10` | registration challenges pushed per APNs token |
 | `CRED_TTL_DAYS` | `30` | credential lifetime (max 400) |
-| `LEGACY_RAW_WAKES` | `1` | `0` refuses the raw-token wake shape with `410` |
+| `LEGACY_RAW_WAKES` | `0` (off) | only `1` accepts the raw-token wake shape; anything else answers `410` |
 
 Message and call limits are independent. Refused wakes are not counted and
 store nothing. A wake APNs answers "dead token" to (410, or `BadDeviceToken`
 on both hosts) is taken back out of the counters, and the token's HMAC is
 remembered as dead for 10 minutes: repeats get 410 straight away without
-another APNs request.
+another APNs request. A call's dead mark is kept apart from an alert's, so a
+ring to a string that is someone's alert token never marks their alerts dead
+(the VoIP token is not proven). A wake the provider did not take (`503
+upstream`) is taken back out of the counters too, so the server's one retry is
+not refused by the burst rule.
 
 ### Why there is no global cap
 
@@ -372,7 +380,7 @@ trade-off: without the cap, a flood of *distinct made-up* tokens is limited
 only per source, so each source can cause that many APNs requests per minute
 (Apple answers them with `BadDeviceToken`; sustained junk can get a provider
 throttled). That holds for the two routes that take a token from a stranger:
-the raw wake shape (until `LEGACY_RAW_WAKES = "0"`) and `/v1/challenge`. Both
+the raw wake shape (only while `LEGACY_RAW_WAKES = "1"`) and `/v1/challenge`. Both
 leave and obey the same 10-minute dead mark, so *repeating* a made-up token
 costs nothing; a wake by credential never gets this far, because a credential
 this gateway did not seal is refused (`403`) before the limiter or Apple is
@@ -384,13 +392,28 @@ that reaching it blocks everyone.
 
 One caller naming many *different* made-up tokens is bounded by none of the
 per-target limits. So the Worker limits each **source address** itself, before
-it reads the request body — before any request to Apple and before a made-up
-token is looked at:
+any route runs: before any request to Apple and before a made-up token is
+looked at. Requests that fail on their headers alone (no body, a media type
+other than JSON, a declared length over 2 KB) are refused even earlier and cost
+no limiter call at all:
 
 | Var | Default | Counts |
 |---|---|---|
 | `RL_SOURCE_WAKE_PER_MINUTE` | `120` | `POST /v1/wake` per source per sliding minute (a busy self-hosted server sends a few) |
 | `RL_SOURCE_DEVICE_PER_MINUTE` | `10` | `/v1/challenge`, `/v1/register`, `/v1/revoke`, `/v1/revoke-all` together (a phone makes a handful a day) |
+
+A wake whose credential opens under this gateway's secret, and a revoke whose
+revoke token opens, are counted in a third row per source with the wake
+number, so junk from a shared address (made-up tokens, forged credentials)
+cannot use up what that address needs for requests that verify. Opening is
+crypto on a copy of the body (at most 2 KB), with no object call. Whether such a
+credential is still live is decided afterwards, and it is counted either way,
+so a revoked credential replayed from one address stays bounded too.
+
+The per-source rows do not live in the limiter object every wake needs: they
+are spread over 64 limiter objects (`source/0` … `source/63`), each source
+picking one by its HMAC. A flood from one address loads only its own shard,
+and a request refused there never reaches the main object (audit M8).
 
 Over the limit: `429` with `Retry-After`; refused requests are not counted.
 `0` switches a limit off. The source is `CF-Connecting-IP` (set by Cloudflare,
@@ -400,7 +423,8 @@ that header (local development) is not limited.
 **What this costs in privacy.** Until this change the Worker never read the
 caller's address at all. It now reads it in one function (`sourceLimited`,
 `src/index.ts`), only to compute `HMAC-SHA256(RATE_KEY_SALT, route class ‖
-address)`, and stores `(that HMAC, timestamp)` for one minute in the limiter.
+address)`, and stores `(that HMAC, timestamp)` for one minute in one of the
+source shards.
 The address is never logged, never returned, and never stored next to a token
 or a credential — the per-caller rows and the per-target rows share no key.
 Someone who holds both the stored rows and `RATE_KEY_SALT` (the operator)
@@ -425,12 +449,18 @@ Why a Durable Object and not KV: KV is eventually consistent (two edge
 locations would each allow the "one" wake), has no atomic increment and caps
 writes to the same key at one per second. A SQLite-backed Durable Object
 (available on the free plan) gives a single, strongly consistent place to
-check-and-record in one step. There is one limiter instance; it holds one row
-`(HMAC of token, kind, timestamp)` per accepted wake and one `(HMAC, expiry)`
-row per recently dead token. An alarm deletes hit rows older than one hour and
-expired dead marks every minute while any exist. The trade-off is that one
-object serialises every wake; if that ever becomes the bottleneck, shard by
-key prefix.
+check-and-record in one step. There is one main limiter instance (`global`); it
+holds one row `(HMAC of token, kind, timestamp)` per accepted wake, one
+`(HMAC, expiry)` row per recently dead token, and every credential's state
+(revocations, cut-offs, outstanding credentials, used challenges). The
+per-source rows live in the 64 source shards instead. An alarm deletes hit rows
+older than one hour and expired dead marks every minute while any exist. The
+trade-off is that one object serialises every accepted wake.
+
+**Plan.** The Worker's own request quota is per account. On the Workers free plan
+the daily request and Durable Object limits are a cap a flood from many
+addresses can still use up, and the Worker then answers errors to everyone until
+the reset. The publisher's gateway must run on a paid Workers plan.
 
 The row key is `HMAC-SHA256(key = RATE_KEY_SALT, msg = token)`, computed in
 the Worker. The Durable Object never receives the token. `RATE_KEY_SALT` is
@@ -451,11 +481,11 @@ own app), per-credential budgets under a per-device ceiling, caps on
 registrations and live credentials per token, a per-source limit, and strict
 input validation. No caller can set any content.
 
-**Known limits (see `docs/PUSH.md` "Limits and what is next").** While
-`LEGACY_RAW_WAKES` is on, a server that was handed a raw token by a build-44/45
-client can still send generic alerts and call wakes at the raw budget's rate —
-but can no longer starve the credentials, and cannot mint any. **Credentials
-are only mandatory once `LEGACY_RAW_WAKES = "0"`.** Two things a holder of
+**Known limits (see `docs/PUSH.md` "Limits and what is next").** The raw
+path is off by default (`LEGACY_RAW_WAKES = "0"`), so a wake needs a credential.
+An operator who turns it back on (`"1"`) lets a server that was handed a raw
+token by a build-43/44 client send generic alerts and call wakes at the raw
+budget's rate (it still cannot starve the credentials or mint any). Two things a holder of
 someone's tokens can still do:
 
 - *Request challenges for the APNs token.* One silent push per ten minutes
@@ -463,7 +493,8 @@ someone's tokens can still do:
   token's 10 challenges. A phone that already holds a credential is unaffected
   (it renews and revokes by revoke token). A phone registering **for the first
   time** is not locked out as long as the app keeps the challenge that was
-  delivered — but if it missed it, it waits for the window.
+  delivered — but if it missed it, it is locked out until the oldest of the ten falls out of
+  the 24-hour window, about 22 hours, and the holder can repeat that daily (audit L28).
 - *Ring through a VoIP token they know.* A server that stored a phone's VoIP
   token (build ≤ 45) and has a device of its own can mint credentials naming
   it, or use the raw path while that is on. The phone's own registrations,
@@ -475,11 +506,13 @@ someone's tokens can still do:
   `skwod_cred` it did not register, immediately. The residual is a brief
   CallKit flash, at most 20 times an hour per proven device the stranger
   controls (there is no cap across devices — a cap keyed on the VoIP token
-  would be the owner's budget for a stranger to spend). Once
-  `LEGACY_RAW_WAKES = "0"` the raw path is gone and that is all that is left.
+  would be the owner's budget for a stranger to spend). With the raw path off
+  (the default) that is all that is left.
   It ends when PushKit issues a new VoIP token.
-There is deliberately no shared cap one caller could exhaust for everyone (see
-"Why there is no global cap").
+There is deliberately no shared *wake* cap one caller could exhaust for everyone
+(see "Why there is no global cap"), and the per-source check runs in shards, not
+in the main object. What is still shared is the account's own Workers quota (see
+"Plan" above).
 
 **What the gateway operator can see** (anyone with access to the Cloudflare
 account, and Cloudflare itself):
@@ -534,8 +567,9 @@ Logpush, Tail Workers or Analytics Engine for this Worker, and do not leave
 
 Prerequisites:
 
-- A Cloudflare account (the free plan is enough; SQLite-backed Durable Objects
-  are available on it).
+- A Cloudflare account. SQLite-backed Durable Objects are on the free plan, which is enough
+  to try the gateway; a gateway that real phones depend on needs a **paid Workers plan**,
+  because the free plan's daily request caps are shared by every caller (see "Plan" above).
 - Apple Developer account: Certificates, Identifiers & Profiles > Keys > create
   a key with **Apple Push Notifications service (APNs)** enabled. Download the
   `AuthKey_XXXXXXXXXX.p8` (only downloadable once), note its **Key ID** and your
@@ -588,6 +622,17 @@ operator's `SKWOD_PUSH_GATEWAYS`, an owner-pinned host) released with it; settin
    with it: list both hosts in `SKWOD_PUSH_GATEWAYS` during the move. An owner-pinned server
    (no list) keeps its old pin and refuses the new host until it is given a list.
 4. When the old builds are gone, set `workers_dev = false`.
+
+**Upgrading to the sharded per-source limit and raw wakes off (audit 2026-12-03, M8 and M9).**
+A plain `npx wrangler deploy`. There is no new class or migration: the 64 source shards are
+further instances of `RateLimiter`, and the main object's rows (credentials, revocations,
+cut-offs) are untouched. The per-source counters start afresh (they last one minute anyway).
+`LEGACY_RAW_WAKES = "0"` takes effect at once: a server waking a raw row gets `410` and drops
+it, and iPhones still on build 43 or 44 get no push until they update. To keep raw wakes for
+a while longer, set `LEGACY_RAW_WAKES = "1"` before deploying (and accept M9). Afterwards,
+from a machine that is not a server: `curl -s -o /dev/null -w '%{http_code}\n' -X POST
+-H 'content-type: application/json' -d '{"token":"<64 hex>","kind":"message","topic":"com.skwod.app"}'
+https://<gateway>/v1/wake` answers `410`, and one real message wake reaches a current phone.
 
 **Upgrading a gateway that ran without `RATE_KEY_SALT`.** It answers `503` on every route
 until the secret is set, and setting it re-keys every stored row: the rate counters start
@@ -661,8 +706,9 @@ npm run e2e            # test/e2e-local.sh: wrangler dev --local against test/fa
 npm run dev            # needs a .dev.vars with the three APNS_* secrets
 ```
 
-`APNS_HOST` / `APNS_SANDBOX_HOST` (full origins) replace Apple's endpoints; they exist for tests
-and must stay unset in production. `FCM_HOST` and `FCM_OAUTH_URL` replace Google's only when
+`APNS_HOST` / `APNS_SANDBOX_HOST` (full origins) replace Apple's endpoints only when
+`APNS_TEST_ENDPOINTS = "1"` is also set (the tests do); without that flag the Worker always uses
+Apple's hosts. `FCM_HOST` and `FCM_OAUTH_URL` replace Google's only when
 `FCM_TEST_ENDPOINTS = "1"` is also set (the tests do): without that flag the Worker always uses
 `fcm.googleapis.com` and `oauth2.googleapis.com`, so a stray variable cannot send the
 service-account assertion or the wakes anywhere else.
@@ -672,11 +718,10 @@ crashes on vitest 4's peer set; `npm ci` works with npm 10.9.
 
 ### Not verified
 
-Nothing here has been deployed, and Apple's real APNs endpoints have never been
-contacted: the tests and the local end-to-end check use stand-ins over
-HTTP/1.1. APNs requires HTTP/2, which depends on Cloudflare's outbound `fetch`
-negotiating it. The first wake with a real device token after deploying is the
-check for that, for the Apple credentials, and for the deploy steps above.
+The publisher's gateway is deployed and serving the shipped apps (build 56 and
+earlier); the tests here still run against stand-ins over HTTP/1.1 (APNs
+requires HTTP/2, which Cloudflare's outbound `fetch` negotiates in production).
+After each deploy, one real wake to a device is the check.
 
 The same holds for FCM: the tests run against a stubbed FCM and token endpoint. The error bodies
 follow Google's documented examples (`UNREGISTERED`; `INVALID_ARGUMENT` with "The registration

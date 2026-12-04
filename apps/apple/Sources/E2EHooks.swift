@@ -31,7 +31,7 @@ import LiveKit
 /// | `SKWOD_E2E_OUT` | directory for `invite.txt`, `messages.json` (decrypted first-channel history) and `call.json`; default: Documents |
 /// | `SKWOD_E2E_CMD` | comma-separated commands to run once a server exists (see below) |
 /// | `SKWOD_E2E_RTC_LOG` | `1`: the media engine's own log goes to the unified log (names local addresses — troubleshooting only) |
-/// | `SKWOD_E2E_LOOPBACK_ICE` | `1`: the media engine also offers this device's loopback address as a candidate — needed to reach a loopback SFU from a Simulator whose Mac routes everything through a VPN |
+/// | `SKWOD_E2E_LOOPBACK_ICE` | `1`: the media engine also offers this device's loopback address as a candidate — needed to reach a loopback SFU from a Simulator whose Mac routes everything through a tunnel |
 /// | `SKWOD_E2E_AUTOANSWER` | `1` (iOS): answer an incoming call through CallKit the moment it is reported (the Simulator has no call screen and ends the call a second later) |
 /// | `SKWOD_E2E_SYNTHETIC_MEDIA` | `1`: calls publish a generated picture and tone instead of opening the camera/microphone (the Simulator always uses the generated picture) |
 ///
@@ -1276,7 +1276,7 @@ enum E2E {
     private static func run(_ command: String, app: AppState, serverId: String) {
         switch command {
         case "call": CallCoordinator.shared.open(serverId: serverId)
-        case "hangup": app.activeCall = nil
+        case "hangup": app.leaveCall()
         case "decline": CallCoordinator.shared.decline()
         case "answer":
             #if os(iOS)

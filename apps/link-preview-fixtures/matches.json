@@ -1,0 +1,275 @@
+{
+ "_about": "Which links go to which provider steps (exact endpoint URLs), and where a short link may lead. Shared by the Apple and Android tests.",
+ "match": [
+  {
+   "link": "https://x.com/BarackObama/status/266031293945503744?s=46&t=abc",
+   "provider": "x",
+   "steps": [
+    [
+     "page",
+     "https://x.com/BarackObama/status/266031293945503744"
+    ],
+    [
+     "fxTwitter",
+     "https://api.fxtwitter.com/BarackObama/status/266031293945503744"
+    ],
+    [
+     "xOEmbed",
+     "https://publish.x.com/oembed?url=https%3A%2F%2Fx.com%2FBarackObama%2Fstatus%2F266031293945503744&omit_script=1&dnt=true"
+    ]
+   ]
+  },
+  {
+   "link": "https://twitter.com/i/web/status/20",
+   "provider": "x",
+   "steps": [
+    [
+     "page",
+     "https://x.com/i/status/20"
+    ],
+    [
+     "fxTwitter",
+     "https://api.fxtwitter.com/i/status/20"
+    ],
+    [
+     "xOEmbed",
+     "https://publish.x.com/oembed?url=https%3A%2F%2Fx.com%2Fi%2Fstatus%2F20&omit_script=1&dnt=true"
+    ]
+   ]
+  },
+  {
+   "link": "https://mobile.twitter.com/jack/status/20/photo/1",
+   "provider": "x",
+   "steps": [
+    [
+     "page",
+     "https://x.com/jack/status/20"
+    ],
+    [
+     "fxTwitter",
+     "https://api.fxtwitter.com/jack/status/20"
+    ],
+    [
+     "xOEmbed",
+     "https://publish.x.com/oembed?url=https%3A%2F%2Fx.com%2Fjack%2Fstatus%2F20&omit_script=1&dnt=true"
+    ]
+   ]
+  },
+  {
+   "link": "https://x.com/jack",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://x.com/jack/status/abc",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+   "provider": "youtube",
+   "steps": [
+    [
+     "youtubeOEmbed",
+     "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ"
+    ]
+   ]
+  },
+  {
+   "link": "https://youtu.be/dQw4w9WgXcQ?si=share-token",
+   "provider": "youtube",
+   "steps": [
+    [
+     "youtubeOEmbed",
+     "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ"
+    ]
+   ]
+  },
+  {
+   "link": "https://m.youtube.com/shorts/dQw4w9WgXcQ",
+   "provider": "youtube",
+   "steps": [
+    [
+     "youtubeOEmbed",
+     "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ"
+    ]
+   ]
+  },
+  {
+   "link": "https://www.youtube.com/@RickAstleyYT",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://www.youtube.com/watch?v=short",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://www.reddit.com/r/aww/comments/90bu6w/heat_index/?share_id=abc",
+   "provider": "reddit",
+   "steps": [
+    [
+     "redditOEmbed",
+     "https://www.reddit.com/oembed?url=https%3A%2F%2Fwww.reddit.com%2Fr%2Faww%2Fcomments%2F90bu6w%2F"
+    ],
+    [
+     "redditEmbed",
+     "https://embed.reddit.com/r/aww/comments/90bu6w/"
+    ]
+   ]
+  },
+  {
+   "link": "https://old.reddit.com/comments/90bu6w",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://redd.it/90bu6w",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://www.reddit.com/r/aww/s/AbC123xyz",
+   "provider": "reddit",
+   "steps": [
+    [
+     "resolve",
+     "https://www.reddit.com/r/aww/s/AbC123xyz"
+    ]
+   ]
+  },
+  {
+   "link": "https://www.reddit.com/r/aww/",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://www.tiktok.com/@scout2015/video/6718335390845095173?_r=1&_t=token",
+   "provider": "tiktok",
+   "steps": [
+    [
+     "tiktokPage",
+     "https://www.tiktok.com/@scout2015/video/6718335390845095173"
+    ]
+   ]
+  },
+  {
+   "link": "https://vm.tiktok.com/ZMabc123/",
+   "provider": "tiktok",
+   "steps": [
+    [
+     "resolve",
+     "https://vm.tiktok.com/ZMabc123/"
+    ]
+   ]
+  },
+  {
+   "link": "https://www.tiktok.com/t/ZTabc123/",
+   "provider": "tiktok",
+   "steps": [
+    [
+     "resolve",
+     "https://www.tiktok.com/t/ZTabc123/"
+    ]
+   ]
+  },
+  {
+   "link": "https://www.tiktok.com/@scout2015",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://www.instagram.com/p/Df-eXldGxRb/?igsh=share-token",
+   "provider": "instagram",
+   "steps": [
+    [
+     "page",
+     "https://www.instagram.com/p/Df-eXldGxRb/"
+    ]
+   ]
+  },
+  {
+   "link": "https://instagram.com/reels/Df-eXldGxRb",
+   "provider": "instagram",
+   "steps": [
+    [
+     "page",
+     "https://www.instagram.com/reel/Df-eXldGxRb/"
+    ]
+   ]
+  },
+  {
+   "link": "https://www.instagram.com/instagram/p/Df-eXldGxRb/",
+   "provider": "instagram",
+   "steps": [
+    [
+     "page",
+     "https://www.instagram.com/p/Df-eXldGxRb/"
+    ]
+   ]
+  },
+  {
+   "link": "https://www.instagram.com/instagram/",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "http://x.com/jack/status/20",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://x.com:8443/jack/status/20",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://evil.example/x.com/jack/status/20",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://x.com.evil.example/jack/status/20",
+   "provider": null,
+   "steps": null
+  },
+  {
+   "link": "https://example.com/watch?v=dQw4w9WgXcQ",
+   "provider": null,
+   "steps": null
+  }
+ ],
+ "resolved": [
+  {
+   "location": "https://www.reddit.com/r/aww/comments/90bu6w/heat_index/?share_id=1",
+   "provider": "reddit",
+   "ok": true
+  },
+  {
+   "location": "https://www.tiktok.com/@scout2015/video/6718335390845095173?_t=1",
+   "provider": "tiktok",
+   "ok": true
+  },
+  {
+   "location": "https://vm.tiktok.com/ZMother/",
+   "provider": "tiktok",
+   "ok": false
+  },
+  {
+   "location": "https://www.reddit.com/r/aww/s/Other1",
+   "provider": "reddit",
+   "ok": false
+  },
+  {
+   "location": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+   "provider": "reddit",
+   "ok": false
+  },
+  {
+   "location": "https://example.com/",
+   "provider": "tiktok",
+   "ok": false
+  }
+ ]
+}

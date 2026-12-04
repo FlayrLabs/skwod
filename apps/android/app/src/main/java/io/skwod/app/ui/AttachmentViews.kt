@@ -190,7 +190,7 @@ private fun VideoAttachment(a: ChatAttachment) {
         if (MediaPreview.videoLoadsOnSight(a.size, cached, AttachmentService.isCostly(ctx))) fetch(ctx, a, loader)
     }
     Box(Modifier.widthIn(max = MediaPreview.VIDEO_MAX_WIDTH).heightIn(max = MediaPreview.VIDEO_MAX_HEIGHT).aspectRatio(aspect)
-        .clip(RoundedCornerShape(2.dp)).background(Color.Black),
+        .clip(skCorner(2.dp, 12.dp)).background(Color.Black),
         contentAlignment = Alignment.Center) {
         if (playing && file != null && !fullscreen) {
             VideoWithControls(file, session, fullscreen = false, onToggleFullscreen = { fullscreen = true },

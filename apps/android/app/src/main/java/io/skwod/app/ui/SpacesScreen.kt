@@ -754,7 +754,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                         }
                     }
                 }
-            }, enabled = !sending && (draft.isNotBlank() || ((pasted != null || picks.isNotEmpty()) && editing == null && !uploading)), shape = RoundedCornerShape(8.dp)) {
+            }, enabled = !sending && (draft.isNotBlank() || ((pasted != null || picks.isNotEmpty()) && editing == null && !uploading)), shape = skCorner(8.dp, 50.dp)) {
                 Icon(Icons.Filled.ArrowUpward, "Send", tint = SkButtonInk)
             }
         }

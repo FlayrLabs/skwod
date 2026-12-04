@@ -31,22 +31,22 @@ private val SurfaceGlass = Color(0xFF100E1C)
 /** Logo cyan, softened (CRT phosphor rather than neon): buttons, links, the send button. */
 val SkCyan = Color(0xFF52D6E8)
 /** The accent in the look in use: the cyan, or navy in Skwod '98. */
-val SkAccent: Color get() = if (Skwod98.on) Skwod98.c.accent else SkCyan
+val SkAccent: Color get() = if (Skwod98.on) Skwod98.c.accent else if (Skwod98.classic) Color.White else SkCyan
 /** Logo blue: the far end of the accent hairline, and quiet depth in the backdrop. */
 /** Accent on a title bar. */
-val SkOnTitle: Color get() = if (Skwod98.on) Color.White else SkCyan
+val SkOnTitle: Color get() = if (Skwod98.on || Skwod98.classic) Color.White else SkCyan
 val SkAccentBlue = Color(0xFF2F62E8)
 /** Links in messages: the accent, so a link never reads as the white text around it. */
-val SkLink: Color get() = if (Skwod98.on) Skwod98.c.link else SkCyan
+val SkLink: Color get() = if (Skwod98.on) Skwod98.c.link else if (Skwod98.classic) ClassicLook.Link else SkCyan
 val SkAccentWash: Color get() = if (Skwod98.on) Skwod98.c.quiet else Color(0.72f, 0.72f, 0.72f)
 
 // Frosted-glass surface tones (translucent — the backdrop's glow shows through, like iOS material).
 /** Cards / rows floating on the backdrop. */
 val GlassCardDark = Color(0xD9120F22)
-val GlassCardTone: Color get() = if (Skwod98.on) Skwod98.Face else GlassCardDark
+val GlassCardTone: Color get() = if (Skwod98.on) Skwod98.Face else if (Skwod98.classic) ClassicLook.CardGlass else GlassCardDark
 /** Dialogs / popups — denser so text stays crisp, still lets the glow bleed through. */
 private val GlassDialogDark = Color(0xF70D0B19)
-val GlassDialogTone: Color get() = if (Skwod98.on) Skwod98.Face else GlassDialogDark
+val GlassDialogTone: Color get() = if (Skwod98.on) Skwod98.Face else if (Skwod98.classic) ClassicLook.DialogGlass else GlassDialogDark
 
 private val SkwodColors = darkColorScheme(
     primary = SkCyan,
@@ -90,11 +90,11 @@ private val SkwodShapes = Shapes(
  * The "terminal" face: the system monospace — crisp at every size, so it sits next to the clean
  * message text without the mismatch a pixel font had. Titles and times only.
  */
-val PixelFont = androidx.compose.ui.text.font.FontFamily.Monospace
+val PixelFont: androidx.compose.ui.text.font.FontFamily get() = if (Skwod98.classic) androidx.compose.ui.text.font.FontFamily.Default else androidx.compose.ui.text.font.FontFamily.Monospace
 
 /** Message text, labels and buttons stay in the system font; screen and chat titles are monospace. */
 private val SkwodType = Typography().let { t ->
-    fun mono(s: androidx.compose.ui.text.TextStyle) = s.copy(fontFamily = PixelFont, letterSpacing = 0.sp)
+    fun mono(s: androidx.compose.ui.text.TextStyle) = s.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace, letterSpacing = 0.sp)
     t.copy(
         headlineSmall = mono(t.headlineSmall),
         titleLarge = mono(t.titleLarge),
@@ -103,7 +103,7 @@ private val SkwodType = Typography().let { t ->
 }
 
 /** A Windows-95-style bevel: light top/left and dark bottom/right edges (raised), or the reverse (pressed in). */
-fun Modifier.bevel(raised: Boolean = true, width: androidx.compose.ui.unit.Dp = 1.dp): Modifier = if (Skwod98.on) edge98(raised) else this.drawBehind {
+fun Modifier.bevel(raised: Boolean = true, width: androidx.compose.ui.unit.Dp = 1.dp): Modifier = if (Skwod98.on) edge98(raised) else if (Skwod98.classic) this else this.drawBehind {
     val w = width.toPx()
     val light = Color.White.copy(alpha = 0.18f); val dark = Color.Black.copy(alpha = 0.6f)
     val tl = if (raised) light else dark; val br = if (raised) dark else light
@@ -116,6 +116,7 @@ fun Modifier.bevel(raised: Boolean = true, width: androidx.compose.ui.unit.Dp = 
 /** An old-OS window title bar in the logo's blue, fading out, with a raised bevel. */
 fun Modifier.titleBar(): Modifier = if (Skwod98.on) this.padding(3.dp)
     .background(Brush.horizontalGradient(listOf(Skwod98.Navy, Skwod98.TitleEnd)))
+else if (Skwod98.classic) this.background(ClassicLook.BarGlass)
 else this
     .background(Brush.horizontalGradient(listOf(SkAccentBlue.copy(alpha = 0.38f), SkAccentBlue.copy(alpha = 0.12f), Color.Transparent)))
     .bevel(raised = true)
@@ -124,6 +125,7 @@ else this
 fun SkwodTheme(content: @Composable () -> Unit) {
     AppSettings.get(androidx.compose.ui.platform.LocalContext.current)   // loads the chosen look
     if (Skwod98.on) MaterialTheme(colorScheme = if (Skwod98.dark) Dark98 else Day98, typography = Type98, shapes = Shapes98, content = content)
+    else if (Skwod98.classic) MaterialTheme(colorScheme = ClassicLook.Colors, typography = Typography(), shapes = ClassicLook.Shapes, content = content)
     else MaterialTheme(colorScheme = SkwodColors, typography = SkwodType, shapes = SkwodShapes, content = content)
 }
 
@@ -150,6 +152,7 @@ private val Type98 = Typography().let { t ->
 @Composable
 fun SkwodBackground(modifier: Modifier = Modifier) {
     if (Skwod98.on) { Box(modifier.fillMaxSize().background(Skwod98.Desktop)); return }
+    if (Skwod98.classic && !LocalClassic.current) { ClassicBackdrop(modifier); return }
     val crt = AppSettings.get(androidx.compose.ui.platform.LocalContext.current).crtLook
     Box(
         modifier.fillMaxSize().background(Bg)
@@ -195,6 +198,7 @@ fun AccentHairline(modifier: Modifier = Modifier) {
         }
         return
     }
+    if (Skwod98.classic) { Box(modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f))); return }
     Box(modifier.fillMaxWidth().height(1.dp).background(
         Brush.horizontalGradient(listOf(SkAccent.copy(alpha = 0.55f), SkAccentBlue.copy(alpha = 0.35f), Color.Transparent))))
 }
@@ -225,7 +229,7 @@ fun seededColor(seed: String): Color {
 fun GlassCard(content: @Composable ColumnScope.() -> Unit) {
     Surface(
         color = GlassCardTone,
-        shape = RoundedCornerShape(if (Skwod98.on) 0.dp else 8.dp),
+        shape = RoundedCornerShape(if (Skwod98.on) 0.dp else if (Skwod98.classic) 16.dp else 8.dp),
         modifier = if (Skwod98.on) Modifier.fillMaxWidth().window98() else Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(16.dp), content = content)

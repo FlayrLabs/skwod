@@ -36,7 +36,7 @@ class Skwod98Test {
         }
     }
 
-    @Test fun itIsNamedSkwod98() = assertEquals(listOf("Skwod", "Skwod '98", "Skwod '98 Dark"), Look.entries.map { it.label })
+    @Test fun itIsNamedSkwod98() = assertEquals(listOf("Skwod Android", "Skwod Classic", "Skwod '98", "Skwod '98 Dark"), Look.entries.map { it.label })
 
     @Test fun darkIsCharcoalNotBlackAndStillTheSameWindows() {
         val d = Skwod98.palette(true)

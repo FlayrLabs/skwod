@@ -223,8 +223,8 @@ fun MessageRow(
                     for (r in reactions) {
                         val bg = if (r.mine) SkAccent.copy(alpha = 0.28f) else SkInk.copy(alpha = 0.08f)
                         Row(
-                            Modifier.background(bg, RoundedCornerShape(1.dp))
-                                .border(1.dp, if (r.mine) SkAccent.copy(alpha = 0.6f) else SkInk.copy(alpha = 0.12f), RoundedCornerShape(1.dp))
+                            Modifier.background(bg, skCorner(1.dp, 12.dp))
+                                .border(1.dp, if (r.mine) SkAccent.copy(alpha = 0.6f) else SkInk.copy(alpha = 0.12f), skCorner(1.dp, 12.dp))
                                 .combinedClickable(onClick = { actions.onReact(r.emoji) }, onLongClick = { reactorsOf = r.emoji })
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically

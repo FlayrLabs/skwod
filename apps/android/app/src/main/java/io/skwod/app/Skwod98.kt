@@ -43,7 +43,9 @@ object Skwod98 {
     /** Which look; set from Settings ([AppSettings.look]). */
     var look by mutableStateOf(Look.USUAL)
     /** Either '98. */
-    val on: Boolean get() = look != Look.USUAL
+    val on: Boolean get() = look == Look.SKWOD98 || look == Look.DARK98
+    /** Skwod Classic: the iPhone app's look ([ClassicLook]). */
+    val classic: Boolean get() = look == Look.CLASSIC
     val dark: Boolean get() = look == Look.DARK98
     /** The name of the '98 in use. */
     val NAME: String get() = if (dark) Look.DARK98.label else Look.SKWOD98.label
@@ -82,7 +84,8 @@ object Skwod98 {
 
 /** Settings → Appearance → Theme. */
 enum class Look(val label: String, val detail: String) {
-    USUAL("Skwod", "The usual dark look."),
+    USUAL("Skwod Android", "The usual dark Android look."),
+    CLASSIC("Skwod Classic", "Like the iPhone app: dark frosted glass, soft glows and white accents."),
     SKWOD98("Skwod '98", "Grey windows, navy title bars and a teal desktop."),
     DARK98("Skwod '98 Dark", "Skwod '98 with charcoal windows and a deep teal desktop.");
     companion object { fun of(name: String?): Look = entries.firstOrNull { it.name == name } ?: USUAL }
@@ -205,6 +208,7 @@ fun AlertDialog(onDismissRequest: () -> Unit, confirmButton: @Composable () -> U
                 containerColor: Color = androidx.compose.material3.AlertDialogDefaults.containerColor,
                 properties: DialogProperties = DialogProperties()) {
     val m = if (is98) modifier.window98() else modifier
+    val glass = Skwod98.classic && !LocalClassic.current
     val bar: @Composable (() -> Unit)? = if (!is98 || title == null) title else ({
         // White on the navy bar, whatever the title draws by default.
         CompositionLocalProvider(LocalContentColor provides Color.White,
@@ -214,7 +218,10 @@ fun AlertDialog(onDismissRequest: () -> Unit, confirmButton: @Composable () -> U
     })
     // Only the bottom row's buttons get the raised box; links in the text stay plain.
     fun boxed(b: @Composable () -> Unit): @Composable () -> Unit = { CompositionLocalProvider(LocalDialogRow provides true, content = b) }
-    androidx.compose.material3.AlertDialog(onDismissRequest, boxed(confirmButton), m, dismissButton?.let { boxed(it) }, icon, bar, text, shape, containerColor, properties = properties)
+    // Skwod Classic: frosted glass — what is behind the dialog is blurred (Android 12+, where the phone allows it).
+    val body: (@Composable () -> Unit)? = if (!glass) text else ({ FrostBehind(); text?.invoke() })
+    androidx.compose.material3.AlertDialog(onDismissRequest, boxed(confirmButton), m, dismissButton?.let { boxed(it) }, icon, bar, body,
+        if (glass) ClassicLook.DialogShape else shape, if (glass) ClassicLook.DialogGlass else containerColor, properties = properties)
 }
 
 /** The raised edge drawn over the content, for panels that paint their own background. */

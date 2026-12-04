@@ -261,7 +261,7 @@ fun SlimMessageField(value: String, onValueChange: (String) -> Unit, placeholder
                      modifier: Modifier = Modifier, maxLines: Int = 5) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(2.dp)
+    val shape = skCorner(2.dp, 20.dp)
     BasicTextField(
         value = value, onValueChange = onValueChange, maxLines = maxLines,
         interactionSource = interaction,

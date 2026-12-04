@@ -139,6 +139,10 @@ Unless the Android maintainer asks for it in the task you were given:
   - Each channel shows its unread count, and no channel is highlighted for being the last one open
     (`ChannelUnreads`, `ChannelUnreadRule`).
 
+  - Themes: "Skwod Android" (the usual look, stored as `Look.USUAL`) and "Skwod Classic" (`Look.CLASSIC`, `ClassicLook.kt`),
+    an option that looks like the iPhone app: dark glass, soft glows, white accents, rounder corners (`skCorner`),
+    dialogs that blur what's behind them on Android 12+ (`FrostBehind`). It is an option; never replace the Android look with it.
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

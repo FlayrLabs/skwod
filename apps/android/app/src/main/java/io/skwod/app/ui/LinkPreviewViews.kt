@@ -35,7 +35,7 @@ fun LinkPreviewCard(p: LinkPreview, onRemove: (() -> Unit)? = null) {
     // The origin line: always the real host of the address the card opens (never og:site_name).
     val host = remember(p.url) { LinkPreviewWire.originHost(p.url) ?: p.url }
     // Android maintainer's card: the logo-cyan bar, the site in the pixel font, the picture full width below.
-    val shape = RoundedCornerShape(3.dp)
+    val shape = skCorner(3.dp, 12.dp)
     Column(Modifier.widthIn(max = MediaPreview.MAX_WIDTH + 40.dp)
         .clip(shape).background(SkInk.copy(alpha = 0.05f), shape)
         .border(1.dp, SkInk.copy(alpha = 0.10f), shape)

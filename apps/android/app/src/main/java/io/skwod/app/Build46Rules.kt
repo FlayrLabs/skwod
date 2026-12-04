@@ -364,8 +364,8 @@ object SkwodMenu {
     fun items(isOpen: Boolean, signedOut: Boolean, duplicate: Boolean = false, instanceOwner: Boolean = false,
               renameAvailable: Boolean = RENAME_AVAILABLE): List<Item> {
         val base = when {
-            // Signed out and not open: it can also just be taken off this phone ([AppModel.forgetSignedOut]).
-            signedOut -> listOfNotNull(Item.LOG_IN, Item.FORGET_SIGNED_OUT.takeIf { !isOpen })
+            // Signed out (open or not): it can also just be taken off this phone ([AppModel.forgetSignedOut]).
+            signedOut -> listOf(Item.LOG_IN, Item.FORGET_SIGNED_OUT)
             !isOpen -> listOf(Item.OPEN)
             else -> listOfNotNull(Item.RENAME.takeIf { instanceOwner && renameAvailable },
                 Item.MUTE, Item.DEVICES, Item.SIGN_OUT, Item.REMOVE_FROM_DEVICE)

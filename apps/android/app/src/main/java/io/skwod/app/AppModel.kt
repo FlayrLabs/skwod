@@ -2561,14 +2561,15 @@ class AppModel private constructor(private val ctx: Context) {
      * phone has twice (never the open one). Its cache file and key are left on the phone.
      */
     /**
-     * A skwod this phone is signed OUT of, and not the one open, taken off this phone: its record,
+     * A skwod this phone is signed OUT of taken off this phone: its record,
      * cached messages and keys here go. Nothing is sent: the account and this device's entry on that
-     * skwod stay (signing in again later makes this phone a new device there). The open skwod is untouched.
+     * skwod stay (signing in again later makes this phone a new device there). If it was the one
+     * open, another signed-in skwod opens; returns false only when nothing was removed.
      */
     suspend fun forgetSignedOut(localId: String): Boolean {
         val w = workspaces.firstOrNull { it.localId == localId } ?: return false
-        if (!w.isSignedOut || current?.localId == localId) return false
-        forgetLocally(w, LocalData.Departure.ERASE, reactivate = false)
+        if (!w.isSignedOut) return false
+        forgetLocally(w, LocalData.Departure.ERASE, reactivate = current?.localId == localId)
         return true
     }
 

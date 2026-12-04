@@ -1,5 +1,18 @@
 package io.skwod.app
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -37,6 +50,17 @@ fun CallWindow(onDismiss: () -> Unit, content: @Composable () -> Unit) {
             }
             onDispose {}
         }
+        // Minimized: the window stays (the call keeps running) but can't be seen, touched or focused,
+        // so the app underneath works normally; back and taps go to it.
+        val minimized = CallState.minimized.value
+        DisposableEffect(view, minimized) {
+            (view.parent as? DialogWindowProvider)?.window?.let { w ->
+                val flags = android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                if (minimized) { w.addFlags(flags); w.decorView.visibility = android.view.View.INVISIBLE }
+                else { w.clearFlags(flags); w.decorView.visibility = android.view.View.VISIBLE }
+            }
+            onDispose {}
+        }
         ClassicTheme(content)
     }
 }
@@ -44,3 +68,22 @@ fun CallWindow(onDismiss: () -> Unit, content: @Composable () -> Unit) {
 /** Clear of the status bar, the navigation bar or gesture strip, and the camera cutout. */
 @Composable
 fun Modifier.callInsets(): Modifier = windowInsetsPadding(WindowInsets.safeDrawing)
+
+/** "In a call · tap to return": shown over the app while a call is minimized ([CallState.minimized]). */
+@Composable
+fun CallBar(modifier: Modifier = Modifier) {
+    if (!CallState.active.value || !CallState.minimized.value) return
+    androidx.compose.foundation.layout.Row(
+        modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)
+            .background(Color(0xFF15803D), androidx.compose.foundation.shape.RoundedCornerShape(if (Skwod98.on) 0.dp else 14.dp))
+            .clickable(onClickLabel = "Return to the call") { CallState.minimized.value = false }
+            .padding(start = 14.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.Call, null, tint = Color.White, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        androidx.compose.material3.Text("In a call · tap to return", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        androidx.compose.material3.IconButton(onClick = { CallState.requestHangup() }) {
+            androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.CallEnd, "Hang up", tint = Color.White)
+        }
+    }
+}

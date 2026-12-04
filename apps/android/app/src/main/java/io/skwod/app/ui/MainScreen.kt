@@ -124,6 +124,7 @@ fun MainScreen(onSignOut: () -> Unit) {
             }
         }
         Column(Modifier.align(Alignment.TopCenter).statusBarsPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
+            CallBar()
             HostNewerBanner()
             UpdateBanner()
             // Below the screen's header: it stays up for a whole outage, and the way back (and the
@@ -666,7 +667,9 @@ private fun DrawerList(chat: AppChat, onSignOut: () -> Unit) {
                                     catch (e: Exception) { VoiceGate.Say(voiceFailureOf(e).message) }
                                     voiceChecking = false
                                     when (gate) {
-                                        VoiceGate.Join -> voiceCallServer = voiceServerId
+                                        // Opened at the top of the app (not in this list), so the call survives going
+                                        // to a chat while it is minimized; already in one: bring it back.
+                                        VoiceGate.Join -> if (CallState.active.value) CallState.minimized.value = false else model.answeredCallServer = voiceServerId
                                         VoiceGate.SetUp -> showVoiceSetup = true
                                         is VoiceGate.Say -> Toast.makeText(voiceCtx, gate.text, Toast.LENGTH_LONG).show()
                                         null -> {}

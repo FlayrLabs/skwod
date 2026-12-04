@@ -209,6 +209,11 @@ object CallState {
     val hangupRequests = androidx.compose.runtime.mutableIntStateOf(0)
     fun requestHangup() { hangupRequests.intValue = hangupRequests.intValue + 1 }
     /**
+     * The call is kept going while the user is elsewhere in the app (the call bar, [CallBar]): its
+     * window stays, hidden and untouchable, so nothing about the call is torn down or rebuilt.
+     */
+    val minimized = androidx.compose.runtime.mutableStateOf(false)
+    /**
      * Who is speaking in the call THIS phone is in (build 47): (server id, user ids). The
      * sidebar's green ring. Nobody else's call is known here — the server never sees speech.
      */

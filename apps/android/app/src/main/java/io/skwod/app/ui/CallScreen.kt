@@ -18,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -102,6 +103,7 @@ fun VoiceCallScreen(serverId: String, onClose: () -> Unit) {
         CallState.speaking.value = "" to emptySet()
         CallDebug.phase = "idle"; CallDebug.cameraOn = false; CallDebug.remoteParticipants = 0
         CallService.stop(ctx)
+        CallState.minimized.value = false
     }
 
     // Leaving the screen must synchronously kill the call: Room.disconnect()/release() are plain
@@ -247,7 +249,12 @@ fun VoiceCallScreen(serverId: String, onClose: () -> Unit) {
 
     Box(Modifier.fillMaxSize().background(Color(0xFF0A0A12)), contentAlignment = Alignment.Center) {
         Column(Modifier.fillMaxSize().callInsets().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Spacer(Modifier.height(8.dp))
+            // Keep the call going and go back to the chat (the call bar brings it back).
+            Row(Modifier.fillMaxWidth()) {
+                IconButton(onClick = { CallState.minimized.value = true }) {
+                    Icon(Icons.Filled.KeyboardArrowDown, "Back to the chat, call keeps going", tint = Color.White)
+                }
+            }
             Text("Call · General", color = Color.White, style = MaterialTheme.typography.titleLarge)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Lock, null, tint = Color(0xFF4ADE80), modifier = Modifier.size(14.dp))

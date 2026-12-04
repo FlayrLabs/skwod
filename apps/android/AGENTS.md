@@ -143,6 +143,10 @@ Unless the Android maintainer asks for it in the task you were given:
     an option that looks like the iPhone app: dark glass, soft glows, white accents, rounder corners (`skCorner`),
     dialogs that blur what's behind them on Android 12+ (`FrostBehind`). It is an option; never replace the Android look with it.
 
+  - A call can be minimized (the ⌄ in the call) and keeps going while you chat; a green call bar at the top
+    returns to it or hangs up (`CallState.minimized`, `CallBar`). The call's window stays, hidden and
+    untouchable, so the call itself is never torn down; calls open at the top of `MainScreen` for that reason.
+
   Add new ones to this list when they land.
 - **Do not revert their changes** to make a merge, a refactor or a cross-platform change easier.
   Work around them, or stop and ask.

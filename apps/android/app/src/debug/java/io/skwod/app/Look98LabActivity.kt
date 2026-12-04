@@ -42,6 +42,7 @@ class Look98LabActivity : ComponentActivity() {
                             YouBarRow(null, "meandherin", "dnd") { ConnectionPillFace("Connected directly", Color(0xFF4ADE80)) {} } }
                     }
                     "settings" -> AppSettingsScreen {}
+                    "songprompt" -> { AppSettings.get(this@Look98LabActivity).let { s -> androidx.compose.runtime.LaunchedEffect(Unit) { s.songPrompt.value = SongPrompt.DUE } }; SongPromptOnce() }
                     "dialog" -> AlertDialog(onDismissRequest = {}, title = { Text("Sign out of Home?") },
                         text = { Text("Your messages and keys stay on this device, locked.") },
                         confirmButton = { TextButton({}) { Text("Sign out", color = skTone(Color(0xFFF87171))) } }, dismissButton = { TextButton({}) { Text("Cancel") } })

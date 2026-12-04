@@ -44,7 +44,13 @@ class AppSettings(ctx: Context) {
     private val songAppState = androidx.compose.runtime.mutableStateOf(SongApp.of(prefs.getString("songApp", null)))
     var songApp: SongApp
         get() = songAppState.value
-        set(v) { songAppState.value = v; prefs.edit().putString("songApp", v.name).apply() }
+        set(v) { songAppState.value = v; songPrompt.value = songPrompt.value.answered(); saveSongPrompt(); prefs.edit().putString("songApp", v.name).apply() }
+    /** "Spotify or Apple Music?", once, after the first server joined on this phone. */
+    val songPrompt = androidx.compose.runtime.mutableStateOf(
+        if (prefs.contains("songApp")) SongPrompt.ANSWERED else SongPrompt.of(prefs.getString("songPrompt", null)))
+    private fun saveSongPrompt() = prefs.edit().putString("songPrompt", songPrompt.value.name).apply()
+    fun serverJoined() { songPrompt.value = songPrompt.value.joined(); saveSongPrompt() }
+    fun songPromptDismissed() { songPrompt.value = songPrompt.value.answered(); saveSongPrompt() }
 
     /** Settings → Appearance → Emoji: the phone's own, blobs, or squid faces (with blobs for the rest). */
     var emojiChoice: EmojiChoice

@@ -133,6 +133,7 @@ fun MainScreen(onSignOut: () -> Unit) {
     }
 
     BatteryPromptOnce()
+    if (callServer == null && model.incomingCall == null) SongPromptOnce()
     model.incomingCall?.let { ring ->
         if (callServer == null) IncomingCallDialog(ring,
             onAnswer = { model.answerIncoming(ring) },

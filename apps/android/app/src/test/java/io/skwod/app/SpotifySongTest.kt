@@ -22,6 +22,13 @@ class SpotifySongTest {
         assertEquals("https://open.spotify.com/search/a%2F..%2Fb%3Fc%23d%20%26e", u)
         assertTrue(SpotifySong.query(t("x".repeat(5000))).length < 420)
     }
+    @Test fun theQuestionComesOnceAfterAJoin() {
+        val p = SongPrompt.of(null)
+        assertEquals(SongPrompt.NOT_YET, p)
+        assertEquals(SongPrompt.DUE, p.joined())
+        assertEquals(SongPrompt.ANSWERED, p.joined().answered().joined())
+        assertEquals(SongPrompt.ANSWERED, p.answered().joined())
+    }
     @Test fun nothingToFind() { assertEquals("", SpotifySong.query(t(" ", ""))) }
     @Test fun appleUnlessChosen() { assertEquals(SongApp.APPLE, SongApp.of(null)); assertEquals(SongApp.SPOTIFY, SongApp.of("SPOTIFY")) }
 }

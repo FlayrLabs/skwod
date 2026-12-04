@@ -263,6 +263,7 @@ class JoinFlow(private val model: AppModel) {
             val asked = model.chat.askForKeys(serverId)
             if (model.chat.discover(serverId, asked.peerUserId, asked.peerDeviceId, joining = true, startedHere = opens, rounds = if (round == 0) 20 else 6)) {
                 forget(r); status = null
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { model.songPromptAfterJoin() }
                 return
             }
             status = if (!asked.sent)

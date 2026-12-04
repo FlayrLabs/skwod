@@ -132,6 +132,23 @@ private fun ThemeRow(settings: AppSettings) {
     }
 }
 
+/** Once, after the first server joined: where should shared songs open? */
+@Composable
+fun SongPromptOnce() {
+    val settings = AppSettings.get(LocalContext.current)
+    if (settings.songPrompt.value != SongPrompt.DUE) return
+    AlertDialog(
+        onDismissRequest = { settings.songPromptDismissed() },
+        title = { Text("Spotify or Apple Music?") },
+        text = { Text("When someone shares a song, which app should open it? You can change this any time in Settings (the cog at the bottom left) → Appearance.") },
+        confirmButton = {
+            TextButton(onClick = { settings.songApp = SongApp.APPLE }) { Text(SongApp.APPLE.label) }
+            TextButton(onClick = { settings.songApp = SongApp.SPOTIFY }) { Text(SongApp.SPOTIFY.label) }
+        },
+        dismissButton = { TextButton(onClick = { settings.songPromptDismissed() }) { Text("Not now") } },
+    )
+}
+
 /** Settings → Appearance → Songs: the app a song shared in a chat opens in. */
 @Composable
 private fun SongAppRow(settings: AppSettings) {

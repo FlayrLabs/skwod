@@ -13,6 +13,14 @@ enum class SongApp(val label: String) {
     companion object { fun of(name: String?): SongApp = entries.firstOrNull { it.name == name } ?: APPLE }
 }
 
+/** The one question about it: due after a first join, kept until answered or dismissed, then never again. */
+enum class SongPrompt {
+    NOT_YET, DUE, ANSWERED;
+    fun joined(): SongPrompt = if (this == NOT_YET) DUE else this
+    fun answered(): SongPrompt = ANSWERED
+    companion object { fun of(name: String?): SongPrompt = entries.firstOrNull { it.name == name } ?: NOT_YET }
+}
+
 /**
  * A song card names an Apple Music song. For Spotify, only its title and artist are handed to the
  * Spotify app, which finds the song itself: nothing is looked up or sent by Skwod, and no address

@@ -380,6 +380,9 @@ class AppModel private constructor(private val ctx: Context) {
         pendingInvite = raw
     }
 
+    /** A server was joined: ask, once, which app songs open in. */
+    fun songPromptAfterJoin() = AppSettings.get(ctx).serverJoined()
+
     /** The user confirmed the join a link asked for: switch to that skwod, then join with the code. */
     fun acceptPendingJoin() {
         val join = confirmJoin ?: return

@@ -310,8 +310,8 @@ What still goes straight to Apple, from the device of the person doing it:
 
 ## Link previews (what a site, and which services, learn)
 
-A link preview (the card under a message with a link: title, a line of text, a small picture) is
-made on the **sender's** device (per-device setting "Link previews", on by default; its
+A link preview (the card under a message with a link: who posted it, title, the post's text, a
+small picture, and whether it is a video) is made on the **sender's** device (per-device setting "Link previews", on by default; its
 description says that the site, or its preview service, sees the device's IP address). Since 0.55
 (owner's call) it is made automatically: when the sender types or pastes a link into a new
 message, the first link is fetched once it looks finished (something typed after it, or it
@@ -344,6 +344,27 @@ anything else, and the host never sees the link or the card.
   page (cut), 128 KB of a provider's JSON answer and 1 MB of picture (refused past that). The
   picture must be JPEG, PNG, WebP or GIF (Apple also HEIC) by its own header, within a pixel cap,
   and is redrawn on the device as a small JPEG with no metadata before it goes into the message.
+
+**What the card carries (rich previews).** The sender's device keeps the post's author line, its full
+text (line breaks kept, at most 4000 characters) and a video flag, read from the same answers listed
+below (no endpoint was added for them). They ride as new optional keys in the same trailer; older
+apps ignore them and show the title and one line of text as before. Recipients treat all of it as
+plain text from the sender: control, format and bidi-override characters are removed, nothing in it
+is a link, and the card's origin line is still the address's real host. The trailer stays within the
+bound every app since 0.54 accepts: the full text is shortened, and the picture made smaller, to fit.
+A Reddit text post's own text is read from the embed page already asked for its picture.
+
+**A preview still loading at Send (0.55.2).** Sending never waits. If the preview for the draft's
+link would have been made automatically (the rules above: typed or pasted, no query unless a
+provider rebuilds it, setting on), the fetch goes on after the send and, when it gives a card, the
+sender's device edits its own sent message to carry it (marked `"l":1`). The mark alone proves
+nothing, as any sender can set it: a reader hides "edited" only when it can check the edit itself,
+against the text it saw before the edit for the same skwod, conversation, author and message id (never the id alone; kept in memory only): that text had no preview, the edited
+text without its preview is byte for byte the same, and the preview's address is a link in it. A
+message first seen already edited (or after a restart), a changed text, a replaced preview or a
+second late update shows "edited". Older apps show "edited" for every late preview.
+Nothing else is fetched or contacted than before; the edit is an ordinary end-to-end encrypted edit
+of the sender's own message, made only while the message still exists and still shows that link.
 
 **Which hosts are contacted.** For most links, only the link's own site (its page, then the
 picture the page names). The site sees the sender's IP address and the link, exactly as if the

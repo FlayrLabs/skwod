@@ -1,5 +1,5 @@
 {
- "_about": "Shared by the Apple (LinkPreviewProviderTests) and Android (LinkPreviewProvidersTest) tests: each saved answer, how it is read, and what both apps must make of it. title/summary null: only the *Prefix fields are checked.",
+ "_about": "Shared by the Apple (LinkPreviewProviderTests) and Android (LinkPreviewProvidersTest) tests: each saved answer, how it is read, and what both apps must make of it. title/summary null: only the *Prefix fields are checked. Rich previews (after 0.55.1) also author, heading, body, bodyPrefix, video (the rich preview): heading/body null means none is set (the legacy title/summary is what shows); a missing key is not checked.",
  "parse": [
   {
    "file": "x-status.html",
@@ -9,7 +9,11 @@
    "title": "Barack Obama (@BarackObama) on X",
    "summary": "Four more years.",
    "site": "X (formerly Twitter)",
-   "image": "https://pbs.twimg.com/media/A7EiDWcCYAAZT1D?format=webp&name=large"
+   "image": "https://pbs.twimg.com/media/A7EiDWcCYAAZT1D?format=webp&name=large",
+   "author": "Barack Obama (@BarackObama)",
+   "heading": "",
+   "body": null,
+   "video": false
   },
   {
    "file": "fxtwitter-photo.json",
@@ -19,7 +23,11 @@
    "title": "Barack Obama (@BarackObama)",
    "summary": "Four more years. http://t.co/bAJE6Vom",
    "site": "X",
-   "image": "https://pbs.twimg.com/media/A7EiDWcCYAAZT1D.jpg?name=small"
+   "image": "https://pbs.twimg.com/media/A7EiDWcCYAAZT1D.jpg?name=small",
+   "author": "Barack Obama (@BarackObama)",
+   "heading": "",
+   "body": null,
+   "video": false
   },
   {
    "file": "x-oembed.json",
@@ -29,7 +37,11 @@
    "title": "Barack Obama",
    "summary": "Four more years. pic.twitter.com/bAJE6Vom",
    "site": "X",
-   "image": null
+   "image": null,
+   "author": "Barack Obama",
+   "heading": "",
+   "body": null,
+   "video": false
   },
   {
    "file": "youtube-oembed.json",
@@ -39,7 +51,11 @@
    "title": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)",
    "summary": "Rick Astley",
    "site": "YouTube",
-   "image": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+   "image": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+   "author": "Rick Astley",
+   "heading": null,
+   "body": "",
+   "video": true
   },
   {
    "file": "youtube-watch.html",
@@ -49,7 +65,11 @@
    "title": "",
    "summary": "",
    "site": "",
-   "image": null
+   "image": null,
+   "author": "",
+   "heading": null,
+   "body": null,
+   "video": false
   },
   {
    "file": "reddit-oembed.json",
@@ -59,7 +79,11 @@
    "title": "Heat index was 110 degrees so we offered him a cold drink. He went for a full body soak instead",
    "summary": "r/aww · u/FootLoosePickleJuice",
    "site": "Reddit",
-   "image": null
+   "image": null,
+   "author": "r/aww · u/FootLoosePickleJuice",
+   "heading": null,
+   "body": null,
+   "video": false
   },
   {
    "file": "reddit-embed.html",
@@ -69,7 +93,25 @@
    "title": "",
    "summary": "",
    "site": "",
-   "image": "https://external-preview.redd.it/heat-index-was-110-degrees-so-we-offered-him-a-cold-drink-v0-bRWxwrXA987IL7C8QlMpMRQlIJQo4xxnvDl-NzCFVds.png?width=640&crop=smart&format=pjpg&auto=webp&s=c41569ee8f176d81c69534be4792208c8b481582"
+   "image": "https://external-preview.redd.it/heat-index-was-110-degrees-so-we-offered-him-a-cold-drink-v0-bRWxwrXA987IL7C8QlMpMRQlIJQo4xxnvDl-NzCFVds.png?width=640&crop=smart&format=pjpg&auto=webp&s=c41569ee8f176d81c69534be4792208c8b481582",
+   "author": "",
+   "heading": null,
+   "body": null,
+   "video": true
+  },
+  {
+   "file": "reddit-embed-text.html",
+   "kind": "redditEmbed",
+   "base": "https://embed.reddit.com/r/IAmA/comments/z1c9z/",
+   "provider": "reddit",
+   "title": "",
+   "summary": "",
+   "site": "",
+   "image": null,
+   "author": "",
+   "heading": null,
+   "bodyPrefix": "Hi, I’m Barack Obama, President of the United States. Ask me anything. I’ll be taking your questions for half an hour starting at about 4:30 ET.\n\nProof it's me: https://twitter.com/BarackObama/status/240903767350968320\n\nWe're running early",
+   "video": false
   },
   {
    "file": "reddit-challenge.html",
@@ -79,7 +121,11 @@
    "title": "",
    "summary": "",
    "site": "",
-   "image": null
+   "image": null,
+   "author": "",
+   "heading": null,
+   "body": null,
+   "video": false
   },
   {
    "file": "tiktok-video.html",
@@ -89,7 +135,11 @@
    "title": "Scout, Suki & Stella on TikTok",
    "summary": "Scramble up ur name & I’ll try to guess it😍❤️ #foryoupage #petsoftiktok #aesthetic",
    "site": "TikTok",
-   "image": "https://p19-common-sign.tiktokcdn-us.com/tos-maliva-p-0068/2367c7d45cf54a1397abd0e72bf22eac~tplv-tiktokx-origin.image?dr=9636&x-expires=1796436000&x-signature=tVSonPRSx0S3Sr840yb64ga%2FbPA%3D&t=4d5b0474&ps=13740610&shp=81f88b70&shcp=43f4a2f9&idc=useast8"
+   "image": "https://p19-common-sign.tiktokcdn-us.com/tos-maliva-p-0068/2367c7d45cf54a1397abd0e72bf22eac~tplv-tiktokx-origin.image?dr=9636&x-expires=1796436000&x-signature=tVSonPRSx0S3Sr840yb64ga%2FbPA%3D&t=4d5b0474&ps=13740610&shp=81f88b70&shcp=43f4a2f9&idc=useast8",
+   "author": "Scout, Suki & Stella (@scout2015)",
+   "heading": "",
+   "body": null,
+   "video": true
   },
   {
    "file": "instagram-post.html",
@@ -101,7 +151,11 @@
    "site": "Instagram",
    "image": null,
    "imagePrefix": "https://scontent-lga3-3.cdninstagram.com/v/t51.82787-15/910784550_",
-   "titlePrefix": "Instagram on Instagram: \""
+   "titlePrefix": "Instagram on Instagram: \"",
+   "author": "Instagram (@instagram)",
+   "heading": "",
+   "bodyPrefix": "we’ve hit the Las Vegas Grand Prix jackpot. @visacashapprb driver @arvid.lindblad",
+   "video": false
   },
   {
    "file": "generic-tricky.html",
@@ -111,7 +165,11 @@
    "title": "Single \"quoted\" title",
    "summary": "Says a > b & • • …",
    "site": "Example — Site",
-   "image": "https://example.com/images/card.png?x=1&y=2"
+   "image": "https://example.com/images/card.png?x=1&y=2",
+   "author": "",
+   "heading": null,
+   "body": null,
+   "video": false
   },
   {
    "file": "generic-image-src.html",
@@ -121,7 +179,11 @@
    "title": "A plain page",
    "summary": "Only a description and an image_src link.",
    "site": "",
-   "image": "https://cdn.example.org/pic.jpg"
+   "image": "https://cdn.example.org/pic.jpg",
+   "author": "",
+   "heading": null,
+   "body": null,
+   "video": false
   },
   {
    "file": "twitter-card-only.html",
@@ -131,7 +193,11 @@
    "title": "Only Twitter card tags",
    "summary": "No Open Graph at all.",
    "site": "",
-   "image": "https://images.example.net/card.jpg"
+   "image": "https://images.example.net/card.jpg",
+   "author": "",
+   "heading": null,
+   "body": null,
+   "video": false
   }
  ]
 }

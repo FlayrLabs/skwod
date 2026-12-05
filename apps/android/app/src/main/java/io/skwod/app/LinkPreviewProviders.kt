@@ -163,47 +163,67 @@ object LinkPreviewProviders {
     fun parse(kind: Kind, body: ByteArray, url: String, provider: Provider?): LinkPreviewRules.Page {
         val text = String(body, Charsets.UTF_8)
         var title = ""; var summary = ""; var site = ""; var image: String? = null; var fallbacks = emptyList<String>()
+        var author = ""; var heading: String? = null; var body: String? = null; var video = false
         when (kind) {
             Kind.PAGE -> {
                 val p = LinkPreviewRules.page(text, url, metaOnly = provider != null || hostOf(url)?.let(::isProviderHost) == true)
                 // A provider's own page (X, Instagram): its picture only from that provider's image hosts.
-                return if (provider != null && p.image != null && imageFor(p.image, provider) == null) p.copy(image = null) else p
+                val q = if (provider != null && p.image != null && imageFor(p.image, provider) == null) p.copy(image = null) else p
+                return when (provider) {
+                    Provider.X -> postFromXPage(q)
+                    Provider.INSTAGRAM -> postFromInstagramPage(q, url)
+                    else -> q
+                }
             }
             Kind.FX_TWITTER -> {
                 val tweet = obj(text)?.optJSONObject("tweet") ?: return LinkPreviewRules.Page()
-                val author = tweet.optJSONObject("author")
-                val name = str(author?.opt("name")); val handle = str(author?.opt("screen_name"))
+                val user = tweet.optJSONObject("author")
+                val name = str(user?.opt("name")); val handle = str(user?.opt("screen_name"))
                 title = listOf(name, if (handle.isEmpty()) "" else "(@$handle)").filter { it.isNotEmpty() }.joinToString(" ")
                 summary = str(tweet.opt("text"))
                 site = "X"
+                author = title; heading = ""; body = LinkPreviewRules.tidyText(summary)
                 val media = tweet.optJSONObject("media")
+                val all = media?.optJSONArray("all")
+                val kinds = (0 until (all?.length() ?: 0)).map { str(all!!.optJSONObject(it)?.opt("type")) }
+                video = (media?.optJSONArray("videos")?.length() ?: 0) > 0 || "video" in kinds || "gif" in kinds
                 val photo = media?.optJSONArray("photos")?.optJSONObject(0)?.let { str(it.opt("url")) }
-                val video = media?.optJSONArray("videos")?.optJSONObject(0)?.let { str(it.opt("thumbnail_url")) }
+                val videoCover = media?.optJSONArray("videos")?.optJSONObject(0)?.let { str(it.opt("thumbnail_url")) }
                 val any = media?.optJSONArray("all")?.optJSONObject(0)?.let { str(it.opt("thumbnail_url")).ifEmpty { str(it.opt("url")) } }
-                val pictures = listOfNotNull(photo, video, any, str(author?.opt("avatar_url"))).mapNotNull { imageFor(smallTwitterImage(it), Provider.X) }.distinct()
+                val pictures = listOfNotNull(photo, videoCover, any, str(user?.opt("avatar_url"))).mapNotNull { imageFor(smallTwitterImage(it), Provider.X) }.distinct()
                 image = pictures.firstOrNull()
                 fallbacks = pictures.drop(1)
             }
             Kind.X_OEMBED -> {
                 val o = obj(text) ?: return LinkPreviewRules.Page()
                 title = str(o.opt("author_name")); summary = firstParagraphText(str(o.opt("html"))); site = "X"
+                author = title; heading = ""; body = LinkPreviewRules.tidyText(firstParagraphText(str(o.opt("html")), keepBreaks = true))
             }
             Kind.YOUTUBE_OEMBED -> {
                 val o = obj(text) ?: return LinkPreviewRules.Page()
                 title = str(o.opt("title")); summary = str(o.opt("author_name")); site = "YouTube"
                 image = imageFor(str(o.opt("thumbnail_url")), Provider.YOUTUBE)
+                // The channel is the author line, not the text; oEmbed has no description.
+                author = summary; body = ""; video = true
             }
             Kind.REDDIT_OEMBED -> {
                 val o = obj(text) ?: return LinkPreviewRules.Page()
                 title = str(o.opt("title"))
-                val author = str(o.opt("author_name"))
+                val poster = str(o.opt("author_name"))
                 val target = query(try { URI(url).rawQuery } catch (_: Exception) { null }, "url")?.let { java.net.URLDecoder.decode(it, "UTF-8") }
                 val parts = target?.let { runCatching { URI(it).rawPath }.getOrNull() }?.split('/')?.filter { it.isNotEmpty() } ?: emptyList()
                 val sub = if (parts.size >= 2 && parts[0] == "r") "r/${parts[1]}" else ""
-                summary = listOf(sub, if (author.isEmpty()) "" else "u/$author").filter { it.isNotEmpty() }.joinToString(" · ")
+                summary = listOf(sub, if (poster.isEmpty()) "" else "u/$poster").filter { it.isNotEmpty() }.joinToString(" · ")
                 site = "Reddit"
+                // The subreddit and poster are the author line; the post's text is in its embed page.
+                author = summary
             }
-            Kind.REDDIT_EMBED -> image = redditEmbedImage(text)
+            Kind.REDDIT_EMBED -> {
+                image = redditEmbedImage(text)
+                body = redditEmbedText(text)
+                // A video post's embed has a player (its picture is the poster).
+                video = text.indexOf("<shreddit-player", ignoreCase = true).let { it in 0 until LinkPreviewRules.MAX_HTML_BYTES }
+            }
             Kind.TIKTOK_PAGE -> {
                 val meta = text.indexOf("\"shareMeta\":{")
                 if (meta >= 0) {
@@ -212,13 +232,26 @@ object LinkPreviewProviders {
                 }
                 image = jsonString("\"cover\":", text, 0, text.length)?.let { imageFor(it, Provider.TIKTOK) }
                 site = "TikTok"
+                // "<name> on TikTok" is the author; the handle is the link's own `@user`.
+                val parts = (try { URI(url).rawPath } catch (_: Exception) { null } ?: "").split('/').filter { it.isNotEmpty() }
+                val name = if (title.endsWith(" on TikTok")) title.removeSuffix(" on TikTok") else ""
+                val handle = parts.firstOrNull()?.takeIf { it.startsWith("@") }?.drop(1) ?: ""
+                author = authorLine(name, handle)
+                heading = if (author.isEmpty()) null else ""
+                body = LinkPreviewRules.tidyText(summary)
+                video = parts.size >= 2 && parts[1] == "video"
             }
             Kind.RESOLVE -> return LinkPreviewRules.Page()
         }
         title = LinkPreviewRules.tidy(title); summary = LinkPreviewRules.tidy(summary); site = LinkPreviewRules.tidy(site)
+        author = LinkPreviewRules.tidy(author)
+        if (body == summary) body = null
         // A site's name alone says nothing about the post.
-        if (title.isEmpty() && summary.isEmpty()) site = ""
-        return LinkPreviewRules.Page(title, summary, site, image, fallbacks)
+        if (title.isEmpty() && summary.isEmpty()) {
+            site = ""; author = ""; heading = null
+            if (kind != Kind.REDDIT_EMBED) { video = false; body = null }
+        }
+        return LinkPreviewRules.Page(title, summary, site, image, fallbacks, author, heading, body, video)
     }
 
     /** [into] with its empty parts filled from [from] (the earlier answer wins). */
@@ -228,6 +261,7 @@ object LinkPreviewProviders {
         return LinkPreviewRules.Page(
             into.title.ifEmpty { from.title }, into.summary.ifEmpty { from.summary }, into.site.ifEmpty { from.site },
             all.firstOrNull(), all.drop(1),
+            into.author.ifEmpty { from.author }, into.heading ?: from.heading, into.body ?: from.body, into.video || from.video,
         )
     }
 
@@ -258,6 +292,52 @@ object LinkPreviewProviders {
         return m.takeIf { it.provider == provider && it.steps.none { s -> s.kind == Kind.RESOLVE } }
     }
 
+    // post text and author (rich previews)
+
+    /** "Name (@handle)", or whichever of them is known. */
+    fun authorLine(name: String, handle: String): String {
+        val n = name.trim(); val h = handle.trim()
+        if (h.isEmpty()) return n
+        if (n.isEmpty() || n == h) return "@$h"
+        return "$n (@$h)"
+    }
+
+    /** X's own page: og:title "Name (@handle) on X" is the author line; the post has no title of its own. */
+    fun postFromXPage(p: LinkPreviewRules.Page): LinkPreviewRules.Page {
+        var q = p
+        for (suffix in listOf(" on X", " on Twitter")) if (p.title.endsWith(suffix)) { q = q.copy(author = p.title.removeSuffix(suffix), heading = ""); break }
+        val img = p.image
+        if (img != null && listOf("/ext_tw_video_thumb/", "/amplify_video_thumb/", "/tweet_video_thumb/").any { img.contains(it) }) q = q.copy(video = true)
+        return q
+    }
+
+    /**
+     * Instagram's own page: og:title is `<name> on Instagram: "<caption>"` and its description
+     * `<likes>, <comments> - <handle> on <date>: "<caption>"`. The caption (the longer of the two)
+     * is the text, the name and handle the author line; the post has no title of its own.
+     */
+    fun postFromInstagramPage(p: LinkPreviewRules.Page, url: String): LinkPreviewRules.Page {
+        fun caption(s: String): String? {
+            val open = s.indexOf(": \""); if (open < 0) return null
+            return s.substring(open + 3).removeSuffix("\"")
+        }
+        val rawTitle = p.title; val rawText = p.body ?: p.summary
+        val marker = rawTitle.indexOf(" on Instagram: "); if (marker < 0) return p
+        val name = rawTitle.substring(0, marker)
+        var handle = ""
+        val dash = rawText.indexOf(" - ")
+        if (dash >= 0) {
+            val on = rawText.indexOf(" on ", dash + 3)
+            if (on >= 0) rawText.substring(dash + 3, on).takeIf { isHandle(it, 30, dots = true) }?.let { handle = it }
+        }
+        val fromText = caption(rawText) ?: ""; val fromTitle = caption(rawTitle) ?: ""
+        val best = if (fromText.length >= fromTitle.length) fromText else fromTitle
+        val parts = (try { URI(url).rawPath } catch (_: Exception) { null } ?: "").split('/').filter { it.isNotEmpty() }
+        return p.copy(author = authorLine(name, handle), heading = "",
+            body = if (best.isNotEmpty()) LinkPreviewRules.tidyText(best) else p.body,
+            video = p.video || parts.any { it == "reel" || it == "reels" || it == "tv" })
+    }
+
     // helpers
 
     /** X's original-size picture can be megabytes: its small rendition (≤ 680 px) is asked. */
@@ -285,17 +365,62 @@ object LinkPreviewProviders {
         }
     }
 
+    /**
+     * A text post's own text in Reddit's embed page (the `…-post-rtjson-content` block), line breaks
+     * kept, tags removed, entities decoded; null if there is none. Forward searches only, over at most
+     * [LinkPreviewRules.MAX_HTML_BYTES], and at most 64 K chars of the block.
+     */
+    fun redditEmbedText(html: String): String? {
+        val s = if (html.length > LinkPreviewRules.MAX_HTML_BYTES) html.substring(0, LinkPreviewRules.MAX_HTML_BYTES) else html
+        val needle = "-post-rtjson-content\""
+        val marker = s.indexOf(needle, ignoreCase = true); if (marker < 0) return null
+        val gt = LinkPreviewRules.tagEnd(s, marker + needle.length); if (gt < 0) return null
+        val end = minOf(s.length, gt + 1 + 64 * 1024)
+        val close = s.indexOf("</div", gt + 1, ignoreCase = true); if (close < 0 || close > end) return null
+        return blockText(s.substring(gt + 1, close)).ifEmpty { null }
+    }
+
+    /** HTML as plain text: a paragraph or heading ends with an empty line, a line break or list item with a line break; other tags go, and the page's own line breaks are spaces. */
+    fun blockText(html: String): String {
+        val out = StringBuilder(); var inTag = false; val tag = StringBuilder()
+        for (c in html) {
+            if (c == '<') { inTag = true; tag.setLength(0); continue }
+            if (inTag) {
+                if (c == '>') {
+                    inTag = false
+                    val t = tag.toString().lowercase()
+                    when {
+                        t.startsWith("/p") || t.startsWith("/h") || t.startsWith("/blockquote") -> out.append("\n\n")
+                        t.startsWith("br") || t.startsWith("/li") -> out.append('\n')
+                        t.startsWith("li") -> out.append("\n• ")
+                        else -> out.append(' ')
+                    }
+                } else if (tag.length < 12) tag.append(c)
+                continue
+            }
+            // The page's own line breaks are layout, not text.
+            out.append(if (c == '\n' || c == '\r' || c == '\t') ' ' else c)
+        }
+        return LinkPreviewRules.tidyText(LinkPreviewRules.decodeEntities(out.toString()))
+    }
+
     /** The text of an oEmbed html's first <p>, tags removed and entities decoded. */
-    fun firstParagraphText(html: String): String {
+    fun firstParagraphText(html: String, keepBreaks: Boolean = false): String {
         val open = html.indexOf("<p"); if (open < 0) return ""
         val gt = html.indexOf('>', open); if (gt < 0) return ""
         val close = html.indexOf("</p>", gt); if (close < 0) return ""
-        val out = StringBuilder(); var inTag = false
+        val out = StringBuilder(); var inTag = false; val tag = StringBuilder()
         for (c in html.substring(gt + 1, close)) {
             when {
-                c == '<' -> inTag = true
-                c == '>' -> { inTag = false; out.append(' ') }
-                !inTag -> out.append(c)
+                c == '<' -> { inTag = true; tag.setLength(0) }
+                c == '>' -> {
+                    inTag = false
+                    val name = tag.toString().lowercase().trim('/', ' ')
+                    // keepBreaks: a <br> becomes a line break (the full text, rich previews).
+                    out.append(if (keepBreaks && (name == "br" || name.startsWith("br "))) '\n' else ' ')
+                }
+                inTag -> if (tag.length < 8) tag.append(c)
+                else -> out.append(c)
             }
         }
         return LinkPreviewRules.decodeEntities(out.toString())

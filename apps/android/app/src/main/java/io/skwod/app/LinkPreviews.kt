@@ -14,17 +14,34 @@ data class LinkPreview(
     val site: String = "",
     /** A small JPEG made on the sender's device (≤ 300 px, metadata-free), or null. */
     val image: ByteArray? = null,
+    // Rich previews (after 0.55.1), read only by apps that know them; older apps ignore them.
+    /** Who posted it ("Name (@handle)", "r/sub · u/name"), or null (`a`). */
+    val author: String? = null,
+    /** The title newer apps show instead of [title] when it differs; "" means none (`h`). */
+    val heading: String? = null,
+    /** The post's full text, line breaks kept, instead of [summary]; "" means none (`b`). */
+    val body: String? = null,
+    /** The link is a video: the picture is its cover (`v`). */
+    val video: Boolean = false,
+    /** Added after the message was sent, by the sender's device (`l`): not shown as "edited" ([LatePreviewRule]). */
+    val late: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean = other is LinkPreview && url == other.url && title == other.title &&
-        summary == other.summary && site == other.site && image.contentEquals(other.image)
-    override fun hashCode() = listOf(url, title, summary, site).hashCode() * 31 + (image?.contentHashCode() ?: 0)
+        summary == other.summary && site == other.site && image.contentEquals(other.image) &&
+        author == other.author && heading == other.heading && body == other.body && video == other.video && late == other.late
+    override fun hashCode() = listOf(url, title, summary, site, author, heading, body, video, late).hashCode() * 31 + (image?.contentHashCode() ?: 0)
 
     companion object {
         const val MAX_TITLE = 200
         const val MAX_SUMMARY = 300
         const val MAX_SITE = 80
         const val MAX_URL = 2048
+        /** The full text and the author line (rich previews). */
+        const val MAX_BODY = 4000
+        const val MAX_AUTHOR = 120
         const val MAX_IMAGE_BYTES = 9 * 1024
+        /** The least room a picture is given when the text is long ([LinkPreviewWire.imageBudget]). */
+        const val MIN_IMAGE_BYTES = 4 * 1024
     }
 }
 
@@ -37,6 +54,11 @@ data class LinkPreview(
  * The space stops an older app's link detection at the link.
  *
  * JSON: `{"u":url,"t":title,"d":summary,"s":site,"i":base64 JPEG}` (`d`, `s`, `i` optional).
+ * Rich previews (after 0.55.1) also `"a"` author, `"h"` heading, `"b"` full text (line breaks kept), `"v":1` video,
+ * all optional: an older app ignores keys it doesn't know and shows `t`/`d` as before. The trailer
+ * stays within the 16 K tags every app since 0.54 accepts ([attach] shortens the full text to fit).
+ * `"l":1`: the preview was added after the message went out, by an edit from the sender's device ([LatePreviewRule]).
+ * Same as the Apple app.
  */
 object LinkPreviewWire {
     const val PREFIX = "P1"
@@ -50,16 +72,14 @@ object LinkPreviewWire {
 
     private fun isTag(cp: Int) = cp in (TAG_BASE + 0x20)..(TAG_BASE + 0x7E)
 
-    /** [text] with [preview] appended invisibly (unchanged if it can't be carried). */
+    /**
+     * [text] with [preview] appended invisibly (unchanged if it can't be carried). A full text too
+     * long for the trailer is shortened (the card is never dropped for it); only if even that can't
+     * be carried does the picture go, then the card.
+     */
     fun attach(text: String, preview: LinkPreview): String {
         val p = sanitized(preview, text) ?: return text
-        val o = org.json.JSONObject()
-        o.put("u", p.url); o.put("t", p.title)
-        if (p.summary.isNotEmpty()) o.put("d", p.summary)
-        if (p.site.isNotEmpty()) o.put("s", p.site)
-        p.image?.let { o.put("i", java.util.Base64.getEncoder().encodeToString(it)) }
-        val ascii = PREFIX + asciiEscaped(o.toString().replace("\\/", "/"))
-        if (ascii.length > MAX_TRAILER) return text
+        val ascii = fitted(p) ?: return text
         val sb = StringBuilder(text)
         if (text.isNotEmpty() && !text.last().isWhitespace()) sb.append(' ')
         sb.append(SEPARATOR)
@@ -67,6 +87,66 @@ object LinkPreviewWire {
         // A preview never costs the message itself: past the limit, the text goes without it.
         val out = sb.toString()
         return if (out.toByteArray(Charsets.UTF_8).size + MENTION_ROOM <= MAX_MESSAGE_BYTES) out else text
+    }
+
+    /**
+     * The trailer's ASCII (`P1{…}`) within [MAX_TRAILER]: as it is, else with the full text
+     * shortened (measured on the escaped form, so any script fits), else without the full text,
+     * then without the picture. Null if nothing fits.
+     */
+    fun fitted(p: LinkPreview): String? {
+        encoded(p).let { if (it.length <= MAX_TRAILER) return it }
+        val variants = listOfNotNull(p, if (p.image != null) p.copy(image = null) else null)
+        for (v in variants) {
+            val body = v.body
+            if (!body.isNullOrEmpty()) {
+                var lo = 0; var hi = body.length - 1; var best: String? = null
+                while (lo <= hi) {
+                    val mid = (lo + hi) / 2
+                    val a = encoded(v.copy(body = shortened(body, mid)))
+                    if (a.length <= MAX_TRAILER) { best = a; lo = mid + 1 } else hi = mid - 1
+                }
+                if (best != null) return best
+            }
+            encoded(v.copy(body = null)).let { if (it.length <= MAX_TRAILER) return it }
+        }
+        return null
+    }
+
+    private fun shortened(body: String, n: Int): String {
+        var end = n
+        // Never split a surrogate pair.
+        if (end in 1 until body.length && Character.isLowSurrogate(body[end])) end--
+        var s = body.substring(0, end)
+        val space = s.indexOfLast { it == ' ' || it == '\n' }
+        if (space >= 0 && s.length - space < 40) s = s.substring(0, space)
+        return s.trim() + "\u2026"
+    }
+
+    /** `P1` + the preview's JSON, ASCII only. New keys only where they say something an older key doesn't. */
+    fun encoded(p: LinkPreview): String {
+        val o = org.json.JSONObject()
+        o.put("u", p.url); o.put("t", p.title)
+        if (p.summary.isNotEmpty()) o.put("d", p.summary)
+        if (p.site.isNotEmpty()) o.put("s", p.site)
+        p.image?.let { o.put("i", java.util.Base64.getEncoder().encodeToString(it)) }
+        if (!p.author.isNullOrEmpty()) o.put("a", p.author)
+        if (p.heading != null && p.heading != p.title) o.put("h", p.heading)
+        if (p.body != null && p.body != p.summary) o.put("b", p.body)
+        if (p.video) o.put("v", 1)
+        if (p.late) o.put("l", 1)
+        return PREFIX + asciiEscaped(o.toString().replace("\\/", "/"))
+    }
+
+    /**
+     * How many picture bytes the trailer has room for once the text is in: at most
+     * [LinkPreview.MAX_IMAGE_BYTES], at least [LinkPreview.MIN_IMAGE_BYTES] (the full text is then
+     * shortened to make room, [fitted]).
+     */
+    fun imageBudget(p: LinkPreview): Int {
+        val a = encoded(cleaned(p).copy(image = null))
+        val room = (MAX_TRAILER - a.length - 8) / 4 * 3
+        return minOf(LinkPreview.MAX_IMAGE_BYTES, maxOf(LinkPreview.MIN_IMAGE_BYTES, room))
     }
 
     data class Separated(val rest: String, val preview: LinkPreview?)
@@ -109,30 +189,55 @@ object LinkPreviewWire {
                 }
                 else -> return null
             }
-            sanitized(LinkPreview(url, title, o.opt("d") as? String ?: "", o.opt("s") as? String ?: "", image), shown)
+            // Rich-preview keys: a value of the wrong type counts as absent, never as a reason to drop the card.
+            fun flag(k: String) = when (val v = o.opt(k)) { is Number -> v.toDouble() == 1.0; is Boolean -> v; else -> false }
+            val video = flag("v")
+            sanitized(LinkPreview(url, title, o.opt("d") as? String ?: "", o.opt("s") as? String ?: "", image,
+                author = o.opt("a") as? String, heading = o.opt("h") as? String, body = o.opt("b") as? String, video = video, late = flag("l")), shown)
         } catch (_: Exception) { null }
     }
 
-    /** The preview as it may be shown, or null: an https address in [text], strings bounded and flattened. */
+    /** The preview as it may be shown, or null: an https address in [text], strings bounded and flattened (the full text keeps its lines). */
     fun sanitized(p: LinkPreview, text: String): LinkPreview? {
         if (p.url.length > LinkPreview.MAX_URL || p.url !in linkTokens(text)) return null
         val u = try { URI(p.url) } catch (_: Exception) { return null }
         if (!u.scheme.equals("https", ignoreCase = true) || originHost(p.url) == null || u.rawUserInfo != null) return null
-        fun clean(s: String, max: Int): String {
-            val flat = buildString {
-                s.codePoints().forEach { c ->
-                    when {
-                        Character.getType(c) == Character.FORMAT.toInt() -> {}   // bidi overrides, zero-width, tags
-                        Character.isISOControl(c) || c == 0x2028 || c == 0x2029 -> append(' ')
-                        else -> appendCodePoint(c)
-                    }
-                }
-            }
-            return flat.split(' ').filter { it.isNotEmpty() }.joinToString(" ").take(max)
-        }
-        val out = LinkPreview(p.url, clean(p.title, LinkPreview.MAX_TITLE), clean(p.summary, LinkPreview.MAX_SUMMARY),
-            clean(p.site, LinkPreview.MAX_SITE), p.image?.takeIf { it.size <= LinkPreview.MAX_IMAGE_BYTES })
+        val out = cleaned(p)
         return if (out.title.isEmpty() && out.summary.isEmpty()) null else out
+    }
+
+    /** Every string bounded, with control, format and bidi-override characters removed; one line each but the full text. */
+    fun cleaned(p: LinkPreview) = LinkPreview(p.url, cleanLine(p.title, LinkPreview.MAX_TITLE), cleanLine(p.summary, LinkPreview.MAX_SUMMARY),
+        cleanLine(p.site, LinkPreview.MAX_SITE), p.image?.takeIf { it.size <= LinkPreview.MAX_IMAGE_BYTES },
+        author = p.author?.let { cleanLine(it, LinkPreview.MAX_AUTHOR) }?.takeIf { it.isNotEmpty() },
+        heading = p.heading?.let { cleanLine(it, LinkPreview.MAX_TITLE) },
+        body = p.body?.let { cleanText(it, LinkPreview.MAX_BODY) },
+        video = p.video, late = p.late)
+
+    private fun strip(s: String) = buildString {
+        s.replace("\r\n", "\n").codePoints().forEach { c ->
+            when {
+                Character.getType(c) == Character.FORMAT.toInt() -> {}   // bidi overrides, zero-width, tags
+                c == '\n'.code || c == '\r'.code || c == 0x2028 || c == 0x2029 || c == 0x85 -> append('\n')
+                Character.isISOControl(c) -> append(' ')
+                else -> appendCodePoint(c)
+            }
+        }
+    }
+
+    /** One line: control characters and line breaks become spaces, runs of spaces one. */
+    fun cleanLine(s: String, max: Int) = strip(s).replace('\n', ' ').split(' ').filter { it.isNotEmpty() }.joinToString(" ").take(max)
+
+    /** Several lines: each line's spaces squeezed, at most one empty line in a row, none at the ends. */
+    fun cleanText(s: String, max: Int): String {
+        val lines = ArrayList<String>()
+        for (raw in strip(s).split('\n')) {
+            val line = raw.split(' ').filter { it.isNotEmpty() }.joinToString(" ")
+            if (line.isEmpty() && (lines.lastOrNull()?.isEmpty() != false)) continue
+            lines.add(line)
+        }
+        while (lines.lastOrNull()?.isEmpty() == true) lines.removeAt(lines.size - 1)
+        return lines.joinToString("\n").take(max)
     }
 
     private fun asciiEscaped(json: String) = buildString {
@@ -192,8 +297,26 @@ object LinkPreviewRules {
     const val USER_AGENT = "Mozilla/5.0 (compatible; LinkPreview)"
 
     /** [fallbacks]: the post's other pictures, tried in order when [image] fails (a later answer's, the author's). */
+    /**
+     * Rich previews (after 0.55.1): [author] ("" if not known); [heading], the title to show when it differs from
+     * [title] (which older apps read; "" for a post whose title is only its author line, null:
+     * [title] as it is); [body], the full text with its line breaks (null: [summary]); [video].
+     */
     data class Page(val title: String = "", val summary: String = "", val site: String = "", val image: String? = null,
-                    val fallbacks: List<String> = emptyList())
+                    val fallbacks: List<String> = emptyList(), val author: String = "", val heading: String? = null,
+                    val body: String? = null, val video: Boolean = false)
+
+    /** Text that keeps its line breaks: each line's whitespace squeezed, at most one empty line in a row, none at the ends. */
+    fun tidyText(s: String): String {
+        val lines = ArrayList<String>()
+        for (raw in s.replace("\r\n", "\n").split('\n', '\r', '\u2028', '\u2029')) {
+            val line = tidy(raw)
+            if (line.isEmpty() && (lines.lastOrNull()?.isEmpty() != false)) continue
+            lines.add(line)
+        }
+        while (lines.lastOrNull()?.isEmpty() == true) lines.removeAt(lines.size - 1)
+        return lines.joinToString("\n")
+    }
 
     /**
      * May the device ask this host at all (before DNS)? Fails closed: a local name, a zone id,
@@ -403,10 +526,20 @@ object LinkPreviewRules {
         val image = first(listOf("og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"))
             .ifEmpty { imageSrc ?: "" }
         val summary = first(if (metaOnly) listOf("og:description", "twitter:description") else listOf("og:description", "twitter:description", "description"))
-        return Page(tidy(title), tidy(summary), tidy(first(listOf("og:site_name"))), resolvedImage(image, base))
+        // Rich previews: the description with its line breaks, who wrote it, and whether it is a video.
+        val body = tidyText(summary).takeIf { it != tidy(summary) }
+        val named = first(listOf("author", "article:author"))
+        val creator = tidy(first(listOf("twitter:creator")))
+        val author = if (named.isNotEmpty() && !named.contains("://")) tidy(named)
+            else if (creator.startsWith("@") && creator.length in 2..40) creator else ""
+        val video = first(listOf("og:type")).lowercase().startsWith("video") ||
+            first(listOf("og:video", "og:video:url", "og:video:secure_url")).isNotEmpty() ||
+            first(listOf("twitter:card")).lowercase() == "player"
+        return Page(tidy(title), tidy(summary), tidy(first(listOf("og:site_name"))), resolvedImage(image, base),
+            author = author, body = body, video = video)
     }
 
-    internal fun tidy(s: String) = s.split(' ', '\t', '\n', '\r', '\u000B', '\u000C').filter { it.isNotEmpty() }.joinToString(" ")
+    internal fun tidy(s: String) = s.split(' ', '\t', '\n', '\r', '\u000B', '\u000C', '\u2028', '\u2029').filter { it.isNotEmpty() }.joinToString(" ")
 
     /** A picture address as written on a page, resolved against the page's address; null unless fetchable. */
     fun resolvedImage(raw: String, base: String): String? = raw.trim().takeIf { it.isNotEmpty() }
@@ -439,4 +572,87 @@ object LinkPreviewRules {
         }
         return out.toString()
     }
+}
+
+/**
+ * A preview that arrives after its message was sent goes onto that message by an edit from the
+ * sender's device, marked `late` so it isn't shown as "edited" (owner's call: "a user shouldn't have
+ * to wait for it to load before hitting send"). Same as the Apple app's `LatePreviewRule`. Pure.
+ */
+object LatePreviewRule {
+    /**
+     * The edited text carrying [preview], from the message's text as it is now: null when the link is
+     * no longer a link in it (edited away), it already has a preview, or the preview is for another
+     * link. Mentions are kept.
+     */
+    fun editedText(current: String, link: String, preview: LinkPreview): String? {
+        if (preview.url != link) return null
+        val sep = LinkPreviewWire.separate(current)
+        if (sep.preview != null || sep.rest != current) return null   // a preview trailer already, readable or not
+        val decoded = Mentions.decode(current)
+        if (link !in LinkPreviewWire.linkTokens(decoded.text)) return null
+        val carried = LinkPreviewWire.attach(decoded.text, preview.copy(late = true))
+        if (carried == decoded.text) return null
+        return Mentions.encode(carried, decoded.mentions, decoded.everyone)
+    }
+
+    /**
+     * Did the edit that made [current] only add a preview to [previous]? Checked by the reader, never
+     * taken from the sender's word (`late` alone proves nothing): [previous] had no preview trailer,
+     * [current] without its preview is exactly [previous], and the preview's address is a link in that
+     * text. [previous] null (not seen before the edit): no.
+     */
+    fun onlyAddedAPreview(previous: String?, current: String): Boolean {
+        previous ?: return false
+        val before = LinkPreviewWire.separate(previous)
+        if (before.preview != null || before.rest != previous) return false
+        val now = LinkPreviewWire.separate(current)
+        val p = now.preview ?: return false
+        if (!p.late || now.rest != previous) return false
+        return p.url in LinkPreviewWire.linkTokens(Mentions.decode(now.rest).text)
+    }
+
+    /**
+     * "(edited)". Hidden only for an edit this device can see added nothing but a late preview
+     * ([onlyAddedAPreview], against the text it saw before the edit, [EditBaseline]). Anything it can't
+     * check (never saw it unedited; saw another edited version first) shows "(edited)".
+     */
+    fun showsEdited(key: EditBaseline.Key, isEdited: Boolean, content: String?, baseline: EditBaseline = EditBaseline.shared): Boolean {
+        val text = content ?: ""
+        val seen = baseline.note(key, isEdited, text)
+        if (!isEdited) return false
+        if (seen.second != null && seen.second != text) return true
+        return !onlyAddedAPreview(seen.first, text)
+    }
+}
+
+/**
+ * What this device saw of a message before it was edited ([LatePreviewRule.showsEdited]). In memory
+ * only (nothing more is stored at rest): after a restart, or for a message first seen already edited,
+ * the check can't be made and "(edited)" shows.
+ */
+class EditBaseline(private val limit: Int = 20_000) {
+    /**
+     * Which message: its skwod, its conversation (`channel:<id>` / `dm:<id>`), its author and its id,
+     * never the id alone (the sender's device chooses it; it could repeat elsewhere). A text seen under
+     * one key is never compared with an edit under another.
+     */
+    data class Key(val skwod: String, val scope: String, val author: String, val id: String)
+
+    private data class Seen(val author: String, val text: String)
+
+    private val unedited = HashMap<Key, Seen>()
+    private val firstEdited = HashMap<Key, Seen>()
+
+    /** Notes [content]; returns the message's last unedited text and its first edited one seen, each only if from the same author. */
+    @Synchronized fun note(key: Key, isEdited: Boolean, content: String): Pair<String?, String?> {
+        if (unedited.size + firstEdited.size > limit) { unedited.clear(); firstEdited.clear() }
+        val now = Seen(key.author, content)
+        if (!isEdited) { unedited[key] = now; firstEdited.remove(key) }
+        else if (firstEdited[key] == null) firstEdited[key] = now
+        fun same(s: Seen?) = s?.takeIf { it.author == key.author }?.text
+        return same(unedited[key]) to same(firstEdited[key])
+    }
+
+    companion object { val shared = EditBaseline() }
 }

@@ -58,7 +58,10 @@ struct ServerRailView: View {
                     chat.openServer(g)
                 } content: {
                     AvatarTile(key: AvatarStore.serverKey(g.serverId), name: g.name, size: 48, cornerRadius: 16)
-                        .overlay(alignment: .bottomTrailing) { ServerMentionBadge(channelIds: g.channels.map(\.channelId)).offset(x: 4, y: 4) }
+                }
+                // On the slot, like the Home count: inside the tile the rounded clip cut it off.
+                .overlay(alignment: .bottomTrailing) {
+                    ServerMentionBadge(channelIds: g.channels.map(\.channelId)).offset(x: -6, y: 0).allowsHitTesting(false)
                 }
                 .help("Server: \(g.name)")
                 .contextMenu { ServerMenuItems(group: g, chat: chat, actions: serverActions) }
@@ -87,13 +90,14 @@ struct ServerRailView: View {
                 } content: {
                     AvatarTile(key: w.instanceId.map(AvatarStore.skwodKey), name: w.displayName, size: 48, cornerRadius: 16)
                         .opacity(w.isSignedOut ? 0.45 : 1)
-                        .overlay(alignment: .bottomTrailing) {
-                            if w.isSignedOut {
-                                Image(systemName: "person.crop.circle.badge.exclamationmark")
-                                    .font(.system(size: 14, weight: .bold)).foregroundStyle(.orange)
-                                    .padding(2).background(.black.opacity(0.6), in: Circle())
-                            }
-                        }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if w.isSignedOut {
+                        Image(systemName: "person.crop.circle.badge.exclamationmark")
+                            .font(.system(size: 14, weight: .bold)).foregroundStyle(.orange)
+                            .padding(2).background(.black.opacity(0.6), in: Circle())
+                            .offset(x: -12, y: -2).allowsHitTesting(false)
+                    }
                 }
                 .help(w.isSignedOut ? "Skwod: \(w.displayName) (\(w.identityCue)) — signed out. Click to log in again."
                                     : "Skwod: \(w.displayName) (\(w.identityCue))")

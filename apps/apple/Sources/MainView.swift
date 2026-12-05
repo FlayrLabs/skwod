@@ -677,7 +677,8 @@ private struct DMHomeRow: View {
                     .font(.skCaption)
                     .foregroundStyle(["offline", "unknown"].contains(status) ? .white.opacity(0.4) : PresenceStyle.color(status).opacity(0.9))
             }
-            Spacer()
+            Spacer(minLength: 4)
+            ConversationMarks(scope: "dm:\(dm.conversationId)")
             Image(systemName: "chevron.right").font(.skCaption).foregroundStyle(.white.opacity(0.25))
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -1100,11 +1101,10 @@ private struct DrawerList: View {
                             Button { chat.openChannel(s) } label: {
                                 UnreadReader(scope: "channel:\(s.channelId)") { b in
                                     ChannelCard(name: s.channelName, selected: chat.highlightedChannelId == s.channelId,
-                                                unread: b.highlighted && b.mentions == 0)
+                                                unread: b.highlighted, mentions: b.mentions,
+                                                muteKey: "channel:\(s.channelId)")
                                 }
                             }.buttonStyle(SkRowButtonStyle(cornerRadius: 12))
-                            .overlay(alignment: .trailing) { MutedMark(key: "channel:\(s.channelId)") }
-                            .overlay(alignment: .topTrailing) { TopicMentionBadge(topic: "channel:\(s.channelId)").padding(4) }
                             .contextMenu {
                                 MuteMenuItems(key: "channel:\(s.channelId)")
                                 Button { showInvite = true } label: { Label("Invite people", systemImage: "person.badge.plus") }
@@ -1154,6 +1154,10 @@ private struct ChannelCard: View {
     let selected: Bool
     /// Next version: something new in it — bold, white, a dot (mentions keep their "@ n").
     var unread = false
+    /// Its unseen mentions: the red "@ n" at the end of the row, as on the Mac.
+    var mentions = 0
+    /// Its mute key: the muted bell after the marks.
+    var muteKey: String? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1164,8 +1168,12 @@ private struct ChannelCard: View {
                 .font(.skBody.weight(selected || unread ? .semibold : .regular))
                 .foregroundStyle(selected || unread ? .white : .white.opacity(0.8))
                 .lineLimit(1)
-            Spacer()
-            if unread && !selected { UnreadDot().padding(.trailing, 22) }
+            Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                if mentions > 0 { MentionBadgeView(count: mentions) } else if unread && !selected { UnreadDot() }
+                if let muteKey { MutedMark(key: muteKey, trailing: 0) }
+            }
+            .fixedSize()
         }
         .padding(.horizontal, 14).padding(.vertical, 13)
         .background(

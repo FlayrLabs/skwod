@@ -644,7 +644,8 @@ struct SpaceChannelView: View {
                                reactionPills: reactionsByMessage[m.messageId] ?? [],
                                createdAt: m.createdAt, attachment: parsed.attachment, music: parsed.music,
                                replyToId: m.replyToId, replyPreview: replyPreview,
-                               isEdited: m.isEdited, isDeleted: m.isDeleted,
+                               isEdited: LatePreviewRule.showsEdited(key: EditBaseline.Key(skwod: home ?? "", scope: m.scope, author: m.authorId ?? "", id: m.messageId),
+                                                                 isEdited: m.isEdited, content: content), isDeleted: m.isDeleted,
                                sendState: mine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(content),
                                linkPreview: ChatTags.linkPreview(content))
         }
@@ -695,7 +696,7 @@ struct SpaceChannelView: View {
         draft = ""; sendError = nil; replyingTo = nil; editing = nil
         Task {
             do {
-                try await Outbox.queue(order, through: client)
+                try await Outbox.queue(order, through: client, app: app)
                 Outbox.kick(app, composed: true)
             } catch {
                 // Could not even be queued (too long, the outbox is full, the cache was just taken):

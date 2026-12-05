@@ -7,19 +7,73 @@ import Foundation
 struct LinkPreview: Hashable, Codable {
     /// The https address the card is for. It must appear in the message's text.
     var url: String
+    /// The card's title as every app since 0.54 reads it (`t`). For a post with no title of its
+    /// own (X, TikTok, Instagram) this is the author line, so an older app still names them.
     var title: String
+    /// The text as every app since 0.54 reads it (`d`): one flattened line of at most 300.
     var summary: String = ""
     /// The site, as the page names itself (`og:site_name`), else empty (the host is shown).
     var site: String = ""
-    /// A small JPEG made on the sender's device (≤ 300 px, metadata-free), or nil.
+    /// A small JPEG made on the sender's device (<= 300 px, metadata-free), or nil.
     var image: Data? = nil
+    // Rich previews (after 0.55.1): read only by apps that know them, ignored by older ones.
+    // Optional so a value stored before them still decodes.
+    /// Who posted it ("Name (@handle)", "r/sub · u/name"), or nil (`a`).
+    var author: String? = nil
+    /// The title newer apps show instead of `title`, when it differs; "" means none (`h`).
+    var heading: String? = nil
+    /// The post's full text, line breaks kept, instead of `summary`; "" means none (`b`).
+    var body: String? = nil
+    /// The link is a video: the picture is its cover (`v`).
+    var video: Bool? = nil
+    /// Added after the message was sent, by the sender's device (`l`): the edit that carried it
+    /// is not shown as "edited" (`LatePreviewRule.showsEdited`).
+    var late: Bool? = nil
 
     static let maxTitle = 200
     static let maxSummary = 300
     static let maxSite = 80
     static let maxURL = 2048
+    /// The full text and the author line (rich previews).
+    static let maxBody = 4000
+    static let maxAuthor = 120
     /// The picture as sent: bytes, before base64.
     static let maxImageBytes = 9 * 1024
+    /// The least room a picture is given when the text is long (`LinkPreviewWire.imageBudget`).
+    static let minImageBytes = 4 * 1024
+}
+
+/// What a card shows, from what the sender sent (pure, so the logic tests cover it). The origin
+/// line is always the address's real host (never the page's own name for itself); author, title
+/// and text are plain text from the sender, each shown once.
+struct LinkPreviewShown: Equatable {
+    var host: String
+    var author: String
+    var title: String
+    var body: String
+    var video: Bool
+
+    init(_ p: LinkPreview) {
+        host = LinkPreviewWire.originHost(p.url) ?? p.url
+        author = p.author ?? ""
+        let t = p.heading ?? p.title
+        title = t == author ? "" : t
+        let b = p.body ?? p.summary
+        body = b == author || b == title ? "" : b
+        video = p.video ?? false
+    }
+
+    /// Lines the text gets before "more" (`LinkPreviewCard`).
+    static let collapsedLines = 8
+
+    /// Might the text be cut at `collapsedLines`? Counted short (a line as 28 characters, about
+    /// what a narrow bubble holds at a large text size or in a wide script), so it errs towards a
+    /// "more" that shows nothing new rather than a cut text without one.
+    var needsMore: Bool {
+        let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+            .reduce(0) { $0 + max(1, ($1.count + 27) / 28) }
+        return lines > Self.collapsedLines
+    }
 }
 
 /// Where a preview rides in the text, and why there.
@@ -40,6 +94,11 @@ struct LinkPreview: Hashable, Codable {
 /// character, which is why the picture is kept to `maxImageBytes`.
 ///
 /// JSON: `{"u":url,"t":title,"d":summary,"s":site,"i":base64 JPEG}` (`d`, `s`, `i` optional).
+/// Rich previews (after 0.55.1) also `"a"` author, `"h"` heading, `"b"` full text (line breaks kept), `"v":1` video,
+/// all optional: an older app ignores keys it doesn't know and shows `t`/`d` as before, so the
+/// trailer stays within the 16 K tags every app since 0.54 accepts (`attach` shortens the full text
+/// to fit) and the picture within its bound. `"l":1`: the preview was added after the message
+/// went out, by an edit from the sender's device (`LatePreviewRule`).
 enum LinkPreviewWire {
     static let prefix = "P1"
     private static let separator: Unicode.Scalar = "\u{2063}"
@@ -52,16 +111,10 @@ enum LinkPreviewWire {
     static let mentionRoom = 4096 * 4 + 3
 
     /// `text` with `preview` appended invisibly (`text` unchanged if the preview can't be carried).
+    /// A full text too long for the trailer is shortened (never the card dropped for it); only if
+    /// even the short form can't be carried does the picture go, then the card.
     static func attach(_ text: String, _ preview: LinkPreview) -> String {
-        guard let clean = sanitized(preview, in: text) else { return text }
-        var obj: [String: Any] = ["u": clean.url, "t": clean.title]
-        if !clean.summary.isEmpty { obj["d"] = clean.summary }
-        if !clean.site.isEmpty { obj["s"] = clean.site }
-        if let image = clean.image { obj["i"] = image.base64EncodedString() }
-        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
-              let json = String(data: data, encoding: .utf8) else { return text }
-        let ascii = prefix + asciiEscaped(json)
-        guard ascii.unicodeScalars.count <= maxTrailer else { return text }
+        guard let clean = sanitized(preview, in: text), let ascii = fitted(clean) else { return text }
         var out = text
         // A space first: an older app's link detection would otherwise run on into the
         // (invisible) trailer and open a garbled address. Taken off again by `separate`.
@@ -71,6 +124,68 @@ enum LinkPreviewWire {
         // A preview never costs the message itself: past the limit, the text goes without it.
         guard out.utf8.count + mentionRoom <= maxMessageBytes else { return text }
         return out
+    }
+
+    /// The trailer's ASCII (`P1{...}`) for a sanitized preview, within `maxTrailer`: as it is, else
+    /// with its full text shortened (measured on the escaped form, so any script fits), else
+    /// without the full text, then without the picture. Nil if nothing fits.
+    static func fitted(_ p: LinkPreview) -> String? {
+        if let a = encoded(p), a.unicodeScalars.count <= maxTrailer { return a }
+        var variants: [LinkPreview] = [p]
+        if p.image != nil { var q = p; q.image = nil; variants.append(q) }
+        for v in variants {
+            if let body = v.body, !body.isEmpty {
+                let chars = Array(body)
+                var lo = 0, hi = chars.count - 1
+                var best: String?
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    var q = v
+                    q.body = shortened(chars, mid)
+                    if let a = encoded(q), a.unicodeScalars.count <= maxTrailer { best = a; lo = mid + 1 } else { hi = mid - 1 }
+                }
+                if let best { return best }
+            }
+            var q = v
+            q.body = nil
+            if let a = encoded(q), a.unicodeScalars.count <= maxTrailer { return a }
+        }
+        return nil
+    }
+
+    private static func shortened(_ chars: [Character], _ n: Int) -> String {
+        var s = String(chars.prefix(n))
+        // At a word if one is near, never mid-word when it can be helped.
+        if let space = s.lastIndex(where: { $0 == " " || $0 == "\n" }), s.distance(from: space, to: s.endIndex) < 40 { s = String(s[..<space]) }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines) + "\u{2026}"
+    }
+
+    /// `P1` + the preview's JSON, ASCII only. The new keys go only where they say something an
+    /// older key doesn't (`h` unlike `t`, `b` unlike `d`).
+    static func encoded(_ p: LinkPreview) -> String? {
+        var obj: [String: Any] = ["u": p.url, "t": p.title]
+        if !p.summary.isEmpty { obj["d"] = p.summary }
+        if !p.site.isEmpty { obj["s"] = p.site }
+        if let image = p.image { obj["i"] = image.base64EncodedString() }
+        if let a = p.author, !a.isEmpty { obj["a"] = a }
+        if let h = p.heading, h != p.title { obj["h"] = h }
+        if let b = p.body, b != p.summary { obj["b"] = b }
+        if p.video == true { obj["v"] = 1 }
+        if p.late == true { obj["l"] = 1 }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        return prefix + asciiEscaped(json)
+    }
+
+    /// How many picture bytes the trailer has room for once the text is in (the sender's
+    /// thumbnail is made to fit): at most `maxImageBytes`, at least `minImageBytes` (the full
+    /// text is then shortened to make room, `fitted`).
+    static func imageBudget(_ p: LinkPreview) -> Int {
+        var q = cleaned(p)
+        q.image = nil
+        guard let a = encoded(q) else { return LinkPreview.maxImageBytes }
+        let room = (maxTrailer - a.unicodeScalars.count - 8) / 4 * 3
+        return min(LinkPreview.maxImageBytes, max(LinkPreview.minImageBytes, room))
     }
 
     /// Take a preview's trailer out of a received text: `rest` is the text without it (and
@@ -105,6 +220,12 @@ enum LinkPreviewWire {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let url = obj["u"] as? String, let title = obj["t"] as? String else { return nil }
         var p = LinkPreview(url: url, title: title, summary: obj["d"] as? String ?? "", site: obj["s"] as? String ?? "")
+        // Rich-preview keys: a value of the wrong type counts as absent, never as a reason to drop the card.
+        p.author = obj["a"] as? String
+        p.heading = obj["h"] as? String
+        p.body = obj["b"] as? String
+        if let v = obj["v"] as? NSNumber, v.intValue == 1 { p.video = true }
+        if let l = obj["l"] as? NSNumber, l.intValue == 1 { p.late = true }
         if let b64 = obj["i"] as? String {
             guard b64.count <= (LinkPreview.maxImageBytes + 2) / 3 * 4, let image = Data(base64Encoded: b64) else { return nil }
             p.image = image
@@ -125,19 +246,51 @@ enum LinkPreviewWire {
         guard p.url.count <= LinkPreview.maxURL, let u = URL(string: p.url), u.scheme?.lowercased() == "https",
               originHost(p.url) != nil, u.user == nil, u.password == nil,
               linkTokens(in: text).contains(p.url) else { return nil }
-        func clean(_ s: String, _ max: Int) -> String {
-            let flat = String(String.UnicodeScalarView(s.unicodeScalars.compactMap { c -> Unicode.Scalar? in
-                if c.properties.generalCategory == .format { return nil }   // bidi overrides, zero-width, tags
-                return CharacterSet.controlCharacters.contains(c) || CharacterSet.newlines.contains(c) ? " " : c
-            }))
-            let squeezed = flat.split(whereSeparator: { $0 == " " }).joined(separator: " ")
-            return String(squeezed.prefix(max))
-        }
-        var out = LinkPreview(url: p.url, title: clean(p.title, LinkPreview.maxTitle),
-                              summary: clean(p.summary, LinkPreview.maxSummary), site: clean(p.site, LinkPreview.maxSite))
-        if let image = p.image, image.count <= LinkPreview.maxImageBytes { out.image = image }
+        let out = cleaned(p)
         guard !out.title.isEmpty || !out.summary.isEmpty else { return nil }
         return out
+    }
+
+    /// Every string bounded, with control, format and bidi-override characters removed; one line
+    /// each, except the full text, which keeps its line breaks (`cleanText`). The picture within its bound.
+    static func cleaned(_ p: LinkPreview) -> LinkPreview {
+        var out = LinkPreview(url: p.url, title: cleanLine(p.title, LinkPreview.maxTitle),
+                              summary: cleanLine(p.summary, LinkPreview.maxSummary), site: cleanLine(p.site, LinkPreview.maxSite))
+        if let image = p.image, image.count <= LinkPreview.maxImageBytes { out.image = image }
+        if let a = p.author.map({ cleanLine($0, LinkPreview.maxAuthor) }), !a.isEmpty { out.author = a }
+        out.heading = p.heading.map { cleanLine($0, LinkPreview.maxTitle) }
+        out.body = p.body.map { cleanText($0, LinkPreview.maxBody) }
+        out.video = p.video == true ? true : nil
+        out.late = p.late == true ? true : nil
+        return out
+    }
+
+    private static func strip(_ s: String) -> [Unicode.Scalar] {
+        s.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars.compactMap { c -> Unicode.Scalar? in
+            if c.properties.generalCategory == .format { return nil }   // bidi overrides, zero-width, tags
+            if c == "\n" || c == "\r" || c == "\u{2028}" || c == "\u{2029}" || c == "\u{85}" { return "\n" }
+            return CharacterSet.controlCharacters.contains(c) ? " " : c
+        }
+    }
+
+    /// One line: control characters and line breaks become spaces, runs of spaces one.
+    static func cleanLine(_ s: String, _ max: Int) -> String {
+        let flat = String(String.UnicodeScalarView(strip(s).map { $0 == "\n" ? " " : $0 }))
+        return String(flat.split(whereSeparator: { $0 == " " }).joined(separator: " ").prefix(max))
+    }
+
+    /// Several lines: each line's spaces squeezed, at most one empty line in a row, none at the
+    /// ends; at most `max` characters.
+    static func cleanText(_ s: String, _ max: Int) -> String {
+        let text = String(String.UnicodeScalarView(strip(s)))
+        var lines: [String] = []
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = raw.split(whereSeparator: { $0 == " " }).joined(separator: " ")
+            if line.isEmpty && (lines.last?.isEmpty ?? true) { continue }
+            lines.append(line)
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        return String(lines.joined(separator: "\n").prefix(max))
     }
 
     /// JSON with every non-ASCII UTF-16 unit as `\uXXXX` (tags carry ASCII only). Non-ASCII only

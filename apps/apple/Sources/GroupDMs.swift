@@ -638,7 +638,8 @@ struct GroupChatView: View {
                                body: parsed.text, mine: isMine, reactionPills: reactionsByMessage[m.messageId] ?? [],
                                createdAt: m.createdAt, attachment: parsed.attachment, music: parsed.music,
                                replyToId: m.replyToId, replyPreview: replyPreview,
-                               isEdited: m.isEdited, isDeleted: m.isDeleted,
+                               isEdited: LatePreviewRule.showsEdited(key: EditBaseline.Key(skwod: home ?? "", scope: m.scope, author: m.authorId ?? "", id: m.messageId),
+                                                                 isEdited: m.isEdited, content: (m.content ?? "")), isDeleted: m.isDeleted,
                                sendState: isMine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(m.content ?? ""),
                                linkPreview: ChatTags.linkPreview(m.content ?? ""))
         }
@@ -666,7 +667,7 @@ struct GroupChatView: View {
         draft = ""; sendError = nil; replyingTo = nil; editing = nil
         Task {
             do {
-                try await Outbox.queue(order, through: client)
+                try await Outbox.queue(order, through: client, app: app)
                 Outbox.kick(app, composed: true)
             } catch {
                 // Could not even be queued (too long, the outbox is full, the cache was just taken):
@@ -831,22 +832,26 @@ struct GroupRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "person.3.fill").font(.system(size: 13)).foregroundStyle(.white.opacity(0.85))
-                .frame(width: 30, height: 30).background(Color.skAccent.opacity(0.25), in: Circle())
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                UnreadReader(scope: "dm:\(group.conversationId)") { b in
-                    Text(chat.title(of: group)).font(.skBody.weight(selected || b.highlighted ? .semibold : .regular))
-                        .foregroundStyle(.white).lineLimit(1)
+            HStack(spacing: 10) {
+                Image(systemName: "person.3.fill").font(.system(size: 13)).foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 30, height: 30).background(Color.skAccent.opacity(0.25), in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    UnreadReader(scope: "dm:\(group.conversationId)") { b in
+                        Text(chat.title(of: group)).font(.skBody.weight(selected || b.highlighted ? .semibold : .regular))
+                            .foregroundStyle(.white).lineLimit(1)
+                    }
+                    Text("\(group.memberUserIds.count + 1) people").font(.skMicro).foregroundStyle(.white.opacity(0.45))
                 }
-                Text("\(group.memberUserIds.count + 1) people").font(.skMicro).foregroundStyle(.white.opacity(0.45))
             }
-            Spacer(minLength: 0)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Group: \(chat.title(of: group, limit: 9))")
+            Spacer(minLength: 4)
+            // Outside the combined label, so its count, mentions and "Muted" are still read.
+            ConversationMarks(scope: "dm:\(group.conversationId)")
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
         .background(selected ? Color.white.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Group: \(chat.title(of: group, limit: 9))")
     }
 }

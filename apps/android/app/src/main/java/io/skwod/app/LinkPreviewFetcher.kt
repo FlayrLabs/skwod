@@ -138,7 +138,7 @@ object LinkPreviewFetcher {
                             else get(client, step.url, LinkPreviewRules.MAX_HTML_BYTES, Want.HTML, deadline, only)
                         }.getOrNull()
                         if (answer != null) got = LinkPreviewProviders.merge(got, LinkPreviewProviders.parse(step.kind, answer.first, answer.second, m?.provider))
-                        if (got.title.isNotEmpty() || got.summary.isNotEmpty()) textOnly = LinkPreview(link, got.title, got.summary, got.site, null)
+                        if (got.title.isNotEmpty() || got.summary.isNotEmpty()) textOnly = preview(link, got, null)
                     }
                     while (i < steps.size && !stop && !LinkPreviewProviders.complete(got)) next()
                     if (stop || (got.title.isEmpty() && got.summary.isEmpty())) return@runCatching null
@@ -150,18 +150,24 @@ object LinkPreviewFetcher {
                         for (c in LinkPreviewProviders.pictureCandidates(got, match?.provider)) {
                             if (!tried.add(c)) continue
                             image = runCatching { get(client, c, LinkPreviewRules.MAX_IMAGE_BYTES, Want.IMAGE, deadline, null, pictureOf = match?.provider)?.first }
-                                .getOrNull()?.let(::thumbnail)
+                                .getOrNull()?.let { thumbnail(it, LinkPreviewWire.imageBudget(preview(link, got, null))) }
                             if (image != null) break
                         }
                         if (image != null || i >= steps.size) break
                         next()
                         if (stop) break
                     }
-                    LinkPreview(link, got.title, got.summary, got.site, image)
+                    preview(link, got, image)
                 }.getOrNull()
             }
         } ?: textOnly
     }
+
+    /** The preview from what the steps read: the fields every app reads and, since rich previews, author, title to show, full text, video. */
+    fun preview(link: String, got: LinkPreviewRules.Page, image: ByteArray?) = LinkPreview(link, got.title, got.summary, got.site, image,
+        // The full text: what the steps read with its line breaks, else the description in full
+        // ([LinkPreview.summary] goes as one line of 300, [LinkPreview.body] up to MAX_BODY).
+        author = got.author.ifEmpty { null }, heading = got.heading, body = got.body ?: got.summary, video = got.video)
 
     /**
      * A short or share link's target: ONE request through the same client and checks, and only its
@@ -231,17 +237,20 @@ object LinkPreviewFetcher {
         LinkPreviewRules.proxyConfigured(java.net.ProxySelector.getDefault()?.select(java.net.URI(link))) { System.getProperty(it) }
     } catch (_: Exception) { true }
 
-    /** ≤ 300 px JPEG of the pixels only, within [LinkPreview.MAX_IMAGE_BYTES]; null if it can't be. */
-    fun thumbnail(data: ByteArray): ByteArray? {
+    /**
+     * ≤ 300 px JPEG of the pixels only, within [maxBytes] ([LinkPreview.MAX_IMAGE_BYTES], less when a
+     * long text needs the room: [LinkPreviewWire.imageBudget]); null if it can't be.
+     */
+    fun thumbnail(data: ByteArray, maxBytes: Int = LinkPreview.MAX_IMAGE_BYTES): ByteArray? {
         // Checked BEFORE anything is decoded: an allowed format by its own header, and a pixel
         // size read from that header only.
         val format = SafeImage.sniff(data)
         if (format == SafeImage.Format.OTHER || format == SafeImage.Format.HEIF) return null
         val (w, h) = SafeImage.size(data) ?: return null
         if (!LinkPreviewRules.imageAllowed(format, w, h)) return null
-        for ((edge, q) in listOf(300 to 60, 300 to 45, 220 to 45, 160 to 40)) {
+        for ((edge, q) in listOf(300 to 60, 300 to 45, 220 to 45, 160 to 40, 160 to 30, 120 to 30)) {
             val jpeg = SafeImage.jpeg(data, edge, q) ?: return null
-            if (jpeg.size <= LinkPreview.MAX_IMAGE_BYTES) return jpeg
+            if (jpeg.size <= minOf(maxBytes, LinkPreview.MAX_IMAGE_BYTES)) return jpeg
         }
         return null
     }

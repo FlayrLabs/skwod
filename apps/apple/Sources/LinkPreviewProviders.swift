@@ -204,6 +204,8 @@ enum LinkPreviewProviders {
             p = LinkPreviewRules.page(html: html, base: url, metaOnly: provider != nil || url.host().map(isProviderHost) == true)
             // A provider's own page (X, Instagram): its picture only from that provider's image hosts.
             if let provider, let img = p.image, image(img, provider) == nil { p.image = nil }
+            if provider == .x { postFromXPage(&p) }
+            if provider == .instagram { postFromInstagramPage(&p, url: url) }
             return p
         case .fxTwitter:
             guard let tweet = object(body)?["tweet"] as? [String: Any] else { return p }
@@ -212,7 +214,12 @@ enum LinkPreviewProviders {
             p.title = [name, handle.isEmpty ? "" : "(@\(handle))"].filter { !$0.isEmpty }.joined(separator: " ")
             p.summary = string(tweet["text"])
             p.site = "X"
+            p.author = p.title
+            p.heading = ""
+            p.body = LinkPreviewRules.tidyText(p.summary)
             let media = tweet["media"] as? [String: Any]
+            let kinds = ((media?["all"] as? [[String: Any]]) ?? []).map { string($0["type"]) }
+            p.video = !((media?["videos"] as? [Any]) ?? []).isEmpty || kinds.contains("video") || kinds.contains("gif")
             let photo = (media?["photos"] as? [[String: Any]])?.first.map { string($0["url"]) }
             let video = (media?["videos"] as? [[String: Any]])?.first.map { string($0["thumbnail_url"]) }
             let any = (media?["all"] as? [[String: Any]])?.first.map { string($0["thumbnail_url"]).isEmpty ? string($0["url"]) : string($0["thumbnail_url"]) }
@@ -226,12 +233,19 @@ enum LinkPreviewProviders {
             p.title = string(o["author_name"])
             p.summary = firstParagraphText(string(o["html"]))
             p.site = "X"
+            p.author = p.title
+            p.heading = ""
+            p.body = LinkPreviewRules.tidyText(firstParagraphText(string(o["html"]), keepBreaks: true))
         case .youtubeOEmbed:
             guard let o = object(body) else { return p }
             p.title = string(o["title"])
             p.summary = string(o["author_name"])
             p.site = "YouTube"
             p.image = image(string(o["thumbnail_url"]), .youtube)
+            // The channel is the author line, not the text; oEmbed has no description.
+            p.author = p.summary
+            p.body = ""
+            p.video = true
         case .redditOEmbed:
             guard let o = object(body) else { return p }
             p.title = string(o["title"])
@@ -241,8 +255,13 @@ enum LinkPreviewProviders {
             let sub = parts.count >= 2 && parts[0] == "r" ? "r/\(parts[1])" : ""
             p.summary = [sub, author.isEmpty ? "" : "u/\(author)"].filter { !$0.isEmpty }.joined(separator: " · ")
             p.site = "Reddit"
+            // The subreddit and poster are the author line; the post's text is in its embed page.
+            p.author = p.summary
         case .redditEmbed:
             p.image = redditEmbedImage(body)
+            p.body = redditEmbedText(body)
+            // A video post's embed has a player (its picture is the poster).
+            p.video = HTMLScan.find("<shreddit-player", in: Array(body.prefix(LinkPreviewRules.maxHTMLBytes)), from: 0, to: min(body.count, LinkPreviewRules.maxHTMLBytes)) != nil
         case .tiktokPage:
             let bytes = Array(body)
             if let meta = HTMLScan.find("\"shareMeta\":{", in: bytes, from: 0, to: bytes.count) {
@@ -253,13 +272,22 @@ enum LinkPreviewProviders {
                 p.image = image(cover, .tiktok)
             }
             p.site = "TikTok"
+            // "<name> on TikTok" is the author; the handle is the link's own `@user`.
+            let parts = url.path(percentEncoded: true).split(separator: "/").map(String.init)
+            let name = p.title.hasSuffix(" on TikTok") ? String(p.title.dropLast(" on TikTok".count)) : ""
+            let handle = parts.first.flatMap { $0.hasPrefix("@") ? String($0.dropFirst()) : nil } ?? ""
+            p.author = authorLine(name: name, handle: handle)
+            p.heading = p.author.isEmpty ? nil : ""
+            p.body = LinkPreviewRules.tidyText(p.summary)
+            p.video = parts.count >= 2 && parts[1] == "video"
         case .resolve:
             return p
         }
         func tidy(_ s: String) -> String { s.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
-        p.title = tidy(p.title); p.summary = tidy(p.summary); p.site = tidy(p.site)
+        p.title = tidy(p.title); p.summary = tidy(p.summary); p.site = tidy(p.site); p.author = tidy(p.author)
+        if p.body == p.summary { p.body = nil }
         // A site's name alone says nothing about the post.
-        if p.title.isEmpty && p.summary.isEmpty { p.site = "" }
+        if p.title.isEmpty && p.summary.isEmpty { p.site = ""; p.author = ""; p.heading = nil; if kind != .redditEmbed { p.video = false; p.body = nil } }
         return p
     }
 
@@ -269,6 +297,10 @@ enum LinkPreviewProviders {
         if p.title.isEmpty { p.title = from.title }
         if p.summary.isEmpty { p.summary = from.summary }
         if p.site.isEmpty { p.site = from.site }
+        if p.author.isEmpty { p.author = from.author }
+        if p.heading == nil { p.heading = from.heading }
+        if p.body == nil { p.body = from.body }
+        p.video = p.video || from.video
         // Every other picture is kept, in order, as a fallback (`pictureCandidates`).
         for img in [from.image].compactMap({ $0 }) + from.fallbacks {
             if p.image == nil { p.image = img }
@@ -302,6 +334,54 @@ enum LinkPreviewProviders {
         return m
     }
 
+    // MARK: post text and author (rich previews)
+
+    /// "Name (@handle)", or whichever of them is known.
+    static func authorLine(name: String, handle: String) -> String {
+        let n = name.trimmingCharacters(in: .whitespaces), h = handle.trimmingCharacters(in: .whitespaces)
+        if h.isEmpty { return n }
+        if n.isEmpty || n == h { return "@" + h }
+        return "\(n) (@\(h))"
+    }
+
+    /// X's own page: `og:title` "Name (@handle) on X" is the author line; the post has no title of its own.
+    static func postFromXPage(_ p: inout LinkPreviewRules.Page) {
+        for suffix in [" on X", " on Twitter"] where p.title.hasSuffix(suffix) {
+            p.author = String(p.title.dropLast(suffix.count))
+            p.heading = ""
+            break
+        }
+        // A video's or a GIF's cover.
+        if let img = p.image, ["/ext_tw_video_thumb/", "/amplify_video_thumb/", "/tweet_video_thumb/"].contains(where: { img.contains($0) }) { p.video = true }
+    }
+
+    /// Instagram's own page: `og:title` is `<name> on Instagram: "<caption>"` and its description
+    /// `<likes>, <comments> - <handle> on <date>: "<caption>"`. The caption is the text (the longer
+    /// of the two), the name and handle the author line; the post has no title of its own.
+    static func postFromInstagramPage(_ p: inout LinkPreviewRules.Page, url: URL) {
+        func caption(_ s: String) -> String? {
+            guard let open = s.range(of: ": \"") else { return nil }
+            var c = String(s[open.upperBound...])
+            if c.hasSuffix("\"") { c.removeLast() }
+            return c
+        }
+        let rawTitle = p.title, rawText = p.body ?? p.summary
+        guard let marker = rawTitle.range(of: " on Instagram: ") else { return }
+        let name = String(rawTitle[..<marker.lowerBound])
+        var handle = ""
+        if let dash = rawText.range(of: " - "), let on = rawText.range(of: " on ", range: dash.upperBound..<rawText.endIndex) {
+            let h = String(rawText[dash.upperBound..<on.lowerBound])
+            if isHandle(h, max: 30, dots: true) { handle = h }
+        }
+        p.author = authorLine(name: name, handle: handle)
+        p.heading = ""
+        let fromText = caption(rawText) ?? "", fromTitle = caption(rawTitle) ?? ""
+        let best = fromText.count >= fromTitle.count ? fromText : fromTitle
+        if !best.isEmpty { p.body = LinkPreviewRules.tidyText(best) }
+        let parts = url.path(percentEncoded: true).split(separator: "/").map(String.init)
+        if parts.contains("reel") || parts.contains("reels") || parts.contains("tv") { p.video = true }
+    }
+
     // MARK: helpers
 
     /// X's original-size picture can be megabytes (a post's `og:image` is `name=large`, up to
@@ -332,13 +412,59 @@ enum LinkPreviewProviders {
         return nil
     }
 
+    /// A text post's own text in Reddit's embed page (the `…-post-rtjson-content` block), line
+    /// breaks kept, tags removed, entities decoded; nil if there is none. Forward searches only,
+    /// over at most `LinkPreviewRules.maxHTMLBytes`, and at most 64 KB of the block.
+    static func redditEmbedText(_ body: Data) -> String? {
+        let bytes = Array(body.prefix(LinkPreviewRules.maxHTMLBytes))
+        let lower = bytes.map { $0 >= 0x41 && $0 <= 0x5A ? $0 | 0x20 : $0 }
+        let needle = "-post-rtjson-content\""
+        guard let marker = HTMLScan.find(needle, in: lower, from: 0, to: lower.count),
+              let gt = HTMLScan.tagEnd(bytes, from: marker + needle.utf8.count, to: lower.count) else { return nil }
+        let end = min(lower.count, gt + 1 + 64 * 1024)
+        guard let close = HTMLScan.find("</div", in: lower, from: gt + 1, to: end) else { return nil }
+        let text = blockText(String(decoding: bytes[(gt + 1)..<close], as: UTF8.self))
+        return text.isEmpty ? nil : text
+    }
+
+    /// HTML as plain text: a paragraph or heading ends with an empty line, a line break or list item
+    /// with a line break; other tags go, and the page's own line breaks are spaces.
+    static func blockText(_ html: String) -> String {
+        var out = "", inTag = false, tag = ""
+        for c in html {
+            if c == "<" { inTag = true; tag = ""; continue }
+            if inTag {
+                if c == ">" {
+                    inTag = false
+                    let t = tag.lowercased()
+                    if t.hasPrefix("/p") || t.hasPrefix("/h") || t.hasPrefix("/blockquote") { out.append("\n\n") }
+                    else if t.hasPrefix("br") || t.hasPrefix("/li") { out.append("\n") }
+                    else if t.hasPrefix("li") { out.append("\n• ") }
+                    else { out.append(" ") }
+                } else if tag.count < 12 { tag.append(c) }
+                continue
+            }
+            // The page's own line breaks are layout, not text.
+            out.append(c == "\n" || c == "\r" || c == "\r\n" || c == "\t" ? " " : c)
+        }
+        return LinkPreviewRules.tidyText(LinkPreviewRules.decodeEntities(out))
+    }
+
     /// The text of an oEmbed `html`'s first `<p>`, tags removed and entities decoded.
-    static func firstParagraphText(_ html: String) -> String {
+    /// `keepBreaks`: a `<br>` becomes a line break (the full text, rich previews).
+    static func firstParagraphText(_ html: String, keepBreaks: Bool = false) -> String {
         guard let open = html.range(of: "<p"), let gt = html[open.upperBound...].firstIndex(of: ">"),
               let close = html.range(of: "</p>", range: gt..<html.endIndex) else { return "" }
-        var out = "", inTag = false
+        var out = "", inTag = false, tag = ""
         for c in html[html.index(after: gt)..<close.lowerBound] {
-            if c == "<" { inTag = true } else if c == ">" { inTag = false; out.append(" ") } else if !inTag { out.append(c) }
+            if c == "<" { inTag = true; tag = "" }
+            else if c == ">" {
+                inTag = false
+                let name = tag.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                out.append(keepBreaks && (name == "br" || name.hasPrefix("br ")) ? "\n" : " ")
+            }
+            else if inTag { if tag.count < 8 { tag.append(c) } }
+            else { out.append(c) }
         }
         return LinkPreviewRules.decodeEntities(out)
     }

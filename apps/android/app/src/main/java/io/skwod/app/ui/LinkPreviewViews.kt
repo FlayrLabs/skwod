@@ -21,6 +21,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.async
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -81,8 +83,9 @@ fun LinkPreviewCard(p: LinkPreview, onRemove: (() -> Unit)? = null) {
  *
  * Any other link with a query gets the "Add preview" chip ([chipLink]); only a tap fetches it
  * ([add]). The card shows with its ×; a removed card's link, or one that gave no preview, is not
- * fetched again for this draft. Nothing is fetched at send time: [text] carries a preview only if
- * one is already there.
+ * fetched again for this draft. Sending never waits: a card already there goes with the message
+ * ([text]); one still loading (or not yet started) follows it and is put on the sent message by an
+ * edit ([pendingAtSend], [LatePreviewSender]).
  */
 class ComposerLinkPreview {
     var preview by mutableStateOf<LinkPreview?>(null)
@@ -107,6 +110,10 @@ class ComposerLinkPreview {
     /** The link (== [link]) whose fetch already started in this draft. */
     private var attempted: String? = null
     private var lastDraft = ""
+    /** The link the person typed or pasted in this draft (never one the app set): the only one a send may still fetch for. */
+    private var typedLink: String? = null
+    /** The fetch running for [link], outside any screen's scope so a send can take it over ([pendingAtSend]). */
+    private var inflight: Pair<String, kotlinx.coroutines.Deferred<LinkPreview?>>? = null
 
     /** Any draft change (the app's own included): never schedules a fetch. A card for a link no longer in the draft goes. */
     fun draftChanged(draft: String, enabled: Boolean) = observe(draft, enabled, byUser = false)
@@ -120,11 +127,13 @@ class ComposerLinkPreview {
         val now = if (enabled) LinkPreviewWire.firstLink(draft) else null
         if (now != link) {
             link = now
-            pending = null; offered = null; attempted = null
+            pending = null; offered = null; attempted = null; typedLink = null
+            inflight?.second?.cancel(); inflight = null
             if (preview?.url != now) preview = null
             if (loading != now) loading = null
         }
         val l = link ?: return
+        if (byUser) typedLink = l
         if (preview != null || loading != null || l in dismissed || attempted == l) return
         if (!autoFetchAllowed(l)) { offered = l; return }
         if (!byUser) return
@@ -153,7 +162,13 @@ class ComposerLinkPreview {
     private suspend fun run(l: String, fetch: suspend (String) -> LinkPreview?) {
         attempted = l
         loading = l
-        val p = try { fetch(l) } finally { if (loading == l) loading = null }
+        val running = LatePreviewSender.scope.async { fetch(l) }
+        inflight = l to running
+        // A fetch cancelled because the link left the draft gives nothing (this coroutine goes on).
+        val p = try { running.await() } catch (e: kotlinx.coroutines.CancellationException) {
+            if (!kotlin.coroutines.coroutineContext.isActive) throw e
+            null
+        } finally { if (loading == l) loading = null; if (inflight?.first == l) inflight = null }
         if (link != l || l in dismissed) return
         if (p == null) dismissed.add(l) else preview = p
     }
@@ -166,9 +181,26 @@ class ComposerLinkPreview {
         return if (enabled && draft.contains(p.url)) LinkPreviewWire.attach(draft, p) else draft
     }
 
+    /**
+     * Send was pressed with no card yet (owner's call: sending never waits, and the preview still
+     * comes): the fetch running for the draft's link, or one started now for a link the person typed
+     * or pasted that may be fetched without a tap ([autoFetchAllowed]). Its result is put on the sent
+     * message ([LatePreviewSender]). Null: setting off, an edit, no link, the card removed, a fetch that
+     * gave nothing, a link the app set, or a link with a query whose "Add preview" was not tapped.
+     */
+    fun pendingAtSend(draft: String, enabled: Boolean, fetch: suspend (String) -> LinkPreview?): LatePreviewPending? {
+        val l = link ?: return null
+        if (!enabled || preview != null || LinkPreviewWire.firstLink(draft) != l || l in dismissed) return null
+        inflight?.let { (k, running) -> if (k == l) { inflight = null; return LatePreviewPending(l, running) } }
+        if (typedLink != l || !autoFetchAllowed(l) || attempted == l) return null
+        attempted = l
+        return LatePreviewPending(l, LatePreviewSender.scope.async { fetch(l) })
+    }
+
     fun reset() {
         preview = null; loading = null; link = null; pending = null; offered = null
         attempted = null; lastDraft = ""; dismissed.clear()
+        inflight?.second?.cancel(); inflight = null; typedLink = null
     }
 
     companion object {

@@ -397,6 +397,8 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         val from = Compose.sender(model.bound, home) ?: run { error = Compose.OPENING; return }
         // A link preview's trailer goes before the mentions' ([LinkPreviewWire]); an edit carries none.
         val carried = if (editing == null) linkPreview.text(typed, model.settings.linkPreviews) else typed
+        // No card yet: sending doesn't wait; the preview follows the sent message ([LatePreviewSender]).
+        val late = if (editing == null && carried == typed) linkPreview.pendingAtSend(typed, model.settings.linkPreviews) { LinkPreviewFetcher.preview(it, model.settings.linkPreviews) } else null
         val text = Mentions.encode(carried, Mentions.locate(typed, mentionPicks.toList()))
         mentionPicks.clear(); linkPreview.reset()
         lastTyping = 0L
@@ -408,7 +410,10 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
         model.launchJob {
             try {
                 if (editTarget != null) from.client.queueDmEdit(dm.conversationId, sealedTo, editTarget.messageId, text)
-                else from.client.queueDm(dm.conversationId, sealedTo, text, replyTarget?.messageId, emptyList())
+                else {
+                    val id = from.client.queueDm(dm.conversationId, sealedTo, text, replyTarget?.messageId, emptyList())
+                    LatePreviewSender.follow(model, from.workspaceId, LatePreviewSender.Place.Direct(dm.conversationId, sealedTo), id, text, late)
+                }
                 // Writing in a conversation is the user taking it: it now claims its id.
                 if (model.chat.spacesWorkspaceId == from.workspaceId) model.chat.claimDM(dm)
                 withContext(Dispatchers.Main) { try { reload() } catch (_: Exception) {} }
@@ -690,7 +695,7 @@ fun DmChatView(dm: DMConversation, onBack: () -> Unit, group: GroupConversation?
                     val mentionsMe = !mine && Mentions.mentionsMe(ChatTags.parse(m.content ?: "").mentions, me, m.authorId,
                         everyoneHonoured = false, replyToMine = replyToMine)
                     MessageRow(if (mine) "you" else rowName, m.content ?: "", mine, m.createdAt, grouped, authorId,
-                        isEdited = m.isEdited, isDeleted = m.isDeleted, replyPreview = replyPreview,
+                        isEdited = LatePreviewRule.showsEdited(EditBaseline.Key(home ?: "", m.scope, m.authorId ?: "", m.messageId), m.isEdited, m.content), isDeleted = m.isDeleted, replyPreview = replyPreview,
                         reactions = reactionsByMsg[m.messageId] ?: emptyList(), actions = actions,
                         nameTrust = if (mine) null else rowShown, sendState = if (mine) sendStates[m.messageId] else null,
                         mentionsMe = mentionsMe, mentionName = mentionName)

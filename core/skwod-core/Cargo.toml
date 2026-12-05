@@ -1,0 +1,54 @@
+[package]
+name = "skwod-core"
+description = "UniFFI umbrella — the SkwodCore surface bound into the Swift and Kotlin native clients."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.91"   # iroh (skwod-net) MSRV
+
+[lib]
+# cdylib for the packaged XCFramework/AAR; lib so uniffi-bindgen can load it as a library.
+crate-type = ["lib", "cdylib", "staticlib"]
+name = "skwod_core"
+
+[lints]
+workspace = true
+
+[dependencies]
+skwod-crypto = { path = "../skwod-crypto", version = "0.55.3" }
+skwod-sync = { path = "../skwod-sync", version = "0.55.3" }
+skwod-net = { path = "../skwod-net", version = "0.55.3" }   # p2p transport (iroh): host addressed by its key
+uniffi = { version = "0.28", features = ["tokio", "cli"] }
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "time", "net"] }   # net: call_url resolves a call server's name
+thiserror = "1"
+# WHATWG URL parsing for the call-server check (call_url.rs); already in the tree through iroh.
+url = "2.5"
+hex = "0.4"
+base64 = "0.22"
+serde_json = "1"
+
+
+[build-dependencies]
+uniffi = { version = "0.28", features = ["build"] }
+
+[dev-dependencies]
+tempfile = "3"
+# lib.rs tests (audit M2): another connection holding the cache locked. Already in the lockfile.
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.24"
+# tests/dead_sockets.rs: the runtime the exported async functions really run on, and the DHT client.
+async-compat = "0.2"
+futures = "0.3"
+n0-mainline = "=0.7.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }   # examples: RUST_LOG=… for transport debugging
+
+[[bin]]
+# `cargo run --bin uniffi-bindgen -- generate ...` produces the Swift/Kotlin bindings.
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[features]
+default = []

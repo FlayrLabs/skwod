@@ -7,9 +7,9 @@
 #   - `permissions: contents: read` and nothing more.
 #   - No `secrets.*`, no deploy, no publish. Releases are made by the maintainer, not by CI.
 #   - Third-party actions are pinned to a full commit SHA.
-#   - Everything here builds from the public source tree alone (core, server, push gateway,
-#     site). The apps' jobs are in apps.yml, which exists only in the team's full-source
-#     repository.
+#   - Everything here builds from the public source tree alone (core, server, push gateway).
+#     The apps' and the website's jobs are in apps.yml, which exists only in the team's
+#     full-source repository.
 name: ci
 
 on:
@@ -124,29 +124,6 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
-
-  web:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - run: npm test
-      # Offline: the build does not ask GitHub for the latest release, so the result does not
-      # depend on the network (the download buttons then point at the releases page).
-      - run: npm run build
-        env:
-          SKWOD_SITE_OFFLINE: '1'
 
   sign-off:
     # Every commit in a pull request carries a Signed-off-by line (DCO, see CONTRIBUTING.md).

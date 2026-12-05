@@ -22,7 +22,8 @@ that makes security promises cannot share its name with builds the project has n
   official update feeds and signing identities.
 
 They belong to Flayr Labs LLC. The image files are in the repository so that the official host
-tools and site can be built from it; their presence is not a licence to use them on anything else.
+tools can be built from it and the Unraid template can show the icon; their presence is not a
+licence to use them on anything else.
 
 ## What you may do without asking
 

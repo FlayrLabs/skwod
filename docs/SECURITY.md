@@ -1394,7 +1394,7 @@ host and port again on every hop.
 
 - Android: `apksigner verify --print-certs skwod.apk` must show exactly one signer with that
   SHA-256 (Android's own installer then refuses any update with another certificate). The same
-  value is in `web/site.config.js` and the site's `assetlinks.json`.
+  value is in the site's `assetlinks.json` (`https://skwod.io/.well-known/assetlinks.json`).
 - Mac: `codesign -dv --verbose=2 /Applications/Skwod.app 2>&1 | grep TeamIdentifier` must say
   `NRNU83UJ68`, and `spctl --assess -vv /Applications/Skwod.app` must say "Notarized Developer
   ID". Gatekeeper alone accepts any Developer ID, so the Team ID is the check that matters.

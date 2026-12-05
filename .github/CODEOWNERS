@@ -48,5 +48,4 @@
 /TRADEMARKS.md                      @FlayrLabs/skwod-maintainers
 /.gitleaks.toml                     @FlayrLabs/skwod-maintainers
 /.github/                           @FlayrLabs/skwod-maintainers
-/web/public/_headers                @FlayrLabs/skwod-maintainers
-/web/site.config.js                 @FlayrLabs/skwod-maintainers
+/web/                               @FlayrLabs/skwod-maintainers

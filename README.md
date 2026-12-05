@@ -84,8 +84,8 @@ guide before inviting people you do not know.
 
 ## Building
 
-The core, the server, the host tools, the push gateway and the site build from this repository;
-nothing is downloaded from the project's own servers.
+The core, the server, the host tools and the push gateway build from this repository; nothing is
+downloaded from the project's own servers.
 
 Common prerequisites: [rustup](https://rustup.rs) (the toolchain, Rust 1.93.1, is pinned by the
 `rust-toolchain.toml` files and installed on first use) and `protoc` (`brew install protobuf` /
@@ -118,7 +118,6 @@ core/            Rust core, shared by every app
 server/          the self-hostable server (binary: skwod)
 host/            tray app that runs the server on Windows and Linux
 push-gateway/    blind push gateway (Cloudflare Worker)
-web/             the skwod.io site: landing page and the /join invite page
 deploy/          Docker Compose files, VPS installer, Unraid template, image smoke test
 docs/            security model, architecture, decisions, p2p, push, self-hosting
 ```
@@ -127,6 +126,8 @@ docs/            security model, architecture, decisions, p2p, push, self-hostin
 
 - **The apps.** The iPhone, iPad, Mac and Android apps are distributed as builds only (see
   [Getting the apps](#getting-the-apps)); their source is not published here.
+- **The skwod.io site.** Its source is not published here. The one file under `web/` is the icon
+  the Unraid template shows.
 - **Signing keys and store credentials.** Official builds are signed by Flayr Labs LLC; the keys
   are not here and cannot be. [`RELEASE-SIGNING.md`](RELEASE-SIGNING.md) describes how releases
   are signed and published so you can check an official build.
@@ -134,8 +135,8 @@ docs/            security model, architecture, decisions, p2p, push, self-hostin
 ## Contributing
 
 Issues and pull requests are welcome for what is in this repository: the core, the server, the
-host tools, the push gateway, the site and the docs. Bug reports about the apps are welcome as
-issues too; this repository does not take changes to the apps, whose source is not here.
+host tools, the push gateway and the docs. Bug reports about the apps and the site are welcome as
+issues too; this repository does not take changes to them, as their source is not here.
 [`CONTRIBUTING.md`](CONTRIBUTING.md) has the build and test commands for every part, the pull
 request rules and the sign-off; [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) applies. A few things
 to know first:
@@ -145,8 +146,8 @@ to know first:
   invariants" of `docs/SECURITY.md` need a clear rationale and tests, and will be reviewed slowly
   on purpose. Do not add protocol code; Skwod uses libsignal as shipped.
 - Run the tests for what you touch (`cargo test` in `core/` and `server/`, `cargo clippy`,
-  `npm test` in `push-gateway/` and `web/`). State in the pull request what you
-  ran and what you could not run.
+  `npm test` in `push-gateway/`). State in the pull request what you ran and what you could not
+  run.
 - Say what was verified and what was not. The docs here do, and that is deliberate.
 - By contributing you agree that your contribution is licensed under AGPL-3.0-only, the licence
   of this repository.

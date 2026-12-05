@@ -1,6 +1,0 @@
-Contact: mailto:security@skwod.io
-Contact: https://github.com/FlayrLabs/skwod/security/advisories/new
-Expires: 2027-12-01T00:00:00.000Z
-Policy: https://github.com/FlayrLabs/skwod/blob/main/SECURITY.md
-Preferred-Languages: en
-Canonical: https://skwod.io/.well-known/security.txt

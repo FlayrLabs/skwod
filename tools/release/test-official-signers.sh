@@ -41,7 +41,8 @@ check "docs/SECURITY.md publishes the Apple Team ID" "grep -q 'Team ID \`$TEAM\`
 check "package-release.sh signs with the pinned team" "grep -qx 'DEVID_TEAM=\"$TEAM\"' '$ROOT/package-release.sh'"
 check "package-release.sh checks the apk signer" "grep -q 'check-signers.sh\" apk' '$ROOT/package-release.sh'"
 check "publish-release.sh checks the apk, the app and the DMG" "[ \"\$(grep -c 'check-signers.sh\" a' '$ROOT/publish-release.sh')\" = 3 ]"
-# The site's app-link pin: web/site.config.js, next to this tree or one level up.
+# The site's app-link pin, web/site.config.js: checked where the site's source is present (the
+# team's full-source tree, or one level up). The public tree has no site source.
 for site in "$ROOT/web/site.config.js" "$ROOT/../web/site.config.js"; do
   if [ -f "$site" ]; then
     up="$(colon "$CERT" | tr 'a-f' 'A-F')"

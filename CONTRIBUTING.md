@@ -22,7 +22,6 @@ pull request needs.
 | `host/` | tray app that runs the server on Windows and Linux | Rust |
 | `deploy/` | Docker Compose files, VPS installer, Unraid template, image checks | shell |
 | `push-gateway/` | blind push wake gateway (Cloudflare Worker) | TypeScript |
-| `web/` | the skwod.io site: landing page and `/join` invite page | React + Vite |
 
 The README's [Building](README.md#building) section has the same commands with more context.
 
@@ -34,7 +33,7 @@ The README's [Building](README.md#building) section has the same commands with m
   `rust-toolchain.toml` (libsignal sets the minimum), and rustup installs it on first use.
 - `protoc` (`brew install protobuf` or `apt install protobuf-compiler`): libsignal compiles its
   protobuf definitions at build time.
-- Node.js 22 for `push-gateway/` and `web/`.
+- Node.js 22 for `push-gateway/`.
 
 ### Server and core
 
@@ -66,17 +65,6 @@ npm test
 
 The tests run the Worker in a local workerd against a fake APNs. No Cloudflare account is needed.
 
-### Website
-
-```sh
-cd web
-npm ci
-npm test
-SKWOD_SITE_OFFLINE=1 npm run build   # → dist/ (offline: the download buttons use the releases page)
-```
-
-The site's design is fixed. Change its wording if you need to, but don't restyle it.
-
 ### What CI runs
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request:
@@ -84,7 +72,6 @@ The site's design is fixed. Change its wording if you need to, but don't restyle
 - `cargo test` and `cargo clippy -D warnings` for `server/` and `core/`;
 - the server's tests again on PostgreSQL;
 - the push gateway's type check and tests;
-- the site's tests and build;
 - the sign-off check.
 
 CI has no secrets. A pull request from a fork runs with a read-only token and nothing else.

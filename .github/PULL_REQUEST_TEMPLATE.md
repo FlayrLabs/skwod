@@ -1,6 +1,6 @@
 <!-- Security fix? Don't open a public pull request; see SECURITY.md first. -->
-<!-- The apps' source is not in the public repository, so changes to the apps can't be taken
-     there. Bugs and ideas about the apps are welcome as issues. -->
+<!-- The apps' and the site's source is not in the public repository, so changes to them can't
+     be taken there. Bugs and ideas about them are welcome as issues. -->
 
 ## What and why
 
@@ -11,7 +11,6 @@
 - [ ] core
 - [ ] server
 - [ ] push gateway
-- [ ] website
 - [ ] host tray app
 - [ ] docs / CI
 

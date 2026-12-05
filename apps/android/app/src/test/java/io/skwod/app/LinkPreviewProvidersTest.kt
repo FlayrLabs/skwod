@@ -32,6 +32,12 @@ class LinkPreviewProvidersTest {
             c.optString("titlePrefix").takeIf { it.isNotEmpty() }?.let { assertTrue("$file: ${p.title}", p.title.startsWith(it)) }
             c.str("summary")?.let { assertEquals(file, it, p.summary) }
             assertEquals(file, c.str("site"), p.site)
+            // Rich previews: the rich preview's fields (null: none set).
+            if (c.has("author")) assertEquals(file, c.getString("author"), p.author)
+            if (c.has("heading")) assertEquals(file, c.str("heading"), p.heading)
+            if (c.has("body")) assertEquals(file, c.str("body"), p.body)
+            c.optString("bodyPrefix").takeIf { it.isNotEmpty() }?.let { assertTrue("$file: ${p.body}", p.body?.startsWith(it) == true) }
+            if (c.has("video")) assertEquals(file, c.getBoolean("video"), p.video)
             val prefix = c.optString("imagePrefix")
             if (prefix.isNotEmpty()) assertTrue("$file: ${p.image}", p.image?.startsWith(prefix) == true)
             else assertEquals(file, c.str("image"), p.image)

@@ -30,6 +30,12 @@ final class LinkPreviewProviderTests: XCTestCase {
             if let t = c["titlePrefix"] as? String { XCTAssertTrue(p.title.hasPrefix(t), "\(file): \(p.title)") }
             if let s = c["summary"] as? String { XCTAssertEqual(p.summary, s, file) }
             XCTAssertEqual(p.site, c["site"] as? String, file)
+            // Rich previews: the rich preview's fields (null: none set).
+            if let a = c["author"] as? String { XCTAssertEqual(p.author, a, file) }
+            if c.keys.contains("heading") { XCTAssertEqual(p.heading, c["heading"] as? String, file) }
+            if c.keys.contains("body") { XCTAssertEqual(p.body, c["body"] as? String, file) }
+            if let b = c["bodyPrefix"] as? String { XCTAssertTrue(p.body?.hasPrefix(b) == true, "\(file): \(p.body ?? "nil")") }
+            if let v = c["video"] as? Bool { XCTAssertEqual(p.video, v, file) }
             if let prefix = c["imagePrefix"] as? String {
                 XCTAssertTrue(p.image?.hasPrefix(prefix) == true, "\(file): \(p.image ?? "nil")")
             } else {

@@ -92,14 +92,14 @@ enum LinkPreviewFetcher {
                     guard let answer = try? await network.fetch(step, match == nil ? nil : LinkPreviewProviders.endpointHosts) else { return true }
                     got = LinkPreviewProviders.merge(got, LinkPreviewProviders.parse(step.kind, body: answer.body, url: answer.url, provider: match?.provider))
                     if !got.title.isEmpty || !got.summary.isEmpty {
-                        progress.set(LinkPreview(url: link, title: got.title, summary: got.summary, site: got.site))
+                        progress.set(LinkPreviewFetcher.preview(link, from: got))
                     }
                     return true
                 }
                 while i < steps.count, !LinkPreviewProviders.complete(got) {
                     guard await next() else { return nil }
                 }
-                var p = LinkPreview(url: link, title: got.title, summary: got.summary, site: got.site)
+                var p = LinkPreviewFetcher.preview(link, from: got)
                 guard !p.title.isEmpty || !p.summary.isEmpty else { return nil }
                 var tried: Set<String> = []
                 pictures: while true {
@@ -107,7 +107,7 @@ enum LinkPreviewFetcher {
                         tried.insert(candidate)
                         guard let pictureURL = URL(string: candidate),
                               let bytes = try? await network.picture(pictureURL, match?.provider),
-                              let small = thumbnail(bytes) else { continue }
+                              let small = thumbnail(bytes, maxBytes: LinkPreviewWire.imageBudget(p)) else { continue }
                         p.image = small
                         break pictures
                     }
@@ -119,6 +119,16 @@ enum LinkPreviewFetcher {
         } catch {
             return progress.get()
         }
+    }
+
+    /// The preview's text from what the steps read: the fields every app reads, and since rich previews
+    /// the author, the title to show, the full text and whether it is a video.
+    static func preview(_ link: String, from got: LinkPreviewRules.Page) -> LinkPreview {
+        LinkPreview(url: link, title: got.title, summary: got.summary, site: got.site,
+                    // The full text: what the steps read with its line breaks, else the description in
+                    // full (`summary` goes as one line of 300, `body` up to `LinkPreview.maxBody`).
+                    author: got.author.isEmpty ? nil : got.author, heading: got.heading, body: got.body ?? got.summary,
+                    video: got.video ? true : nil)
     }
 
     /// One step's answer: HTML (cut at 512 KB) or JSON (refused past 128 KB, and only as JSON).
@@ -312,20 +322,21 @@ enum LinkPreviewFetcher {
 
     /// The picture as sent: at most 300 px on its long edge, a JPEG (quality about 0.6) made
     /// from pixels only — no metadata from the original survives — and within
-    /// `LinkPreview.maxImageBytes`. Nil when it can't be made small enough or isn't a picture.
-    static func thumbnail(_ data: Data, maxEdge: Int = 300) -> Data? {
+    /// `maxBytes` (`LinkPreview.maxImageBytes`, less when a long text needs the room:
+    /// `LinkPreviewWire.imageBudget`). Nil when it can't be made small enough or isn't a picture.
+    static func thumbnail(_ data: Data, maxEdge: Int = 300, maxBytes: Int = LinkPreview.maxImageBytes) -> Data? {
         // What recipients would check, checked here BEFORE anything is decoded: one of the
         // allowed types (by its own header, not the server's Content-Type) and a plausible pixel
         // size (`SafeImage`). The page chooses this picture; only the formats phones make are read.
         guard data.count <= LinkPreviewRules.maxImageBytes, SafeImage.decodable(data) else { return nil }
-        for (edge, quality) in [(maxEdge, 0.6), (maxEdge, 0.45), (220, 0.45), (160, 0.4)] {
+        for (edge, quality) in [(maxEdge, 0.6), (maxEdge, 0.45), (220, 0.45), (160, 0.4), (160, 0.3), (120, 0.3)] {
             // In a generic colour space: no ICC profile of the page's own goes along (M5).
             guard let decoded = SafeImage.decode(data, maxEdge: edge), let image = SafeImage.neutralColor(decoded) else { return nil }
             let out = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
             CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { return nil }
-            if out.length <= LinkPreview.maxImageBytes { return out as Data }
+            if out.length <= min(maxBytes, LinkPreview.maxImageBytes) { return out as Data }
         }
         return nil
     }

@@ -76,10 +76,12 @@ struct MuteMenuItems: View {
     }
 }
 
-/// The small mark a muted row carries.
+/// The small mark a muted row carries. `trailing`: its inset when overlaid on a row; 0 where the
+/// row lays it out itself (`ConversationMarks`).
 struct MutedMark: View {
     let key: String
     var workspaceId: String = MuteCenter.shared.currentWorkspaceId
+    var trailing: CGFloat = 12
     @ObservedObject private var mutes = MuteCenter.shared
 
     var body: some View {
@@ -87,18 +89,30 @@ struct MutedMark: View {
             Image(systemName: "bell.slash.fill")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.white.opacity(0.4))
-                .padding(.trailing, 12)
+                .padding(.trailing, trailing)
                 .accessibilityLabel("Muted")
         }
     }
 }
 
+/// A conversation row's trailing marks, side by side in the row's own layout: its mentions or
+/// unread count, then the muted bell. Laid out (not overlaid) so a long name truncates before
+/// them and the badge never sits on the bell or the row's chevron.
+struct ConversationMarks: View {
+    let scope: String
+    var body: some View {
+        HStack(spacing: 6) {
+            ConversationTrailingBadge(scope: scope)
+            MutedMark(key: scope, trailing: 0)
+        }
+        .fixedSize()
+    }
+}
+
 extension View {
-    /// A conversation row: the mute entries on long-press / right-click, and the muted mark.
+    /// A conversation row: the mute entries on long-press / right-click. The row shows its own
+    /// marks (`ConversationMarks`).
     func muteMenu(scope: String) -> some View {
         self.contextMenu { MuteMenuItems(key: scope) }
-            .overlay(alignment: .trailing) { MutedMark(key: scope) }
-            // Its mentions, or (a direct or group conversation) how many messages are unread.
-            .overlay(alignment: .trailing) { ConversationTrailingBadge(scope: scope).padding(.trailing, 24) }
     }
 }

@@ -588,7 +588,7 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                     val mentionsMe = !mine && Mentions.mentionsMe(ChatTags.parse(m.content ?: "").mentions, myId, m.authorId,
                         everyoneHonoured = Mentions.everyoneHonoured(m.authorId, everyoneAllowed, pinnedOwner), replyToMine = replyToMine)
                     MessageRow(author, m.content ?: "", mine, m.createdAt, grouped, authorId,
-                        isEdited = m.isEdited, isDeleted = m.isDeleted, replyPreview = replyPreview,
+                        isEdited = LatePreviewRule.showsEdited(EditBaseline.Key(home ?: "", m.scope, m.authorId ?: "", m.messageId), m.isEdited, m.content), isDeleted = m.isDeleted, replyPreview = replyPreview,
                         reactions = reactionsByMsg[m.messageId] ?: emptyList(), actions = actions, nameTrust = shownAuthor,
                         sendState = if (mine) sendStates[m.messageId] else null, mentionsMe = mentionsMe, mentionName = mentionName)
                 }
@@ -710,7 +710,10 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 }
                 val text = draft.trim(); if (text.isEmpty()) return@FilledIconButton
                 lastTyping = 0L
-                val outgoing = withMentions(text, if (editing == null) linkPreview.text(text, model.settings.linkPreviews) else text)
+                val carried = if (editing == null) linkPreview.text(text, model.settings.linkPreviews) else text
+                // No card yet: sending doesn't wait; the preview follows the sent message ([LatePreviewSender]).
+                val late = if (editing == null && carried == text) linkPreview.pendingAtSend(text, model.settings.linkPreviews) { LinkPreviewFetcher.preview(it, model.settings.linkPreviews) } else null
+                val outgoing = withMentions(text, carried)
                 mentionPicks.clear(); linkPreview.reset()
                 val replyTarget = replyingTo; val editTarget = editing
                 sendError = null; draft = ""; replyingTo = null; editing = null
@@ -724,7 +727,10 @@ fun ChannelView(space: RealSpace, onBack: () -> Unit, inFront: Boolean = true) {
                 model.launchJob {
                     try {
                         if (editTarget != null) c.queueChannelEdit(space.channelId, editTarget.messageId, outgoing)
-                        else c.queueChannelMessage(space.channelId, outgoing, replyTarget?.messageId, emptyList(), emptyList())
+                        else {
+                            val id = c.queueChannelMessage(space.channelId, outgoing, replyTarget?.messageId, emptyList(), emptyList())
+                            LatePreviewSender.follow(model, home ?: "", LatePreviewSender.Place.Channel(space.channelId), id, outgoing, late)
+                        }
                         withContext(Dispatchers.Main) { try { reloadLocal() } catch (_: Exception) {} }
                         Outbox.kick(model, composed = true)
                     } catch (e: Exception) {

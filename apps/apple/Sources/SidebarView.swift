@@ -411,7 +411,7 @@ struct SidebarView: View {
                                 DMRow(name: app.contacts.display(d.peerUserId, claimedName: d.name).label(for: .dmRow), selected: chat.selection == .dm(d),
                                       badge: app.contacts.display(d.peerUserId, claimedName: d.name).badge,
                                       status: app.realtime.dot(userId: d.peerUserId),
-                                      peerUserId: d.peerUserId, unread: b.highlighted)
+                                      peerUserId: d.peerUserId, unread: b.highlighted, scope: "dm:\(d.conversationId)")
                             }
                         }
                         .buttonStyle(.plain)
@@ -1032,6 +1032,8 @@ struct DMRow: View {
     var peerUserId: String? = nil
     /// Next version: something new in the conversation (the count is the row's trailing badge).
     var unread = false
+    /// The conversation (`dm:<id>`): its unread count or mentions, and the muted bell, at the end.
+    var scope: String? = nil
     @State private var hovering = false
 
     var body: some View {
@@ -1047,7 +1049,8 @@ struct DMRow: View {
                 .foregroundStyle(selected || unread ? .white : (hovering ? .white.opacity(0.9) : .white.opacity(0.7)))
                 .lineLimit(1)
             if badge != .none { TrustBadge(badge: badge, compact: true, surface: .dmRow) }
-            Spacer()
+            Spacer(minLength: 4)
+            if let scope { ConversationMarks(scope: scope) }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
         .background(

@@ -24,6 +24,28 @@ enum LinkPreviewRules {
         /// Other pictures of the same post, tried in order when `image` can't be fetched or
         /// made small enough (a provider's later answer, a post's other media, its author).
         var fallbacks: [String] = []
+        /// Who posted it, "" if not known (rich previews).
+        var author = ""
+        /// The title to show when it differs from `title` (which older apps read): "" for a post
+        /// whose `title` is only its author line; nil: `title` as it is.
+        var heading: String?
+        /// The full text, line breaks kept (`LinkPreviewRules.tidyText`); nil: `summary`.
+        var body: String?
+        /// The link is a video (its picture is the cover).
+        var video = false
+    }
+
+    /// Text that keeps its line breaks: each line's whitespace squeezed, at most one empty line in
+    /// a row, none at the ends.
+    static func tidyText(_ s: String) -> String {
+        var lines: [String] = []
+        for raw in s.replacingOccurrences(of: "\r\n", with: "\n").split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\u{2028}" || $0 == "\u{2029}" }) {
+            let line = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if line.isEmpty && (lines.last?.isEmpty ?? true) { continue }
+            lines.append(line)
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: addresses
@@ -195,8 +217,17 @@ enum LinkPreviewRules {
         var image = first(["og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"])
         if image.isEmpty, let imageSrc { image = imageSrc }
         p.image = resolvedImage(image, base: base)
+        // Rich previews: the description with its line breaks, who wrote it, and whether it is a video.
+        let body = tidyText(p.summary)
         func tidy(_ s: String) -> String { s.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
         p.title = tidy(p.title); p.summary = tidy(p.summary); p.site = tidy(p.site)
+        if body != p.summary { p.body = body }
+        // A page's `author` / `article:author` name (never an address), else its `twitter:creator` handle.
+        let named = first(["author", "article:author"])
+        if !named.isEmpty, !named.contains("://") { p.author = tidy(named) }
+        else { let creator = tidy(first(["twitter:creator"])); if creator.hasPrefix("@"), creator.count > 1, creator.count <= 40 { p.author = creator } }
+        p.video = first(["og:type"]).lowercased().hasPrefix("video") || !first(["og:video", "og:video:url", "og:video:secure_url"]).isEmpty
+            || first(["twitter:card"]).lowercased() == "player"
         return p
     }
 

@@ -19,7 +19,8 @@ import Combine
 /// The card shows above the field with its ×; a removed card's link, or one whose fetch was
 /// tried, is not fetched again for this draft; a failed fetch shows nothing. What the site
 /// learns is stated under the setting (`LinkPreviewSetting.explanation`). Sending never waits:
-/// a message carries a preview only if the card was already there.
+/// a card already there goes with the message; one still loading (or not yet started) follows it
+/// and is put on the sent message by an edit (`pendingAtSend`, `LatePreviewSender`).
 @MainActor final class ComposerLinkPreview: ObservableObject {
     /// The card that goes with the next send (fetched, not removed).
     @Published private(set) var preview: LinkPreview?
@@ -45,6 +46,12 @@ import Combine
     /// The link (== `forURL`) whose fetch already started in this draft: not again.
     private var attemptedURL: String?
     private var lastDraft = ""
+    /// The link the person typed or pasted in this draft (never one the app loaded): the only one
+    /// a send may still fetch for (`pendingAtSend`).
+    private var typedURL: String?
+    /// The fetch running for `forURL`, kept apart from `task` so a send can take it over
+    /// (`pendingAtSend`) and it goes on after the composer is reset.
+    private var inflight: (link: String, task: Task<LinkPreview?, Never>)?
 
     init(fetch: @escaping Fetch = { await LinkPreviewFetcher.preview(for: $0) }, defaults: UserDefaults = .standard,
          debounce: Duration = ComposerLinkPreview.defaultDebounce) {
@@ -91,10 +98,12 @@ import Combine
         let link = composing && LinkPreviewSetting.isOn(defaults) ? LinkPreviewWire.firstLink(in: draft) : nil
         if link != forURL {
             forURL = link
-            attemptedURL = nil
+            attemptedURL = nil; typedURL = nil
             task?.cancel(); task = nil
+            inflight?.task.cancel(); inflight = nil
             preview = nil; loadingURL = nil; scheduledURL = nil; offeredURL = nil
         }
+        if byUser, let link { typedURL = link }
         guard let link, !dismissed.contains(link), preview == nil, loadingURL == nil, attemptedURL != link else { return }
         guard Self.autoFetchAllowed(link) else {
             offeredURL = link      // only on a tap
@@ -133,7 +142,11 @@ import Combine
     private func run(_ link: String) async {
         attemptedURL = link
         loadingURL = link
-        let p = await fetch(link)
+        let fetch = self.fetch
+        let running = Task { await fetch(link) }
+        inflight = (link, running)
+        let p = await running.value
+        if inflight?.link == link { inflight = nil }
         guard !Task.isCancelled, forURL == link else { return }
         loadingURL = nil
         scheduledURL = nil
@@ -155,9 +168,123 @@ import Combine
         return LinkPreviewWire.attach(draft, p)
     }
 
+    /// Send was pressed with no card yet (owner's call: sending never waits, and the preview still
+    /// comes): the fetch for the draft's link that is running, or one started now for a link the
+    /// person typed or pasted that may be fetched without a tap (`autoFetchAllowed`). The caller
+    /// attaches its result to the sent message (`LatePreviewSender`). Nil: setting off, an edit,
+    /// no link, the card removed, a fetch that already gave nothing, a link the app loaded, or a
+    /// link with a query no provider rebuilds that "Add preview" was not tapped for.
+    func pendingAtSend(_ draft: String, composing: Bool = true) -> LatePreviewPending? {
+        guard composing, LinkPreviewSetting.isOn(defaults), preview == nil, let link = forURL,
+              LinkPreviewWire.firstLink(in: draft) == link, !dismissed.contains(link) else { return nil }
+        if let running = inflight, running.link == link {
+            inflight = nil   // the send has it now: `reset` doesn't cancel it
+            return LatePreviewPending(link: link, task: running.task)
+        }
+        guard typedURL == link, Self.autoFetchAllowed(link), attemptedURL != link else { return nil }
+        attemptedURL = link
+        let fetch = self.fetch
+        return LatePreviewPending(link: link, task: Task { await fetch(link) })
+    }
+
     func reset() {
         task?.cancel(); task = nil
+        inflight?.task.cancel(); inflight = nil; typedURL = nil
         preview = nil; loadingURL = nil; scheduledURL = nil; offeredURL = nil
         forURL = nil; attemptedURL = nil; dismissed = []; lastDraft = ""
+    }
+}
+
+/// A preview still being fetched when its message was sent (`ComposerLinkPreview.pendingAtSend`).
+struct LatePreviewPending {
+    let link: String
+    let task: Task<LinkPreview?, Never>
+}
+
+/// A preview that arrives after its message was sent goes onto that message by an edit from the
+/// sender's device, marked `late` so it isn't shown as "edited" (owner's call: "a user shouldn't
+/// have to wait for it to load before hitting send"). Pure, so the logic tests cover it.
+enum LatePreviewRule {
+    /// The edited text that carries `preview`, from the message's text as it is now: nil when the
+    /// link is no longer a link in the text (edited away), the message already has a preview, or
+    /// the preview isn't for that link. Mentions are kept.
+    static func editedText(current: String, link: String, preview: LinkPreview) -> String? {
+        guard preview.url == link else { return nil }
+        let (rest, existing) = LinkPreviewWire.separate(current)
+        guard existing == nil, rest == current else { return nil }   // no preview trailer yet, readable or not
+        let (visible, payload) = MentionCodec.decode(rest)
+        guard LinkPreviewWire.linkTokens(in: visible).contains(link) else { return nil }
+        var late = preview
+        late.late = true
+        let carried = LinkPreviewWire.attach(visible, late)
+        guard carried != visible else { return nil }
+        return MentionCodec.encode(carried, payload)
+    }
+
+    /// Did the edit that made `current` only add a preview to `previous`? Checked by the reader,
+    /// never taken from the sender's word (`late` alone proves nothing): `previous` had no preview
+    /// trailer, `current` without its preview is byte for byte `previous`, and the preview's address
+    /// is a link in that text. `previous` nil (not seen before the edit): no.
+    static func onlyAddedAPreview(previous: String?, current: String) -> Bool {
+        guard let previous else { return false }
+        let (before, hadPreview) = LinkPreviewWire.separate(previous)
+        guard hadPreview == nil, Array(before.unicodeScalars) == Array(previous.unicodeScalars) else { return false }
+        let (rest, preview) = LinkPreviewWire.separate(current)
+        guard let preview, preview.late == true, Array(rest.unicodeScalars) == Array(previous.unicodeScalars) else { return false }
+        return LinkPreviewWire.linkTokens(in: MentionCodec.decode(rest).visible).contains(preview.url)
+    }
+
+    /// "edited" under a message. Hidden only for an edit this device can see added nothing but a
+    /// late preview (`onlyAddedAPreview`, against the text it saw before the edit, `EditBaseline`).
+    /// Anything it can't check (it never saw the message unedited; it saw another edited version
+    /// first, so the preview was replaced or the text changed) shows "edited".
+    /// `key`: the message as this device knows it, never by its id alone (an id is chosen by the
+    /// sender's device and could repeat in another conversation or skwod).
+    static func showsEdited(key: EditBaseline.Key, isEdited: Bool, content: String, baseline: EditBaseline = .shared) -> Bool {
+        let seen = baseline.note(key, isEdited: isEdited, content: content)
+        guard isEdited else { return false }
+        guard seen.firstEdited == nil || Array(seen.firstEdited!.unicodeScalars) == Array(content.unicodeScalars) else { return true }
+        return !onlyAddedAPreview(previous: seen.unedited, current: content)
+    }
+}
+
+/// What this device saw of a message before it was edited, so "edited" can be hidden only for an
+/// edit it can check added nothing but a late preview (`LatePreviewRule.showsEdited`). In memory
+/// only (nothing more is stored at rest): after a restart, or for a message first seen already
+/// edited, the check can't be made and "edited" shows.
+final class EditBaseline: @unchecked Sendable {
+    /// Which message: its skwod, its conversation (`channel:<id>` / `dm:<id>`), its author and its
+    /// id. A text seen under one key is never compared with an edit under another.
+    struct Key: Hashable {
+        var skwod: String
+        var scope: String
+        var author: String
+        var id: String
+    }
+
+    private struct Seen {
+        var author: String
+        var text: String
+    }
+
+    static let shared = EditBaseline()
+    private let lock = NSLock()
+    private var unedited: [Key: Seen] = [:]
+    private var firstEdited: [Key: Seen] = [:]
+    private let limit: Int
+
+    init(limit: Int = 20_000) { self.limit = limit }
+
+    /// Notes `content` and returns the message's last unedited text and its first edited one seen,
+    /// each only if it was seen from the same author.
+    func note(_ key: Key, isEdited: Bool, content: String) -> (unedited: String?, firstEdited: String?) {
+        lock.withLock {
+            if unedited.count + firstEdited.count > limit { unedited = [:]; firstEdited = [:] }
+            let now = Seen(author: key.author, text: content)
+            if !isEdited { unedited[key] = now; firstEdited[key] = nil }
+            else if firstEdited[key] == nil { firstEdited[key] = now }
+            func same(_ s: Seen?) -> String? { s.flatMap { $0.author == key.author ? $0.text : nil } }
+            return (same(unedited[key]), same(firstEdited[key]))
+        }
     }
 }

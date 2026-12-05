@@ -33,14 +33,22 @@ enum Outbox {
     }
 
     /// Queue what was sent where it was sent (`SendOrder`). A local write: nothing is waited for.
-    static func queue(_ order: SendOrder, through client: SkwodClient) async throws {
+    /// `app`: given for what the person composed, so a preview still loading at Send follows the
+    /// new message (`LatePreviewSender`).
+    static func queue(_ order: SendOrder, through client: SkwodClient, app: AppState? = nil) async throws {
         switch order.place {
         case .channel(let id):
             if let message = order.editing { try await client.queueChannelEdit(channelId: id, messageId: message, text: order.text) }
-            else { _ = try await client.queueChannelMessage(channelId: id, text: order.text, replyToId: order.replyTo, blobIds: [], uploadIds: []) }
+            else {
+                let sent = try await client.queueChannelMessage(channelId: id, text: order.text, replyToId: order.replyTo, blobIds: [], uploadIds: [])
+                LatePreviewSender.queued(order, messageId: sent, app: app)
+            }
         case .direct(let id, let peers):
             if let message = order.editing { try await client.queueDmEdit(conversationId: id, peerUserIds: peers, messageId: message, text: order.text) }
-            else { _ = try await client.queueDm(conversationId: id, peerUserIds: peers, text: order.text, replyToId: order.replyTo, uploadIds: []) }
+            else {
+                let sent = try await client.queueDm(conversationId: id, peerUserIds: peers, text: order.text, replyToId: order.replyTo, uploadIds: [])
+                LatePreviewSender.queued(order, messageId: sent, app: app)
+            }
         }
     }
 

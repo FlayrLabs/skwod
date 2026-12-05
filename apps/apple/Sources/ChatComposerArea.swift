@@ -158,8 +158,12 @@ struct ChatComposerArea: View {
         // (Nothing is taken from the composer unless it goes out.)
         // The link preview (if any) sits before the mentions trailer (`LinkPreviewWire`); an
         // edit carries none.
-        let text = composingBanner?.isEdit == true ? draft : linkPreview.text(for: draft)
-        guard onSend(payload.isEmpty ? text : MentionCodec.encode(text, payload)) else { return }
+        let isEdit = composingBanner?.isEdit == true
+        let text = isEdit ? draft : linkPreview.text(for: draft)
+        // No card yet: sending doesn't wait. The fetch goes on and its preview is put on the sent
+        // message when it arrives (`LatePreviewSender`).
+        LatePreviewSender.arm(text == draft ? linkPreview.pendingAtSend(draft, composing: !isEdit) : nil)
+        guard onSend(payload.isEmpty ? text : MentionCodec.encode(text, payload)) else { LatePreviewSender.disarm(); return }
         mentionPayload = MentionPayload()
         linkPreview.reset()
         // Sending always goes to the bottom (now, and again when the message shows up).

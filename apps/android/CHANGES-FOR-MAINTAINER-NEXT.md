@@ -1,7 +1,86 @@
 # Requests for the Android maintainer — next Skwod version
 
-Nothing under `apps/android/` was changed for these. Each item is a request from the project
-owner, listed so that you can decide whether and how to do it in your own design.
+Two items changed code under `apps/android/` (the first two: rich link previews, wire and fetcher
+only; and a preview that is still loading at Send, behaviour only). Neither changes how anything
+looks. Nothing under `apps/android/` was changed for the others. Each of those is a request
+from the project owner, listed so that you can decide whether and how to do it in your own design.
+
+## CHANGED: rich link previews (wire and fetcher only; your card is untouched)
+
+- **Owner's ask:** "previews and thumbnails need to look more like [a popular chat app's] so we can
+  read the post without having to open the link".
+- **Owner's decision for Android:** the look of `LinkPreviewCard` (`ui/LinkPreviewViews.kt`) is
+  yours and was **not changed at all**. Only the data it receives changed, so that previews sent from
+  Android carry the full post and previews received on Android don't lose it. If you want your card
+  to show the new fields, that is your call and your design.
+- **Files changed:** `LinkPreviews.kt` (`LinkPreview`, `LinkPreviewWire`, `LinkPreviewRules.Page`,
+  `LinkPreviewRules.page`, `tidyText`), `LinkPreviewProviders.kt` (`parse`, `merge`,
+  `firstParagraphText`, new `authorLine`, `postFromXPage`, `postFromInstagramPage`),
+  `LinkPreviewFetcher.kt` (new `preview(link, got, image)`, `thumbnail(data, maxBytes)`). Tests:
+  `LinkPreviewRichTest.kt` (new), `LinkPreviewProvidersTest.kt` (checks the new fixture fields).
+  No new network host is contacted; the endpoint and image-host allowlists are unchanged.
+- **New `LinkPreview` fields** (all optional, defaults keep every existing call site working;
+  `equals`/`hashCode` include them):
+  - `author: String?`: who posted it. "Name (@handle)" for X, TikTok and Instagram, the channel
+    for YouTube, "r/sub · u/name" for Reddit, a page's `author` / `article:author` name or its
+    `twitter:creator` handle for other sites.
+  - `heading: String?`: the title to show when it differs from `title`. `""` means "this post has no
+    title of its own" (X, TikTok, Instagram, where `title` still holds the author line for older
+    apps). `null` means show `title` as before.
+  - `body: String?`: the post's full text, **line breaks kept**, up to 4000 characters. `null` means
+    use `summary` (which is unchanged: one flattened line of at most 300). `""` means no text (YouTube
+    and Reddit, where `summary` is the channel or "r/sub · u/name", which is the author line).
+  - `video: Boolean`: the link is a video and the picture is its cover (YouTube, TikTok videos, X
+    posts with a video or GIF, Instagram reels, Reddit posts with a player, pages whose `og:type` is
+    `video.*`, that have `og:video`, or whose `twitter:card` is `player`).
+- **Wire** (same `P1` trailer, same as Apple): new optional JSON keys `"a"` author, `"h"` heading,
+  `"b"` full text, `"v":1` video. `t`/`d`/`s`/`i` are written exactly as before, so a 0.55 app
+  (yours included) shows the same card it always did. `h` and `b` are only written when they
+  differ from `t`/`d`. A new key with the wrong type is ignored; it never drops the card. The
+  trailer still stays within the 16 K tags every app since 0.54 accepts: `attach` shortens the full
+  text to fit (`fitted`, measured on the escaped form, so CJK and emoji also fit). The sender's
+  thumbnail is made to fit the room the text leaves (`imageBudget`: 9 KB at most, never less than
+  4 KB; the same ≤ 300 px JPEG, two extra lower-quality steps).
+- **How to show it the way the Apple card does** (if you want to): the Apple app's
+  `LinkPreviewShown` (`apps/apple/Sources/LinkPreviewWire.swift`) is the rule:
+  `author = author ?: ""`; `title = heading ?: title`, hidden if equal to the author;
+  `text = body ?: summary`, hidden if equal to the author or the title; `video = video`. The Apple card
+  in a message shows a bar in the link colour on its left, the origin host (still the real host,
+  never `site`), the author line, the title, up to 8 lines of text with a "more"/"less" button, and the
+  picture full width with a play mark on a video's cover. The composer card stays compact.
+  Today your card shows `title` and `summary` (3 lines) as before.
+- **Reddit text posts:** the post's own text now comes from the embed page already asked for its
+  picture (`embed.reddit.com/…`, the `…-post-rtjson-content` block; `redditEmbedText`). Saved answer:
+  `apps/link-preview-fixtures/reddit-embed-text.html`.
+
+## CHANGED: a preview still loading at Send now still arrives (behaviour; owner's call for 0.55.2)
+
+- **Owner's ask:** "if I send a message before the preview loads it never shows; it should always
+  show automatically; a user shouldn't have to wait for it to load before hitting send."
+- **What happens now:** Send never waits. If the draft's link is one that would get a preview
+  automatically (typed or pasted in this draft, no query unless a provider rebuilds it, setting on,
+  card not removed) and its preview isn't ready, the message goes at once, the fetch goes on (the
+  running one is taken over, not repeated; or it starts now if the 700 ms pause hadn't ended), and
+  when it arrives the sender's device edits the sent message to carry it. The edit carries the
+  preview with `"l":1` ("late"). The mark alone proves nothing (any sender can set it), so a reader
+  hides "(edited)" only when it can check the edit (`LatePreviewRule.showsEdited`, `EditBaseline`,
+  keyed by skwod, conversation scope, author and message id, never the id alone):
+  the text it saw before the edit had no preview, the edited text without its preview is exactly
+  that text, and the preview's address is a link in it. The earlier text is kept in memory only, so
+  a message first seen already edited, or after a restart, shows "(edited)"; so does a changed text,
+  a replaced preview or a second late update. A real edit carries no preview: "(edited)" as before.
+- **Only when:** the message still exists, isn't deleted, has left the outbox (it waits up to a
+  minute), still shows the same link, and has no preview yet. Mentions are kept. One fetch, one
+  retry of the edit at most, then nothing. It runs outside the screen (`LatePreviewSender.scope`),
+  so leaving the chat doesn't stop it; if the app is killed first, the message stays without a card.
+- **Files:** `ui/LinkPreviewViews.kt` (`ComposerLinkPreview` only: `pendingAtSend`, the running fetch
+  kept outside the screen's scope; `LinkPreviewCard` untouched), new `LatePreviewSender.kt`,
+  `LinkPreviews.kt` (`late` field, `LatePreviewRule`), `ui/SpacesScreen.kt` and `ui/DmsScreen.kt`
+  (the send hands the pending preview over; "(edited)" uses `LatePreviewRule.showsEdited` with the
+  message id; no layout change). Tests: `LatePreviewTest.kt`.
+- **Older apps** receiving the late edit show the card (they read `P1` as always) and "(edited)",
+  because they don't know `"l"`.
+
 
 ## Pinch to zoom on full-screen videos (owner-requested)
 

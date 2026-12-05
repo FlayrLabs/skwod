@@ -621,6 +621,8 @@ private struct MessageRow: View {
     #if os(macOS)
     /// A long press on the Mac opens the same actions as a right-click.
     @State private var longPressMenu = false
+    /// "Add Reaction…" from the right-click menu: the quick row / full picker in a popover.
+    @State private var reactionPopover = false
     #else
     /// The long-press action sheet (iOS).
     @State private var actionSheet = false
@@ -676,12 +678,18 @@ private struct MessageRow: View {
                                    onShowReactions: { showReactors(nil) })
             }
             #else
-            .contextMenu { if !message.isDeleted { menuItems } }
+            .contextMenu { if !message.isDeleted { menuItems(react: true) } }
             #endif
             #if os(macOS)
             .onLongPressGesture(minimumDuration: 0.5) { if !message.isDeleted { longPressMenu = true } }
             .popover(isPresented: $longPressMenu, arrowEdge: .top) {
-                MessageActionsPopover { menuItems }
+                // The reactions as a row on top (a menu would stack them in a column).
+                MessageActionsPopover(mine: reactedWith, onReact: onReact == nil ? nil : { e in onReact?(message, e) }) {
+                    menuItems(react: false)
+                }
+            }
+            .popover(isPresented: $reactionPopover, arrowEdge: .top) {
+                ReactionPickerPopover(mine: reactedWith) { onReact?(message, $0) }
             }
             #endif
             .sheet(isPresented: $selecting) {
@@ -816,15 +824,26 @@ private struct MessageRow: View {
         onReact != nil || onReply != nil || onForward != nil || !message.body.isEmpty
     }
 
-    /// Long-press / right-click actions. React row first, then copy/reply/forward, then
-    /// edit/delete for your own messages.
-    @ViewBuilder private var menuItems: some View {
-        if onReact != nil {
+    /// Did I react to this message with `emoji`?
+    private func reactedWith(_ emoji: String) -> Bool {
+        message.reactionPills.contains { $0.emoji == emoji && $0.mine }
+    }
+
+    /// Long-press / right-click actions. React first, then copy/reply/forward, then
+    /// edit/delete for your own messages. `react`: include the reaction entry (the long-press
+    /// popover shows the reactions as its own row instead).
+    @ViewBuilder private func menuItems(react: Bool) -> some View {
+        if react, onReact != nil {
+            #if os(macOS)
+            // A Mac menu lays a group of emoji out as a column: open them as a row instead.
+            Button { reactionPopover = true } label: { Label("Add Reaction…", systemImage: "face.smiling") }
+            #else
             ControlGroup {
                 ForEach(quickReactions, id: \.self) { e in
                     Button(e) { onReact?(message, e) }
                 }
             }
+            #endif
         }
         if message.reactionPills.contains(where: { !$0.reactors.isEmpty }) {
             Button { showReactors(nil) } label: { Label("See Reactions", systemImage: "face.smiling") }
@@ -1372,9 +1391,27 @@ enum MessageText {
 /// The message actions as a small popover (a long press on the Mac; right-click shows the same
 /// items as a context menu).
 private struct MessageActionsPopover<Items: View>: View {
+    /// The message's reactions, as a row above the items ("+" swaps in the full grid). nil: none.
+    var mine: (String) -> Bool = { _ in false }
+    var onReact: ((String) -> Void)? = nil
     @ViewBuilder let items: Items
     @Environment(\.dismiss) private var dismiss
+    @State private var fullPicker = false
     var body: some View {
+        if fullPicker, let onReact {
+            EmojiPickerView(onPick: onReact).frame(width: 360, height: 380)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                if let onReact {
+                    QuickReactionRow(mine: mine, onPick: { onReact($0); dismiss() }, onMore: { fullPicker = true })
+                        .padding(.horizontal, 6).padding(.top, 6)
+                }
+                actions
+            }
+        }
+    }
+
+    private var actions: some View {
         VStack(alignment: .leading, spacing: 1) { items }
             // Each item highlights under the pointer and while clicked (build 55).
             .buttonStyle(.skMenuItem)

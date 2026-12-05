@@ -485,7 +485,8 @@ struct DMChatView: View {
                                mine: mine, reactionPills: reactionsByMessage[m.messageId] ?? [], createdAt: m.createdAt,
                                attachment: parsed.attachment, music: parsed.music,
                                replyToId: m.replyToId, replyPreview: replyPreview,
-                               isEdited: m.isEdited, isDeleted: m.isDeleted,
+                               isEdited: LatePreviewRule.showsEdited(key: EditBaseline.Key(skwod: home ?? "", scope: m.scope, author: m.authorId ?? "", id: m.messageId),
+                                                                 isEdited: m.isEdited, content: (m.content ?? "")), isDeleted: m.isDeleted,
                                sendState: mine ? sendStates[m.messageId] : nil, mentions: ChatTags.mentions(m.content ?? ""),
                                linkPreview: ChatTags.linkPreview(m.content ?? ""))
         }
@@ -522,7 +523,7 @@ struct DMChatView: View {
         draft = ""; sendError = nil; replyingTo = nil; editing = nil
         Task {
             do {
-                try await Outbox.queue(order, through: client)
+                try await Outbox.queue(order, through: client, app: app)
                 // Writing in a conversation is the user taking it: it now claims its id.
                 if order.editing == nil, chat.spacesWorkspaceId == order.workspaceId { chat.claimDM(convo) }
                 Outbox.kick(app, composed: true)

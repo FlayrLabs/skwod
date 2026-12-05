@@ -12,7 +12,7 @@
        every number is published. Never the -amd64/-arm64/-candidate tags: those are build
        steps. Release step: after the image is published, bump this number and deploy/image.lock
        together (RELEASE-SIGNING.md). -->
-  <Repository>ghcr.io/flayrlabs/skwod-server:58</Repository>
+  <Repository>ghcr.io/flayrlabs/skwod-server:59</Repository>
   <Registry>https://github.com/orgs/FlayrLabs/packages/container/package/skwod-server</Registry>
   <Network>bridge</Network>
   <MyIP/>

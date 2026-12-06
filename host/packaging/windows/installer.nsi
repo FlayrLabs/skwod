@@ -39,8 +39,8 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\skwod-host.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Start skwod host"
-!define MUI_FINISHPAGE_TEXT "skwod host lives in the notification area (next to the clock).$\r$\n$\r$\nThe first time you press Start server, Windows may ask whether skwod may communicate on your networks. Choose Allow: it lets your friends connect straight to this PC. If you choose Cancel, skwod still works through a relay, only slower."
+!define MUI_FINISHPAGE_RUN_TEXT "Start Skwod host"
+!define MUI_FINISHPAGE_TEXT "Skwod host lives in the notification area (next to the clock).$\r$\n$\r$\nThe first time you press Start server, Windows may ask whether $\"skwod$\" may communicate on your networks. Choose Allow: it lets your friends connect straight to this PC. If you choose Cancel, Skwod still works through a relay, only slower."
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES

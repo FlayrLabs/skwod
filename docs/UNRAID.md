@@ -1,7 +1,7 @@
 # Host Skwod on Unraid
 
 This guide is for people who have an Unraid server and have never used Docker. At the end you
-will have your own Skwod running on Unraid: a private, end-to-end encrypted group chat with voice
+will have your own Skwod server running on Unraid: a private, end-to-end encrypted group chat with voice
 and video calls, for you and your friends. Plan on about 20 minutes.
 
 **What you are setting up.** Skwod has two parts:
@@ -34,12 +34,12 @@ A few words used below:
 5. [Find the one-time admin token](#5-find-the-one-time-admin-token)
 6. [Open the admin page safely](#6-open-the-admin-page)
 7. [Start the server and become its owner](#7-start-the-server-and-become-its-owner)
-8. [Create a server and invite friends](#8-create-a-server-and-invite-friends)
+8. [Create a skwod and invite friends](#8-create-a-skwod-and-invite-friends)
 9. [Voice and video calls](#9-voice-and-video-calls)
 10. [Updating](#updating)
 11. [Backups](#backups)
 12. [Moving to another box](#moving-to-another-box)
-    - [Moving your Skwod from a Mac to Unraid](#moving-your-skwod-from-a-mac-to-unraid)
+    - [Moving your server from a Mac to Unraid](#moving-your-server-from-a-mac-to-unraid)
 13. [Troubleshooting](#troubleshooting)
 14. [Check that the image is the signed one](#check-that-the-image-is-the-signed-one)
 15. [Automatic updates with `latest`](#automatic-updates-with-latest)
@@ -128,8 +128,8 @@ right for almost everyone.**
 
 **Which settings to choose before Apply:** whether you want the admin page on your home network
 (**Admin page access** `lan` plus an **Admin password**, and **Admin page port** `3477`), public
-relays, and adding devices by QR. Your server's name and who may join are chosen later, in the app:
-server names are end-to-end encrypted, so the server never sees them, and every invite the admin
+relays, and adding devices by QR. Your skwods' names and who may join are chosen later, in the app:
+skwod names are end-to-end encrypted, so the server never sees them, and every invite the admin
 page makes needs your approval in the app.
 
 ## 4. Press Apply
@@ -259,7 +259,7 @@ person to sign up with it becomes the **owner**.
    admin page. Or copy the link (**Copy invite**), send it to yourself, and tap **Paste**.
    Tapping the link itself also opens the app with the link filled in.
 3. The app shows **Host key …** and *"This is the owner's one-time setup link, not an invite:
-   whoever signs up with it first becomes the owner of this Skwod. Don't send it to friends."*
+   whoever signs up with it first becomes the owner of this server. Don't send it to friends."*
 4. Choose a **Username** (3–32 characters: a–z, 0–9 and `_`) and a **Password** (at least 8
    characters).
 5. Tap **Create account**. It shows *"Finding your host…"* for a moment, then you're in. You are
@@ -280,15 +280,15 @@ on Unraid.
 1. Install Skwod and open it. Leave it on **Sign up**.
 2. Under **Invite link from your host**, tap **Scan QR** and point the camera at the admin page,
    or tap **Paste**. It says *"This is the owner's one-time setup link, not an invite: whoever
-   signs up with it first becomes the owner of this Skwod. Don't send it to friends."*
+   signs up with it first becomes the owner of this server. Don't send it to friends."*
 3. Enter a **Username** and **Password**, then tap **Create account**.
 4. Save your recovery key when asked, as above.
 
 ### Already using Skwod with someone else's server?
 
-Each Skwod is separate and has its own account. In the app, open your profile and tap **Add a
-skwod** (Android: **Add a Skwod**). On a Mac or Android you can also use the **Join or host a
-Skwod** tile in the left rail. You get the same **Sign up** form; use your server's invite there.
+Each server is separate and has its own account. In the app, open your profile and tap **Add a
+server** (Android: **Add a Skwod**). On a Mac you can also use the **Join or host a server** tile
+in the left rail (Android: **Join or host a Skwod**). You get the same **Sign up** form; use your server's invite there.
 
 ### Optional: turn on adding a device by QR code
 
@@ -305,7 +305,7 @@ If you don't see that setting (you installed Skwod before it was added to the te
 click **Add** and **Apply**.
 
 To use it: on a signed-in device, open **Profile → Devices → Manage… → Add a device**. On the new
-device, tap **Scan from your other device**, check the Skwod and username it names, then pick the
+device, tap **Scan from your other device**, check the server and username it names, then pick the
 matching emoji on the signed-in device. Only approve a device that's in front of you, and only scan
 a code from your own device: a code from someone else would add the new device to *their* account.
 How it works, and what it can't protect against, is in
@@ -313,23 +313,24 @@ How it works, and what it can't protect against, is in
 
 To turn it off again, set it back to `false` and **Apply**.
 
-## 8. Create a server and invite friends
+## 8. Create a skwod and invite friends
 
-In Skwod, a **server** is a group with its own channels and members, and your Skwod can hold
+In the app, a **skwod** is a group with its own channels and members, and your server can host
 several. Create one before you invite anyone.
 
-**Create a server:**
+**Create a skwod:**
 
-- **iPhone:** tap your Skwod's name with the **›** at the top, then **Create a server**.
-- **Mac:** click **Create a server** in the middle of the window (or the **+** in the left rail).
-- **Android:** tap **Create a server** on the empty screen (or the **+** in the rail).
+- **iPhone:** tap your server's name with the **›** at the top, then **Create a skwod**.
+- **Mac:** click **Create a skwod** in the middle of the window (or the **+** in the left rail).
+- **Android:** tap **Create a server** on the empty screen (or the **+** in the rail). Android
+  still calls a skwod a *server*; it moves to the new names in a later update.
 
-Give it a **Server name**, keep **general** as the **First channel**, and tap **Create encrypted
-server** (Android: **Create**).
+Give it a **Skwod name**, keep **general** as the **First channel**, and tap **Create encrypted
+skwod** (Android: **Create**).
 
 **Invite a friend:**
 
-1. Open the server's menu and choose **Invite people**. On iPhone you can also tap the person
+1. Open the skwod's menu and choose **Invite people**. On iPhone you can also tap the person
    **+** icon next to Search.
 2. Pick one:
    - **Shareable code (needs your approval)**: the safe default. The friend asks to join, and
@@ -346,7 +347,7 @@ server** (Android: **Create**).
    own.
 
 Invites last 7 days, and you can **Revoke** any of them from **Active invites**. The admin page's
-**New invite** button also makes a friend invite (needs approval), once you have created a server.
+**New invite** button also makes a friend invite (needs approval), once you have created a skwod.
 
 The admin page isn't needed day to day. Everything else happens in the app.
 
@@ -366,10 +367,10 @@ internet. Calls travel through the same encrypted connection as chat, over the o
   server stops, the page says **Starting…** or **Off** with the reason, and Skwod keeps trying to
   start it again by itself (after 2 seconds at first, at most a minute apart). You don't need to
   restart the container.
-- **There is nothing to set up.** If somebody saved another call server for this Skwod earlier
+- **There is nothing to set up.** If somebody saved another call server for this server earlier
   (the app's *Turn on voice & video* panel did that), calls use that one and the built-in one
   stays off. The admin page then says **On, through** and its name. To go back, open the Skwod app
-  as the owner → **Skwod settings** → **Use this Skwod's own call server**. Only the owner can,
+  as the owner → **Server settings** → **Use the built-in call server**. Only the owner can,
   from their own device.
 
 ## Updating
@@ -460,9 +461,9 @@ Your data, address and invites stay the same either way.
 
 ## Backups
 
-Everything your Skwod **is** lives in `/mnt/user/appdata/skwod`: the encrypted messages, the
+Everything your server **is** lives in `/mnt/user/appdata/skwod`: the encrypted messages, the
 attachments, and `p2p.key`, the key that *is* your server's address. **If you lose this folder,
-your Skwod is gone,** and every invite and member with it.
+your server is gone,** and every invite and member with it.
 
 **The simplest way:** install **Appdata Backup** from the **Apps** tab and include the `skwod`
 folder. It stops the container briefly while it copies, which is the safe way to copy it.
@@ -497,7 +498,7 @@ into one file locked with a passphrase, which you can safely keep off-site:
    ```
 
 `--user 99:100` matters: without it the command runs as the container's start-up user, which
-may not look inside the data folder, and it fails with *"there is no skwod in /data"*. (Use your
+may not look inside the data folder, and it fails with *"there is no Skwod server in /data"*. (Use your
 **Run as** value if you changed it.) Without the passphrase **nobody** can open the file, you included. The **User Scripts** plugin
 (Apps tab) can run step 2 every night.
 
@@ -506,13 +507,13 @@ newest seven kept. That copy is on the same disk, so it doesn't replace a real b
 
 ## Moving to another box
 
-Move the data folder and it's the **same** Skwod on the new box: same address, same invites,
+Move the data folder and it's the **same** server on the new box: same address, same invites,
 same members. Nobody has to be invited again.
 
 **From one Unraid box to another:**
 
 1. On the **old** box, stop the container (Docker tab → icon → **Stop**). **Keep it stopped**
-   from now on. Two copies of the same Skwod must never run at the same time.
+   from now on. Two copies of the same server must never run at the same time.
 2. With the container stopped, copy the whole `/mnt/user/appdata/skwod` folder (for example to
    a share, then to the new box). Because the container is stopped, nothing can change while
    you copy. (An encrypted backup also works, but `docker exec` needs the container running:
@@ -523,8 +524,8 @@ same members. Nobody has to be invited again.
      click **Apply**.
    - **If you made an encrypted backup:** copy the `.skwodbackup` file to the new box, for
      example to `/mnt/user/backups/skwod/`, and run this in the new box's Terminal. The
-     target folder must not hold a Skwod yet (if it does, add `--replace`, which sets it aside).
-     Use the same image as the template's **Repository** (here `:60`): the restored Skwod must
+     target folder must not hold a server yet (if it does, add `--replace`, which sets it aside).
+     Use the same image as the template's **Repository** (here `:60`): the restored server must
      be started by the same version or a newer one:
 
      ```sh
@@ -546,24 +547,24 @@ If the restore brought back people or devices you had removed since the backup, 
 
 **From the Skwod Mac app:** see the next section.
 
-## Moving your Skwod from a Mac to Unraid
+## Moving your server from a Mac to Unraid
 
-Started your Skwod on a Mac and want it on an always-on Unraid box now? You can move it
-**without losing anything**. Every message, member, server, channel and invite comes along, and
+Started your server on a Mac and want it on an always-on Unraid box now? You can move it
+**without losing anything**. Every message, member, skwod, channel and invite comes along, and
 the move keeps its **address** (its key), so your friends don't need new invites.
 
-> **The one rule: never run both at once.** Your Skwod's address is its key, and the key moves
+> **The one rule: never run both at once.** Your server's address is its key, and the key moves
 > with it. If the Mac and the Unraid box both run it, friends' apps reach whichever one answers
 > first. Some messages then land on one copy and some on the other, and the two copies never
 > merge. So the Mac's server is switched **off** before the Unraid one starts, and stays off.
 
 **Before you start:**
 
-- Tell your group that the Skwod will be down for a few minutes, and that everyone will have to
+- Tell your group that the server will be down for a few minutes, and that everyone will have to
   **sign in once more** afterwards with their username and password. Make sure they know their
   password. Their messages stay on their phones; nothing else changes.
 - **Save your own recovery key** if you haven't yet (in the app: your profile → recovery key).
-  Your phone keeps everything, but the Mac app's own entry for this Skwod gets replaced (see
+  Your phone keeps everything, but the Mac app's own entry for this server gets replaced (see
   [What your friends notice](#what-your-friends-notice)).
 
 ### On the Mac: switch the server off, then export
@@ -614,9 +615,9 @@ Stop first, then export. That way nothing can be posted after the backup is made
 
    It downloads the server image the first time (a minute), then ends with a short report. It
    refuses, and changes nothing, if the passphrase is wrong or if `/mnt/user/appdata/skwod`
-   already holds a skwod.
+   already holds a server.
 9. Back on the template page, click **Apply**. The container takes over the restored folder (it
-   fixes the file owner by itself) and **starts serving right away**. A Skwod that already has an
+   fixes the file owner by itself) and **starts serving right away**. A server that already has an
    owner doesn't wait for the Start button.
 10. Check it: open the admin page ([steps 5–6](#5-find-the-one-time-admin-token)). It should say
     **Running**, with your **Members** count, **Voice and video: On** and **Reachable by invite:
@@ -624,16 +625,16 @@ Stop first, then export. That way nothing can be posted after the backup is made
 
 ### What your friends notice
 
-- The Skwod is unreachable for the few minutes between **Stop server** on the Mac and **Apply**
+- The server is unreachable for the few minutes between **Stop server** on the Mac and **Apply**
   on Unraid. Then their apps reconnect by themselves, to the same address.
 - **Everyone is signed out once.** A restore deliberately ends every session. Each person opens
   the app, sees the sign-in screen, and signs in with their **username and password**. Their
-  chat history, servers and channels are all still there.
+  chat history, skwods and channels are all still there.
 - **Invites keep working.** Links you sent before the move point to the same address and still
   work (until they expire as usual).
 - **You, on the Mac**: the Mac app reached its own server through a local address, which now
-  has nothing behind it. Sign in to the Unraid Skwod from the Mac like any member: open your
-  profile → **Add a skwod**, choose **Log in**, paste the server's invite or address (from the
+  has nothing behind it. Sign in to the Unraid server from the Mac like any member: open your
+  profile → **Add a server**, choose **Log in**, paste the server's invite or address (from the
   Unraid admin page, or any invite), and use your owner username and password. The Mac then
   counts as a new device of your account. Keep the old entry until the new one shows your
   history (your recovery key brings it back if it doesn't). Your phones are not affected; they
@@ -710,7 +711,7 @@ look:
 
 | The app says | What it means | What to do |
 |---|---|---|
-| Voice is off on this Skwod | The call server isn't running | The admin page says why next to **Voice and video**; run the check below |
+| Voice is off on this server | The call server isn't running | The admin page says why next to **Voice and video**; run the check below |
 | Voice is starting | It's being started, or started again | Wait a minute |
 | Couldn't reach the host | The app didn't reach your server at all | Same as *Friends can't connect*, above |
 | The host didn't open the call | The app reached your server, and the server said no | See [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call), below |
@@ -792,13 +793,13 @@ the person asking isn't signed in as a member any more.
    [Updating from an older template](#updating-from-an-older-template). Check that
    **Connection port (UDP)** is `47474`, and that the admin page is published on
    `127.0.0.1:3477` (the **Admin page port**, or `-p 127.0.0.1:3477:3477` in
-   Extra Parameters on an older template), then **Apply**. The data folder doesn't change: same Skwod, same invites, same members.
+   Extra Parameters on an older template), then **Apply**. The data folder doesn't change: same server, same invites, same members.
 
    If you keep it on the other container's network anyway, restart Skwod every time that
    container restarts, and publish UDP `47474` on that container.
 3. **Try again.** After a change, wait until the admin page says **Voice and video: On**, then
    start the call again. If it still says *"The host didn't open the call"*, ask that person to
-   sign out of this Skwod and back in (their session may have ended), and tell us what the safe
+   sign out of this server and back in (their session may have ended), and tell us what the safe
    check above printed.
 
 ### Network Type Host or br0
@@ -834,7 +835,7 @@ message about the data folder's owner, and the container stops by itself).
 **"Out of memory", or the container keeps restarting.** It's capped at 768 MB. Make sure the box
 has that much free memory. You can raise `--memory=768m` in Extra Parameters.
 
-**Starting over (reset).** **This deletes your Skwod for good:** every message, member and
+**Starting over (reset).** **This deletes your server for good:** every message, member and
 invite. Your friends would need new invites to a new server. Only do this if you're sure, or if
 you never invited anyone.
 1. Stop the container.

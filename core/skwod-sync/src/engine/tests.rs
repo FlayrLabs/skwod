@@ -4753,3 +4753,141 @@ fn a_voice_media_key_is_random_per_call_never_derived_from_public_values() {
         assert_ne!(key, &first, "{what} gave the same media key");
     }
 }
+
+// ---- channel key audience: readers only ----
+
+/// A member who may no longer READ a channel (role change, override) is left out of the host's
+/// scoped answer while the member list still names them. The next key sync rotates (they held
+/// the current key), forgets when they were keyed — so a retry request from them can never
+/// reach back into the time they could not read — and does NOT strike them off the roster: they
+/// are still a member, and keep every other channel.
+#[tokio::test]
+async fn losing_read_access_rotates_without_removing_the_member() {
+    let mock = Mock::start(|_, path| match path {
+        p if p.starts_with("/api/e2ee/member-devices?server_id=srv&channel_id=c&need=read") => (200, serde_json::json!({ "devices": [], "channel_id": "c", "need": "read" })),
+        "/api/servers/srv/members" => (200, serde_json::json!({ "members": [{ "user_id": "bob", "username": "bob" }] })),
+        _ => (404, serde_json::json!({})),
+    });
+    let mut alice = mock.engine("alice", "a1");
+    alice.rosters.insert("srv".into(), trust::Roster { members: ["alice".to_string(), "bob".to_string()].into_iter().collect(), ..trust::Roster::default() });
+    let scope = "channel:c";
+    let old = alice.ensure_send_key(scope).unwrap();
+    let bob = addr("bob", "b1");
+    alice.send_keys.get_mut(scope).unwrap().holders.insert(bob.clone());
+    let keyed = format!("{scope}|{}", bob.name().unwrap());
+    alice.acct.keyed_at.insert(keyed.clone(), 1);
+
+    assert!(alice.sync_channel_key("c", "srv").await.unwrap(), "the key bob holds is rotated");
+    assert_ne!(alice.send_key_id(scope).unwrap(), old);
+    assert!(alice.send_keys[scope].holders.is_empty());
+    assert!(!alice.acct.keyed_at.contains_key(&keyed), "when bob was keyed no longer counts");
+    assert!(alice.rosters["srv"].members.contains("bob"), "a member who lost one channel is still a member");
+    let asked: Vec<String> = mock.take().into_iter().map(|(_, p)| p).collect();
+    assert!(asked.iter().any(|p| p.starts_with("/api/e2ee/member-devices?server_id=srv&channel_id=c&need=read")), "{asked:?}");
+    assert!(!asked.iter().any(|p| p == "/api/e2ee/member-devices?server_id=srv"), "no unscoped list for a key send once a roster exists: {asked:?}");
+}
+
+/// If the member list cannot be read while someone who held the key is missing from the
+/// readers, nothing is decided: an error (retried), no rotation skipped, nobody struck off.
+#[tokio::test]
+async fn a_member_list_that_cannot_be_read_strikes_nobody() {
+    let mock = Mock::start(|_, path| match path {
+        p if p.starts_with("/api/e2ee/member-devices?server_id=srv&channel_id=c") => (200, serde_json::json!({ "devices": [], "channel_id": "c" })),
+        _ => (500, serde_json::json!({})),
+    });
+    let mut alice = mock.engine("alice", "a1");
+    alice.rosters.insert("srv".into(), trust::Roster { members: ["alice".to_string(), "bob".to_string()].into_iter().collect(), ..trust::Roster::default() });
+    alice.ensure_send_key("channel:c").unwrap();
+    alice.send_keys.get_mut("channel:c").unwrap().holders.insert(addr("bob", "b1"));
+    assert!(alice.sync_channel_key("c", "srv").await.is_err());
+    assert!(alice.rosters["srv"].members.contains("bob"));
+    assert!(alice.send_keys["channel:c"].holders.contains(&addr("bob", "b1")), "nothing was sent under a key that could not be checked");
+}
+
+/// The first look at a server takes the WHOLE member list as the roster baseline, even when the
+/// first key sync is for a private channel: the members who cannot read it are not held as
+/// strangers. An answer about another channel is refused.
+#[tokio::test]
+async fn the_roster_baseline_is_the_server_not_one_channel() {
+    let mock = Mock::start(|_, path| match path {
+        "/api/e2ee/member-devices?server_id=srv" => (200, serde_json::json!({ "devices": [
+            { "user_id": "bob", "device_id": "b1", "identity_key": B64.encode(SignalStore::generate().identity_key()), "delivery_key": B64.encode([7u8; 32]) },
+            { "user_id": "carol", "device_id": "c1", "identity_key": B64.encode(SignalStore::generate().identity_key()), "delivery_key": B64.encode([7u8; 32]) },
+        ] })),
+        p if p.starts_with("/api/e2ee/member-devices?server_id=srv&channel_id=private") => (200, serde_json::json!({ "devices": [], "channel_id": "private" })),
+        p if p.starts_with("/api/e2ee/member-devices?server_id=srv&channel_id=other") => (200, serde_json::json!({ "devices": [], "channel_id": "private" })),
+        _ => (404, serde_json::json!({})),
+    });
+    let mut alice = mock.engine("alice", "a1");
+    alice.sync_channel_key("private", "srv").await.unwrap();
+    let roster = &alice.rosters["srv"];
+    assert!(roster.members.contains("bob") && roster.members.contains("carol"), "{:?}", roster.members);
+    assert!(roster.held.is_empty());
+    assert!(matches!(alice.sync_channel_key("other", "srv").await, Err(EngineError::Protocol(_))), "an answer about another channel");
+}
+
+/// A whole-server sync skips a channel the host says this account may not read (403) instead
+/// of stopping there; any other failure still stops it.
+#[test]
+fn whole_server_sync_skips_only_refused_channels() {
+    let forbidden = EngineError::from(ClientError::Status { status: 403, body: "{}".into(), retry_after: None });
+    assert!(matches!(skip_unreadable(Err(forbidden)), Ok(false)));
+    let failed = EngineError::from(ClientError::Status { status: 500, body: "{}".into(), retry_after: None });
+    assert!(skip_unreadable(Err(failed)).is_err());
+    assert!(matches!(skip_unreadable(Ok(true)), Ok(true)));
+}
+
+/// A retry request (`RetryRequest` for a channel) is answered only for a device the host lists
+/// among the channel's READERS now. A member who once held our key (still on the roster, still
+/// cleared in the channel, with a key time) but may no longer read it is not answered at all;
+/// the same device, listed as a reader, is (the control).
+#[tokio::test]
+async fn a_retry_request_is_answered_only_for_a_current_reader() {
+    let bob_store = SignalStore::generate();
+    let bob = addr("bob", "b1");
+    for listed in [false, true] {
+        let row = serde_json::json!({ "user_id": "bob", "device_id": "b1", "identity_key": B64.encode(bob_store.identity_key()), "delivery_key": B64.encode([7u8; 32]) });
+        let devices = if listed { serde_json::json!([row]) } else { serde_json::json!([]) };
+        let mock = Mock::start(move |_, path| match path {
+            p if p.starts_with("/api/e2ee/member-devices?server_id=srv&channel_id=c&need=read") => (200, serde_json::json!({ "devices": devices.clone(), "channel_id": "c", "need": "read" })),
+            _ => (404, serde_json::json!({})),
+        });
+        let mut alice = mock.engine("alice", "a1");
+        pin(&mut alice, &bob, &bob_store.identity_key());
+        alice.channel_servers.insert("c".into(), "srv".into());
+        let scope = "channel:c";
+        let mut roster = trust::Roster { members: ["alice".to_string(), "bob".to_string()].into_iter().collect(), ..trust::Roster::default() };
+        roster.cleared.insert(scope.to_string(), [bob.clone()].into_iter().collect());
+        alice.rosters.insert("srv".into(), roster);
+        alice.ensure_send_key(scope).unwrap();
+        alice.send_keys.get_mut(scope).unwrap().holders.insert(bob.clone());
+        alice.acct.keyed_at.insert(format!("{scope}|{}", bob.name().unwrap()), 1);
+        mock.take();
+
+        let local = alice.local().unwrap();
+        alice.on_retry_request(&local, &bob, Some("c".into()), vec!["m1".into()]).await;
+        let scoped = mock.take().iter().filter(|(_, p)| p.starts_with("/api/e2ee/member-devices?server_id=srv&channel_id=c")).count();
+        if listed {
+            assert!(!alice.send_keys[scope].holders.contains(&bob), "a current reader's request was not taken up");
+            assert!(scoped >= 2, "the key was not re-synced for a current reader ({scoped})");
+        } else {
+            assert!(alice.send_keys[scope].holders.contains(&bob), "a non-reader's request went past the gate");
+            assert_eq!(scoped, 1);
+        }
+    }
+}
+
+/// An older host ignores `channel_id` and answers with every member and no echo: the answer is
+/// taken (the audience every build before this one used), so a new app keeps working there.
+#[tokio::test]
+async fn an_older_host_without_the_echo_still_works() {
+    let row = serde_json::json!({ "user_id": "bob", "device_id": "b1", "identity_key": B64.encode(SignalStore::generate().identity_key()), "delivery_key": B64.encode([7u8; 32]) });
+    let mock = Mock::start(move |_, path| match path {
+        p if p.starts_with("/api/e2ee/member-devices?server_id=srv") => (200, serde_json::json!({ "devices": [row.clone()] })),
+        _ => (404, serde_json::json!({})),
+    });
+    let mut alice = mock.engine("alice", "a1");
+    let listed = alice.fetch_channel_devices("srv", "c", KeyAudience::Read).await.unwrap();
+    assert_eq!(listed, [addr("bob", "b1")]);
+    assert!(alice.sync_channel_key("c", "srv").await.is_ok());
+}

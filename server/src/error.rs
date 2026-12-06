@@ -96,7 +96,7 @@ impl From<sqlx::Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if let ApiError::VoiceOff { starting, reason } = self {
-            let (error, code) = if starting { ("voice is starting on this skwod", "voice_starting") } else { ("voice is off on this skwod", "voice_off") };
+            let (error, code) = if starting { ("voice is starting on this server", "voice_starting") } else { ("voice is off on this server", "voice_off") };
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": error, "code": code, "reason": reason }))).into_response();
         }
         if let ApiError::ResetPending(completes_at) = self {
@@ -119,7 +119,7 @@ impl IntoResponse for ApiError {
             let mb = max_upload_bytes / (1024 * 1024);
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({ "error": format!("that file is too large for this skwod: the host allows up to {mb} MB per file"), "max_upload_bytes": max_upload_bytes })),
+                Json(json!({ "error": format!("that file is too large for this server: the host allows up to {mb} MB per file"), "max_upload_bytes": max_upload_bytes })),
             )
                 .into_response();
         }

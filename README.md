@@ -5,9 +5,12 @@ server is a machine one of you owns. Channels, direct messages, attachments, a f
 and voice and video calls — on iOS, macOS and Android, over one shared Rust core.
 
 This repository is Skwod's open-source encryption core and server: everything needed to check
-how messages are encrypted and to run a Skwod yourself. The apps are not in it (see
+how messages are encrypted and to run your own server. The apps are not in it (see
 [Getting the apps](#getting-the-apps)). (A checkout that does have `apps/` is the team's
 full-source tree; the apps' build notes are in `apps/README.md` there.)
+
+Two words in the apps: a **server** is the hosted instance you sign in to, and a **skwod** is a
+group on a server with its own channels, roles and members. One server can host several skwods.
 
 There is no central Skwod service. Someone in the group presses **Start server** on a Mac, a home
 server or a VPS and sends the others an invite link. The server stores ciphertext, public keys and
@@ -64,7 +67,7 @@ updates are signed, and the gaps. In short:
 
 Found a vulnerability? Please report it privately — see [`SECURITY.md`](SECURITY.md).
 
-## Hosting a Skwod
+## Hosting a server
 
 [`docs/SELF-HOSTING.md`](docs/SELF-HOSTING.md) covers each way and says plainly which were
 verified and which were not:

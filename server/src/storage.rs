@@ -40,8 +40,8 @@ pub const MESSAGE_BODY_LIMIT: usize = 512 * 1024;
 pub const SMALL_BODY_LIMIT: usize = 64 * 1024;
 
 const RECOUNT_AFTER_MS: i64 = 60 * 60 * 1000;
-const FULL: &str = "this skwod's host is almost out of disk space, so it is not accepting new messages right now";
-const OVER_QUOTA: &str = "you have used all of your message storage on this skwod; delete some messages, or ask the host for more";
+const FULL: &str = "this server is almost out of disk space, so it is not accepting new messages right now";
+const OVER_QUOTA: &str = "you have used all of your message storage on this server; delete some messages, or ask the host for more";
 
 /// Account → (bytes stored, when that was last summed from the database).
 #[derive(Clone, Default)]

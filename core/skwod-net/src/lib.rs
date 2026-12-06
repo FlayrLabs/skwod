@@ -61,7 +61,7 @@ pub enum NetError {
     Unreachable(String),
     #[error("p2p i/o error: {0}")]
     Io(String),
-    #[error("voice is not available on this skwod")]
+    #[error("voice is not available on this server")]
     VoiceUnavailable,
     /// The loopback port the call's media needs is taken on this device.
     #[error("another call holds this device's media port")]

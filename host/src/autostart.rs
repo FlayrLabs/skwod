@@ -34,7 +34,7 @@ pub fn desktop_exec_quote(path: &str) -> String {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn desktop_entry(exe: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=skwod host\nComment=Host your skwod server\nExec={} --background\nIcon=skwod-host\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName=Skwod host\nComment=Host your Skwod server\nExec={} --background\nIcon=skwod-host\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
         desktop_exec_quote(&exe.to_string_lossy())
     )
 }

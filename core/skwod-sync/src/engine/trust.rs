@@ -804,13 +804,18 @@ impl Engine {
     }
 
     /// The membership gate for key distribution: which of `devices` (what the server says the
-    /// members' devices are) may receive our key for `scope` in `server_id`.
+    /// devices of this key's audience are — a channel's readers, a call's participants) may
+    /// receive our key for `scope` in `server_id`.
     pub(super) async fn admit(&mut self, server_id: &str, scope: &str, devices: Vec<DeviceAddress>) -> Vec<DeviceAddress> {
         let local_user = self.user_id.clone().unwrap_or_default();
         let users: BTreeSet<String> = devices.iter().filter(|d| d.user_id != local_user).map(|d| d.user_id.clone()).collect();
-        if !self.rosters.contains_key(server_id) {
-            // First look at this server from this device (we just joined, or this is the first
-            // build that keeps a roster): the members listed now are the baseline.
+        // First look at this server from this device (we just joined, or this is the first build
+        // that keeps a roster): the baseline is the server's WHOLE member list, not `devices`.
+        // Those may be one channel's audience; taking them as the baseline would hold every
+        // member who cannot read that channel as an unapproved stranger everywhere else. Only if
+        // that list cannot be read are the members listed now the baseline, as before: a
+        // smaller baseline holds more people, it never keys anyone extra.
+        if self.ensure_roster(server_id).await.is_err() && !self.rosters.contains_key(server_id) {
             let mut roster = Roster { members: users.clone(), ..Roster::default() };
             roster.members.insert(local_user);
             self.baseline_without_requests(server_id, &mut roster);

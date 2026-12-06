@@ -23,7 +23,7 @@ key is its address ([P2P.md](P2P.md)).
 
 
 1. Open the Skwod Mac app → **Start a server**.
-2. Type the name you want in your Skwod and click **Start server**. The app runs the bundled server
+2. Type the name you want on your server and click **Start server**. The app runs the bundled server
    and the bundled voice/video server (LiveKit, loopback only), and signs you in as the owner —
    there is no code to copy and no password to invent (one is generated and kept in your Keychain;
    the invite panel can show it if you want to sign in on your phone too).
@@ -43,9 +43,9 @@ connection goes through a relay (slower). Change it later in System Settings →
 Invites stay valid across restarts, network changes and moving house. Back up the data folder if
 you want to keep the same address on a new Mac; losing it means a new address and new invites.
 
-**When your Mac is off or asleep, your Skwod is offline.** Members see "Host is offline", can still
+**When your Mac is off or asleep, your server is offline.** Members see "Host is offline", can still
 read what is already on their device, and reconnect by themselves when the Mac is back. Under
-**Start a server → Keep it running** (the same screen is **Server settings** once it runs):
+**Start a server → Keep it running** (the same screen is **Hosting settings** once it runs):
 
 - **Keep this Mac awake while hosting** — on by default while the Mac is plugged in, off on
   battery unless you switch it on. It stops the Mac going to sleep by itself; the screen can still
@@ -65,7 +65,7 @@ never held up by that question.
 
 **Updates ask while you are hosting.** Skwod normally installs a downloaded update when you quit.
 While the server is running it never relaunches for an update on its own: you get "An update is
-ready. Installing it restarts your Skwod server — members will be offline for about a minute." with
+ready. Installing it restarts your server — members will be offline for about a minute." with
 **Install now** / **Later**, and the server comes back by itself after the relaunch.
 
 **The port.** The app talks to its own server on this Mac at `127.0.0.1:4820`. If another program
@@ -82,8 +82,8 @@ then only friends who can reach your Mac directly can connect (docs/P2P.md, `pub
 
 > Earlier builds reached a Mac host through a Cloudflare tunnel (a `trycloudflare.com` address, or
 > your own domain). That is gone: the app no longer bundles or talks to anything from Cloudflare.
-> Members of such a Skwod keep their account — the host sends them a new `skwod://` invite, they
-> paste it under **Log in**, and the app recognises the Skwod by its pinned key and switches over
+> Members of such a server keep their account — the host sends them a new `skwod://` invite, they
+> paste it under **Log in**, and the app recognises the server by its pinned key and switches over
 > without signing in again.
 
 ---
@@ -117,7 +117,7 @@ docker compose logs skwod     # "One-time admin token: XXXXX-XXXXX-XXXXX-XXXXX"
 `SKWOD_IMAGE` is required; the compose file has no default and refuses to start without it.
 `skwod init` writes and starts this same file, so it needs `SKWOD_IMAGE` in its environment too.
 
-**Which image, and why by digest.** The server holds your skwod's keys, so the image is as
+**Which image, and why by digest.** The server holds its own keys, so the image is as
 trusted as the server itself. Two safe choices:
 
 - **The image you built** (above). You are the publisher; nothing more to check.
@@ -150,7 +150,7 @@ trusted as the server itself. Two safe choices:
   the signature ([UNRAID.md](UNRAID.md#automatic-updates-with-latest)).
 
 **The admin page is on this machine only.** The compose file publishes port 3477 on
-`127.0.0.1`, not on your LAN. The page is plain HTTP, and until the skwod has an owner it shows
+`127.0.0.1`, not on your LAN. The page is plain HTTP, and until the server has an owner it shows
 the owner setup code — anyone who could watch your Wi-Fi (or a compromised gadget on it) could
 read that and become the owner first. On the box itself open `http://127.0.0.1:3477`. From
 another computer, tunnel over SSH and use the same address:
@@ -178,7 +178,7 @@ Then, on the box or through the SSH tunnel:
    for a new one.
 2. Press **Start server**. You get an invite with a QR code.
 3. Open the invite on **your own phone first** — the first person in becomes the owner.
-4. Create a space in the app, then press **New invite** on the page (or invite from the app) for
+4. Create a skwod in the app, then press **New invite** on the page (or invite from the app) for
    each friend. Friends ask to join; you approve them in the app.
 
 Good to know:
@@ -207,9 +207,9 @@ with a fresh volume.
 | Upgrade | a volume written by a root-run server: the default non-root start refuses with the fix-it message; `skwod fix-ownership` (compose's init step) re-owns it and is a no-op the second time; the Unraid-style start (`--user 0:0`, caps `CHOWN,SETUID,SETGID`) re-owns it and then runs `skwod` **and** `livekit-server` as uid 1000 with `CapPrm/CapEff/CapInh/CapAmb = 0` and `NoNewPrivs: 1`; healthcheck `healthy` |
 
 **Mac → Docker move (2026-11-22, linux/arm64 VM).** A data folder made by the Mac app's bundled
-server (owner, member, server, channel, messages, an approval invite) was exported with
+server (owner, member, skwod, channel, messages, an approval invite) was exported with
 `skwod backup`, restored with the root-run `docker run … skwod restore` from
-[UNRAID.md](UNRAID.md#moving-your-skwod-from-a-mac-to-unraid) and started with the Unraid
+[UNRAID.md](UNRAID.md#moving-your-server-from-a-mac-to-unraid) and started with the Unraid
 template's flags. The result had the same instance identity and the same p2p node id. The old
 invite still checked valid, both accounts signed in again, the old ciphertext came back
 byte-identical, a new message went through, LiveKit ran with a freshly written loopback
@@ -252,7 +252,7 @@ How it is meant to go, once built:
 3. Open the invite on your own phone first; then **New invite** for each friend.
 
 The server's data (database, keys — your server's address) is in `%LOCALAPPDATA%\skwod-host`;
-back it up. Uninstalling leaves it in place. When the PC is off or asleep, your Skwod is offline.
+back it up. Uninstalling leaves it in place. When the PC is off or asleep, your server is offline.
 
 ---
 
@@ -335,7 +335,7 @@ docker compose -f docker-compose.vps.yml -p skwod down      # stop
 restarts in place; your data and owner are untouched (the setup code is not regenerated).
 
 **Backups:** all state lives in the Docker volume `skwod_skwod-data`. See
-[Backing up, restoring and moving a skwod](#backing-up-restoring-and-moving-a-skwod).
+[Backing up, restoring and moving a server](#backing-up-restoring-and-moving-a-server).
 
 ### Using Postgres instead of SQLite (optional)
 
@@ -354,11 +354,11 @@ ever stores ciphertext.
 
 ---
 
-## Backing up, restoring and moving a skwod
+## Backing up, restoring and moving a server
 
-Everything a skwod **is** lives in its data folder: the database (accounts, ciphertext, the
+Everything a server **is** lives in its data folder: the database (accounts, ciphertext, the
 instance key), the attachment ciphertext (`blobs/`) and the key whose public half is the
-skwod's address (`p2p.key`). Put that folder on another machine and it is the same skwod — same
+server's address (`p2p.key`). Put that folder on another machine and it is the same server — same
 address, same invites, same members; nobody has to be invited again.
 
 **What happens by itself**
@@ -423,12 +423,12 @@ skwod move-data --from <data> --to <new place>    # same skwod, new folder (serv
   refuses to write inside the data folder.
 - `restore` changes nothing unless the whole file opens, authenticates and holds a healthy
   database: it unpacks into a private scratch folder next to the target and moves it into place
-  at the end. A folder that already holds a skwod is refused; `--replace` sets the existing one
+  at the end. A folder that already holds a server is refused; `--replace` sets the existing one
   aside as `<data>.replaced-<time>` (it is never deleted). Stop the server first.
-- **A restore is the skwod as it was, including everything revoked since.** So a restore
+- **A restore is the server as it was, including everything revoked since.** So a restore
   signs everyone out (every session and push registration ends; members sign in again and
   their devices prove themselves), drops the one-time prekeys (some were handed out after the
-  backup; devices upload fresh ones), and — when it replaces a skwod whose database can still
+  backup; devices upload fresh ones), and — when it replaces a server whose database can still
   be read — prints what it brought BACK: devices that had been removed, members that had left
   or been removed, bans that are gone, deleted accounts that exist again, retired recovery
   keys that are in force again. The same list is saved as `restore-report.txt` in the data
@@ -443,7 +443,7 @@ skwod move-data --from <data> --to <new place>    # same skwod, new folder (serv
 
 **Mac app** — Start server → Options → **Backup**: *Export…* writes that same file (and includes
 this Mac's saved host login, so the new Mac can sign you in); *Import…* on another Mac restores
-it. **Storage folder → Move…** moves the skwod to the folder you choose; it no longer starts a
+it. **Storage folder → Move…** moves the server to the folder you choose; it no longer starts a
 new, empty server there.
 
 **Docker / Unraid** — the container's data folder is `/data`. Write the backup to a second
@@ -476,7 +476,7 @@ All optional environment variables of `skwod run`; the defaults suit a group of 
 | Variable | Default | What it does |
 |---|---|---|
 | `SKWOD_REQUIRE_BOUND_SESSIONS` | on | Once an account has a device, a sign-in that has not proved which install it is (the password alone) reaches only linking, restoring and binding. Build-45 apps bind before their first request; an app from before build 45 stops working against this server until it is updated. `0` (or `false`, `no`, `off`) turns it off for hosts whose members cannot update yet — update the host first, the members next, then remove the `0`. A superseded or removed install is refused everything regardless of this. Devices registered before build 44 keep working until their own install has claimed them. |
-| `SKWOD_REQUIRE_DEVICE_PROOFS` | on | Clearing a channel, clearing, purging or deleting a space and changing the voice server need a request signed by the device of whoever does it, not just a session of it. Build-45 apps sign them. `0` turns it off (an unsigned request from a current install is then accepted again). |
+| `SKWOD_REQUIRE_DEVICE_PROOFS` | on | Clearing a channel, clearing, purging or deleting a skwod and changing the voice server need a request signed by the device of whoever does it, not just a session of it. Build-45 apps sign them. `0` turns it off (an unsigned request from a current install is then accepted again). |
 | `SKWOD_ADMIN_ACCESS` | `local` | Who may open the admin page. `local`: this machine only; on a non-loopback bind (a container, host networking) every other peer is refused. `lan`: anyone who reaches the port, signing in with `SKWOD_ADMIN_PASSWORD` only (no one-time token); refused, and `local` used instead, without a valid password. |
 | `SKWOD_ADMIN_PASSWORD` | none | Admin page password, 12+ characters, common or repetitive ones refused (the log says why). Works next to the one-time token with `local`; required for `lan`. Kept only as an Argon2id hash in `<data>/admin-password`; removed from the process environment at start; changing it replaces the hash, clearing it removes it. |
 | `SKWOD_ADMIN_HOSTS` | none | Extra names (comma-separated) the admin page may be opened by, on a non-loopback bind. Addresses, one-label names (`tower`) and `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain` names are always accepted (add a private-network name here if you reach the box by one); other DNS names are refused (DNS rebinding). |
@@ -485,9 +485,9 @@ All optional environment variables of `skwod run`; the defaults suit a group of 
 | `SKWOD_BLOB_QUOTA_MB` | `5120` | Attachment storage one account may hold (declared sizes of all its uploads). A member who hits it is told to delete messages with attachments or ask you for more. |
 | `SKWOD_BLOB_FREE_FLOOR_MB` | `1024` | Uploads are refused while the data volume has less free space than this, so attachments cannot fill your disk. Checked when an upload starts and again before every chunk is written. |
 | `SKWOD_MESSAGE_QUOTA_MB` | `512` | Message storage one account may hold: the ciphertext of its channel messages, DM rows, reactions and attachment descriptions, and the mention lists stored with its messages (at most 64 ids each; deleted with the message). `0` = unlimited. One message is at most 256 KiB whatever this says. The same free-space floor applies: below `SKWOD_BLOB_FREE_FLOOR_MB` no new message is stored either. |
-| `SKWOD_INVITE_PENDING_SIGNUPS` | `10` | How many accounts created with one invite may be waiting (admitted to no server) at once. Approve the request, or delete the account, to free a place. |
+| `SKWOD_INVITE_PENDING_SIGNUPS` | `10` | How many accounts created with one invite may be waiting (admitted to no skwod) at once. Approve the request, or delete the account, to free a place. |
 | `SKWOD_TRUSTED_PROXIES` | none | Reverse proxies whose `X-Forwarded-For` is believed, as IPs/CIDRs. **Nothing is trusted by default, not even loopback** (it was, before build 45): if you run your own reverse proxy on the same machine, set `127.0.0.1,::1`, or every member shares one rate-limit bucket. The bundled VPS compose file already names its Caddy. The address used is the right-most `X-Forwarded-For` entry (over every header line) that is not itself one of these proxies, so a chain of proxies works when each is listed. A header with anything that is not an address is ignored (the peer is used). |
-| `SKWOD_PUSH_GATEWAYS` | the build's | Push-gateway hosts this skwod will call. Official builds carry the publisher's gateway as the default; a build without one lets the instance owner's own app choose the host, and nobody else. |
+| `SKWOD_PUSH_GATEWAYS` | the build's | Push-gateway hosts this server will call. Official builds carry the publisher's gateway as the default; a build without one lets the instance owner's own app choose the host, and nobody else. |
 | `SKWOD_SESSION_TTL_SECS` | 30 days | A sign-in ends this long after its **last use**. People who open the app now and then stay signed in. |
 | `SKWOD_SESSION_MAX_SECS` | 1 year | …and at the latest this long after signing in, however active. |
 | `SKWOD_WS_PING_SECS` | `20` | How often open app connections are pinged; one that is silent for 2½ intervals is closed (a phone that went to sleep then gets push wakes again). |
@@ -497,7 +497,7 @@ All optional environment variables of `skwod run`; the defaults suit a group of 
 
 - Docker and other self-hosting: set `SKWOD_MAX_UPLOAD_MB` (for Compose, in the `environment:`
   of the `skwod` service) and restart.
-- The Mac app: Profile → Server settings → **Largest file a member can send**. It applies at
+- The Mac app: Profile → Hosting settings → **Largest file a member can send**. It applies at
   once, without a restart.
 - Any host, as the owner account: `PUT /api/instance/limits` with `{"max_upload_mb": 250}`
   (`null` clears it). `GET /api/instance/limits` shows the value in force.
@@ -512,7 +512,7 @@ tested against the server only; sending a file of several hundred megabytes from
 relayed connection was **not** tested.
 
 Uploads that were never finished, or never attached to a message, are removed after 24 hours.
-Only accounts that are a member of a space can upload. Startup problems (the port is taken, the
+Only accounts that are a member of a skwod can upload. Startup problems (the port is taken, the
 disk is full, the data file is damaged or in use) are reported as a sentence on stderr, prefixed
 `[skwod]`, with exit code 75 (port) or 74 (data).
 
@@ -537,7 +537,7 @@ What that means for you as the host:
   does not contain it either. Please keep it that way — do not add body logging in front of
   the server. Members who would rather you not learn it unasked can turn on **Play story
   music only when I tap**; see `docs/SECURITY.md`, "Story music".
-- **It is not an open proxy.** Only members of a space can use it, only for Apple's preview
+- **It is not an open proxy.** Only members of a skwod can use it, only for Apple's preview
   files (exact host, `https`, audio only, 4 MB, 15 s), never to private or local addresses,
   120 requests per member per hour. There is nothing to configure and no way to widen it.
 - Members on a server older than build 45 get no story sound (the apps never fall back to
@@ -552,10 +552,10 @@ through a real host on real phones was **not** tested.
 The owner setup code is a **one-time bootstrap** — it claims the server for you and then dies. It is
 **not** how friends join. Everyone else joins with a proper invite:
 
-1. In the app, open your space → **Invite**.
+1. In the app, open your skwod → **Invite**.
 2. Create a **shareable code** (needs your approval — the safe default) or a **one-time link**
    (auto-joins). Codes expire in 7 days by default and you can **revoke** any of them instantly.
-3. Send the code to your friend. They enter it in **Join a server** — nothing else to paste.
+3. Send the code to your friend. They enter it in **Join a skwod** — nothing else to paste.
 4. For an approval code, you'll see them in **Pending requests**; approve, and their app
    automatically receives everything it needs to see the channels. No keys to copy.
 
@@ -567,7 +567,7 @@ server. See [SECURITY.md](SECURITY.md) for the full picture.
 
 ## Content policy & operator responsibilities
 
-Running a Skwod makes you the operator of a small social platform. Be honest with yourself about
+Running a server makes you the operator of a small social platform. Be honest with yourself about
 what that means before you invite strangers.
 
 **What you cannot do.** The server only ever stores ciphertext — you cannot read, scan, filter, or
@@ -580,9 +580,9 @@ the encryption for everyone.
 
 - **Delete a message** — the author (or a moderator with Manage Messages) tombstones it: the row
   stays for ordering, the ciphertext is blanked on the server.
-- **Purge** — retention cleanup: hard-delete all channel messages in a server older than a cutoff
-  (Manage Server).
-- **Kick** — remove a member from a server. They keep their account and can rejoin with a new
+- **Purge** — retention cleanup: hard-delete all channel messages in a skwod older than a cutoff
+  (Manage skwod).
+- **Kick** — remove a member from a skwod. They keep their account and can rejoin with a new
   invite.
 - **Ban** — kick plus a server-side ban that every join path enforces: no invite (not even a
   pre-existing one) readmits them until you unban. Requires the Ban Members permission.
@@ -590,7 +590,7 @@ the encryption for everyone.
   the pair. Self-serve, no moderator needed.
 - **Delete an account** — the instance owner can delete any account outright; all their data
   cascades away.
-- **Delete the server/space** — the owner's nuclear option.
+- **Delete the skwod** — its owner's nuclear option.
 - **Invite control** — invites expire (7 days by default), are revocable, and are rate-limited;
   approval-mode codes put a human between a code and membership.
 

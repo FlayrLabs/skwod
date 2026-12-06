@@ -1079,7 +1079,7 @@ async fn the_host_is_exported_and_imported_into_a_fresh_folder_and_members_carry
     }
     // Importing over a folder that holds a skwod is refused.
     let again = cli(&["restore", "--in", &s(&file), "--data", &s(&new_data)], pass);
-    assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("already holds a skwod"));
+    assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("already holds a Skwod server"));
 
     // "Change storage folder" MOVES the skwod.
     let moved = scratch.join("external-disk").join("skwod-host-data");

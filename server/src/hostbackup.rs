@@ -389,10 +389,10 @@ pub async fn backup(data: &Path, out: &Path, passphrase: &str, owner_login: Opti
     kdf::check_passphrase(passphrase).map_err(|e| BackupError::Weak(e.to_string()))?;
     let db = data.join(DB_FILE);
     if !db.is_file() {
-        return Err(BackupError::Refused(format!("there is no skwod in {} (no {DB_FILE})", data.display())));
+        return Err(BackupError::Refused(format!("there is no Skwod server in {} (no {DB_FILE})", data.display())));
     }
     if out.starts_with(data) {
-        return Err(BackupError::Refused("write the backup somewhere outside the skwod's own data folder".into()));
+        return Err(BackupError::Refused("write the backup somewhere outside the server's own data folder".into()));
     }
     let staged = data.join(format!(".backup-{}.db", hex::encode(skwod_crypto::random_bytes::<16>())));
     let result = async {
@@ -591,7 +591,7 @@ pub async fn restore(file: &Path, data: &Path, passphrase: &str, replace: bool) 
     let occupied = data.join(DB_FILE).exists();
     if occupied && !replace {
         return Err(BackupError::Refused(format!(
-            "{} already holds a skwod. Choose an empty folder, or pass --replace to set the existing one aside.",
+            "{} already holds a Skwod server. Choose an empty folder, or pass --replace to set the existing one aside.",
             data.display()
         )));
     }
@@ -808,10 +808,10 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// `<from>.moved-<time>` — the original is never deleted here.
 pub async fn move_data(from: &Path, to: &Path) -> Result<(), BackupError> {
     if !from.join(DB_FILE).is_file() {
-        return Err(BackupError::Refused(format!("there is no skwod in {}", from.display())));
+        return Err(BackupError::Refused(format!("there is no Skwod server in {}", from.display())));
     }
     if to.join(DB_FILE).exists() {
-        return Err(BackupError::Refused(format!("{} already holds a skwod", to.display())));
+        return Err(BackupError::Refused(format!("{} already holds a Skwod server", to.display())));
     }
     if to.starts_with(from) || from.starts_with(to) {
         return Err(BackupError::Refused("the new folder cannot be inside the old one (or the other way round)".into()));

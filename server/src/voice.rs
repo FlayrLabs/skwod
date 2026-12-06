@@ -107,7 +107,7 @@ async fn set_voice_config(
     // This skwod runs its own call server, and one saved here would silently keep that off on
     // every start. Changing one that IS saved stays possible, and so does clearing it.
     if state.voice.get().bundled && crate::livekit::external_url(&state).await.is_none() {
-        return Err(ApiError::Conflict("this skwod has its own call server: there is nothing to set up"));
+        return Err(ApiError::Conflict("this server has its own call server built in: there is nothing to set up"));
     }
     let mut tx = crate::state::begin_write(&state.db).await?;
     for (name, value) in [("livekit_url", url), ("livekit_api_key", key), ("livekit_api_secret", secret)] {

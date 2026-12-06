@@ -702,6 +702,106 @@ async fn kicked_member_cannot_decrypt_after_sender_key_rotation() {
     assert!(alice.share_group_key(&channel, &bob_peer).await.is_err());
 }
 
+/// Set one channel permission override through the REST API (as the owner).
+async fn override_read(owner: &ApiClient, channel: &str, target: serde_json::Value, allow: bool) {
+    let read = 128; // READ_MESSAGES
+    let mut body = target;
+    body["allow"] = serde_json::json!(if allow { read } else { 0 });
+    body["deny"] = serde_json::json!(if allow { 0 } else { read });
+    owner.put(&format!("/api/channels/{channel}/overrides"), body).await.unwrap();
+}
+
+/// A private channel's sender key goes to its READERS only. Carol is an approved member who
+/// reads the public channel, but may not read the private one: she is never handed its key and
+/// cannot open its ciphertext. Bob, let in by a user override, reads it — until his access is
+/// taken away, which rotates the key on the owner's next send; given access again, he gets the
+/// key current then, which does not open what was sent while he was out. (The retry gate for a
+/// non-reader is covered by `a_retry_request_is_answered_only_for_a_current_reader`.)
+#[tokio::test]
+async fn private_channel_key_reaches_only_its_readers() {
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut alice, alice_peer) = user(&server.base, "privalice").await;
+    let (b_session, mut bob, _) = user(&server.base, "privbob").await;
+    let (mut bob_mac, _) = device(&server.base, &b_session, &mut bob).await;
+    let (c_session, mut carol, _) = user(&server.base, "privcarol").await;
+
+    let space = alice.create_space("space", "general").await.unwrap();
+    let general = space.channel_id.clone();
+    assert!(!bob.join_space(&space.invite_code, &space.space_key_hex, &general).await.unwrap().pending);
+    let carol_code = alice.invite_to_space(&space.server_id, "token", None).await.unwrap();
+    assert!(!carol.join_space(&carol_code, &space.space_key_hex, &general).await.unwrap().pending);
+    for joiner in [&b_session.user_id, &c_session.user_id] {
+        alice.approve_member(&space.server_id, joiner).await.unwrap();
+    }
+
+    // The private channel: @everyone may not read it, bob may.
+    let owner_api = ApiClient::new(&server.base).with_token(&a_session.token);
+    let secret = alice.create_channel(&space.server_id, "secret").await.unwrap();
+    let roles = owner_api.get(&format!("/api/servers/{}/roles", space.server_id)).await.unwrap();
+    let everyone = roles["roles"].as_array().unwrap().iter().find(|r| r["is_default"] == true).unwrap()["role_id"].as_str().unwrap().to_string();
+    override_read(&owner_api, &secret, serde_json::json!({ "role_id": everyone }), false).await;
+    override_read(&owner_api, &secret, serde_json::json!({ "user_id": b_session.user_id }), true).await;
+
+    // The public channel is as before: carol is an accepted member and reads it.
+    alice.send_channel_message(&general, "hello all").await.unwrap();
+    assert_eq!(texts(carol.fetch_channel_messages(&general, &c_session.user_id).await.unwrap()), ["hello all"]);
+    carol.ack_inbox().await.unwrap();
+
+    // The host's scoped answer names bob's devices and alice's, never carol's.
+    let scoped = owner_api.get(&format!("/api/e2ee/member-devices?server_id={}&channel_id={secret}", space.server_id)).await.unwrap();
+    assert_eq!(scoped["channel_id"], secret.as_str());
+    let listed: Vec<&str> = scoped["devices"].as_array().unwrap().iter().map(|d| d["user_id"].as_str().unwrap()).collect();
+    assert!(listed.contains(&b_session.user_id.as_str()) && !listed.contains(&c_session.user_id.as_str()), "{listed:?}");
+
+    let secret_scope = format!("channel:{secret}");
+    let first = alice.send_channel_message(&secret, "for readers").await.unwrap();
+    let ct = |msgs: &[serde_json::Value], id: &str| {
+        B64.decode(msgs.iter().find(|m| m["message_id"].as_str() == Some(id)).unwrap()["ciphertext"].as_str().unwrap()).unwrap()
+    };
+    let msgs = owner_api.channel_messages(&secret, i64::MAX, 50).await.unwrap();
+    let first_ct = ct(&msgs, &first);
+    // Carol got no sender key for the private channel: the ciphertext (served to her here by
+    // a host that does not enforce its own rule) does not open.
+    carol.poll_inbox().await.unwrap();
+    assert!(carol.group_decrypt(&secret_scope, &alice_peer, &first_ct).is_err(), "a non-reader held the private channel's key");
+    for (who, engine) in [("bob", &mut bob), ("bob mac", &mut bob_mac)] {
+        assert_eq!(texts(engine.fetch_channel_messages(&secret, &b_session.user_id).await.unwrap()), ["for readers"], "{who}");
+        engine.ack_inbox().await.unwrap();
+    }
+
+    // Bob loses access. The owner's next send rotates, and bob's devices get nothing new.
+    override_read(&owner_api, &secret, serde_json::json!({ "user_id": b_session.user_id }), false).await;
+    let hidden = alice.send_channel_message(&secret, "while bob is out").await.unwrap();
+    let msgs = owner_api.channel_messages(&secret, i64::MAX, 50).await.unwrap();
+    let hidden_ct = ct(&msgs, &hidden);
+    for (who, engine) in [("bob", &mut bob), ("bob mac", &mut bob_mac)] {
+        engine.poll_inbox().await.unwrap();
+        assert!(engine.group_decrypt(&secret_scope, &alice_peer, &hidden_ct).is_err(), "{who}: decrypted after losing read access");
+    }
+    // He stays a member: the public channel still reaches him.
+    alice.send_channel_message(&general, "still here").await.unwrap();
+    assert_eq!(texts(bob.fetch_channel_messages(&general, &b_session.user_id).await.unwrap()), ["hello all", "still here"]);
+    bob.ack_inbox().await.unwrap();
+
+    // Access again: the next send hands him the CURRENT key.
+    override_read(&owner_api, &secret, serde_json::json!({ "user_id": b_session.user_id }), true).await;
+    alice.send_channel_message(&secret, "welcome back").await.unwrap();
+    // (Bob's app keys the channel too, which is also how it comes to know alice's devices.)
+    bob.sync_channel_membership(&secret, &space.server_id, &b_session.user_id).await.unwrap();
+    let got = bob.fetch_channel_messages(&secret, &b_session.user_id).await.unwrap();
+    let readable: Vec<String> = got.iter().filter(|m| !m.undecryptable).map(|m| m.text.clone()).collect();
+    assert_eq!(readable, ["welcome back"]);
+    // The key he was handed starts after the message from his time out: that one stays shut.
+    assert!(bob.group_decrypt(&secret_scope, &alice_peer, &hidden_ct).is_err(), "the new key opened a message from before it was handed over");
+    // Nor does anything else hand it to him.
+    alice.poll_inbox().await.unwrap();
+    bob.poll_inbox().await.unwrap();
+    assert!(!bob.take_resent().iter().any(|m| m.message_id == hidden));
+    // Carol never gets anything either.
+    carol.poll_inbox().await.unwrap();
+    assert!(carol.group_decrypt(&secret_scope, &alice_peer, &hidden_ct).is_err());
+}
+
 /// The code-only auto-discover flow: a friend joins with ONLY an invite code (no copied space
 /// key, no channel id). After the host approves, the host provisions them over sealed sessions,
 /// and the friend can then see every channel name and read the host's messages.

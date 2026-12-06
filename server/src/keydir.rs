@@ -265,8 +265,8 @@ async fn directory_devices(state: &AppState, caller: &str, target: &str) -> Resu
 fn require_protocol(version: Option<u32>) -> Result<(), ApiError> {
     match version {
         Some(v) if v == PROTOCOL_VERSION => Ok(()),
-        Some(v) if v > PROTOCOL_VERSION => Err(ApiError::UpgradeRequired("this server is older than your app; ask the host to update skwod")),
-        _ => Err(ApiError::UpgradeRequired("update required: this skwod now uses the Signal protocol; update the app to keep chatting")),
+        Some(v) if v > PROTOCOL_VERSION => Err(ApiError::UpgradeRequired("this server is older than your app; ask the host to update Skwod")),
+        _ => Err(ApiError::UpgradeRequired("update required: this server now uses the Signal protocol; update the app to keep chatting")),
     }
 }
 
@@ -2397,10 +2397,21 @@ async fn user_devices(
 #[derive(Deserialize)]
 pub struct MemberDevicesQuery {
     pub server_id: String,
+    /// Narrow the list to the members `need` covers in this channel (the recipients of THAT
+    /// channel's keys). Absent: every member, as every client before this field asked.
+    pub channel_id: Option<String>,
+    /// `read` (default: channel sender keys) or `voice` (per-call voice keys). Only with
+    /// `channel_id`.
+    pub need: Option<String>,
 }
 
-/// Every device of every member of a server the caller belongs to, in one round trip — the
-/// recipient list for a channel sender-key distribution.
+/// Every device of every member of a server the caller belongs to, in one round trip.
+///
+/// With `channel_id`: only the devices of members who may read that channel (`need=voice`:
+/// who may join its call) — the recipients of that channel's keys. The caller must itself be in
+/// that audience: a member who cannot read a private channel learns nothing about who can. The
+/// answer echoes `channel_id` and `need`, so a client can tell it from an older host's answer
+/// (which ignores both and lists everyone).
 async fn member_devices(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -2417,10 +2428,44 @@ async fn member_devices(
     if member.is_none() {
         return Err(ApiError::Forbidden);
     }
-    let members: Vec<String> = sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id = $1 ORDER BY user_id")
+    let mut members: Vec<String> = sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id = $1 ORDER BY user_id")
         .bind(&q.server_id)
         .fetch_all(&state.db)
         .await?;
+    let scope = match &q.channel_id {
+        None if q.need.is_some() => return Err(ApiError::BadRequest("need without channel_id")),
+        None => None,
+        Some(channel_id) => {
+            let audience = crate::structure::ChannelAudience::parse(q.need.as_deref())?;
+            // A channel of THIS server, and one the caller is in the audience of.
+            if crate::structure::channel_server(&state, channel_id).await? != q.server_id {
+                return Err(ApiError::NotFound);
+            }
+            // Voice keys exist only for voice channels: the voice token refuses any other type
+            // (`voice.rs`), so `need=voice` on a text channel would only list who could connect.
+            if audience == crate::structure::ChannelAudience::Voice {
+                let kind: Option<String> = sqlx::query_scalar("SELECT type FROM channels WHERE id = $1")
+                    .bind(channel_id)
+                    .fetch_optional(&state.db)
+                    .await?;
+                if kind.as_deref() != Some("voice") {
+                    return Err(ApiError::BadRequest("not a voice channel"));
+                }
+            }
+            // Who may ask: the audience itself, and for the readers also a member this channel
+            // explicitly lets send without reading (a deliberate send-only "drop box"), who has to
+            // key the readers to post. Send inherited from the server's roles does not count.
+            let own = crate::structure::effective_permissions(&state, &q.server_id, &auth.user_id, Some(channel_id)).await?;
+            let send_granted_here = audience == crate::structure::ChannelAudience::Read
+                && !crate::perms::has_permission(own, crate::perms::READ_MESSAGES)
+                && crate::structure::channel_allows_explicitly(&state, &q.server_id, &auth.user_id, channel_id, crate::perms::SEND_MESSAGES).await?;
+            if !audience.may_ask(own, send_granted_here) {
+                return Err(ApiError::Forbidden);
+            }
+            members = crate::structure::channel_audience(&state, &q.server_id, channel_id, audience, members).await?;
+            Some((channel_id.clone(), audience))
+        }
+    };
     // Sharing a server is not enough: each member goes through the same gate as a direct lookup,
     // so a member the caller blocked (or who blocked the caller) is simply absent from the list.
     let mut devices = Vec::new();
@@ -2429,7 +2474,10 @@ async fn member_devices(
             devices.extend(entries);
         }
     }
-    Ok(Json(json!({ "devices": devices })))
+    Ok(Json(match scope {
+        None => json!({ "devices": devices }),
+        Some((channel_id, audience)) => json!({ "devices": devices, "channel_id": channel_id, "need": audience.name() }),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -3172,7 +3220,7 @@ async fn put_backup(
     // dropping an older key's blobs: those are what the owner restores from after a key was
     // planted.
     if crate::blobs::free_space(&state.blob_dir).is_some_and(|free| free < state.blob_free_floor_bytes.saturating_add(blob.len() as u64)) {
-        return Err(ApiError::InsufficientStorage("this skwod's host is almost out of disk space, so it cannot store a backup right now"));
+        return Err(ApiError::InsufficientStorage("this server is almost out of disk space, so it cannot store a backup right now"));
     }
     let held: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(length(encrypted_blob)), 0) AS BIGINT) FROM backup_blobs WHERE user_id = $1").bind(&auth.user_id).fetch_one(&state.db).await?;
     if held.saturating_add(blob.len() as i64) > MAX_BACKUP_HISTORY_BYTES {

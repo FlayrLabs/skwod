@@ -98,7 +98,7 @@ pub(crate) fn clean_instance_name(raw: &str) -> Result<Option<String>, ApiError>
             || matches!(c as u32, 0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB)
     };
     if name.chars().count() > INSTANCE_NAME_MAX || name.chars().any(hidden) {
-        return Err(ApiError::BadRequest("a skwod name is 1-64 characters with no control or invisible characters"));
+        return Err(ApiError::BadRequest("a server name is 1-64 characters with no control or invisible characters"));
     }
     Ok(Some(name.to_string()))
 }
@@ -633,6 +633,83 @@ pub async fn effective_permissions(
     Ok(perms::compute_permissions(false, &role_perms, &overrides))
 }
 
+/// Who a channel's keys are for. A fixed set chosen by the server, never a bitmask a client
+/// sends: what each audience needs is the same gate the matching content route applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelAudience {
+    /// Readers of the channel's messages: READ_MESSAGES there, the gate `GET
+    /// /api/channels/:id/messages` (and channel attachments) apply. Channel sender keys.
+    Read,
+    /// Who may join the channel's call: CONNECT_VOICE there, the gate the voice token applies.
+    /// Per-call voice keys.
+    Voice,
+}
+
+impl ChannelAudience {
+    /// `need=` on the wire. Absent means [`ChannelAudience::Read`].
+    pub fn parse(need: Option<&str>) -> Result<Self, ApiError> {
+        match need {
+            None | Some("read") => Ok(Self::Read),
+            Some("voice") => Ok(Self::Voice),
+            Some(_) => Err(ApiError::BadRequest("unknown audience")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Voice => "voice",
+        }
+    }
+
+    /// Whether a caller holding `permissions` in the channel may ask for this audience.
+    /// `send_granted_here`: Send Messages is allowed for the caller by an override ON THIS CHANNEL
+    /// (see [`channel_allows_explicitly`]). A member who may not read is let in only then: a
+    /// deliberate send-only "drop box". Send inherited from the server's roles does not count, so
+    /// a channel made private by denying Read alone does not show its readers to every member.
+    pub fn may_ask(self, permissions: i64, send_granted_here: bool) -> bool {
+        match self {
+            Self::Read => {
+                perms::has_permission(permissions, perms::READ_MESSAGES)
+                    || (send_granted_here && perms::has_permission(permissions, perms::SEND_MESSAGES))
+            }
+            Self::Voice => perms::has_permission(permissions, perms::CONNECT_VOICE),
+        }
+    }
+
+    pub fn permission(self) -> i64 {
+        match self {
+            Self::Read => perms::READ_MESSAGES,
+            Self::Voice => perms::CONNECT_VOICE,
+        }
+    }
+}
+
+/// Of `members` (users of `server_id`), the ones `audience` covers in `channel_id`, in the order
+/// given. Each is judged by [`effective_permissions`] itself — owner, ADMINISTRATOR, roles, role
+/// and user overrides — so the answer is exactly what the content routes would let them do. A
+/// user the permission lookup refuses (no longer a member) is left out.
+///
+/// This is the one filter channel key distribution asks the server for; a narrower grant (a bot
+/// allowed into some channels only, say) narrows it here and every client follows.
+pub async fn channel_audience(
+    state: &AppState,
+    server_id: &str,
+    channel_id: &str,
+    audience: ChannelAudience,
+    members: Vec<String>,
+) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::with_capacity(members.len());
+    for user in members {
+        match effective_permissions(state, server_id, &user, Some(channel_id)).await {
+            Ok(p) if perms::has_permission(p, audience.permission()) => out.push(user),
+            Ok(_) | Err(ApiError::Forbidden) | Err(ApiError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
 /// The asker's permissions in EVERY channel of `server_id` at once — what
 /// [`effective_permissions`] gives for each channel, from five queries however many channels
 /// there are (build 53: `list_channels` used to ask once per channel). Same rules, same order:
@@ -875,7 +952,7 @@ async fn put_member_approval(
         return Err(ApiError::Forbidden);
     }
     if req.user_id == auth.user_id || !is_server_member(&state, &server_id, &req.user_id).await? {
-        return Err(ApiError::BadRequest("not a member of this server"));
+        return Err(ApiError::BadRequest("not a member of this skwod"));
     }
     let signature = b64_decode(&req.signature)?;
     let identity: Option<Vec<u8>> = sqlx::query_scalar("SELECT identity_key FROM user_devices WHERE user_id = $1 AND device_id = $2")
@@ -966,6 +1043,30 @@ async fn list_member_approvals(
 }
 
 /// Look up the server owning a channel.
+/// Whether an override on `channel_id` that applies to `user_id` (the default role's, one of the
+/// member's roles', or the user's own) explicitly ALLOWS `permission`. Inherited server-level
+/// grants do not count; the effective result still has to include it (a later deny wins).
+pub async fn channel_allows_explicitly(state: &AppState, server_id: &str, user_id: &str, channel_id: &str, permission: i64) -> Result<bool, ApiError> {
+    let member_id: Option<String> = sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
+        .bind(server_id)
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some(member_id) = member_id else { return Ok(false) };
+    let allows: Vec<i64> = sqlx::query_scalar(
+        "SELECT o.allow FROM channel_permission_overrides o
+         LEFT JOIN roles r ON r.id = o.role_id
+         WHERE o.channel_id = $1 AND (o.user_id = $2 OR r.is_default = 1
+            OR o.role_id IN (SELECT role_id FROM member_roles WHERE server_member_id = $3))",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .bind(&member_id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(allows.into_iter().any(|a| a & permission == permission))
+}
+
 pub async fn channel_server(state: &AppState, channel_id: &str) -> Result<String, ApiError> {
     sqlx::query_scalar("SELECT server_id FROM channels WHERE id = $1")
         .bind(channel_id)
@@ -1844,7 +1945,7 @@ async fn kick_member(
         .fetch_optional(&state.db)
         .await?;
     if owner.ok_or(ApiError::NotFound)? == user_id {
-        return Err(ApiError::BadRequest("the owner cannot be removed; delete the server instead"));
+        return Err(ApiError::BadRequest("the owner cannot be removed; delete the skwod instead"));
     }
     if user_id != auth.user_id {
         require_outranks_member(&state, &server_id, &auth.user_id, &user_id).await?;
@@ -2606,7 +2707,7 @@ async fn approve_join_request(
     .fetch_one(&mut *tx)
     .await?;
     if banned == 1 {
-        return Err(ApiError::BadRequest("user is banned from this server"));
+        return Err(ApiError::BadRequest("user is banned from this skwod"));
     }
     // Guard the approve on `status = 'pending'`: a concurrently-denied (or ban-triggered) request
     // that flipped out of 'pending' after our read above must not be resurrected. If no row still

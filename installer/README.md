@@ -6,7 +6,7 @@ drives an interactive setup and prints a ready-to-use URL + join code.
 ```
 $ skwod init
 
-Welcome to skwod!
+Welcome to Skwod!
 
 [1/4] Checking Docker... done
 [2/4] LiveKit setup

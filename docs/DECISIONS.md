@@ -317,6 +317,13 @@ account — and read everything from then on. A user seen for the first time rai
   "log head"), so a relinked device starts from a sibling's view, not the server's.
 - **Key distribution reads the log**: the set of users who may hold a channel key is the log's
   member set at its head, nothing else. Rotation on `remove` is driven by the log entry.
+- **Channel access is in the log too** (added with the channel-key scoping fix): since the next
+  version a channel's key goes only to the members the host lists as its readers
+  (`member-devices?channel_id=…`), intersected with the roster — the host's word on who may read a
+  private channel (docs/SECURITY.md → "Who holds a channel's key"). `set-channel-access(channel,
+  role|member, allow, deny, by)` entries, valid when `by` holds Manage Roles in the log's state,
+  let clients compute a channel's readers themselves and treat the host's list as a hint to
+  intersect with.
 
 **Migration path.** `Engine::admit` is the only place key distribution asks "who may have this
 key", and `Roster` + `apply_approvals` are the only things behind it. The log replaces those two;

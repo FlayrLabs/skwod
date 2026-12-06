@@ -3623,7 +3623,7 @@ mod voice_tests {
 
     #[test]
     fn a_503_is_voice_off_or_starting_and_a_403_is_no_access() {
-        assert_eq!(status(503, r#"{"error":"voice is off on this skwod","code":"voice_off","reason":"ports"}"#), Some("off"));
+        assert_eq!(status(503, r#"{"error":"voice is off on this server","code":"voice_off","reason":"ports"}"#), Some("off"));
         assert_eq!(status(503, r#"{"error":"x","code":"voice_starting","reason":"exited"}"#), Some("starting"));
         assert_eq!(status(503, r#"{"error":"this server is stopped"}"#), Some("unreachable"));
         assert_eq!(status(503, "<html>"), Some("unreachable"));

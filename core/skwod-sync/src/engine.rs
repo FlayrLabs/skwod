@@ -313,6 +313,24 @@ fn already_a_device(e: &EngineError) -> Option<String> {
     v["device_id"].as_str().filter(|d| !d.is_empty() && d.len() <= 128).map(str::to_string)
 }
 
+/// Who a channel's keys go to (`member-devices?channel_id=…&need=…`): its readers (sender keys)
+/// or those who may join its call (voice keys). Mirrors the host's fixed set of audiences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAudience {
+    Read,
+    Voice,
+}
+
+/// One channel of a whole-server key sync: a channel this account may not read (the host
+/// answers 403 for its audience — say its access was taken away since the channel list was
+/// read) has no key of ours to keep current, and does not stop the others.
+fn skip_unreadable(r: Result<bool, EngineError>) -> Result<bool, EngineError> {
+    match r {
+        Err(EngineError::Client(ClientError::Status { status: 403, .. })) => Ok(false),
+        other => other,
+    }
+}
+
 impl From<ClientError> for EngineError {
     fn from(e: ClientError) -> Self {
         match e {
@@ -816,7 +834,7 @@ pub const PAIR_NONCE_MISMATCH: &str = "the other device's check did not match th
 /// already in use by another device).
 fn pair_error(e: ClientError) -> EngineError {
     match e {
-        ClientError::Status { status: 404, .. } => EngineError::Protocol("this Skwod's host hasn't turned on adding devices by QR"),
+        ClientError::Status { status: 404, .. } => EngineError::Protocol("this server hasn't turned on adding devices by QR"),
         ClientError::Status { status: 409, .. } => EngineError::Protocol("this code is already in use by another device; make a new one on your other device"),
         e => e.into(),
     }
@@ -1851,11 +1869,11 @@ impl Engine {
         match identity["e2ee_protocol"].as_u64() {
             Some(v) if v == PROTOCOL_VERSION as u64 => {}
             Some(v) if v > PROTOCOL_VERSION as u64 => {
-                return Err(EngineError::UpdateRequired("update required: this skwod uses a newer encryption protocol than this app".into()))
+                return Err(EngineError::UpdateRequired("update required: this server uses a newer encryption protocol than this app".into()))
             }
             _ => {
                 return Err(EngineError::UpdateRequired(
-                    "this skwod's server has not been updated to the Signal protocol yet; ask the host to update it".into(),
+                    "this server has not been updated to the Signal protocol yet; ask the host to update it".into(),
                 ))
             }
         }
@@ -3046,6 +3064,35 @@ impl Engine {
         Ok(self.ingest_devices(None, &v["devices"]).into_iter().map(|(d, _)| d).collect())
     }
 
+    /// The devices of the members of `server_id` who may hold THIS channel's keys: readers of
+    /// `channel_id` ([`KeyAudience::Read`], its sender keys) or those who may join its call
+    /// ([`KeyAudience::Voice`], per-call voice keys). The host judges that from its permission
+    /// rules (roles, overrides, ADMINISTRATOR, owner); members who may not are left out, so a
+    /// private channel's key never reaches them. It is still the host's claim: every caller passes
+    /// the answer through [`Engine::admit`], which a host cannot widen.
+    ///
+    /// An older host ignores the channel and lists every member — the audience every build
+    /// before this one used, so nothing gets worse against it. Fails closed like
+    /// [`Self::fetch_member_devices`]; a 403 means this account is not in the audience itself.
+    async fn fetch_channel_devices(&mut self, server_id: &str, channel_id: &str, audience: KeyAudience) -> Result<Vec<DeviceAddress>, EngineError> {
+        let need = match audience {
+            KeyAudience::Read => "read",
+            KeyAudience::Voice => "voice",
+        };
+        let v = self
+            .api
+            .get(&format!("/api/e2ee/member-devices?server_id={}&channel_id={}&need={need}", enc(server_id), enc(channel_id)))
+            .await?;
+        if !v["devices"].is_array() {
+            return Err(EngineError::Protocol("no member devices"));
+        }
+        // A scoped answer must be about the channel we asked for (an older host echoes nothing).
+        if v.get("channel_id").is_some_and(|c| c.as_str() != Some(channel_id)) {
+            return Err(EngineError::Protocol("member devices for another channel"));
+        }
+        Ok(self.ingest_devices(None, &v["devices"]).into_iter().map(|(d, _)| d).collect())
+    }
+
     /// Make sure we hold a usable session to `peer` and know its delivery key, fetching its prekey
     /// bundle (PQXDH) if not. Enforces the identity policy: a changed key for a peer the user had
     /// verified blocks ([`EngineError::IdentityChanged`]); for an unverified peer the new key is
@@ -4134,11 +4181,13 @@ impl Engine {
     }
 
     /// Enforce the membership boundary on our sender key for one channel and make sure **every
-    /// device of every current member** holds it:
+    /// device of every member who may read it** holds it:
     ///
-    /// 1. fetch the live member-device list (a failed fetch is an error — never encrypt under a key
-    ///    we could not vouch for);
-    /// 2. if the current key reached anyone no longer on that list, rotate it;
+    /// 1. fetch the live list of the channel's readers' devices (a failed fetch is an error —
+    ///    never encrypt under a key we could not vouch for). Readers, not members: a member
+    ///    without Read Messages in a private channel is not on it;
+    /// 2. if the current key reached anyone no longer on that list (removed from the server, or
+    ///    no longer allowed to read this channel), rotate it;
     /// 3. hand the current key to every listed device that does not hold it yet — including the
     ///    other devices of a member we already keyed, and our own other devices.
     ///
@@ -4149,7 +4198,7 @@ impl Engine {
         let scope = format!("channel:{channel_id}");
         let _ = self.refresh_siblings(false).await;
         let devices: BTreeSet<DeviceAddress> = self
-            .fetch_member_devices(server_id)
+            .fetch_channel_devices(server_id, channel_id, KeyAudience::Read)
             .await?
             .into_iter()
             .filter(|d| d != &local)
@@ -4171,10 +4220,13 @@ impl Engine {
         // hides two members' devices from each other while both stay in the server. Such a
         // member gets no key from us for as long as that lasts (the rotation below) — but is not
         // struck off the roster, or an unblock would leave the two unable to read each other
-        // until someone approved a join that never happened. Only someone the member list no
-        // longer names is removed. (If that list cannot be read, assume removed, as before.)
+        // until someone approved a join that never happened. The same holds for a member who may
+        // no longer READ this channel: they lose this channel's key (the rotation), not their
+        // place. Only someone the member list no longer names is removed. If that list cannot be
+        // read, nothing is sent now (an error, retried): striking a member off on a failed
+        // request would leave them held everywhere, and keying anyone first would skip the rotation.
         if !gone_users.is_empty() {
-            let still_members: HashSet<String> = self.list_members(server_id).await.map(|m| m.into_iter().map(|(id, _)| id).collect()).unwrap_or_default();
+            let still_members: HashSet<String> = self.list_members(server_id).await?.into_iter().map(|(id, _)| id).collect();
             for user in gone_users {
                 if !still_members.contains(&user) {
                     self.member_removed(server_id, &user);
@@ -4183,6 +4235,15 @@ impl Engine {
         }
         let rotated = self.membership_rotation_needed(&scope, &devices);
         if rotated {
+            // Devices that held the old key and are not readers now: when they were keyed no
+            // longer counts. Should they be let back in, a retry request from them reaches back
+            // only to their new key, never into the time they could not read
+            // (`on_retry_request`).
+            let dropped: Vec<String> =
+                self.send_keys.get(&scope).into_iter().flat_map(|k| k.holders.iter()).filter(|d| !devices.contains(d)).filter_map(|d| d.name().ok()).collect();
+            for name in dropped {
+                self.acct.keyed_at.remove(&format!("{scope}|{name}"));
+            }
             self.create_group_session(&scope)?;
         }
         let id = self.ensure_send_key(&scope)?;
@@ -4251,7 +4312,7 @@ impl Engine {
         let channels = self.list_channels(server_id).await?;
         let mut rotated = false;
         for ch in &channels {
-            rotated |= self.sync_channel_key(&ch.channel_id, server_id).await?;
+            rotated |= skip_unreadable(self.sync_channel_key(&ch.channel_id, server_id).await)?;
         }
         Ok(rotated)
     }
@@ -4262,9 +4323,9 @@ impl Engine {
     pub async fn share_group_key(&mut self, channel_id: &str, peer: &PeerId) -> Result<(), EngineError> {
         let scope = format!("channel:{channel_id}");
         let server_id = self.channel_server(channel_id).await?;
-        let devices = self.fetch_member_devices(&server_id).await?;
+        let devices = self.fetch_channel_devices(&server_id, channel_id, KeyAudience::Read).await?;
         if !devices.iter().any(|d| d.user_id == peer.user_id) {
-            return Err(EngineError::Protocol("recipient is not a member of this space"));
+            return Err(EngineError::Protocol("recipient may not read this channel"));
         }
         self.sync_channel_key(channel_id, &server_id).await?;
         let reached = self.send_keys.get(&scope).is_some_and(|k| k.holders.iter().any(|d| d.user_id == peer.user_id));
@@ -4365,7 +4426,7 @@ impl Engine {
             // Withdraw the stray row and fail the send.
             let _ = self.api.delete(&format!("/api/messages/{}", enc(assigned))).await;
             return Err(EngineError::UpdateRequired(
-                "this skwod's server has to be updated before this app can send messages here; ask the host to update it".into(),
+                "this server has to be updated before this app can send messages here; ask the host to update it".into(),
             ));
         }
         self.unsent = None;
@@ -5044,7 +5105,7 @@ impl Engine {
         let devices: Vec<DeviceAddress> = self.fetch_devices(&peer.user_id).await?.into_iter().map(|(d, _)| d).collect();
         self.send_content(&devices, &Content::SpaceKey { server_id: server_id.to_string(), key: sk }).await?;
         for ch in self.list_channels(server_id).await? {
-            self.sync_channel_key(&ch.channel_id, server_id).await?;
+            skip_unreadable(self.sync_channel_key(&ch.channel_id, server_id).await)?;
         }
         Ok(())
     }
@@ -5091,14 +5152,15 @@ impl Engine {
     ///
     /// Each device generates a **random** media key per call (`call_id` = the LiveKit room session
     /// id) and sends it — over sealed libsignal sessions only — to the devices of the users in
-    /// `participants` (intersected with the server's current members). Nothing is derived from
+    /// `participants` (intersected with the members the host says may join this channel's call:
+    /// Connect in this channel, the same gate as the voice token). Nothing is derived from
     /// long-lived keys and the server never sees a key.
     ///
     /// **Rotation:** when someone our current key was sent to is no longer in `participants` (they
     /// left the call) or no longer a member (kicked mid-call), a fresh key is generated at the next
     /// key index and sent only to those who remain, so a leaver cannot decrypt anything after.
     ///
-    /// `participants = None` means "every current member of the server" (no leave detection).
+    /// `participants = None` means "everyone who may join this channel's call" (no leave detection).
     /// An empty result means E2EE could not be set up — the caller MUST NOT join (ADR-007).
     pub async fn voice_sync(
         &mut self,
@@ -5110,7 +5172,8 @@ impl Engine {
         let local = self.local()?;
         let server_id = self.channel_server(channel_id).await?;
         let _ = self.sync_inbox().await;
-        let members = self.fetch_member_devices(&server_id).await?;
+        // Who may join this call (Connect in this channel), not every member of the server.
+        let members = self.fetch_channel_devices(&server_id, channel_id, KeyAudience::Voice).await?;
         let allowed: Option<HashSet<&str>> = participants.map(|p| p.iter().map(String::as_str).collect());
         let targets: Vec<DeviceAddress> = members
             .into_iter()

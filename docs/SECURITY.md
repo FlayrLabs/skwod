@@ -25,7 +25,7 @@ Self-hosting decides *whose box*; E2EE decides *whether the box can read the mes
 |---|---|
 | Session setup | **PQXDH**: X25519 + Kyber-1024. Every bundle carries a KEM key: a one-time Kyber prekey while they last, the signed **last-resort** key after. A device cannot register without one, so there is no classical fallback. |
 | 1:1 sessions | **Double Ratchet + SPQR** (the "triple ratchet"; mandatory in this libsignal release). A session counts as usable only if PQXDH-established and SPQR-ratcheting. |
-| Channels | **Sender Keys**. One sender key per device per channel, handed to every device of every member over pairwise sessions. |
+| Channels | **Sender Keys**. One sender key per device per channel, handed over pairwise sessions to every device of every member who may **read that channel** (next version; see "Who holds a channel's key"). |
 | Sender anonymity | **Sealed Sender v1** for all pairwise traffic (see "Metadata"). |
 | Identity verification | Signal's **numeric safety number** (version 2, 5200 iterations), per device pair. |
 | Prekey hygiene | Signed prekey + last-resort Kyber key rotate weekly (old ones kept 30 days for in-flight setups); one-time keys are refilled below a low-water mark; one-time keys are deleted on use; a replayed last-resort setup message is rejected. |
@@ -1570,6 +1570,120 @@ Stated plainly; none of these is hidden by the design above.
     — still PQXDH, without the one-time-key contribution. This is the same class of weakness
     Signal has, and since build 45 only accounts that share a server with the device's owner
     (never an account in the waiting room) can do it.
+15. **Who may read a private channel is the host's word** (next version). Channel keys go only to
+    the readers the host lists, intersected with the members this device admitted; the host can
+    still list an admitted member who should not read a channel, or leave out one who should. See
+    "Who holds a channel's key" and its proposed follow-up.
+
+## Who holds a channel's key (next version)
+
+**The problem this fixes.** Up to this version a sender handed its key for a channel to every
+device of every member of the skwod (`member-devices?server_id=…`). The core never asked whether
+the channel was private, so every member held every private channel's key, and a private channel
+was kept private only by the host refusing to serve its ciphertext to non-readers. A host that
+served it anyway, a leaked backup of the host, or a member who once had access and kept a copy of
+the database could read it.
+
+**What happens now.** A sender asks the host for the devices of the channel's **readers**
+(`member-devices?server_id=…&channel_id=…&need=read`, `Engine::fetch_channel_devices`). The host
+answers with the members who hold Read Messages in that channel by exactly the rule its message
+route applies (`structure::channel_audience` → `effective_permissions`: owner, ADMINISTRATOR,
+roles, role and user overrides), and only to a caller who is a reader itself — a member who
+cannot read a private channel learns nothing about who can. That list then goes through the same
+client-side gates as before (`Engine::admit`: the roster of signed approvals, chain-verified
+devices, the "joined" row before the first key), so the key reaches **readers ∩ admitted
+members**. The pieces:
+
+- **Losing access rotates.** Each send re-reads the readers. A device that holds the current key
+  and is no longer listed — kicked, banned, its role changed, an override added, a block — makes
+  the next send mint a fresh key that it does not get (`membership_rotation_needed`). A member who
+  only lost the channel stays on the roster and keeps every other channel. If the member list
+  cannot be read at that moment, the send fails and is retried; nobody is struck off on a failed
+  request.
+- **Regaining access** hands over the key current at that moment. libsignal cannot derive
+  earlier chain keys from it, so nothing sent while they could not read opens; and a retry
+  request (`on_retry_request`) is answered only from the moment they were keyed again (the old
+  key time is forgotten on rotation), never with messages from their time out. Being newly given
+  access to a channel they never had shows "X joined" in that channel before the key goes out, as
+  for a new member; getting back a channel this device already keyed them in is silent (and so is
+  a channel this device keyed them in before this version, when every member was keyed).
+- **History for a newly granted reader** is what any new reader gets: messages from the moment
+  each sender keys them. There is no channel history transfer (`docs/HISTORY-TRANSFER.md` is for
+  one's own new devices only).
+- **Voice.** Per-call voice keys go to who may join the channel's call (`need=voice`: Connect in
+  that channel, the same gate as the voice token), intersected with the call's participants and
+  the roster. Not Read: someone the host lets into the call must be able to hear it. `need=voice`
+  is refused (400) on any channel that is not a voice channel, the same as the voice token.
+- **Who may ask for the readers.** A reader, and a member the channel itself **explicitly**
+  allows to send without reading (an override on that channel allowing Send: a deliberate
+  send-only "drop box"). Posting means encrypting to the readers, so such a sender has to know
+  their devices; it never gets the channel's key and sees nothing sent there. Send inherited from
+  the server's roles does not count, so a channel made private by denying Read alone does not
+  show its readers to the members it hides from.
+- **Own devices** are the same account, so they are readers exactly when the user is; only
+  verified siblings count, as before. **DMs and group DMs** never used this path and are
+  unchanged. There are no threads: a reply is a message of the channel.
+- **Receiving.** A sender key for channel C is accepted from any member this device accepts
+  (`accepted_speaker`), whether or not the host says they may read C. Deciding that on the host's
+  word would hand the host a lever to make an honest sender unreadable, and protect nothing:
+  holding someone else's key discloses nothing of ours, and who may post is enforced where the
+  post is stored.
+- **Bots, later.** The host-side filter (`ChannelAudience`, a fixed set the host chooses, never a
+  bitmask from the client) is the one place a narrower grant plugs in.
+
+**What is now enforced cryptographically.** A sender that runs this version never encrypts a
+channel key to a device the host does not list as a reader, nor to a device its roster and trust
+gates refuse. A member who can't read a private channel holds no key for it from such a sender,
+so the message ciphertext is useless to them even if the host serves it (and so are the
+channel's attachments, whose keys travel inside those messages). Removal from a channel is
+backed by a key rotation, not only by the host refusing to serve.
+
+**What the scoping does not cover.** Channel **names and topics** and **reaction emoji** are
+sealed under the skwod's space key, which every member holds; the host lists a private channel
+(name and topic ciphertext included) to members who cannot read it, so those stay readable to
+every member. "I deleted this message" and "I cleared this channel" announcements still go to
+every member's devices, so a non-reader learns those message ids and the clear time.
+
+**What still rests on the host's word.**
+
+- **Who the readers are.** The readers list is a host claim, like the member list is in ADR-012's
+  interim. A malicious host can list an *already admitted* member (an insider) as a reader of a
+  private channel and they get its key. It **cannot** add a ghost account or an unvouched device:
+  `admit` still applies. Before this version that insider already held the key, so this is never
+  worse than before. Partial mitigation today: a member a device has never keyed in that channel
+  shows "X joined" there before the key goes out — but only once that device has keyed the
+  channel at all (its first sync takes the readers listed then as a silent baseline), and not
+  for members it keyed there before this version.
+- **Availability.** A host can leave a legitimate reader out (they get no key and see
+  undecryptable rows), or churn the list to force rotations. That is denial of service, which a
+  host can do anyway by not relaying messages, but it is new in shape: say so if readers report
+  missing keys.
+- **Who asked.** Readers learn each other's devices (they must, to encrypt for them). Non-readers
+  do not.
+
+**Compatibility and what it does not fix.**
+
+- **Forward only.** Keys handed out before this version stay where they went. A member who held
+  a private channel's key before it was scoped can still open the history sent under it (if the
+  host serves it, or they kept it). The first send after the update rotates every private
+  channel whose current key reached a non-reader, so nothing *new* is exposed.
+- **A channel is only as scoped as its least-updated sender.** An older app still hands its key
+  to every member; what that sender writes is readable by every member, as before. Updated
+  receivers take keys from old senders and old receivers take keys from updated senders: nothing
+  in the key message changed.
+- **Older hosts** ignore `channel_id` and list every member, which is the old audience: nothing
+  gets worse, and nothing gets better until the host is updated. The answer echoes `channel_id`
+  and `need`, and an answer naming another channel is refused.
+- **Older apps** call `member-devices?server_id=…` without a channel. That call is unchanged.
+- No UniFFI record or function changed; the Apple and Android apps get this by building with the
+  new core.
+
+**Follow-up (proposed, not built): owner-signed channel access.** Extend ADR-012's target
+membership log with `set-channel-access(channel, role|member, allow/deny, by)` entries, signed by
+someone the log says holds Manage Roles. Clients would compute a channel's readers from the log
+themselves, and use the host's list only as a hint they intersect with it. That closes the
+insider case above; until roles are client-verifiable (the log), there is nothing for a client to
+check the host's list against.
 
 ## Who may reach whom (build 45)
 

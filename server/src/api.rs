@@ -26,7 +26,7 @@ async fn serving_gate(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     if req.uri().path() != "/health" && !state.serving.load(std::sync::atomic::Ordering::SeqCst) {
-        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "this skwod is stopped" }))).into_response();
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "this server is stopped" }))).into_response();
     }
     next.run(req).await
 }

@@ -160,7 +160,7 @@ pub fn validate_gateway_url(raw: &str, policy: &Policy) -> Result<String, &'stat
     }
     if let Some(allowed) = &policy.allowed_hosts {
         if !allowed.iter().any(|a| a == &host) {
-            return Err("this skwod does not use that push gateway");
+            return Err("this server does not use that push gateway");
         }
     }
     Ok(format!("https://{host}{path}"))

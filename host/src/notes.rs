@@ -6,10 +6,10 @@ use std::path::Path;
 const MARKER: &str = "first-run-note-shown";
 
 #[cfg(windows)]
-pub const FIREWALL_NOTE: &str = "Welcome to Skwod.\n\nWhen you press \"Start server\", Windows may ask whether \"skwod\" may communicate on your networks. Choose Allow (Private networks is enough): it lets your friends connect straight to this PC.\n\nIf you choose Cancel, skwod still works — connections then go through a relay, which is slower. You can change this later in Windows Security > Firewall & network protection > Allow an app through firewall.\n\nNothing else to set up: no account, no domain, no port forwarding.";
+pub const FIREWALL_NOTE: &str = "Welcome to Skwod.\n\nWhen you press \"Start server\", Windows may ask whether \"skwod\" may communicate on your networks. Choose Allow (Private networks is enough): it lets your friends connect straight to this PC.\n\nIf you choose Cancel, Skwod still works — connections then go through a relay, which is slower. You can change this later in Windows Security > Firewall & network protection > Allow an app through firewall.\n\nNothing else to set up: no account, no domain, no port forwarding.";
 
 #[cfg(not(windows))]
-pub const FIREWALL_NOTE: &str = "Welcome to Skwod.\n\nYour friends connect straight to this computer when they can, and through a relay when they cannot. If this computer runs a firewall (ufw, firewalld), nothing has to be opened for skwod to work; allowing incoming UDP for \"skwod\" only makes direct connections more likely.\n\nNothing else to set up: no account, no domain, no port forwarding.";
+pub const FIREWALL_NOTE: &str = "Welcome to Skwod.\n\nYour friends connect straight to this computer when they can, and through a relay when they cannot. If this computer runs a firewall (ufw, firewalld), nothing has to be opened for Skwod to work; allowing incoming UDP for \"skwod\" only makes direct connections more likely.\n\nNothing else to set up: no account, no domain, no port forwarding.";
 
 /// `true` the first time it is called for this data directory.
 pub fn first_run(data: &Path) -> bool {

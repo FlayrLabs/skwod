@@ -114,7 +114,7 @@ async fn check_pinned_gateway(state: &AppState, user_id: &str, gateway: &str) ->
     if unpinned && crate::structure::instance_owner(state).await?.as_deref() == Some(user_id) {
         return pin_gateway(state, crate::gateway::gateway_host(gateway)).await;
     }
-    Err(ApiError::BadRequest(if unpinned { "this skwod has not chosen a push gateway yet" } else { "this skwod does not use that push gateway" }))
+    Err(ApiError::BadRequest(if unpinned { "this server has not chosen a push gateway yet" } else { "this server does not use that push gateway" }))
 }
 
 /// At startup: bring stored registrations in line with today's gateway rule. With neither a

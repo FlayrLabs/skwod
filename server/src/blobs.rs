@@ -100,7 +100,7 @@ pub struct CreateBlob {
     pub download_token_hash: Option<String>,
 }
 
-const DISK_FULL: &str = "this skwod's host is almost out of disk space, so it is not accepting attachments right now";
+const DISK_FULL: &str = "this server is almost out of disk space, so it is not accepting attachments right now";
 
 /// Blob creations per account per hour.
 const CREATES_PER_HOUR: u32 = 240;
@@ -165,7 +165,7 @@ async fn create_blob(
         .fetch_one(&mut *tx)
         .await?;
     if used.saturating_add(req.total_size) > state.blob_quota_bytes {
-        return Err(ApiError::PayloadTooLarge("you have used all of your attachment storage on this skwod; delete some messages with attachments, or ask the host for more"));
+        return Err(ApiError::PayloadTooLarge("you have used all of your attachment storage on this server; delete some messages with attachments, or ask the host for more"));
     }
     sqlx::query("INSERT INTO blobs (id, owner_id, total_size, received_bytes, complete, created_at, updated_at, token_hash) VALUES ($1, $2, $3, 0, 0, $4, $5, $6)")
         .bind(&id)

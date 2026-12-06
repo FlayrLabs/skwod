@@ -79,6 +79,8 @@ mod build53_tests;
 mod build531_tests;
 #[cfg(test)]
 mod shipping_audit_tests;
+#[cfg(test)]
+mod channel_keys_tests;
 
 use clap::{Parser, Subcommand};
 use sqlx::any::AnyPoolOptions;
@@ -91,7 +93,7 @@ const DEFAULT_DATA: &str = "./skwod-data";
 const DEFAULT_LISTEN: &str = "127.0.0.1:3000";
 
 #[derive(Parser)]
-#[command(name = "skwod", about = "Self-hostable, end-to-end-encrypted skwod server", version)]
+#[command(name = "skwod", about = "Self-hostable, end-to-end-encrypted Skwod server", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -311,7 +313,7 @@ pub(crate) fn ensure_data_dir(data: &PathBuf) -> std::io::Result<()> {
 /// server would (migrations included) and runs the after-restore steps on it.
 pub(crate) async fn after_restore_command(data: &Path, database_url: Option<&str>) -> Result<hostbackup::AfterRestore, hostbackup::BackupError> {
     if database_url.is_none() && !data.join("skwod.db").is_file() {
-        return Err(hostbackup::BackupError::Refused(format!("{} holds no skwod database", data.display())));
+        return Err(hostbackup::BackupError::Refused(format!("{} holds no Skwod database", data.display())));
     }
     let db = open_db(data, database_url).await?;
     let ended = hostbackup::after_restore_in_place(&db, crate::state::now_ms()).await;

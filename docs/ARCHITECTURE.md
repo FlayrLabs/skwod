@@ -2,6 +2,13 @@
 
 The technical blueprint for the native Skwod rewrite. Every later phase builds to this document.
 
+> **Naming in the apps (0.56).** A **server** is the hosted instance people sign in to (one
+> address, one set of accounts). A **skwod** is a community on a server, with its own channels,
+> roles, members and owner. **Channels** live in a skwod. "Skwod" with a capital S is the product.
+> Code and wire names predate this: `server_id`, `/api/servers` and `ServerRef` mean the community
+> (a skwod), while `Workspace` and `instance` mean the server. Older parts of this document use
+> "server" both ways; read it from context.
+
 ## 1. Principles
 
 1. **E2EE everything.** The server is untrusted infrastructure even though the user owns it. It sees

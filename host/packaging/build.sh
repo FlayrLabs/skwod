@@ -95,11 +95,11 @@ Section: net
 Priority: optional
 Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libayatana-appindicator3-1 | libappindicator3-1, xdg-utils, ca-certificates
 Homepage: https://github.com/FlayrLabs/skwod
-Description: Host your own skwod server from the system tray
+Description: Host your own Skwod server from the system tray
  Private, end-to-end-encrypted group chat with voice and video for you and
  your friends. This package runs the server on your PC: a tray icon with
  Start, Stop and Quit, and a page with the invite to send to your friends.
- Includes the skwod server and a pinned LiveKit server (voice/video, bound
+ Includes the Skwod server and a pinned LiveKit server (voice/video, bound
  to this computer only).
 CONTROL
     DEB="$OUT/skwod-host_${VERSION}_${ARCH}.deb"

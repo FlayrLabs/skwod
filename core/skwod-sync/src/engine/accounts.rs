@@ -1949,11 +1949,13 @@ impl Engine {
         if channel_id.len() > 128 {
             return;
         }
-        // Channel history goes only to a device that may hold our key for that channel: a
-        // verified sibling, or a device of an accepted member whose arrival was shown there.
+        // Channel history goes only to a device that may hold our key for that channel NOW: one
+        // of the channel's readers (a member who may not read a private channel is not one, even
+        // if they held a key of ours before losing access), and of those a verified sibling or a
+        // device of an accepted member whose arrival was shown there.
         let scope = format!("channel:{channel_id}");
         let Ok(server_id) = self.channel_server(&channel_id).await else { return };
-        let Ok(members) = self.fetch_member_devices(&server_id).await else { return };
+        let Ok(members) = self.fetch_channel_devices(&server_id, &channel_id, super::KeyAudience::Read).await else { return };
         let own = sender.user_id == local.user_id;
         let eligible = members.contains(sender)
             && (own

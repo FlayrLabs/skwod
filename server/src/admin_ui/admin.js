@@ -29,7 +29,7 @@ const INVITE_TEXT = {
   owner: ["Your owner setup link (not an invite)", "Open this on your own phone or computer first: the first person to join with it becomes the owner, and then it stops working. It is not an invite, so don't send it to friends. After that, your invite link for friends shows here.", "New owner link", false, true],
   friend: ["Invite link", "Send this to your friends. It never expires: each person asks to join, and you approve them in the app. Reset link makes a new one and the old one stops working; Turn off stops it altogether.", "Reset link", true, true],
   off: ["Invite link is off", "Nobody can join with the old link. Turn it on to make a new one.", "Turn on", false, false],
-  address: ["Server address", "Create a server in the Skwod app first: its invite link then shows here.", null, false, true],
+  address: ["Server address", "Open the Skwod app and create a skwod first: its invite link then shows here.", null, false, true],
 };
 
 // What to say for each reason the call server is not running. Fixed sentences: nothing the

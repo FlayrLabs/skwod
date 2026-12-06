@@ -166,7 +166,7 @@ impl AdminClient {
         let body: serde_json::Value = serde_json::from_str(&res.body).unwrap_or(serde_json::Value::Null);
         match body["proof"].as_str() {
             Some(proof) if res.status == 200 && proof_is_valid(&self.launch.key, &nonce, proof) => Ok(()),
-            _ => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the program answering on the admin port is not this skwod server")),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the program answering on the admin port is not this Skwod server")),
         }
     }
 

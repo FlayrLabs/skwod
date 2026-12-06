@@ -198,13 +198,13 @@ impl Supervisor {
         loop {
             if self.child_exited() {
                 self.child = None;
-                return Err(std::io::Error::other(format!("the skwod server stopped right after starting.\n{}", log_tail(&self.data))));
+                return Err(std::io::Error::other(format!("the Skwod server stopped right after starting.\n{}", log_tail(&self.data))));
             }
             if let Some(client) = self.try_attach() {
                 return Ok(client);
             }
             if Instant::now() >= deadline {
-                return Err(std::io::Error::other(format!("the skwod server did not come up.\n{}", log_tail(&self.data))));
+                return Err(std::io::Error::other(format!("the Skwod server did not come up.\n{}", log_tail(&self.data))));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -212,7 +212,7 @@ impl Supervisor {
 
     fn spawn(&self) -> std::io::Result<Child> {
         let bin = server_binary(&self.exe_dir)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("the skwod server program is missing from {}", self.exe_dir.display())))?;
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("the Skwod server program is missing from {}", self.exe_dir.display())))?;
         let log = private_log(&self.data.join(LOG_FILE))?;
         let mut cmd = Command::new(bin);
         cmd.arg("run")
@@ -364,7 +364,7 @@ pub fn write_handoff(data: &Path, url: &str) -> std::io::Result<PathBuf> {
     let page = format!(
         "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<title>skwod host</title>\n\
          <script>location.replace(\"{url}\");</script>\n<noscript><meta http-equiv=\"refresh\" content=\"0;url={url}\"></noscript>\n\
-         <p>Opening your skwod server…</p>\n"
+         <p>Opening your Skwod server…</p>\n"
     );
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);

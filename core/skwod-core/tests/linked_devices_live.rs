@@ -91,6 +91,13 @@ fn cache_path(dir: &tempfile::TempDir, name: &str) -> String {
     dir.path().join(name).to_string_lossy().to_string()
 }
 const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// A fresh random cache key (the build-65 pairing tests): no fixed key material in new tests.
+fn random_cache_key() -> String {
+    let mut b = [0u8; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").unwrap(), &mut b).unwrap();
+    hex::encode(b)
+}
+
 const KEY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 /// Link device `b` to the account through device `a`: b shows a code, the user types it into a.
@@ -404,7 +411,7 @@ async fn a_new_device_pairs_over_p2p_even_when_its_first_throwaway_dial_fails() 
 
     // Device A, already on the account (over TCP here; how it reaches the host does not matter).
     let a = SkwodClient::new(base.clone(), fresh_token(&base, "qrp2p", "password123").await);
-    assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), KEY_A.into()).await.unwrap());
+    assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), random_cache_key()).await.unwrap());
     a.register_device().await.expect("register A");
 
     // 1. The first throwaway dial fails; the core's one retry on a new throwaway carries it.
@@ -413,7 +420,7 @@ async fn a_new_device_pairs_over_p2p_even_when_its_first_throwaway_dial_fails() 
     a.register_pairing_offer(offer.clone()).await.unwrap();
     let session = new_device_session(&server, &node).await;
     let b = SkwodClient::new(session.base_url(), String::new());
-    assert!(!b.attach_cache(cache_path(&caches, "b.sqlite3"), KEY_B.into()).await.unwrap());
+    assert!(!b.attach_cache(cache_path(&caches, "b.sqlite3"), random_cache_key()).await.unwrap());
     session.fail_pairing_dials_for_test(1);
     let started = std::time::Instant::now();
     b.pair_begin(scanned.clone(), now).await.expect("the second throwaway carried the pair request");
@@ -434,7 +441,7 @@ async fn a_new_device_pairs_over_p2p_even_when_its_first_throwaway_dial_fails() 
     a.register_pairing_offer(offer2.clone()).await.unwrap();
     let session2 = new_device_session(&server, &node).await;
     let c = SkwodClient::new(session2.base_url(), String::new());
-    assert!(!c.attach_cache(cache_path(&caches, "c.sqlite3"), "cc".repeat(32)).await.unwrap());
+    assert!(!c.attach_cache(cache_path(&caches, "c.sqlite3"), random_cache_key()).await.unwrap());
     session2.fail_pairing_dials_for_test(2);
     let err = c.pair_begin(offer2.clone(), now).await.expect_err("no throwaway could be dialed");
     assert!(matches!(err, skwod_core::CoreError::NotSent { .. }), "typed: {err:?}");
@@ -464,7 +471,7 @@ async fn a_repeated_pair_request_from_the_same_device_is_one_request() {
     let info = ApiClient::new(&base).with_token(&sess.token).get("/api/instance/p2p").await.unwrap();
     let node = info["node_id"].as_str().unwrap().to_string();
     let a = SkwodClient::new(base.clone(), fresh_token(&base, "qrrepeat", "password123").await);
-    assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), KEY_A.into()).await.unwrap());
+    assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), random_cache_key()).await.unwrap());
     a.register_device().await.expect("register A");
     // A request that may have been sent, asked again by the same device: the host takes it
     //    as the same request (same identity key and poll secret), so the offer is not contested.
@@ -472,7 +479,7 @@ async fn a_repeated_pair_request_from_the_same_device_is_one_request() {
     a.register_pairing_offer(offer3.clone()).await.unwrap();
     let session3 = new_device_session(&server, &node).await;
     let d = SkwodClient::new(session3.base_url(), String::new());
-    assert!(!d.attach_cache(cache_path(&caches, "d.sqlite3"), "dd".repeat(32)).await.unwrap());
+    assert!(!d.attach_cache(cache_path(&caches, "d.sqlite3"), random_cache_key()).await.unwrap());
     d.pair_begin(offer3.clone(), now).await.unwrap();
     d.pair_begin(offer3.clone(), now).await.expect("the same device again");
     let cand3 = a.pairing_candidate(offer3.clone(), now).await.expect("not contested by its own repeat").expect("D's request");

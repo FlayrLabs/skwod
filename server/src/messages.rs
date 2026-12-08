@@ -127,6 +127,28 @@ async fn require_channel_permission(
     }
 }
 
+/// Writing into a channel (a post, an edit, an attachment, a reaction): `permission` there,
+/// AND Read Messages — or Send allowed by an override on this very channel (a deliberate
+/// send-only "drop box"), the same rule the readers list applies (`ChannelAudience::may_ask`).
+/// Next version: a member a private channel keeps out still held the server's Send, so they
+/// could store ciphertext there that readers' apps would try to open under the key they hold
+/// for that member.
+pub(crate) async fn require_channel_write(state: &AppState, channel_id: &str, user_id: &str, permission: i64) -> Result<(), ApiError> {
+    let server_id = channel_server(state, channel_id).await?;
+    let p = effective_permissions(state, &server_id, user_id, Some(channel_id)).await?;
+    if !perms::has_permission(p, permission) {
+        return Err(ApiError::Forbidden);
+    }
+    if perms::has_permission(p, perms::READ_MESSAGES)
+        || (perms::has_permission(p, perms::SEND_MESSAGES)
+            && crate::structure::channel_allows_explicitly(state, &server_id, user_id, channel_id, perms::SEND_MESSAGES).await?)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden)
+    }
+}
+
 async fn require_dm_participant(state: &AppState, conversation_id: &str, user_id: &str) -> Result<(), ApiError> {
     let ok: i64 = sqlx::query_scalar("SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2) THEN 1 ELSE 0 END AS BIGINT)")
         .bind(conversation_id)
@@ -186,7 +208,7 @@ async fn send_message(
     Json(req): Json<SendMessage>,
 ) -> Result<Json<Value>, ApiError> {
     state.limiter.check(&format!("msg_send:{}", auth.user_id), SENDS_PER_MINUTE, crate::limiter::MINUTE)?;
-    require_channel_permission(&state, &channel_id, &auth.user_id, perms::SEND_MESSAGES).await?;
+    require_channel_write(&state, &channel_id, &auth.user_id, perms::SEND_MESSAGES).await?;
     let ciphertext = message_ciphertext(&req.ciphertext)?;
     let mentions = checked_refs(&req)?;
     crate::storage::charge(&state, &auth.user_id, ciphertext.len() + mentions.as_ref().map_or(0, String::len)).await?;
@@ -214,7 +236,7 @@ async fn send_message(
         }
     };
     if !req.blob_ids.is_empty() {
-        require_channel_permission(&state, &channel_id, &auth.user_id, perms::ATTACH_FILES).await?;
+        require_channel_write(&state, &channel_id, &auth.user_id, perms::ATTACH_FILES).await?;
     }
     let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
@@ -479,7 +501,7 @@ async fn edit_message(
     // ...and only while they may still post there: a kicked or banned author (no membership ⇒
     // no permissions), or one whose SEND_MESSAGES was taken away, must not be able to rewrite
     // what is on show in a channel they were removed from.
-    require_channel_permission(&state, &channel_id, &auth.user_id, perms::SEND_MESSAGES).await?;
+    require_channel_write(&state, &channel_id, &auth.user_id, perms::SEND_MESSAGES).await?;
     require_author_device(&state, &auth, req.author_device_id.as_deref()).await?;
     // An edit stores a ciphertext like a send does: same allowance, same size cap, same quota.
     state.limiter.check(&format!("msg_send:{}", auth.user_id), SENDS_PER_MINUTE, crate::limiter::MINUTE)?;
@@ -510,7 +532,8 @@ async fn delete_message(
 ) -> Result<Json<Value>, ApiError> {
     let (channel_id, author) = message_meta(&state, &message_id).await?;
     if author.as_deref() != Some(auth.user_id.as_str()) {
-        require_channel_permission(&state, &channel_id, &auth.user_id, perms::MANAGE_MESSAGES).await?;
+        // A moderator acts on what they can read (next version): not in a channel kept from them.
+        require_channel_permission(&state, &channel_id, &auth.user_id, perms::MANAGE_MESSAGES | perms::READ_MESSAGES).await?;
     } else {
         // The author may delete their own message only while they are still a member (audit
         // 2026-12-03, D18): a kicked or banned author used to be able to tombstone everything
@@ -549,7 +572,7 @@ async fn clear_channel(
     headers: axum::http::HeaderMap,
     Path(channel_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    require_channel_permission(&state, &channel_id, &auth.user_id, perms::MANAGE_MESSAGES).await?;
+    require_channel_permission(&state, &channel_id, &auth.user_id, perms::MANAGE_MESSAGES | perms::READ_MESSAGES).await?;
     // Irreversible: a device, not just a token (audit M-3).
     crate::keydir::destructive_authority(&state, &auth, &headers, "clear-channel", &channel_id, b"").await?;
 
@@ -580,7 +603,7 @@ async fn clear_channel(
 
 async fn set_pinned(state: &AppState, auth: &AuthUser, message_id: &str, pinned: bool) -> Result<Json<Value>, ApiError> {
     let (channel_id, _) = message_meta(state, message_id).await?;
-    require_channel_permission(state, &channel_id, &auth.user_id, perms::MANAGE_MESSAGES).await?;
+    require_channel_permission(state, &channel_id, &auth.user_id, perms::MANAGE_MESSAGES | perms::READ_MESSAGES).await?;
     sqlx::query("UPDATE messages SET is_pinned = $1, updated_at = $2 WHERE id = $3")
         .bind(pinned as i64)
         .bind(now_ms())
@@ -621,7 +644,7 @@ async fn add_reaction(
     Json(req): Json<AddReaction>,
 ) -> Result<Json<Value>, ApiError> {
     let (channel_id, _) = message_meta(&state, &message_id).await?;
-    require_channel_permission(&state, &channel_id, &auth.user_id, perms::ADD_REACTIONS).await?;
+    require_channel_write(&state, &channel_id, &auth.user_id, perms::ADD_REACTIONS).await?;
     let emoji = checked_reaction(&state, &auth.user_id, &req).await?;
     let insert = sqlx::query(
         "INSERT INTO reactions (id, message_id, user_id, emoji_hash, emoji_ciphertext, created_at) VALUES ($1, $2, $3, $4, $5, $6)",

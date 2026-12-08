@@ -802,6 +802,140 @@ async fn private_channel_key_reaches_only_its_readers() {
     assert!(carol.group_decrypt(&secret_scope, &alice_peer, &hidden_ct).is_err());
 }
 
+/// "Who can access this channel" end to end (next version), through the engine's own
+/// `set_channel_access`: made private to bob, carol (a member, not chosen) gets no key; the
+/// overrides read back as the selection; taking bob out rotates the key on the next send so he
+/// gets nothing new; opening it to everyone again lets carol in from then on. A plain member
+/// can neither read the access nor change it.
+#[tokio::test]
+async fn channel_access_switch_scopes_the_key() {
+    use skwod_sync::ChannelAccessMode;
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut alice, alice_peer) = user(&server.base, "accalice").await;
+    let (b_session, mut bob, _) = user(&server.base, "accbob").await;
+    let (c_session, mut carol, _) = user(&server.base, "acccarol").await;
+    let space = alice.create_space("space", "general").await.unwrap();
+    let general = space.channel_id.clone();
+    assert!(!bob.join_space(&space.invite_code, &space.space_key_hex, &general).await.unwrap().pending);
+    let carol_code = alice.invite_to_space(&space.server_id, "token", None).await.unwrap();
+    assert!(!carol.join_space(&carol_code, &space.space_key_hex, &general).await.unwrap().pending);
+    for joiner in [&b_session.user_id, &c_session.user_id] {
+        alice.approve_member(&space.server_id, joiner).await.unwrap();
+    }
+    let owner_api = ApiClient::new(&server.base).with_token(&a_session.token);
+    let room = alice.create_channel(&space.server_id, "room").await.unwrap();
+    let scope = format!("channel:{room}");
+    assert_eq!(alice.channel_access(&room).await.unwrap().0, ChannelAccessMode::Everyone);
+
+    let only_bob = ChannelAccessMode::Selected { role_ids: vec![], user_ids: vec![b_session.user_id.clone()] };
+    alice.set_channel_access(&room, &only_bob).await.unwrap();
+    assert_eq!(alice.channel_access(&room).await.unwrap().0, only_bob);
+    assert_eq!(alice.restricted_channels(&space.server_id).await.unwrap(), vec![room.clone()]);
+    // Never a Send allow on @everyone, by the convenience call or the raw one.
+    let roles = owner_api.get(&format!("/api/servers/{}/roles", space.server_id)).await.unwrap();
+    let everyone = roles["roles"].as_array().unwrap().iter().find(|r| r["is_default"] == true).unwrap()["role_id"].as_str().unwrap().to_string();
+    assert!(alice.channel_overrides(&room).await.unwrap().iter().all(|o| o.role_id.as_deref() != Some(everyone.as_str()) || o.allow & 64 == 0));
+    assert!(alice.set_channel_override(&room, Some(&everyone), None, 64, 128).await.is_err());
+
+    // Carol, a member who wasn't chosen, can't read the access or change it.
+    assert!(carol.channel_access(&room).await.is_err());
+    assert!(carol.set_channel_access(&room, &ChannelAccessMode::Everyone).await.is_err());
+    assert!(carol.set_channel_override(&room, None, Some(&c_session.user_id), 128, 0).await.is_err());
+
+    let ct = |msgs: &[serde_json::Value], id: &str| {
+        B64.decode(msgs.iter().find(|m| m["message_id"].as_str() == Some(id)).unwrap()["ciphertext"].as_str().unwrap()).unwrap()
+    };
+    let first = alice.send_channel_message(&room, "just us").await.unwrap();
+    let first_ct = ct(&owner_api.channel_messages(&room, i64::MAX, 50).await.unwrap(), &first);
+    carol.poll_inbox().await.unwrap();
+    assert!(carol.group_decrypt(&scope, &alice_peer, &first_ct).is_err(), "a member who wasn't chosen held the key");
+    // Nor will the owner hand it to her on request.
+    let carol_peer = PeerId { user_id: c_session.user_id.clone(), device_id: String::new() };
+    assert!(alice.share_group_key(&room, &carol_peer).await.is_err(), "share_group_key to a non-reader");
+    // Someone let into the skwod after the channel went private gets no key for it either.
+    let (d_session, mut dave, _) = user(&server.base, "accdave").await;
+    let dave_code = alice.invite_to_space(&space.server_id, "token", None).await.unwrap();
+    assert!(!dave.join_space(&dave_code, &space.space_key_hex, &general).await.unwrap().pending);
+    alice.approve_member(&space.server_id, &d_session.user_id).await.unwrap();
+    alice.provision_member(&space.server_id, &PeerId { user_id: d_session.user_id.clone(), device_id: String::new() }).await.unwrap();
+    let later = alice.send_channel_message(&room, "after dave joined").await.unwrap();
+    let later_ct = ct(&owner_api.channel_messages(&room, i64::MAX, 50).await.unwrap(), &later);
+    dave.poll_inbox().await.unwrap();
+    assert!(dave.group_decrypt(&scope, &alice_peer, &later_ct).is_err(), "a member who joined later held the private channel's key");
+    assert!(!dave.list_channels(&space.server_id).await.unwrap().iter().any(|c| c.channel_id == room), "listed to a non-reader");
+    assert_eq!(texts(bob.fetch_channel_messages(&room, &b_session.user_id).await.unwrap()), ["just us", "after dave joined"]);
+    bob.ack_inbox().await.unwrap();
+
+    // Bob is taken out: the next send rotates and he gets nothing new.
+    let nobody = ChannelAccessMode::Selected { role_ids: vec![], user_ids: vec![] };
+    alice.set_channel_access(&room, &nobody).await.unwrap();
+    assert_eq!(alice.channel_access(&room).await.unwrap().0, nobody);
+    let hidden = alice.send_channel_message(&room, "bob is out").await.unwrap();
+    let hidden_ct = ct(&owner_api.channel_messages(&room, i64::MAX, 50).await.unwrap(), &hidden);
+    bob.poll_inbox().await.unwrap();
+    assert!(bob.group_decrypt(&scope, &alice_peer, &hidden_ct).is_err(), "a removed reader decrypted a new message");
+
+    // Open to everyone again: carol is keyed from the next send on, not before.
+    alice.set_channel_access(&room, &ChannelAccessMode::Everyone).await.unwrap();
+    assert_eq!(alice.channel_access(&room).await.unwrap().0, ChannelAccessMode::Everyone);
+    assert!(alice.restricted_channels(&space.server_id).await.unwrap().is_empty());
+    assert!(alice.channel_overrides(&room).await.unwrap().is_empty(), "opening removes what it added");
+    alice.send_channel_message(&room, "open again").await.unwrap();
+    carol.sync_channel_membership(&room, &space.server_id, &c_session.user_id).await.unwrap();
+    let got = carol.fetch_channel_messages(&room, &c_session.user_id).await.unwrap();
+    let readable: Vec<String> = got.iter().filter(|m| !m.undecryptable).map(|m| m.text.clone()).collect();
+    assert_eq!(readable, ["open again"]);
+    assert!(carol.group_decrypt(&scope, &alice_peer, &hidden_ct).is_err());
+}
+
+/// The skwod's voice room is found, never doubled: a skwod with none gets one made (here by a
+/// member who may manage channels, as before); once it is private, that member — kept out of it
+/// — starting a call gets the host's "no access" answer, and no second, open room is made. A
+/// plain member kept out gets the same answer.
+#[tokio::test]
+async fn a_kept_out_manager_does_not_open_a_second_voice_room() {
+    use skwod_sync::ChannelAccessMode;
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut alice, _) = user(&server.base, "vralice").await;
+    let (b_session, mut bob, _) = user(&server.base, "vrbob").await;
+    let (_c_session, mut carol, _) = user(&server.base, "vrcarol").await;
+    let space = alice.create_space("space", "general").await.unwrap();
+    for joiner in [&mut bob, &mut carol] {
+        let code = alice.invite_to_space(&space.server_id, "token", None).await.unwrap();
+        assert!(!joiner.join_space(&code, &space.space_key_hex, &space.channel_id).await.unwrap().pending);
+    }
+    let owner_api = ApiClient::new(&server.base).with_token(&a_session.token);
+    // Bob may manage channels (not an administrator).
+    let role = owner_api
+        .post(&format!("/api/servers/{}/roles", space.server_id), serde_json::json!({ "name_ciphertext": "cg==", "permissions": 1 | 64 | 128 | 256 | 512 | 2048 | 4096, "position": 1 }))
+        .await
+        .unwrap();
+    let role = role["role_id"].as_str().unwrap().to_string();
+    owner_api.put(&format!("/api/servers/{}/members/{}/roles/{role}", space.server_id, b_session.user_id), serde_json::json!({})).await.unwrap();
+    let voice_rooms = || async {
+        let list = owner_api.get(&format!("/api/servers/{}/channels", space.server_id)).await.unwrap();
+        list["channels"].as_array().unwrap().iter().filter(|c| c["type"] == "voice").map(|c| c["channel_id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+
+    // No voice channel yet: made, as before (by the manager), and found again.
+    assert!(voice_rooms().await.is_empty());
+    let room = bob.ensure_voice_channel(&space.server_id, "General").await.unwrap();
+    assert_eq!(voice_rooms().await, vec![room.clone()]);
+    assert_eq!(alice.ensure_voice_channel(&space.server_id, "General").await.unwrap(), room);
+
+    // Private to nobody chosen: bob and carol are kept out.
+    alice.set_channel_access(&room, &ChannelAccessMode::Selected { role_ids: vec![], user_ids: vec![] }).await.unwrap();
+    for (who, engine) in [("manager", &mut bob), ("member", &mut carol)] {
+        match engine.ensure_voice_channel(&space.server_id, "General").await {
+            Err(skwod_sync::EngineError::Client(skwod_sync::ClientError::Status { status: 403, .. })) => {}
+            other => panic!("{who}: expected no access, got {other:?}"),
+        }
+    }
+    assert_eq!(voice_rooms().await, vec![room.clone()], "a second voice room was opened");
+    // The owner still finds the one room.
+    assert_eq!(alice.ensure_voice_channel(&space.server_id, "General").await.unwrap(), room);
+}
+
 /// The code-only auto-discover flow: a friend joins with ONLY an invite code (no copied space
 /// key, no channel id). After the host approves, the host provisions them over sealed sessions,
 /// and the friend can then see every channel name and read the host's messages.

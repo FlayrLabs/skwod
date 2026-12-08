@@ -18,7 +18,7 @@ pub mod engine;
 pub mod realtime;
 
 pub use cache::{Cache, CacheError};
-pub use client::{valid_blob_id, ApiClient, ChunkOutcome, ClientError, Session, CLIENT_BUILD};
+pub use client::{valid_blob_id, ApiClient, ChunkOutcome, ClientError, Session, Unanswered, Unsent, CLIENT_BUILD};
 pub use engine::{
     is_undecryptable, undecryptable_body, DeviceInfo, DeviceState, MemorySentStore, OutgoingRow, ResentMessage, RetryEvent, SavedApi, SentStore, StateSink, SENT_RETENTION_MS, UNDECRYPTABLE_TAG,
 };
@@ -26,4 +26,5 @@ pub use engine::{
     ChannelDelete, ChannelPage, ChannelPlaintext, DmConversation, DmOp, DmOpKind, Engine, EngineError, EventSink, InboundDm, InboundMessage, InboundReport, InboxOutcome, LoadOutcome, PageCursor, PairPoll, PeerId, Reaction,
     SecurityNotice, SystemEvent, Traffic, MAX_GROUP_DM, MAX_REPORT_EXCERPT, MAX_TEXT, PAGE, PAIR_NONCE_MISMATCH, ROTATION_KEY_HEADER, SELF_AUTHOR, SYSTEM_AUTHOR, SYSTEM_TAG,
 };
+pub use engine::{plan_access, read_access, AccessKind, ChannelAccessMode, ChannelOverride};
 pub use realtime::{RealtimeClient, RtEvent};

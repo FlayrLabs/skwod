@@ -254,10 +254,10 @@ SPARKLE_BIN="$MAC_DD/SourcePackages/artifacts/sparkle/Sparkle/bin"
 # keychain: Skwod-macOS.entitlements also asks for `keychain-access-groups` (the data-protection
 # keychain). On macOS that is a restricted entitlement: a Developer ID app that claims it without an
 # embedded provisioning profile authorizing it is killed at launch. Profiles for Developer ID can't
-# be created from the command line, so by default the entitlement is DROPPED for this build and the
-# app uses its login-keychain fallback (Sources/Keychain.swift probes for it at run time). To ship
-# with it, create a Developer ID profile for io.skwod.mac (Keychain Sharing) in the developer
-# portal and pass its path as SKWOD_MAC_PROFILE.
+# be created from the command line. Without SKWOD_MAC_PROFILE the entitlement is DROPPED for this
+# build and the app uses its login-keychain fallback (Sources/Keychain.swift probes for it at run
+# time). The profile exists ("Skwod Mac Developer ID", App ID io.skwod.mac with MusicKit): pass
+# its path as SKWOD_MAC_PROFILE for every release.
 ENT="$WORK/Skwod.entitlements"
 cp "$HERE/apps/apple/Skwod-macOS.entitlements" "$ENT"
 if [ -n "${SKWOD_MAC_PROFILE:-}" ]; then

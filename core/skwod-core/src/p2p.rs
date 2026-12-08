@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use skwod_net::{EndpointAddr, Invite, LocalProxy, Member, NetConfig};
+use skwod_sync::{Unanswered, Unsent};
 
 use crate::CoreError;
 
@@ -310,9 +311,13 @@ fn install_transport() {
     ONCE.call_once(|| {
         let t: skwod_sync::client::FrontTransport = Arc::new(|secret, method, path, headers, body| {
             Box::pin(async move {
-                let session = session_by_secret(&secret)?;
-                skwod_net::proxy::direct_request(session.slot.clone(), &method, &path, headers, body,
-                                                 8 * 1024 * 1024, std::time::Duration::from_secs(30)).await
+                let Some(session) = session_by_secret(&secret) else { return Err(Unanswered::NotSent(Unsent::Closed)) };
+                skwod_net::proxy::direct_request_checked(session.slot.clone(), &method, &path, headers, body,
+                                                         8 * 1024 * 1024, std::time::Duration::from_secs(30)).await
+                    .map_err(|e| match e {
+                        skwod_net::proxy::Unanswered::NotSent => Unanswered::NotSent(Unsent::Undialed),
+                        skwod_net::proxy::Unanswered::NoAnswer => Unanswered::NoAnswer,
+                    })
             })
         });
         skwod_sync::client::set_front_transport(t);
@@ -320,7 +325,7 @@ fn install_transport() {
         // session-less pair request and its claims) go over a THROWAWAY member — never `slot`.
         let sealed: skwod_sync::client::SealedTransport = Arc::new(|secret, method, path, headers, body| {
             Box::pin(async move {
-                let session = session_by_secret(&secret)?;
+                let Some(session) = session_by_secret(&secret) else { return Err(Unanswered::NotSent(Unsent::Closed)) };
                 session.sealed_request(&method, &path, headers, body).await
             })
         });
@@ -364,17 +369,29 @@ fn throwaways_process() -> Arc<tokio::sync::Semaphore> {
 /// Everything before a request is sent — waiting for the pool's dial, for a slot, and the dial
 /// itself (bind, lookup, hole punching, the connection's proof of work) — within this.
 pub(crate) const SEALED_GET_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+/// Build 65: how many throwaways a pairing request tries when nothing was sent (one more, on a
+/// new endpoint). Each try has its own `SEALED_GET_DEADLINE`.
+pub(crate) const PAIRING_TRIES: u32 = 2;
 
 /// The batch window of one throwaway (pure, tested): requests close together share it; it ends
 /// `SEALED_IDLE` after the last one started, and at the latest `SEALED_MAX_AGE` after the dial.
+/// Build 65: a throwaway dialed AHEAD of its first request (`warm`) waits for it until
+/// `SEALED_MAX_AGE` after the dial (still under the host's 10 s idle close); from its first
+/// request on, the usual window.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SealedWindow {
     born: std::time::Instant,
     last: std::time::Instant,
+    /// A request has started on it.
+    used: bool,
 }
 
 impl SealedWindow {
-    pub(crate) fn new(now: std::time::Instant) -> Self { Self { born: now, last: now } }
+    /// Dialed for the request starting now (which uses it).
+    pub(crate) fn new(now: std::time::Instant) -> Self { Self { born: now, last: now, used: true } }
+
+    /// Dialed ahead of any request (build 65).
+    pub(crate) fn warm(now: std::time::Instant) -> Self { Self { born: now, last: now, used: false } }
 
     /// May a request that starts at `now` use it?
     pub(crate) fn takes(&self, now: std::time::Instant) -> bool {
@@ -382,10 +399,14 @@ impl SealedWindow {
     }
 
     /// A request started at `now` on it.
-    pub(crate) fn took(&mut self, now: std::time::Instant) { self.last = self.last.max(now); }
+    pub(crate) fn took(&mut self, now: std::time::Instant) {
+        self.last = if self.used { self.last.max(now) } else { now };
+        self.used = true;
+    }
 
     /// When it stops taking requests.
     pub(crate) fn ends(&self) -> std::time::Instant {
+        if !self.used { return self.born + SEALED_MAX_AGE }
         (self.last + SEALED_IDLE).min(self.born + SEALED_MAX_AGE)
     }
 }
@@ -407,6 +428,8 @@ struct PoolState {
     /// When the pool's last dial failed: a request that was already waiting then fails too,
     /// instead of dialing again (review M1: no queue of dials, one after another).
     failed: Option<std::time::Instant>,
+    /// Build 65: bumped by `end_pairing`; a dial that started before it hands nothing over.
+    epoch: u64,
 }
 
 /// Which anonymous requests a pool carries (review L2): the session-less pair request and its
@@ -435,6 +458,9 @@ pub(crate) struct SealedPool {
     global: Arc<tokio::sync::Semaphore>,
     /// Node ids of the throwaways dialed (the latest few), for tests.
     dialed: Mutex<std::collections::VecDeque<String>>,
+    /// Tests (build 65): this many of the next dials fail before anything is sent.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fail_dials: std::sync::atomic::AtomicU32,
 }
 
 impl Default for SealedPool {
@@ -449,16 +475,10 @@ impl SealedPool {
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_THROWAWAYS)),
             global,
             dialed: Mutex::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            fail_dials: std::sync::atomic::AtomicU32::new(0),
         }
     }
-}
-
-fn sealed_closed() -> skwod_net::NetError {
-    skwod_net::NetError::Unreachable("the session was closed".into())
-}
-
-fn sealed_busy() -> skwod_net::NetError {
-    skwod_net::NetError::Unreachable("busy; try again".into())
 }
 
 impl SealedPool {
@@ -466,14 +486,15 @@ impl SealedPool {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The current throwaway, if a request starting now may use it. One whose window is over (or
-    /// that is closing — relays turned off) is let go here.
-    fn reuse(&self, now: std::time::Instant) -> Result<Option<Arc<Throwaway>>, skwod_net::NetError> {
+    /// The current throwaway, if a request starting now may use it (`take`: the request uses it,
+    /// so its window moves on; a warm-up only looks). One whose window is over (or that is closing
+    /// — relays turned off) is let go here.
+    fn reuse(&self, now: std::time::Instant, take: bool) -> Result<Option<Arc<Throwaway>>, Unsent> {
         let mut st = self.lock();
-        if st.closed { return Err(sealed_closed()) }
+        if st.closed { return Err(Unsent::Closed) }
         if let Some((t, w)) = st.current.as_mut() {
             if w.takes(now) && !t.member.is_closing() {
-                w.took(now);
+                if take { w.took(now); }
                 return Ok(Some(t.clone()));
             }
         }
@@ -483,46 +504,74 @@ impl SealedPool {
 
     /// A throwaway for a request starting now: the current one, or a new one dialed under
     /// `dial` — the session's relay setting and host address, with a new random key, an
-    /// OS-assigned port and no port mapping. All of it within `SEALED_GET_DEADLINE`.
-    async fn get(self: &Arc<Self>, dial: (NetConfig, EndpointAddr)) -> Result<Arc<Throwaway>, skwod_net::NetError> {
+    /// OS-assigned port and no port mapping. All of it within `SEALED_GET_DEADLINE`. An error
+    /// means nothing was sent, and says why.
+    async fn get(self: &Arc<Self>, dial: (NetConfig, EndpointAddr)) -> Result<Arc<Throwaway>, Unsent> {
         self.get_within(dial, SEALED_GET_DEADLINE).await
     }
 
-    async fn get_within(self: &Arc<Self>, dial: (NetConfig, EndpointAddr), within: std::time::Duration) -> Result<Arc<Throwaway>, skwod_net::NetError> {
+    async fn get_within(self: &Arc<Self>, dial: (NetConfig, EndpointAddr), within: std::time::Duration) -> Result<Arc<Throwaway>, Unsent> {
         let started = std::time::Instant::now();
-        if let Some(t) = self.reuse(started)? { return Ok(t) }
+        if let Some(t) = self.reuse(started, true)? { return Ok(t) }
         let deadline = tokio::time::Instant::from_std(started + within);
-        let _one = tokio::time::timeout_at(deadline, self.dialing.lock()).await.map_err(|_| sealed_busy())?;
-        if let Some(t) = self.reuse(std::time::Instant::now())? { return Ok(t) }
+        let _one = tokio::time::timeout_at(deadline, self.dialing.lock()).await.map_err(|_| Unsent::Busy)?;
+        if let Some(t) = self.reuse(std::time::Instant::now(), true)? { return Ok(t) }
         // The dial this request waited for failed: so does this request (the next one dials).
-        if self.lock().failed.is_some_and(|at| at >= started) { return Err(sealed_busy()) }
-        let out = self.dial(dial, deadline).await;
+        if self.lock().failed.is_some_and(|at| at >= started) { return Err(Unsent::Busy) }
+        let out = self.dial(dial, deadline, false).await;
         if out.is_err() { self.lock().failed = Some(std::time::Instant::now()); }
         out
     }
 
-    async fn dial(self: &Arc<Self>, dial: (NetConfig, EndpointAddr), deadline: tokio::time::Instant) -> Result<Arc<Throwaway>, skwod_net::NetError> {
+    /// Build 65: dial a throwaway AHEAD of the request that will use it (the pairing sheet's
+    /// Continue), so that request finds it ready. Nothing is sent on it until a request comes; it
+    /// waits for one for `SEALED_MAX_AGE`, then closes. A request arriving meanwhile waits for this
+    /// dial and shares it. A warm-up that fails marks nothing: the request still dials its own.
+    async fn warm(self: &Arc<Self>, dial: (NetConfig, EndpointAddr)) -> Result<(), Unsent> {
+        let started = std::time::Instant::now();
+        if self.reuse(started, false)?.is_some() { return Ok(()) }
+        let deadline = tokio::time::Instant::from_std(started + SEALED_GET_DEADLINE);
+        let _one = tokio::time::timeout_at(deadline, self.dialing.lock()).await.map_err(|_| Unsent::Busy)?;
+        if self.reuse(std::time::Instant::now(), false)?.is_some() { return Ok(()) }
+        self.dial(dial, deadline, true).await.map(drop)
+    }
+
+    async fn dial(self: &Arc<Self>, dial: (NetConfig, EndpointAddr), deadline: tokio::time::Instant, warm: bool) -> Result<Arc<Throwaway>, Unsent> {
         let slot = tokio::time::timeout_at(deadline, self.slots.clone().acquire_owned()).await
-            .map_err(|_| sealed_busy())?
-            .map_err(|_| sealed_busy())?;
+            .map_err(|_| Unsent::Busy)?
+            .map_err(|_| Unsent::Busy)?;
         // Held from the dial on, for the throwaway's life (review N3).
         let global = tokio::time::timeout_at(deadline, self.global.clone().acquire_owned()).await
-            .map_err(|_| sealed_busy())?
-            .map_err(|_| sealed_busy())?;
+            .map_err(|_| Unsent::Busy)?
+            .map_err(|_| Unsent::Busy)?;
+        let epoch = self.lock().epoch;
         let (mut cfg, host) = dial;
         cfg.secret_key = None;
         cfg.bind_port = None;
         cfg.portmapper = false;
         cfg.external_addrs.clear();
         // The relay setting is the session's, and the gate has the last word: relays off stays off.
-        let permit = skwod_net::RelayPermit::new(&cfg)?;
+        let permit = skwod_net::RelayPermit::new(&cfg).map_err(|_| Unsent::RelaysOff)?;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() { return Err(sealed_busy()) }
-        let member = permit.run(Member::connect_within(&cfg, host, left)).await??;
+        if left.is_zero() { return Err(Unsent::Busy) }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.fail_dials.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(Unsent::Undialed);
+        }
+        // (How long the dial's steps took is logged by `Member`, content-free.)
+        let member = match permit.run(Member::connect_within(&cfg, host, left)).await {
+            Ok(Ok(m)) => m,
+            Ok(Err(_)) => return Err(Unsent::Undialed),
+            Err(_) => return Err(Unsent::RelaysOff),
+        };
         let mut st = self.lock();
         if st.closed || !permit.is_current() {
             member.start_close();
-            return Err(sealed_closed());
+            return Err(if st.closed { Unsent::Closed } else { Unsent::RelaysOff });
+        }
+        if st.epoch != epoch {
+            member.start_close();
+            return Err(Unsent::Busy);
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -532,7 +581,8 @@ impl SealedPool {
             dialed.push_back(member.id().to_z32());
         }
         let t = Arc::new(Throwaway { id, member, _slot: slot, _global: global });
-        st.current = Some((t.clone(), SealedWindow::new(std::time::Instant::now())));
+        let now = std::time::Instant::now();
+        st.current = Some((t.clone(), if warm { SealedWindow::warm(now) } else { SealedWindow::new(now) }));
         drop(st);
         // Let go of it when its window ends (requests still on it finish there; then it closes).
         let pool = Arc::downgrade(self);
@@ -767,21 +817,77 @@ async fn logout_upstream(slot: Arc<dyn skwod_net::proxy::Upstream>, token: &str,
 impl P2pSession {
     /// One anonymous request over a throwaway member (`SealedPool`) — never over `slot`. Only the
     /// content type is passed on: nothing that could name the device crosses this path, whatever a
-    /// caller hands in. None when no throwaway could be had (nothing is sent another way).
-    pub(crate) async fn sealed_request(&self, method: &str, path: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Option<(u16, Vec<u8>)> {
-        if self.slot.is_closed() { return None }
+    /// caller hands in. An error says whether anything was sent (build 65): `NotSent` when no
+    /// throwaway could be had or no stream opened on it (nothing is sent another way), `NoAnswer`
+    /// when the request went out and nothing came back.
+    ///
+    /// Build 65: the pairing pool tries ONCE more, on a NEW throwaway, when nothing was sent and
+    /// trying again may work (a dial that missed its deadline: a cold endpoint, a relay slow to
+    /// connect, a handshake iroh gave up on). Never after anything was sent, never over `slot`.
+    pub(crate) async fn sealed_request(&self, method: &str, path: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Result<(u16, Vec<u8>), Unanswered> {
+        if self.slot.is_closed() { return Err(Unanswered::NotSent(Unsent::Closed)) }
         headers.retain(|(k, _)| k.eq_ignore_ascii_case("content-type"));
-        let pool = match SealedKind::of(path) { SealedKind::Pairing => &self.pairing, SealedKind::General => &self.sealed };
-        let dial = self.dial.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let throwaway = pool.get(dial).await.ok()?;
-        let upstream: Arc<dyn skwod_net::proxy::Upstream> = throwaway.member.clone();
-        let out = skwod_net::proxy::direct_request(upstream, method, path, headers, body, 8 * 1024 * 1024,
-                                                   skwod_sync::client::SEALED_REQUEST_TIMEOUT).await;
-        // No answer (a host that accepted and then hung, a connection gone): that throwaway takes
-        // nothing more and closes now (review M1).
-        if out.is_none() { pool.discard(&throwaway); }
-        drop(throwaway);
-        out
+        let kind = SealedKind::of(path);
+        let pool = match kind { SealedKind::Pairing => &self.pairing, SealedKind::General => &self.sealed };
+        let tries = if kind == SealedKind::Pairing { PAIRING_TRIES } else { 1 };
+        let mut last = Unsent::Undialed;
+        for attempt in 1..=tries {
+            if attempt > 1 {
+                if self.slot.is_closed() { return Err(Unanswered::NotSent(Unsent::Closed)) }
+                pool.end_window();
+            }
+            let throwaway = match pool.get(self.throwaway_dial()).await {
+                Ok(t) => t,
+                Err(why) => {
+                    last = why;
+                    if why.retryable() { continue }
+                    return Err(Unanswered::NotSent(why));
+                }
+            };
+            let upstream: Arc<dyn skwod_net::proxy::Upstream> = throwaway.member.clone();
+            let out = skwod_net::proxy::direct_request_checked(upstream, method, path, headers.clone(), body.clone(), 8 * 1024 * 1024,
+                                                               skwod_sync::client::SEALED_REQUEST_TIMEOUT).await;
+            match out {
+                Ok(answer) => return Ok(answer),
+                // No answer (a host that accepted and then hung, a connection gone): that
+                // throwaway takes nothing more and closes now (review M1).
+                Err(skwod_net::proxy::Unanswered::NoAnswer) => {
+                    pool.discard(&throwaway);
+                    return Err(Unanswered::NoAnswer);
+                }
+                // No stream could be opened on it (it died between the dial and the request).
+                Err(skwod_net::proxy::Unanswered::NotSent) => {
+                    pool.discard(&throwaway);
+                    last = Unsent::Undialed;
+                }
+            }
+        }
+        Err(Unanswered::NotSent(last))
+    }
+
+    /// What a throwaway is dialed with: the session's relay setting and host address — plus
+    /// (build 65) the relay the member connection reaches the host through right now, when relays
+    /// are allowed and it is an allow-listed one: the host's own current relay, so a throwaway
+    /// does not depend on a stale hint or a lookup. Nothing of this device goes into it.
+    fn throwaway_dial(&self) -> (NetConfig, EndpointAddr) {
+        let (cfg, host) = self.dial.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let live = self.slot.member().and_then(|m| m.host_relay_url());
+        let host = with_live_relay(&cfg, host, live);
+        (cfg, host)
+    }
+
+    /// Build 65: dial the pairing throwaway ahead of the pair request (see `warm_pairing`).
+    async fn warm_pairing_inner(&self) -> Result<(), Unsent> {
+        if self.slot.is_closed() { return Err(Unsent::Closed) }
+        self.pairing.warm(self.throwaway_dial()).await
+    }
+
+    /// Tests (build 65): the next `n` throwaway dials of the pairing pool fail before anything
+    /// is sent (as a dial that missed its deadline does). Test builds only (review N2).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fail_pairing_dials_for_test(&self, n: u32) {
+        self.pairing.fail_dials.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Review M2: end the current anonymous windows — the next anonymous request goes over a new
@@ -807,6 +913,16 @@ impl P2pSession {
     }
 }
 
+/// `host` plus the relay the member connection reaches it through (`live`) — only when relays are
+/// allowed, no custom relay is set, and it is an allow-listed relay (pure, tested).
+fn with_live_relay(cfg: &NetConfig, host: EndpointAddr, live: Option<skwod_net::iroh_api::RelayUrl>) -> EndpointAddr {
+    if !cfg.public_fallback || cfg.custom_relays.is_some() { return host }
+    match live.filter(|u| skwod_net::invite::is_allowed_relay(u.as_str()).is_some()) {
+        Some(url) => host.with_relay_url(url),
+        None => host,
+    }
+}
+
 fn relays_changed() -> CoreError {
     CoreError::Engine { detail: "the relay setting changed".into() }
 }
@@ -823,6 +939,37 @@ impl P2pSession {
     /// The host's node id (z-base-32) this session is pinned to.
     pub fn node_id(&self) -> String {
         self.host_id.clone()
+    }
+
+    /// Build 65 (review N1): the pairing is over (cancelled, failed, or done): the pairing
+    /// throwaway — warmed or in use — closes now instead of waiting out its window, and a warm-up
+    /// still dialing finds nothing to hand over. Later pairing requests dial a new one.
+    pub fn end_pairing(&self) {
+        let current = {
+            let mut st = self.pairing.lock();
+            st.epoch += 1;
+            st.current.take()
+        };
+        if let Some((t, _)) = current { t.member.start_close(); }
+    }
+
+    /// Build 65: on the NEW device of a QR pairing, right after the person tapped Continue (and
+    /// this session is up): dial the throwaway the pair request will go over, while the app sets
+    /// up its store, so the request does not wait for a cold dial. Nothing is sent on it until the
+    /// request; it waits for one for a few seconds, then closes. Never the member connection.
+    ///
+    /// Returns how it went, as a fixed code for the app's content-free diagnostics: `ready`,
+    /// `unreachable` (no throwaway could be dialed in time), `busy`, `closed` (the session is
+    /// gone) or `relays_off`. Whatever it returns, `pair_begin` may be called: it dials again
+    /// (and once more) if it must.
+    pub async fn warm_pairing(&self) -> String {
+        match self.warm_pairing_inner().await {
+            Ok(()) => "ready",
+            Err(Unsent::Undialed) => "unreachable",
+            Err(Unsent::Busy | Unsent::Checking) => "busy",
+            Err(Unsent::Closed) => "closed",
+            Err(Unsent::RelaysOff) => "relays_off",
+        }.to_string()
     }
 
     /// Build 51: dial the host afresh — a new endpoint, a new connection — and put it behind the
@@ -1671,10 +1818,45 @@ mod release_tests {
         session.suspend();
         assert!(skwod_sync::client::is_front_suspect(&base));
         let r = skwod_sync::ApiClient::new(base.clone()).post("/api/auth/login", serde_json::json!({})).await;
-        assert!(matches!(r, Err(skwod_sync::ClientError::Transport(_))), "suspect: nothing sent: {r:?}");
+        assert!(matches!(r, Err(skwod_sync::ClientError::NotSent { why: Unsent::Checking, .. })), "suspect: nothing sent (typed): {r:?}");
         let state = session.clone().ensure_front().await;
         assert!(state.relistened, "the listener was gone: re-listened");
         assert!(!skwod_sync::client::is_front_suspect(&state.base_url), "a fresh front is trusted");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// 0.56.1 pairing: a new device's front (dialed before sign-in, so no workspace owns it) that
+    /// is suspected mid-pairing — what an iPhone's return from the background does to every
+    /// front — refuses the session-less pair requests with "being checked", and stays that way:
+    /// nothing re-proves a front no workspace owns. One `ensure_front` with the listener still
+    /// ours clears it IN PLACE: the same base URL, so the pairing client (and the code it already
+    /// answered) carries on without a re-key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pairing_front_suspected_mid_pairing_is_reproved_in_place_and_carries_on() {
+        let host = Host::start(&local(NetConfig::host(SecretKey::generate())), Arc::new(Ok200)).await.unwrap();
+        let session = connect_with(&local(NetConfig::member()), host.loopback_addr()).await.unwrap();
+        let base = session.base_url();
+        // The pairing client: no token, anonymous requests (`pair_begin`, `pair_poll`).
+        let pairing = skwod_sync::ApiClient::new(base.clone()).anonymous();
+        let claim = || pairing.post("/api/e2ee/pair-requests/r/claim", serde_json::json!({}));
+        assert!(!matches!(claim().await, Err(skwod_sync::ClientError::Transport(_) | skwod_sync::ClientError::NotSent { .. })), "before: the host is reached");
+        // Focus lost mid-pairing (iOS: `StoreLifecycle` → `suspendAll`).
+        session.suspend();
+        for _ in 0..3 {
+            match claim().await {
+                Err(skwod_sync::ClientError::NotSent { why: Unsent::Checking, detail }) => assert!(detail.contains("being checked"), "{detail}"),
+                other => panic!("a suspect front must send nothing: {other:?}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(skwod_sync::client::is_front_suspect(&base), "nothing clears it by itself: retrying alone never recovers");
+        // The fix: re-prove the pairing's front before the next request.
+        let state = session.clone().ensure_front().await;
+        assert!(!state.relistened && !state.failed, "the listener was still ours: proved in place");
+        assert_eq!(state.base_url, base, "same URL: the pairing client stays valid");
+        assert!(!skwod_sync::client::is_front_suspect(&base));
+        assert!(!matches!(claim().await, Err(skwod_sync::ClientError::Transport(_) | skwod_sync::ClientError::NotSent { .. })), "after: the same client reaches the host again");
         session.disconnect().await;
         host.shutdown().await;
     }
@@ -1828,7 +2010,7 @@ mod release_tests {
         assert!(!session.check(6_000).await.proxy_ok);
         assert!(skwod_sync::client::is_front_suspect(&base), "a failed check suspects it at once");
         let r = skwod_sync::ApiClient::new(base.clone()).post("/api/auth/login", serde_json::json!({})).await;
-        assert!(matches!(r, Err(skwod_sync::ClientError::Transport(_))), "nothing sent: {r:?}");
+        assert!(matches!(r, Err(skwod_sync::ClientError::NotSent { why: Unsent::Checking, .. })), "nothing sent: {r:?}");
         let state = session.clone().ensure_front_deferring().await;
         assert!(state.failed && !state.relistened, "not proved, not re-keyed yet: {state:?}");
         assert!(skwod_sync::client::is_front_suspect(&base), "and still suspect");
@@ -2655,6 +2837,170 @@ mod sealed_tests {
         assert!(throwaway.is_closing(), "closing at once");
         tokio::time::timeout(std::time::Duration::from_secs(5), throwaway.closed()).await.expect("closed");
         assert!(api.anonymous().post(DEPOSIT, serde_json::json!({ "messages": [] })).await.is_err());
+        host.shutdown().await;
+    }
+
+    // ---- build 65: pairing that always works ------------------------------------------------
+
+    const PAIR: &str = "/api/e2ee/pair-requests";
+
+    /// Build 65: a throwaway dialed ahead (`warm`) waits for its first request until
+    /// `SEALED_MAX_AGE` after the dial, then has the usual window; never longer than a used one.
+    #[test]
+    fn a_warm_throwaway_waits_for_its_first_request_then_batches_as_usual() {
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut w = SealedWindow::warm(t0);
+        assert!(w.takes(t0 + SEALED_IDLE + ms(500)), "unused: it waits past the idle window");
+        assert!(!w.takes(t0 + SEALED_MAX_AGE), "never past the maximum age");
+        w.took(t0 + ms(7_000));
+        assert!(w.takes(t0 + ms(7_500)));
+        assert_eq!(w.ends(), t0 + SEALED_MAX_AGE, "used late: the maximum age comes before the idle window");
+        let mut w = SealedWindow::warm(t0);
+        w.took(t0 + ms(100));
+        assert_eq!(w.ends(), t0 + ms(100) + SEALED_IDLE, "used early: the idle window from then");
+        assert!(SEALED_MAX_AGE < std::time::Duration::from_secs(10), "inside the host's idle close of a stranger");
+    }
+
+    /// Build 65: a pair request whose first throwaway could not be dialed (nothing sent) goes once
+    /// more on a NEW throwaway — never on the member connection — and reaches the host once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_request_whose_dial_failed_is_sent_on_a_new_throwaway() {
+        let (host, session, api, seen) = signed_in_host().await;
+        session.fail_pairing_dials_for_test(1);
+        api.anonymous().post(PAIR, serde_json::json!({ "username": "alice" })).await.expect("the second throwaway carried it");
+        let member = session.member_id_for_test().unwrap();
+        let pairs = peers_of(&seen, PAIR);
+        assert_eq!(pairs.len(), 1, "the host saw the pair request once");
+        assert_ne!(pairs[0], member, "never over the member connection");
+        assert_eq!(session.pairing.dialed.lock().unwrap().iter().cloned().collect::<Vec<_>>(), pairs, "a throwaway of the pairing pool");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Build 65: when no throwaway can be dialed even the second time, the pair request fails as
+    /// NOT SENT (typed), the host saw nothing, and asking again later works.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_request_no_throwaway_carried_is_typed_not_sent() {
+        let (host, session, api, seen) = signed_in_host().await;
+        session.fail_pairing_dials_for_test(2);
+        let err = api.anonymous().post(PAIR, serde_json::json!({ "username": "alice" })).await.expect_err("both dials failed");
+        assert!(matches!(err, skwod_sync::ClientError::NotSent { why: Unsent::Undialed, .. }), "{err:?}");
+        assert_eq!(err.to_string(), "transport error: the host could not be reached anonymously", "the words are as before");
+        assert!(peers_of(&seen, PAIR).is_empty(), "nothing reached the host");
+        api.anonymous().post(PAIR, serde_json::json!({ "username": "alice" })).await.expect("a later try");
+        assert_eq!(peers_of(&seen, PAIR).len(), 1);
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Build 65: a session that is gone sends nothing, and says it is not worth asking again
+    /// (the app would otherwise retry until the code expired).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_session_is_not_sent_and_not_worth_retrying() {
+        let (host, session, api, _seen) = signed_in_host().await;
+        let sealed = api.anonymous();
+        session.disconnect().await;
+        let err = sealed.post(PAIR, serde_json::json!({ "username": "alice" })).await.expect_err("closed");
+        assert!(!matches!(err, skwod_sync::ClientError::NotSent { why, .. } if why.retryable()), "a closed session is not worth asking again: {err:?}");
+        host.shutdown().await;
+    }
+
+    /// A host that accepts every request, counts it, and never answers.
+    struct CountsAndHangs(Arc<std::sync::atomic::AtomicUsize>);
+    impl HostBackend for CountsAndHangs {
+        fn serve_http(&self, _peer: EndpointId, _relayed: bool, mut io: BiStream) -> Fut<()> {
+            let n = self.0.clone();
+            Box::pin(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = tokio::io::AsyncReadExt::read(&mut io, &mut buf).await;
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                drop(io)
+            })
+        }
+        fn authorize_voice(&self, _b: String) -> Fut<bool> { Box::pin(async { false }) }
+        fn authorize_room(&self, _b: String, _r: String, _i: String) -> Fut<bool> { Box::pin(async { false }) }
+        fn livekit(&self) -> Fut<Option<LiveKitTarget>> { Box::pin(async { None }) }
+    }
+
+    /// Build 65: a pair request that went out and got no answer is NO ANSWER (typed: it may have
+    /// reached the host) and is never sent again inside the core.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_request_that_went_out_unanswered_is_typed_no_answer_and_not_repeated() {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host = Host::start(&local(NetConfig::host(SecretKey::generate())), Arc::new(CountsAndHangs(n.clone()))).await.unwrap();
+        let session = connect_with(&local(NetConfig::member()), host.loopback_addr()).await.unwrap();
+        let sealed = skwod_sync::ApiClient::new(session.base_url()).anonymous();
+        let err = sealed.post(PAIR, serde_json::json!({ "username": "alice" })).await.expect_err("no answer");
+        assert!(matches!(err, skwod_sync::ClientError::NoAnswer(_)), "{err:?}");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1, "sent once, never again");
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Build 65: Continue dials the pairing throwaway ahead; the pair request then rides it — one
+    /// dial, a node id of its own, never the member's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_warmed_pairing_throwaway_carries_the_pair_request() {
+        let (host, session, api, seen) = signed_in_host().await;
+        assert_eq!(session.warm_pairing().await, "ready");
+        assert_eq!(session.warm_pairing().await, "ready", "asked twice: the same one");
+        let warmed: Vec<String> = session.pairing.dialed.lock().unwrap().iter().cloned().collect();
+        assert_eq!(warmed.len(), 1, "one dial");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent on it");
+        tokio::time::sleep(SEALED_IDLE + std::time::Duration::from_millis(500)).await;
+        api.anonymous().post(PAIR, serde_json::json!({ "username": "alice" })).await.unwrap();
+        assert_eq!(peers_of(&seen, PAIR), warmed, "the request rode the warmed throwaway");
+        assert_ne!(warmed[0], session.member_id_for_test().unwrap());
+        assert!(session.sealed.dialed.lock().unwrap().is_empty(), "deposits' pool untouched");
+        session.disconnect().await;
+        assert_eq!(session.warm_pairing().await, "closed");
+        host.shutdown().await;
+    }
+
+    /// Build 65 (review S3): a throwaway takes the member's current relay only with relays
+    /// allowed, no custom relay, and only an allow-listed one.
+    #[test]
+    fn a_throwaway_takes_only_an_allow_listed_live_relay() {
+        let node = SecretKey::generate().public();
+        let ok: skwod_net::iroh_api::RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse().unwrap();
+        let bad: skwod_net::iroh_api::RelayUrl = "https://relay.example.com/".parse().unwrap();
+        let relays = |a: &EndpointAddr| a.relay_urls().cloned().collect::<Vec<_>>();
+        let on = NetConfig::member();
+        assert_eq!(relays(&with_live_relay(&on, EndpointAddr::new(node), Some(ok.clone()))), vec![ok.clone()]);
+        assert!(relays(&with_live_relay(&on, EndpointAddr::new(node), Some(bad))).is_empty(), "not allow-listed");
+        assert!(relays(&with_live_relay(&on, EndpointAddr::new(node), None)).is_empty());
+        let mut off = NetConfig::member();
+        off.public_fallback = false;
+        assert!(relays(&with_live_relay(&off, EndpointAddr::new(node), Some(ok.clone()))).is_empty(), "relays off stays off");
+        let mut custom = NetConfig::member();
+        custom.custom_relays = Some(skwod_net::iroh_api::RelayMap::empty());
+        assert!(relays(&with_live_relay(&custom, EndpointAddr::new(node), Some(ok))).is_empty(), "the host's own relays only");
+    }
+
+    /// Build 65 (review N1): ending the pairing closes its warmed throwaway at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ending_the_pairing_closes_its_throwaway() {
+        let (host, session, _api, _seen) = signed_in_host().await;
+        assert_eq!(session.warm_pairing().await, "ready");
+        let t = session.pairing.lock().current.as_ref().map(|(t, _)| t.member.clone()).expect("warmed");
+        session.end_pairing();
+        assert!(t.is_closing(), "closing at once");
+        assert!(session.pairing.lock().current.is_none());
+        session.disconnect().await;
+        host.shutdown().await;
+    }
+
+    /// Build 65: a warm-up that fails marks nothing — the pair request still dials its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_warm_up_does_not_fail_the_request() {
+        let (host, session, api, seen) = signed_in_host().await;
+        session.fail_pairing_dials_for_test(1);
+        assert_eq!(session.warm_pairing().await, "unreachable");
+        api.anonymous().post(PAIR, serde_json::json!({ "username": "alice" })).await.expect("the request dials its own");
+        assert_eq!(peers_of(&seen, PAIR).len(), 1);
+        session.disconnect().await;
         host.shutdown().await;
     }
 }

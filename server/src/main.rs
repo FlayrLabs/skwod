@@ -81,6 +81,8 @@ mod build531_tests;
 mod shipping_audit_tests;
 #[cfg(test)]
 mod channel_keys_tests;
+#[cfg(test)]
+mod channel_access_tests;
 
 use clap::{Parser, Subcommand};
 use sqlx::any::AnyPoolOptions;

@@ -101,6 +101,36 @@ pub enum CoreError {
     /// voice tunnel), `port_taken` (another call holds this device's media port).
     #[error("voice: {code}")]
     Voice { code: String },
+    // ---- build 65 (QR pairing only, for now) ----
+    /// NOT sent: nothing of the request reached the host, and trying the SAME call again may work
+    /// (no throwaway could be dialed in time, the connection was being checked). Said by the core
+    /// itself and never made from anything a host wrote. Thrown by `pair_begin`, `pair_poll`,
+    /// `pairing_candidate` and `instance_p2p` only. `detail` is the core's own words.
+    #[error("{detail}")]
+    NotSent { detail: String },
+    /// Sent (or maybe sent), and no answer came: the host may have acted on it. A call that must
+    /// not reach the host twice (`pair_begin`) is not repeated on this. Same four calls only.
+    #[error("{detail}")]
+    NoAnswer { detail: String },
+}
+
+/// Build 65: a QR pairing call's error, with "not sent" (worth asking again) and "no answer"
+/// typed — from the core's own `ClientError`, never from a host's words. Anything else is what
+/// it always was.
+fn pairing_error(e: EngineError) -> CoreError {
+    match e {
+        EngineError::Client(c) => pairing_client_error(c),
+        e => e.into(),
+    }
+}
+
+fn pairing_client_error(e: skwod_sync::ClientError) -> CoreError {
+    use skwod_sync::ClientError;
+    match &e {
+        ClientError::NotSent { why, .. } if why.retryable() => CoreError::NotSent { detail: EngineError::Client(e).to_string() },
+        ClientError::NoAnswer(_) => CoreError::NoAnswer { detail: EngineError::Client(e).to_string() },
+        _ => EngineError::Client(e).into(),
+    }
 }
 
 /// What a failed voice request means for the person joining ([`CoreError::Voice`]). `None`: it is
@@ -118,7 +148,7 @@ fn voice_code(e: &skwod_sync::ClientError) -> Option<&'static str> {
         ClientError::Status { status: 403 | 404, body, .. } => {
             matches!(said(body, "error").as_deref(), Some("forbidden" | "not found" | "waiting for approval")).then_some("no_access")
         }
-        ClientError::Status { status: 502 | 504, .. } | ClientError::Transport(_) => Some("unreachable"),
+        ClientError::Status { status: 502 | 504, .. } | ClientError::Transport(_) | ClientError::NotSent { .. } | ClientError::NoAnswer(_) => Some("unreachable"),
         _ => None,
     }
 }
@@ -972,7 +1002,12 @@ impl SkwodClient {
     /// This skwod's p2p address and current home relay (`GET /api/instance/p2p`), for the QR an
     /// existing device shows. `None` when the skwod has no p2p endpoint.
     pub async fn instance_p2p(&self) -> Result<Option<InstanceP2p>, CoreError> {
-        let v = self.api().get("/api/instance/p2p").await.map_err(|e| CoreError::Engine { detail: e.to_string() })?;
+        let v = self.api().get("/api/instance/p2p").await.map_err(|e| match &e {
+            // Build 65: typed, as for the other pairing calls (the detail as before: no prefix).
+            skwod_sync::ClientError::NotSent { why, .. } if why.retryable() => CoreError::NotSent { detail: e.to_string() },
+            skwod_sync::ClientError::NoAnswer(_) => CoreError::NoAnswer { detail: e.to_string() },
+            _ => CoreError::Engine { detail: e.to_string() },
+        })?;
         if v["enabled"].as_bool() != Some(true) {
             return Ok(None);
         }
@@ -993,7 +1028,7 @@ impl SkwodClient {
             return Err(CoreError::Invalid { detail: "this code has expired — make a new one on your other device".into() });
         }
         let commitment = pairing::commitment_bytes(&offer.commitment).ok_or_else(|| CoreError::Invalid { detail: "malformed commitment".into() })?;
-        self.engine.lock().await.pair_begin(&offer.code, &offer.user_id, &offer.username, commitment).await?;
+        self.engine.lock().await.pair_begin(&offer.code, &offer.user_id, &offer.username, commitment).await.map_err(pairing_error)?;
         self.persist().await;
         Ok(())
     }
@@ -1012,7 +1047,7 @@ impl SkwodClient {
         let identity = engine.identity_key();
         drop(engine);
         self.persist().await;
-        Ok(match polled? {
+        Ok(match polled.map_err(pairing_error)? {
             skwod_sync::PairPoll::Waiting => PairProgress::Waiting,
             skwod_sync::PairPoll::Revealed(nonce) => PairProgress::Confirm { emoji: pairing::confirm_emoji(&offer.code, &offer.user_id, &identity, &nonce) },
             skwod_sync::PairPoll::Paired(session, device_id) => PairProgress::Paired {
@@ -1047,7 +1082,7 @@ impl SkwodClient {
     pub async fn pairing_candidate(&self, offer: pairing::PairingOffer, now: u64) -> Result<Option<PairingCandidate>, CoreError> {
         pairing::PairingGuard::check(&offer.code, offer.expires_at, now)?;
         let mut engine = self.engine.lock().await;
-        let Some((user_id, request_id, identity, contested)) = engine.find_pair_request(&offer.code).await? else { return Ok(None) };
+        let Some((user_id, request_id, identity, contested)) = engine.find_pair_request(&offer.code).await.map_err(pairing_error)? else { return Ok(None) };
         if contested {
             return Err(burn_offer(&offer, pairing::TWO_DEVICES));
         }
@@ -1060,7 +1095,8 @@ impl SkwodClient {
         match engine.reveal_pair(&request_id, &identity, &nonce).await {
             Ok(()) => {}
             Err(skwod_sync::EngineError::Client(skwod_sync::ClientError::Status { status: 409, .. })) => return Err(burn_offer(&offer, pairing::TWO_DEVICES)),
-            Err(e) => return Err(e.into()),
+            // (A reveal not sent, or not answered, is asked again on the next look: the pin holds.)
+            Err(e) => return Err(pairing_error(e)),
         }
         drop(engine);
         let real = pairing::confirm_emoji(&offer.code, &user_id, &identity, &nonce);
@@ -1924,6 +1960,57 @@ impl SkwodClient {
     pub async fn remove_role(&self, server_id: String, user_id: String, role_id: String) -> Result<(), CoreError> {
         self.engine.lock().await.remove_role(&server_id, &user_id, &role_id).await?;
         Ok(())
+    }
+
+    // ---- who can access a channel (next version; docs/SECURITY.md "Who holds a channel's key") ----
+
+    /// The permission overrides on a channel: roles' and members' allow / deny bits. Only for
+    /// the owner and administrators (the host answers 403 to anyone else).
+    pub async fn channel_overrides(&self, channel_id: String) -> Result<Vec<ChannelOverride>, CoreError> {
+        let rows = self.engine.lock().await.channel_overrides(&channel_id).await?;
+        Ok(rows.into_iter().map(|o| ChannelOverride { role_id: o.role_id, user_id: o.user_id, allow: o.allow, deny: o.deny }).collect())
+    }
+
+    /// Set one override on a channel, on a role (`role_id`) or a member (`user_id`) — exactly one.
+    /// `allow = 0, deny = 0` removes it. Refused (`Engine`) for an explicit Send allow on the
+    /// default role, which would let members who may not read the channel ask for its readers.
+    pub async fn set_channel_override(&self, channel_id: String, role_id: Option<String>, user_id: Option<String>, allow: i64, deny: i64) -> Result<(), CoreError> {
+        self.engine.lock().await.set_channel_override(&channel_id, role_id.as_deref(), user_id.as_deref(), allow, deny).await?;
+        Ok(())
+    }
+
+    /// Who can access a channel: everyone, only the selected roles and members, or custom
+    /// overrides the app should not rewrite unasked. Same permission as `channel_overrides`.
+    pub async fn channel_access(&self, channel_id: String) -> Result<ChannelAccess, CoreError> {
+        let (mode, kind) = self.engine.lock().await.channel_access(&channel_id).await?;
+        let is_voice = kind == skwod_sync::AccessKind::Voice;
+        Ok(match mode {
+            skwod_sync::ChannelAccessMode::Everyone => ChannelAccess { mode: ChannelAccessKind::Everyone, role_ids: vec![], user_ids: vec![], is_voice },
+            skwod_sync::ChannelAccessMode::Selected { role_ids, user_ids } => ChannelAccess { mode: ChannelAccessKind::Selected, role_ids, user_ids, is_voice },
+            skwod_sync::ChannelAccessMode::Custom => ChannelAccess { mode: ChannelAccessKind::Custom, role_ids: vec![], user_ids: vec![], is_voice },
+        })
+    }
+
+    /// Open a channel to everyone (`selected_only = false`; the lists are ignored), or close it to
+    /// all but `role_ids` and `user_ids` (and the owner and administrators). Text channels: Read
+    /// is denied to @everyone and Read, Send, Add Reactions and Attach Files allowed to the chosen;
+    /// voice channels: Connect as well. Never an explicit Send allow on @everyone or on anyone
+    /// not chosen. Other bits on the overrides are kept. The next send of each member's app
+    /// rotates its key away from whoever lost access.
+    pub async fn set_channel_access(&self, channel_id: String, selected_only: bool, role_ids: Vec<String>, user_ids: Vec<String>) -> Result<(), CoreError> {
+        let target = if selected_only {
+            skwod_sync::ChannelAccessMode::Selected { role_ids, user_ids }
+        } else {
+            skwod_sync::ChannelAccessMode::Everyone
+        };
+        self.engine.lock().await.set_channel_access(&channel_id, &target).await?;
+        Ok(())
+    }
+
+    /// The ids of the channels of `server_id` that are closed to @everyone, for a lock beside
+    /// their names. Any member may ask; an older host says nothing (empty).
+    pub async fn restricted_channels(&self, server_id: String) -> Result<Vec<String>, CoreError> {
+        Ok(self.engine.lock().await.restricted_channels(&server_id).await?)
     }
 
     /// Add a channel to an existing server we hold the space key for. Returns the new channel id.
@@ -3640,6 +3727,37 @@ mod voice_tests {
         assert!(matches!(voice_engine_error(EngineError::UpdateRequired("u".into())), CoreError::UpdateRequired { .. }));
     }
 
+    /// Build 65 (and review S4): a pairing call's "not sent" and "no answer" are typed from the
+    /// core's own error — never from words: a host whose body says "being checked" or "timed out"
+    /// gets nothing retried, and a session that is gone is not worth asking again.
+    #[test]
+    fn pairing_errors_are_typed_never_read_from_words() {
+        use skwod_sync::{ClientError, Unsent};
+        let not_sent = |why| pairing_error(EngineError::Client(ClientError::NotSent { why, detail: "the host could not be reached anonymously".into() }));
+        for why in [Unsent::Undialed, Unsent::Busy, Unsent::Checking] {
+            assert!(matches!(not_sent(why), CoreError::NotSent { .. }), "{why:?}");
+        }
+        for why in [Unsent::Closed, Unsent::RelaysOff] {
+            assert!(matches!(not_sent(why), CoreError::Engine { .. }), "{why:?}: not worth asking again");
+        }
+        let CoreError::NotSent { detail } = not_sent(Unsent::Undialed) else { unreachable!() };
+        assert_eq!(detail, "client error: transport error: the host could not be reached anonymously", "the same words as before");
+        assert!(matches!(pairing_error(EngineError::Client(ClientError::NoAnswer("the host did not answer".into()))), CoreError::NoAnswer { .. }));
+        for body in ["the connection to the host is being checked; try again", "timed out", "did not answer"] {
+            let e = pairing_error(EngineError::Client(ClientError::Status { status: 503, body: body.into(), retry_after: None }));
+            assert!(matches!(e, CoreError::Engine { .. }), "a host's words decide nothing: {e:?}");
+            let e = pairing_error(EngineError::Client(ClientError::Transport(body.into())));
+            assert!(matches!(e, CoreError::Engine { .. }), "an untyped transport error is not retried: {e:?}");
+        }
+        assert!(matches!(pairing_error(EngineError::Client(ClientError::StaleCredential)), CoreError::SignInReplaced { .. }));
+        assert!(matches!(pairing_error(EngineError::Protocol("this pairing was not approved, or it expired")), CoreError::Engine { .. }));
+        // Everywhere else (the global conversion) nothing changes: the same variant and words.
+        let e: CoreError = EngineError::Client(ClientError::NotSent { why: Unsent::Checking, detail: "the connection to the host is being checked; try again".into() }).into();
+        assert!(matches!(&e, CoreError::Engine { detail } if detail.ends_with("being checked; try again")), "{e:?}");
+        assert_eq!(voice_code(&ClientError::NotSent { why: Unsent::Undialed, detail: "x".into() }), Some("unreachable"));
+        assert_eq!(voice_code(&ClientError::NoAnswer("x".into())), Some("unreachable"));
+    }
+
     /// A host that answers `voice-token` with 403 and `voice/config` with `config`.
     async fn voice_host(config: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3730,6 +3848,36 @@ pub struct ChannelInfo {
     pub channel_id: String,
     pub name: Option<String>,
     pub kind: String,
+}
+
+/// One permission override on a channel (next version): on a role or on a member.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChannelOverride {
+    pub role_id: Option<String>,
+    pub user_id: Option<String>,
+    pub allow: i64,
+    pub deny: i64,
+}
+
+/// Who can access a channel (next version).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ChannelAccessKind {
+    /// Every member of the skwod.
+    Everyone,
+    /// Only `role_ids` and `user_ids` (and the owner and administrators).
+    Selected,
+    /// The overrides say something else; offer the two choices, and replace them only when
+    /// the person picks one.
+    Custom,
+}
+
+/// [`SkwodClient::channel_access`]'s answer.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChannelAccess {
+    pub mode: ChannelAccessKind,
+    pub role_ids: Vec<String>,
+    pub user_ids: Vec<String>,
+    pub is_voice: bool,
 }
 
 /// A user found by lookup, ready to DM.

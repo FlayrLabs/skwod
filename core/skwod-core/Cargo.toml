@@ -15,9 +15,9 @@ name = "skwod_core"
 workspace = true
 
 [dependencies]
-skwod-crypto = { path = "../skwod-crypto", version = "0.56.0" }
-skwod-sync = { path = "../skwod-sync", version = "0.56.0" }
-skwod-net = { path = "../skwod-net", version = "0.56.0" }   # p2p transport (iroh): host addressed by its key
+skwod-crypto = { path = "../skwod-crypto", version = "0.56.1" }
+skwod-sync = { path = "../skwod-sync", version = "0.56.1" }
+skwod-net = { path = "../skwod-net", version = "0.56.1" }   # p2p transport (iroh): host addressed by its key
 uniffi = { version = "0.28", features = ["tokio", "cli"] }
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "time", "net"] }   # net: call_url resolves a call server's name
 thiserror = "1"
@@ -52,3 +52,6 @@ path = "src/bin/uniffi-bindgen.rs"
 
 [features]
 default = []
+# Build 65 (review N2): test-only hooks (a pairing throwaway dial made to fail). Never in an app
+# build; `cargo test -p skwod-core --features test-hooks` runs the tests that need them.
+test-hooks = []

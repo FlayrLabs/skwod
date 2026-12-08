@@ -223,15 +223,17 @@ what the in-app "Update" banner on iOS opens — it is part of the signed statem
 `sign-manifest.sh` refuses to sign a link that is not https on `testflight.apple.com` or
 `apps.apple.com`.
 
-### macOS keychain entitlement (known limitation)
+### macOS keychain entitlement and the Developer ID profile
 
 `Skwod-macOS.entitlements` asks for `keychain-access-groups` (data-protection keychain). Under
-Developer ID that needs an **embedded provisioning profile**, which can't be created from the
-command line and doesn't exist yet. `package-release.sh` therefore **drops that one entitlement**
-for the released build; the app detects this at run time and keeps its secrets in the login
-keychain instead (`Sources/Keychain.swift`). To ship with it, create a Developer ID provisioning
-profile for `io.skwod.mac` with Keychain Sharing in the Apple Developer portal and pass
-`SKWOD_MAC_PROFILE=/path/to/profile.provisionprofile` to `package-release.sh`.
+Developer ID that needs an **embedded provisioning profile** (made in the Apple Developer portal;
+it can't be created from the command line). Since 2026-12-06 it exists: App ID `io.skwod.mac`
+(MusicKit App Service on) and the Developer ID profile **"Skwod Mac Developer ID"**, kept outside
+the repository on the release Mac. Pass it as `SKWOD_MAC_PROFILE=/path/to/profile.provisionprofile`
+to `package-release.sh`; the build then keeps the entitlement, the app moves its secrets from the
+login keychain into the data-protection keychain on first launch (`Keychain.migrateLegacyItems`),
+and Apple Music full songs work on the Mac. Without it, `package-release.sh` drops the entitlement
+and the app keeps its secrets in the login keychain (`Sources/Keychain.swift`).
 
 ### What the feeds do and do not guarantee (rollback, freeze)
 
@@ -469,9 +471,9 @@ under that one.
 
 See "macOS keychain entitlement" above: unless `SKWOD_MAC_PROFILE` is passed,
 `package-release.sh` deletes `keychain-access-groups` from the entitlements and prints
-`keychain: login-keychain fallback`. No Developer ID provisioning profile exists yet, so
-**every Mac release so far shipped that way** — check the release log line to be sure of a
-given build. Consequence: session tokens and cache keys on a Mac are login-keychain items
+`keychain: login-keychain fallback`. Every Mac release up to 0.56 (build 61) shipped that way;
+from 0.56.1 (build 62) releases are packaged with the Developer ID profile (see above) — check the
+release log line to be sure of a given build. Consequence: session tokens and cache keys on a Mac are login-keychain items
 protected by the app's code signature ACL, not by the data-protection keychain; other software
 running as the user can ask for them (the system prompts unless it is signed by the same
 team). `docs/SECURITY.md` describes the login keychain for unsigned local builds; it applies to

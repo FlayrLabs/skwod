@@ -36,6 +36,14 @@ pub enum ClientError {
     Status { status: u16, body: String, retry_after: Option<u64> },
     #[error("transport error: {0}")]
     Transport(String),
+    /// Build 65: NOT sent — nothing of the request reached the host, said by the core itself and
+    /// typed (`why`), never read from a message. Shown like `Transport` (same text).
+    #[error("transport error: {detail}")]
+    NotSent { why: Unsent, detail: String },
+    /// Build 65: sent (or maybe sent), and no answer came: the host may have acted on it. Shown
+    /// like `Transport` (same text).
+    #[error("transport error: {0}")]
+    NoAnswer(String),
     #[error("unexpected response shape")]
     Shape,
     /// NOT sent: this client presents a front credential that is not the one signed in there now
@@ -43,6 +51,39 @@ pub enum ClientError {
     /// host; the app binds again.
     #[error("this connection's sign-in was replaced; reconnecting")]
     StaleCredential,
+}
+
+/// Build 65: why a request was NOT sent ([`ClientError::NotSent`]). Only the core's own refusals
+/// and failures before a request was written are here — never anything a host said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsent {
+    /// The front is being checked (the app was away): asked again once it is proved ours.
+    Checking,
+    /// No connection to the host could be made in time (for an anonymous request: no throwaway
+    /// member could be dialed; for a direct one: the TCP/TLS connect failed).
+    Undialed,
+    /// The session's throwaways (or the time to wait for one) ran out.
+    Busy,
+    /// The session (or its front) is gone: this client reaches nothing any more.
+    Closed,
+    /// Relays were turned off for this process: the dial was refused by the relay gate.
+    RelaysOff,
+}
+
+impl Unsent {
+    /// Worth trying the same request again (the same client, a moment later).
+    pub fn retryable(self) -> bool {
+        matches!(self, Unsent::Checking | Unsent::Undialed | Unsent::Busy)
+    }
+}
+
+/// Build 65: what a [`FrontTransport`] / [`SealedTransport`] says when it brings back no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanswered {
+    /// Nothing was sent, and why.
+    NotSent(Unsent),
+    /// Sent (or maybe sent), and no answer came.
+    NoAnswer,
 }
 
 /// What a client knows about the session behind its token ([`ApiClient::session_check`]).
@@ -362,9 +403,9 @@ pub fn is_front_suspect(base_url: &str) -> bool {
 /// Build 51: how the core's own API requests reach a front's host IN PROCESS, over the member
 /// connection — never through the loopback port (so passwords at log-in / sign-up, the session
 /// token, and everything else the core sends stay off loopback). Set by `skwod-core`.
-/// (secret, method, path, headers, body) → (status, body), or None.
+/// (secret, method, path, headers, body) → (status, body), or why there was none (build 65).
 pub type FrontTransport = std::sync::Arc<dyn Fn(String, String, String, Vec<(String, String)>, Option<Vec<u8>>)
-    -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<(u16, Vec<u8>)>> + Send>> + Send + Sync>;
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(u16, Vec<u8>), Unanswered>> + Send>> + Send + Sync>;
 
 fn transport() -> &'static std::sync::Mutex<Option<FrontTransport>> {
     static T: std::sync::OnceLock<std::sync::Mutex<Option<FrontTransport>>> = std::sync::OnceLock::new();
@@ -424,6 +465,31 @@ enum SealedRoute {
 /// The longest random pause before an anonymous request, in milliseconds (build 53): a deposit
 /// does not leave at a fixed interval after the signed-in request that preceded it.
 pub const SEALED_JITTER_MS: u64 = 200;
+
+/// The front is suspect: refused here, NOT sent (build 65: typed).
+fn being_checked() -> ClientError {
+    ClientError::NotSent { why: Unsent::Checking, detail: "the connection to the host is being checked; try again".into() }
+}
+
+/// A transport's "no answer" as the client's error: typed, in the core's own words.
+fn unanswered(e: Unanswered, not_sent: &str, no_answer: &str) -> ClientError {
+    match e {
+        Unanswered::NotSent(why) => ClientError::NotSent { why, detail: not_sent.into() },
+        Unanswered::NoAnswer => ClientError::NoAnswer(no_answer.into()),
+    }
+}
+
+/// A failed HTTP request (https, or a plain loopback host) as the client's error. Typed only
+/// where reqwest knows: a failed connect sent nothing; a timeout may have been sent.
+fn sent_error(e: reqwest::Error) -> ClientError {
+    if e.is_connect() {
+        ClientError::NotSent { why: Unsent::Undialed, detail: e.to_string() }
+    } else if e.is_timeout() {
+        ClientError::NoAnswer(e.to_string())
+    } else {
+        ClientError::Transport(e.to_string())
+    }
+}
 
 /// An answer from a front's host: `(status, body)` into the client's result.
 fn front_answer(status: u16, out: Vec<u8>) -> Result<Value, ClientError> {
@@ -731,7 +797,7 @@ impl ApiClient {
             ));
         }
         if is_front_suspect(&self.base) {
-            return Err(ClientError::Transport("the connection to the host is being checked; try again".into()));
+            return Err(being_checked());
         }
         if self.sealed {
             return self.sealed_request(method, path, body, headers).await;
@@ -751,7 +817,7 @@ impl ApiClient {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        answer(req.send().await.map_err(|e| ClientError::Transport(e.to_string()))?).await
+        answer(req.send().await.map_err(sent_error)?).await
     }
 
     /// Build 53: an anonymous request. Nothing of the session goes with it — no token (there is
@@ -794,8 +860,9 @@ impl ApiClient {
                 Some(b) => { hs.push(("content-type".to_string(), "application/json".to_string())); Some(serde_json::to_vec(&b).map_err(|_| ClientError::Shape)?) }
                 None => None,
             };
+            // (The same words either way, as before build 65; what happened is in the type.)
             let (status, out) = t(secret, method.as_str().to_string(), path.to_string(), hs, bytes).await
-                .ok_or_else(|| ClientError::Transport("the host could not be reached anonymously".into()))?;
+                .map_err(|e| unanswered(e, "the host could not be reached anonymously", "the host could not be reached anonymously"))?;
             return front_answer(status, out);
         }
         // An HTTP client for this one request: its connection is not pooled (it closes after the
@@ -811,7 +878,7 @@ impl ApiClient {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        answer(req.send().await.map_err(|e| ClientError::Transport(e.to_string()))?).await
+        answer(req.send().await.map_err(sent_error)?).await
     }
 
     /// A JSON request to a front's host, in process over the member connection (never the
@@ -835,7 +902,9 @@ impl ApiClient {
             None => None,
         };
         let (status, out) = t(secret, method.as_str().to_string(), path.to_string(), hs, bytes).await
-            .ok_or_else(|| ClientError::Transport("the host did not answer".into()))?;
+            // (The words of before build 65 either way — the apps' sentences key on them; what
+            // happened is in the type.)
+            .map_err(|e| unanswered(e, "the host did not answer", "the host did not answer"))?;
         front_answer(status, out)
     }
 
@@ -846,7 +915,7 @@ impl ApiClient {
         }
         self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if is_front_suspect(&self.base) {
-            return Err(ClientError::Transport("the connection to the host is being checked; try again".into()));
+            return Err(being_checked());
         }
         if is_retired_base(&self.base) {
             return Err(ClientError::Transport("this connection to the host was closed; reconnecting".into()));
@@ -1163,11 +1232,15 @@ mod front_tests {
         ONCE.call_once(|| {
             set_front_transport(std::sync::Arc::new(|secret, _m, _p, headers, _b| {
                 record(front_logs(), secret, headers);
-                Box::pin(async { Some((200u16, b"{}".to_vec())) })
+                Box::pin(async { Ok((200u16, b"{}".to_vec())) })
             }));
             set_sealed_transport(std::sync::Arc::new(|secret, _m, path, headers, _b| {
                 record(sealed_logs(), secret, headers);
-                Box::pin(async move { (!path.ends_with("/unreachable")).then(|| (200u16, b"{}".to_vec())) })
+                Box::pin(async move {
+                    if path.ends_with("/unreachable") { Err(Unanswered::NotSent(Unsent::Undialed)) }
+                    else if path.ends_with("/silent") { Err(Unanswered::NoAnswer) }
+                    else { Ok((200u16, b"{}".to_vec())) }
+                })
             }));
         });
     }

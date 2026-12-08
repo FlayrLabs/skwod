@@ -99,6 +99,15 @@ pub(crate) async fn log_path_changes(conn: Connection, peer: &'static str, route
     }
 }
 
+/// A dial error as a short kind for the local log (never the text: it may name an address).
+fn dial_error_kind(error: &str) -> &'static str {
+    let e = error.to_ascii_lowercase();
+    if e.contains("timed out") || e.contains("timeout") { "timeout" }
+    else if e.contains("addressing") || e.contains("lookup") || e.contains("discovery") { "no address" }
+    else if e.contains("closed") { "closed" }
+    else { "other" }
+}
+
 #[derive(Default)]
 struct VoiceState {
     bearer: Option<String>,
@@ -185,6 +194,19 @@ impl Member {
         &self.owned.endpoint
     }
 
+    /// Build 65: the relay this member's live connection reaches the host through, if any (the
+    /// host's current relay — a hint for another endpoint that dials the same host; it says
+    /// nothing about this member).
+    pub fn host_relay_url(&self) -> Option<iroh::RelayUrl> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        if live.close_reason().is_some() { return None }
+        let paths = live.paths();
+        paths.iter().find_map(|p| match p.remote_addr() {
+            iroh::TransportAddr::Relay(url) => Some(url.clone()),
+            _ => None,
+        })
+    }
+
     /// The live connection, re-dialing if the previous one died (network change, host restart).
     pub async fn connection(&self) -> Result<Connection, NetError> {
         self.connection_until(tokio::time::Instant::now() + CONNECT_TIMEOUT).await
@@ -212,21 +234,36 @@ impl Member {
         // empty simply because our own DHT client hasn't finished bootstrapping yet (iroh then
         // fails fast with "no addressing information"), and a host that just started may not
         // have published yet.
+        // Build 65: how long each step took, locally and content-free (kinds and milliseconds,
+        // never an address or a key), so a slow first dial can be told apart: a lookup that
+        // came back empty, a handshake that hung (iroh gives one up after about 10 s), the proof.
+        let began = tokio::time::Instant::now();
+        let hinted = (to.relay_urls().next().is_some(), to.ip_addrs().next().is_some());
+        let mut attempts = 0u32;
         let conn = loop {
+            attempts += 1;
+            let attempt = tokio::time::Instant::now();
             let dial = self.owned.endpoint.connect(to.clone(), crate::ALPN);
             let error = tokio::select! {
                 r = tokio::time::timeout_at(deadline, dial) => match r {
                     Ok(Ok(c)) => break c,
                     Ok(Err(e)) => e.to_string(),
-                    Err(_) => return Err(NetError::Unreachable("timed out".into())),
+                    Err(_) => {
+                        tracing::debug!(attempts, relay_hint = hinted.0, ip_hint = hinted.1, attempt_ms = attempt.elapsed().as_millis() as u64,
+                                        total_ms = began.elapsed().as_millis() as u64, "p2p dial: out of time");
+                        return Err(NetError::Unreachable("timed out".into()));
+                    }
                 },
                 _ = cancel.wait_for(|c| *c) => return Err(closed()),
             };
+            tracing::debug!(attempts, relay_hint = hinted.0, ip_hint = hinted.1, attempt_ms = attempt.elapsed().as_millis() as u64,
+                            kind = dial_error_kind(&error), "p2p dial: attempt failed");
             if tokio::time::Instant::now() + RETRY_PAUSE >= deadline {
                 return Err(NetError::Unreachable(error));
             }
             tokio::time::sleep(RETRY_PAUSE).await;
         };
+        let connected_ms = began.elapsed().as_millis() as u64;
         tokio::spawn(log_path_changes(conn.clone(), "host", Some(self.routes.clone())));
         // Pay for the slot (`host.rs`, "Admission"): a small proof of work bound to this host,
         // this endpoint's node id and this moment, as the connection's FIRST stream — before
@@ -246,6 +283,8 @@ impl Member {
         // Never past the caller's deadline either: the apps' backstop timer sits just after it.
         let proof_deadline = deadline.min(tokio::time::Instant::now() + PROOF_TIMEOUT);
         let _ = tokio::time::timeout_at(proof_deadline, proof).await;
+        tracing::debug!(attempts, relay_hint = hinted.0, ip_hint = hinted.1, connected_ms, total_ms = began.elapsed().as_millis() as u64,
+                        path = path_info(&conn).kind.as_str(), "p2p dial: connected");
         if self.is_closing() { conn.close(0u32.into(), b"bye"); return Err(closed()); }
         *slot = Some(conn.clone());
         *self.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());

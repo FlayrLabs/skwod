@@ -119,13 +119,18 @@ async fn member_devices_for_a_channel_lists_its_readers_only() {
     assert!(users(&body).contains(carol));
     assert_eq!(body["need"], "voice");
 
-    // A deliberate send-only "drop box": the channel itself allows everyone to send but not read.
+    // A deliberate send-only "drop box": the channel itself allows carol to send but not read.
     // A sender has to key the readers to post, so carol may ask; the answer never includes her.
+    // (Next version: never on @everyone — the host refuses a Send allow on the default role.)
     // (The private channel above denies only Read: carol keeps Send from the server's roles, and
     // was refused above, so a channel made private that way does not show its readers.)
     let (_, d) = send(&app, "POST", &format!("/api/servers/{server}/channels"), Some(&owner), Some(json!({ "name_ciphertext": b64(b"d"), "type": "text", "is_private": true }))).await;
     let dropbox = d["channel_id"].as_str().unwrap().to_string();
-    put_override(&app, &owner, &dropbox, json!({ "role_id": everyone }), perms::SEND_MESSAGES, perms::READ_MESSAGES).await;
+    let (status, _) = send(&app, "PUT", &format!("/api/channels/{dropbox}/overrides"), Some(&owner),
+        Some(json!({ "role_id": everyone, "allow": perms::SEND_MESSAGES, "deny": perms::READ_MESSAGES }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a Send allow on @everyone");
+    put_override(&app, &owner, &dropbox, json!({ "role_id": everyone }), 0, perms::READ_MESSAGES).await;
+    put_override(&app, &owner, &dropbox, json!({ "user_id": carol }), perms::SEND_MESSAGES, 0).await;
     let (status, body) = send(&app, "GET", &format!("/api/e2ee/member-devices?server_id={server}&channel_id={dropbox}"), Some(carol_t), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!users(&body).contains(carol), "a sender who may not read gets no key");

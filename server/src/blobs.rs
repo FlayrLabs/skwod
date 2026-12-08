@@ -586,11 +586,8 @@ async fn attach_to_message(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let server_id = crate::structure::channel_server(&state, &channel_id).await?;
-    let p = crate::structure::effective_permissions(&state, &server_id, &auth.user_id, Some(&channel_id)).await?;
-    if !crate::perms::has_permission(p, crate::perms::ATTACH_FILES) {
-        return Err(ApiError::Forbidden);
-    }
+    // …and only where they may still write: Read too, or a drop box (next version).
+    crate::messages::require_channel_write(&state, &channel_id, &auth.user_id, crate::perms::ATTACH_FILES).await?;
     let size = complete_owned_blob_size(&state, &auth.user_id, &req.blob_id).await?;
     let metadata = checked_metadata(&state, &auth.user_id, &req.metadata_ciphertext).await?;
     let id = new_id();

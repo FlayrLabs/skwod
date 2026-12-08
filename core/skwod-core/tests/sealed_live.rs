@@ -150,7 +150,7 @@ async fn the_real_host_gets_deposits_from_throwaway_endpoints() {
         "username": "alice53", "offer_id": "0".repeat(32), "identity_key": "AA==", "proof": "AA==", "poll_secret": "AA==",
     })).await;
     assert!(!matches!(pair, Err(skwod_sync::ClientError::Status { status: 428, .. })), "the stamp was not accepted: {pair:?}");
-    assert!(!matches!(pair, Err(skwod_sync::ClientError::Transport(_))), "no answer: {pair:?}");
+    assert!(!matches!(pair, Err(skwod_sync::ClientError::Transport(_) | skwod_sync::ClientError::NotSent { .. } | skwod_sync::ClientError::NoAnswer(_))), "no answer: {pair:?}");
     assert!(!session.sealed_ids_for_test().contains(&member));
     session.disconnect().await;
 }

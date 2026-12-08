@@ -893,3 +893,61 @@ be dialed. The apps need no change: they make no anonymous request themselves.
 | `PendingSend` | New `held_for: String?`; `state` may be `"held"` (waits for the user's decision on `held_for`'s key — show "On hold — waiting for you to accept <Name>'s new key"; it is not a failure and needs no Retry). A send queued behind a held one in the same conversation is shown held too. |
 | `OutboxReport` | New `held: u32`. |
 | `take_security_notices` | `identity_changed` with an empty `device_id` now means "a hold started" for any contact; the per-device `unverified_contact_device` of the same key change is folded into it. |
+
+## Build 65 (0.56.1) — adding a device always works
+
+Additive. `SECURITY.md` → "Adding a device by QR" (reliability) and Metadata (build 53 throwaways).
+
+| Function | What changed |
+|---|---|
+| `CoreError.NotSent { detail }` *new variant* | NOT sent: nothing of the request reached the host (no stream to it was opened, and the host had not answered anything yet), and asking the same call again may work (no throwaway member could be dialed in time, or the connection was being checked after the app came back). Said by the core itself, never made from anything a host wrote. Thrown by `pair_begin`, `pair_poll`, `pairing_candidate` and `instance_p2p` only (every other call is unchanged: the same failure is `Engine`, with the same words as before). `detail` is the core's own words (`client error: transport error: …`). A session that is gone or relays turned off is NOT this (it stays `Engine`): asking again would not help. |
+| `CoreError.NoAnswer { detail }` *new variant* | Sent (or maybe sent), and no answer came: the host may have acted on it. Same four calls only. Also any failure after the host answered 428 (asked for a stamp of another window or more bits): such a request is never `NotSent`, so a host cannot make it be retried, stamp and all, again and again. `pair_begin` is not repeated by the apps on this. A `pair_poll` may be asked again while the request is waiting or showing emoji; but a poll whose answer was the approval itself (the one session) cannot be repeated: the host has marked the request claimed and answers the next poll 404 ("this pairing was not approved, or it expired"), so that pairing cannot finish and a new code is needed. `pairing_candidate` may be asked again. |
+| `P2pSession.end_pairing()` *new* | The pairing is over (cancelled, failed or done): the pairing throwaway — warmed or in use — closes at once, and a warm-up still dialing hands nothing over. Later pairing requests dial a new one. |
+| `P2pSession.warm_pairing() -> String` *new, async* | On the new device, right after Continue (the session is up): dials the throwaway the pair request will go over while the app sets up its store. Nothing is sent on it until the request; it waits a few seconds, then closes. Returns a fixed code for the app's content-free diagnostics: `ready`, `unreachable`, `busy`, `closed`, `relays_off`. `pair_begin` works whatever it returned. |
+| `pair_begin` | Through a p2p session: a pair request whose throwaway could not be dialed (nothing sent) is tried once more on a NEW throwaway inside the core (each try up to 15 s). Asking `pair_begin` again with the same offer on the same client sends the SAME request (same identity key and poll secret), which the host answers with the same request id: it never contests the offer. Errors are typed as above. |
+| `pair_poll`, `pairing_candidate`, `instance_p2p` | Errors typed as above. A host's words (a body saying "being checked" or "timed out") are never `NotSent` / `NoAnswer`. |
+
+The words are unchanged everywhere: a signed-in request over the member connection that got no
+answer, or could not be sent, still says `transport error: the host did not answer`; an anonymous
+one, `transport error: the host could not be reached anonymously`; a front being checked, `…being
+checked; try again`. Only the type underneath is new (and only the four calls above surface it as a
+new variant).
+
+What an app does with them: ask `pair_begin` (or a poll) again on `NotSent`, with a gentle backoff,
+while the code lasts and at most a handful of times (Apple: 10 for `pair_begin`); ask a poll again on `NoAnswer`; never repeat `pair_begin` on `NoAnswer`; and
+decide all of it by the variant, never by reading the error's words. An app built before build 65
+keeps working: the new variants reach it as an error variant it does not know (in Kotlin, its
+`message` is `detail=` followed by the same words), and the core's own retry on a new throwaway
+helps it all the same.
+
+## Next version — who can access a channel
+
+Additive only: no existing record or function changed. `SECURITY.md` → "Who holds a channel's key"
+and "Who can access a channel".
+
+| Function / type | What it does |
+|---|---|
+| `ChannelOverride { role_id?, user_id?, allow, deny }` *new record* | One permission override on a channel, on a role or a member (exactly one is set). |
+| `ChannelAccessKind { Everyone, Selected, Custom }` *new enum* | How a channel's overrides read. `Custom`: something else (set by hand, another tool, a drop box) — show it as such and replace it only when the person picks a choice. |
+| `ChannelAccess { mode, role_ids, user_ids, is_voice }` *new record* | `channel_access`'s answer. `role_ids` / `user_ids` only for `Selected` (sorted). |
+| `SkwodClient.channel_overrides(channel_id) -> [ChannelOverride]` *new* | `GET /api/channels/:id/overrides`. The owner and administrators; anyone else gets a 403 (an `Engine` error). |
+| `SkwodClient.set_channel_override(channel_id, role_id?, user_id?, allow, deny)` *new* | `PUT /api/channels/:id/overrides`, as given; `0, 0` removes it. Refused for an explicit Send allow on the default role (it would let every member who may not read the channel ask for its readers). The host applies its rank and ceiling rules. |
+| `SkwodClient.channel_access(channel_id) -> ChannelAccess` *new* | Reads the overrides as a mode. Same permission as `channel_overrides`. |
+| `SkwodClient.set_channel_access(channel_id, selected_only, role_ids, user_ids)` *new* | `selected_only = false`: open to every member (removes the Read / Connect bits from every override). `true`: Read denied to @everyone and Read, Send, Add Reactions, Attach Files allowed to each chosen role and member; for a voice channel Connect too. Never an explicit Send allow on @everyone or on anyone not chosen; anyone not chosen whose override denies Read is denied Send as well (no drop box through a chosen role). Other bits on the overrides are kept; only changed overrides are written, closing first and opening last. The kind (text / voice) comes from the host's channel list, not from the caller. |
+| `SkwodClient.restricted_channels(server_id) -> [String]` *new* | The channels of that server closed to @everyone (the listing's new `restricted`), for a lock beside their names. Any member; an older host gives an empty list. |
+| Server `GET /api/channels/:id/overrides` *new* | `{ channel_id, overrides: [{ role_id, user_id, allow, deny, is_default }] }`, roles first (default role first, then by position), then members (former members are left out). |
+| Server `PUT /api/channels/:id/overrides` | `allow = deny = 0` removes the override (it used to store an empty one: same effect). Announces `channels_changed` on the server topic. Same gate (Manage Roles / Administrator / owner, rank, ceiling), and now: below administrator, no override touching Read, Send or Connect, and never on @everyone or on a role the caller holds (403); a Send allow on @everyone is 400 for everyone. `GET` is owner and administrators only. |
+| Server membership | Kick, leave and ban drop what the member's overrides on the skwod's channels allow; what they deny stays, and Read/Send/Connect denials from their roles become overrides on them. |
+| Server roles (access) | Below administrator: no clearing or rewriting an override that holds Read/Send/Connect; no assigning, removing, deleting or reordering a role that carries one (403). |
+| Server `POST /api/servers/:id/channels` | `type: voice` is 403 for a caller who can't Connect to an existing voice channel. |
+| Server roles | Below administrator: assigning a role to yourself, removing one of your own, and editing or deleting a role you hold that carries a channel override answer 403 (they could reach a channel nobody granted). The owner and administrators are unaffected. |
+| Server channel writes | Posting, editing, attaching and reacting need Read in the channel as well as the permission itself, unless Send is allowed by an override on that channel (a drop box). 403 otherwise. |
+| Server `GET /api/servers/:id/channels` | Each entry gains `restricted` (bool). |
+| Limit | At most 1000 overrides per channel: `PUT` adding one more answers 400. `channel_overrides`, `channel_access` and `set_channel_access` fail rather than act on a longer or partly unreadable list. |
+
+Owners and administrators are never subject to overrides: they can always read every channel.
+Below administrator nobody may set an override on themselves, on @everyone or on a role they
+hold, so in practice only the owner and administrators can make a channel private; offer the
+setting to them. A channel is only as private as its least-updated sender: an app whose core predates
+scoped channel keys (`SECURITY.md` → "Who holds a channel's key") still hands its key to every
+member of the skwod, so what that member writes there is readable by every member.

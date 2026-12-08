@@ -983,7 +983,44 @@ async fn accept_loop(listener: TcpListener, cell: Arc<std::sync::RwLock<Arc<Snap
 /// body capped at `max_body`; None when there was no answer within `timeout`.
 pub async fn direct_request(upstream: Arc<dyn Upstream>, method: &str, path: &str, headers: Vec<(String, String)>,
                             body: Option<Vec<u8>>, max_body: usize, timeout: Duration) -> Option<(u16, Vec<u8>)> {
-    let method = hyper::Method::from_bytes(method.as_bytes()).ok()?;
+    direct_request_checked(upstream, method, path, headers, body, max_body, timeout).await.ok()
+}
+
+/// Why [`direct_request_checked`] brought back no answer (build 65).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanswered {
+    /// Nothing of the request was written: no stream could be opened to the host (or the time ran
+    /// out first — computing the stamp, opening the stream). The host cannot have acted on it.
+    NotSent,
+    /// The request was (or may have been) written, and no answer came in time: the host may
+    /// have acted on it.
+    NoAnswer,
+}
+
+/// [`direct_request`], saying why there was no answer: whether the request was written at all.
+/// "Written" starts the moment the request is handed to the stream (conservatively: before a
+/// byte of it is known to have left). Once the host has answered at all (a 428 asking for a stamp
+/// of another window or more bits), any failure after it is `NoAnswer`, never `NotSent`: a host
+/// that asks for the most work and then refuses or stalls the second try must not get the request
+/// retried — with another expensive stamp — over and over (review S1).
+pub async fn direct_request_checked(upstream: Arc<dyn Upstream>, method: &str, path: &str, headers: Vec<(String, String)>,
+                                    body: Option<Vec<u8>>, max_body: usize, timeout: Duration) -> Result<(u16, Vec<u8>), Unanswered> {
+    let sent = std::sync::atomic::AtomicBool::new(false);
+    let unanswered = |sent: &std::sync::atomic::AtomicBool| {
+        if sent.load(std::sync::atomic::Ordering::SeqCst) { Unanswered::NoAnswer } else { Unanswered::NotSent }
+    };
+    let Ok(method) = hyper::Method::from_bytes(method.as_bytes()) else { return Err(Unanswered::NotSent) };
+    // Opens a stream, then (only then) marks the request as sent and hands it over.
+    let send = |req: Request<Body>| {
+        let (upstream, sent) = (&upstream, &sent);
+        async move {
+            let opened = upstream.clone().open_http().await.ok()?;
+            let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(opened)).await.ok()?;
+            tokio::spawn(conn.with_upgrades());
+            sent.store(true, std::sync::atomic::Ordering::SeqCst);
+            sender.send_request(req).await.ok()
+        }
+    };
     let ask = async {
         let body = Bytes::from(body.unwrap_or_default());
         let mut base = Request::new(());
@@ -1006,17 +1043,19 @@ pub async fn direct_request(upstream: Arc<dyn Upstream>, method: &str, path: &st
         };
         let pow = upstream.pow_identity().filter(|_| needs_pow(&method, path));
         let mut res = match pow {
-            None => forward(&upstream, false, build(None)).await?,
+            None => send(build(None)).await?,
             Some(ids) => {
                 let first = stamp(ids, crate::pow::current_window(), crate::pow::POW_BITS).await?;
-                let res = forward(&upstream, false, build(Some(first))).await?;
+                let res = send(build(Some(first))).await?;
                 let header = |name: &str| (res.status() == StatusCode::PRECONDITION_REQUIRED)
                     .then(|| res.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok())).flatten();
                 match header(crate::pow::POW_WINDOW_HEADER) {
                     Some(window) => {
+                        // Answered 428. `sent` stays set: whatever happens to the second try is
+                        // NoAnswer (review S1: not a reason to try the whole request again).
                         let bits = header(crate::pow::POW_BITS_HEADER).map(|b| b.clamp(crate::pow::POW_BITS as u64, crate::pow::MAX_POW_BITS as u64) as u32);
                         let again = stamp(ids, window, bits.unwrap_or(crate::pow::POW_BITS)).await?;
-                        forward(&upstream, false, build(Some(again))).await?
+                        send(build(Some(again))).await?
                     }
                     None => res,
                 }
@@ -1026,7 +1065,10 @@ pub async fn direct_request(upstream: Arc<dyn Upstream>, method: &str, path: &st
         let collected = http_body_util::Limited::new(res.body_mut(), max_body).collect().await.ok()?.to_bytes();
         Some((status, collected.to_vec()))
     };
-    tokio::time::timeout(timeout, ask).await.ok().flatten()
+    match tokio::time::timeout(timeout, ask).await {
+        Ok(Some(answer)) => Ok(answer),
+        Ok(None) | Err(_) => Err(unanswered(&sent)),
+    }
 }
 
 /// Build 51: one request with the session `token`, straight over a fresh upstream stream — never
@@ -1590,6 +1632,89 @@ mod tests {
             assert!(out.starts_with("HTTP/1.1 400"), "{path}: {out}");
         }
         assert_eq!(upstream.0.load(Ordering::SeqCst), 0, "nothing was forwarded");
+    }
+
+    /// Build 65: no stream to the host (the upstream cannot open one) is NOT SENT; a stream that
+    /// took the request and never answered is NO ANSWER.
+    #[tokio::test]
+    async fn a_direct_request_says_whether_it_was_sent() {
+        struct Never;
+        impl Upstream for Never {
+            fn open_http(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> { Box::pin(async { Err(NetError::Unreachable("test".into())) }) }
+            fn open_livekit(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> { Box::pin(async { Err(NetError::Unreachable("test".into())) }) }
+        }
+        let out = direct_request_checked(Arc::new(Never), "POST", "/api/e2ee/pair-requests", vec![], Some(b"{}".to_vec()), 1024, Duration::from_secs(2)).await;
+        assert_eq!(out, Err(Unanswered::NotSent));
+        /// Takes the request (reads it) and never answers.
+        struct Silent(Arc<std::sync::atomic::AtomicUsize>);
+        impl Upstream for Silent {
+            fn open_http(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> {
+                Box::pin(async move {
+                    let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+                    let n = self.0.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        if tokio::io::AsyncReadExt::read(&mut theirs, &mut buf).await.unwrap_or(0) > 0 { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+                        std::future::pending::<()>().await;
+                    });
+                    Ok(Box::new(ours) as Box<dyn Io>)
+                })
+            }
+            fn open_livekit(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> { Box::pin(async { Err(NetError::Unreachable("test".into())) }) }
+        }
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let out = direct_request_checked(Arc::new(Silent(n.clone())), "GET", "/api/x", vec![], None, 1024, Duration::from_millis(500)).await;
+        assert_eq!(out, Err(Unanswered::NoAnswer));
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1, "it did reach the other side");
+        // The time running out before anything could be sent is NOT SENT too.
+        struct Slow;
+        impl Upstream for Slow {
+            fn open_http(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> { Box::pin(async { std::future::pending().await }) }
+            fn open_livekit(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> { Box::pin(async { std::future::pending().await }) }
+        }
+        let out = direct_request_checked(Arc::new(Slow), "GET", "/api/x", vec![], None, 1024, Duration::from_millis(200)).await;
+        assert_eq!(out, Err(Unanswered::NotSent));
+    }
+
+    /// Review S1: a host that answers 428 (asking for the most work) and then refuses or stalls
+    /// the second try gets NO ANSWER, never NOT SENT — nothing retries the whole request (and its
+    /// expensive stamp) because of it.
+    #[tokio::test]
+    async fn a_failure_after_a_428_is_no_answer() {
+        use tokio::io::AsyncWriteExt;
+        /// The first stream answers 428 (window 0, the floor of bits); then `then` happens.
+        struct Asks428 { opened: std::sync::atomic::AtomicUsize, hang: bool }
+        impl Upstream for Asks428 {
+            fn open_http(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> {
+                Box::pin(async move {
+                    let n = self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n > 0 && !self.hang { return Err(NetError::Unreachable("refused".into())) }
+                    let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let _ = tokio::io::AsyncReadExt::read(&mut theirs, &mut buf).await;
+                        if n == 0 {
+                            let w = crate::pow::current_window();
+                            let head = format!("HTTP/1.1 428 Precondition Required\r\n{}: {w}\r\n{}: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                               crate::pow::POW_WINDOW_HEADER, crate::pow::POW_BITS_HEADER, crate::pow::POW_BITS);
+                            let _ = theirs.write_all(head.as_bytes()).await;
+                            let _ = theirs.shutdown().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    });
+                    Ok(Box::new(ours) as Box<dyn Io>)
+                })
+            }
+            fn open_livekit(self: Arc<Self>) -> UpstreamFuture<Box<dyn Io>> { Box::pin(async { Err(NetError::Unreachable("test".into())) }) }
+            fn pow_identity(&self) -> Option<([u8; 32], [u8; 32])> { Some(([1; 32], [2; 32])) }
+        }
+        for hang in [false, true] {
+            let up = Arc::new(Asks428 { opened: std::sync::atomic::AtomicUsize::new(0), hang });
+            let out = direct_request_checked(up.clone(), "POST", "/api/e2ee/pair-requests", vec![], Some(b"{}".to_vec()), 1024, Duration::from_secs(8)).await;
+            assert_eq!(out, Err(Unanswered::NoAnswer), "hang={hang}");
+            assert_eq!(up.opened.load(std::sync::atomic::Ordering::SeqCst), 2, "the second try was made, hang={hang}");
+        }
     }
 
     /// Review: a connection that is already sending its first line is never evicted by a flood

@@ -195,6 +195,18 @@ goes another way (`ApiClient::anonymous`, `skwod-core` `p2p.rs` → `SealedPool`
   that was waiting on a dial that failed fails with it instead of dialing again, and an anonymous
   request gets 10 s end to end — one with no answer closes its throwaway at once.
   If no throwaway can be dialed, the request fails — it never falls back to the member connection.
+  Build 65: the pair request and its claims (and only they) try **once more, on a new throwaway**
+  (a new key, socket and relay connection; another 15 s) when nothing was sent — never after a
+  request went out, never over the member connection. The core tells the two apart by type: a
+  dial that failed (or a stream that could not be opened) is *not sent*; a request handed to the
+  stream with no answer back is *no answer*, and so is anything that fails after the host has
+  answered at all (a 428 asking for more work): a host cannot make the device retry a request, and
+  solve its stamp again, by asking for the most work and then refusing the second try. The app
+  asks a not-sent pair request again at most 10 times. A throwaway is dialed with the session's address plus
+  the relay the member connection reaches the host through at that moment (an allow-listed relay
+  only; it is the host's address, nothing of this device's). The new device may dial its pairing
+  throwaway right after Continue, before the request (`warm_pairing`): nothing is sent on it until
+  the request, and it closes after 8 s if none comes.
   Where it goes is decided before its random pause: a front that goes away during the pause
   leaves the request with no way, never a plain HTTP request to the front's URL.
 - **A signed-in request between two anonymous ones of one flow ends the window.** In a send, a
@@ -455,7 +467,7 @@ A device already on the account shows a QR (Profile → Devices → Add a device
   "Add a device" / "Scan from your other device" only when it is on.
 - **The QR is not a credential, and never a reason to type a password.** Anyone can print one,
   so it might name a host and an account the person never chose. The new device therefore asks
-  for nothing secret. Before it dials anything it asks **"Join <skwod> as @<username>?"**, naming
+  for nothing secret. Before it dials anything it asks **"Add this Mac (or iPhone) to @<username> on <skwod>?"**, naming
   the skwod only by a workspace this device already has, otherwise by the host's short key (never
   by a name from the QR or the host), and saying that a code from someone else would add this
   device to *their* account. Only on Continue does it dial the node id (the transport proves the
@@ -530,8 +542,27 @@ A device already on the account shows a QR (Profile → Devices → Add a device
   60 signature checks a minute **per request** — only the request's holder can reach it, so a
   flood of wrong guesses never blocks the real device. Deny needs a session bound to a current
   device and is limited per account; offer registration, reveal and reads are limited per account.
-- **Platforms.** iOS and Android scan with the camera. The Mac shows the QR and can read one from
-  an image; it has no camera scan.
+- **Platforms.** iOS and Android scan with the camera. The Mac scans with its own camera (0.56.1:
+  AVCaptureSession + Vision, started only by an explicit tap, frames never kept, stopped on every
+  exit) or reads one from an image; a pasted code takes the same path. Both devices show the code's
+  last four characters, taken from the decoded offer, so the person can match them.
+- **It always gets through, and never twice (build 65).** On a real Mac the first pair request
+  once failed with "could not be reached anonymously": either its throwaway was not dialed within
+  15 s or the request went out and no answer came (0.56.1 could not tell which; not reproduced —
+  measured cold throwaway dials take 0.15–1.3 s. From the code: iroh gives up a handshake that
+  hears nothing after about 10 s, which leaves one short try in 15 s). Now the request tries a
+  second throwaway inside the core, and the app asks again — by the error's type (`NotSent`),
+  never by its words, so a host's message cannot make it repeat or stop — with a gentle backoff
+  while the code lasts. A request that may have gone out (`NoAnswer`) is not repeated by the app.
+  If it ever is, it is the same request: the new device keeps its identity key and poll secret
+  for that code, and the host answers the same device's repeat with the same request id instead
+  of marking the offer contested. The device that shows the code asks before Cancel throws a
+  waiting code away, and closes by itself once the new device is approved.
+- **What the new device remembers (0.56.1).** A code it has answered is kept for a day only as a
+  one-way hash in its preferences, so a stale or already-used code is refused with a plain message
+  instead of being sent again. On the Mac, the sign-in screen may offer a code copied after the
+  screen appeared: the clipboard's change count is checked, and its text is read unasked only when
+  the person has set the system's paste permission for Skwod to Always Allow; it is never logged.
 
 ### Sibling sync (build 49)
 
@@ -1030,7 +1061,8 @@ requests to addresses it chooses.
     or previews are off, when nothing reads them. The app-group preferences hold settings,
     message ids and timestamps, and (audit L34) the ids of conversations — as notification
     thread keys and in the per-conversation sound memory — which for a direct message include
-    the contact's user id. No names, no text.
+    the contact's user id. No names, no text. From build 65 they also hold, per skwod, the
+    app icon's unread count (see "The unread count on the app icon", under Push notifications).
   - **One value is readable before first unlock**: until when *every* signed-in skwod is muted
     as a whole (a time in an unprotected file — no skwod, no conversation). Only while it runs
     does a restarted phone nobody has unlocked show the passive line; a single muted skwod or
@@ -1152,6 +1184,31 @@ Android):
   device, which then stays quiet.
 - Every message wakes alike. The server is not told which messages deserve a notification (see
   "What a message looks like to the server"); the device decides after decrypting.
+- **The unread count on the app icon (iOS, build 65)** is computed on the device and nowhere
+  else: no push carries a badge, and no count goes to the server or the gateway. The number is
+  the Mac dock's — unread direct and group messages that are not muted, plus mentions of the
+  user; nothing for a muted skwod. While the app runs it counts the skwod on screen and writes
+  that number into the shared container; while it is closed the notification extension adds the
+  new messages it decrypted (each once) and puts the sum over the signed-in skwods on the
+  notification. **What the shared container holds for it**, in the app-group preferences (a plain
+  plist, like the other notification state), per skwod: two numbers (the count the app last
+  wrote, and what the extension added since) and the ids of up to 500 messages already counted
+  (by the extension, or by the app for rows the server dated ahead of the device's clock, so
+  none counts twice) — message ids only, of the kind those preferences already hold; no text, no names, no
+  conversation ids. Plus the on/off setting ("Show unread count on the app icon", on by default;
+  off clears the badge, deletes every skwod's part, and nothing is counted or kept while it is
+  off). Signing out of a skwod (or the server ending its session) and deleting its data delete
+  its part. The app-group preferences, these ids among them, are part of the device's backups
+  (iCloud or a computer), like the rest of those preferences; the encrypted cache is not.
+  **Limits:** a wake the extension does not decrypt — previews off, app lock on, the app holding
+  the cache, a host that did not answer — leaves the number as it is: every event wakes alike,
+  so such a wake is never known to be a message. With previews off or app lock on, the number
+  therefore moves only when the app runs. The app counts only the skwod on screen: another
+  signed-in skwod keeps the number the app last counted for it (plus what the extension added)
+  until it is next on screen, even if its messages were read meanwhile on another device. Reads
+  synced from the account's other devices are picked up by the app's own sync, never by the
+  extension, so a conversation read elsewhere stops counting when the app next shows that skwod.
+  The badge itself is visible on the home screen, app lock or not, as any app's is.
 - A session that is about to expire takes its push registration with it; that install gets one
   last wake first, so the app can tell its owner it was signed out instead of going silent.
   Those last wakes are sent one by one, each a random 0–4 minutes after the sweep that found
@@ -1684,6 +1741,70 @@ someone the log says holds Manage Roles. Clients would compute a channel's reade
 themselves, and use the host's list only as a hint they intersect with it. That closes the
 insider case above; until roles are client-verifiable (the log), there is nothing for a client to
 check the host's list against.
+
+## Who can access a channel (the switch for "Who holds a channel's key")
+
+The apps offer one setting per channel: **Everyone** (the default) or **Only selected roles and
+people**. It is the core's `set_channel_access` (`skwod-sync/src/engine/access.rs`), which writes
+the channel's permission overrides on the host; the host's readers list follows from them, and
+channel keys follow the readers list as described above.
+
+- **Selected** denies Read Messages to @everyone (a voice channel: Connect too) and allows Read,
+  Send, Add Reactions and Attach Files (and Connect) to each chosen role and member. It never
+  writes an explicit Send allow on @everyone, and strips it from anyone not chosen: such an allow
+  is the "drop box" that lets a non-reader ask for the readers' devices. The raw
+  `set_channel_override` refuses a Send allow on the default role as well. A role or member that
+  is not chosen and whose override denies Read (say, a member kept out although a chosen role of
+  theirs lets in) is denied Send too: otherwise the chosen role's Send allow would make them a
+  drop-box sender. Overrides that say anything else read as "custom" and are never rewritten
+  without the person choosing. The core plans from the channel's whole override list or not at
+  all: a list over the host's limit (1000 per channel, enforced by the host) or with an entry it
+  can't read is an error.
+- **Who may change or read it.** Only the owner and administrators decide who reads, posts in or
+  joins a channel: below administrator the host refuses any override that touches Read, Send or
+  Connect, on anyone, and `GET /api/channels/:id/overrides` answers the owner and administrators
+  only. Nobody — administrators included — may allow Send to @everyone by an override. A Manage
+  Roles holder may still set other bits, with the host's rank and ceiling rules: never on
+  themselves, on @everyone, on a role they hold, or on a role or member at or above their rank.
+  Below administrator nobody changes their own roles either: no assigning a role to themselves,
+  no dropping one, no editing or deleting a role of theirs that carries a channel override. Nor
+  does anyone below administrator move access indirectly: clearing or rewriting an override that
+  holds a Read, Send or Connect bit (the write replaces the row), or assigning, removing, deleting
+  or reordering a role that carries such an override.
+  @everyone's base permissions can't lift a channel's override. The apps offer the setting to the
+  owner and administrators only.
+- **Grants leave with the member, denials stay.** Kick, leave and ban drop what the member's own
+  overrides on the skwod's channels allow, and keep what they deny — including any Read, Send or
+  Connect their roles actually took away on a channel (not a denial a higher role allowed back),
+  which becomes an override on them as they leave:
+  rejoining never brings back access someone had, and a member kept out (by an override or a
+  role) stays kept out after a kick and a re-invite. Known limit: if a channel is already at the
+  1000-override limit, removing a member whose denial needs a new row there is refused until an
+  administrator frees one (the denial is never dropped, and the limit never passed).
+- **One voice room.** The host refuses a new voice channel to anyone who can't join an existing
+  one (and the core never makes one beside a room it can't see), so a manager shut out of a
+  private voice room can't open another.
+- **Writing needs reading.** Posting, editing, attaching and reacting in a channel need Read
+  there too — or Send allowed by an override on that channel (the drop box). A member a private
+  channel keeps out, who still holds the skwod's Send, can't store anything in it. Moderating
+  (deleting others' messages, pinning, clearing the channel) needs Read there as well.
+- **A drop-box sender sees who reads.** Posting means encrypting to the readers, so a member
+  allowed to send without reading is handed the readers' devices every time they post — a
+  continuous view of who reads that channel, though never its content. Only set one on purpose.
+- **Owner and administrators** are never subject to overrides: they read every channel.
+- **What it does not hide.** Channel names and topics stay readable to every member (they are
+  under the skwod's space key); the listing also says which channels are restricted
+  (`restricted`), never who may read them.
+- **Earlier messages stay readable to whoever could read them.** Changing access is forward
+  only: anyone who could read the channel before — including someone you remove — can still read
+  what was sent then (they hold its keys; a host that keeps serving the ciphertext, or a copy they
+  kept, is enough). New messages are encrypted only to the people with access: each sender's next
+  send rotates its key away from whoever lost it, and someone added later gets messages from the
+  moment each sender keys them, nothing from before. A member whose app predates scoped keys
+  still hands its key to every member until it is updated.
+- Still on the host's word, as above: the readers list. A malicious host can ignore the overrides
+  (and an insider it names gets the key). The follow-up there (owner-signed channel access) is
+  what would close that.
 
 ## Who may reach whom (build 45)
 

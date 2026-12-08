@@ -2726,6 +2726,26 @@ mod ws {
         }
     }
 
+    /// A rename reaches members' open sockets at once (`server_updated`, ids only), instead of
+    /// waiting for their apps' minute refresh.
+    #[tokio::test]
+    async fn renaming_a_server_tells_members_sockets() {
+        let mut w = removal_world("wsrename").await;
+        let (status, _) = send(
+            &w.app,
+            "PATCH",
+            &format!("/api/servers/{}", w.server_id),
+            Some(&w.owner),
+            Some(json!({ "name_ciphertext": b64(b"renamed") })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ev = next_event(&mut w.member_ws).await;
+        assert_eq!(ev["topic"], format!("server:{}", w.server_id).as_str());
+        assert_eq!(ev["event"], "server_updated");
+        assert_eq!(ev["payload"], json!({ "server_id": w.server_id }));
+    }
+
     #[tokio::test]
     async fn kicked_member_socket_stops_receiving() {
         let mut w = removal_world("wskick").await;
@@ -2779,6 +2799,10 @@ mod ws {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        // Next version: an override change tells the skwod's members to re-list its channels
+        // (on the server topic, which the member still belongs to; it names no channel).
+        let ev = next_event(&mut w.member_ws).await;
+        assert_eq!((ev["event"].as_str(), ev["topic"].as_str()), (Some("channels_changed"), Some(format!("server:{}", w.server_id).as_str())));
         assert_member_cut_off(&mut w, false, false).await;
         // Still a server member: server-topic events keep flowing to the original socket.
         let mut peer_presence = connect(&w.url, &w.owner).await;
@@ -4361,7 +4385,9 @@ mod security_batch {
         }
         let (status, low) = role(&app, &moderator, &server_id, 0, 3).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(assign(&app, &moderator, &server_id, &mod_id, &low).await, StatusCode::OK);
+        // Next version: below administrator nobody changes their own roles; the owner hands it over.
+        assert_eq!(assign(&app, &moderator, &server_id, &mod_id, &low).await, StatusCode::FORBIDDEN);
+        assert_eq!(assign(&app, &owner, &server_id, &mod_id, &low).await, StatusCode::OK);
 
         // THE CLIMB: move the role they now hold above everyone.
         let patch = |position: i64| json!({ "position": position });
@@ -4395,8 +4421,11 @@ mod security_batch {
         assert_eq!(assign(&app, &owner, &server_id, &mod_id, &ban_role).await, StatusCode::OK);
         let (status, _) = send(&app, "DELETE", &format!("/api/servers/{server_id}/members/{mod_id}/roles/{ban_role}"), Some(&senior), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "removed a role carrying a permission the actor lacks");
-        // Dropping your own lower role is fine.
+        // Next version: dropping your own role is refused below administrator too (it could shed
+        // a channel denial); someone above you can take it off.
         let (status, _) = send(&app, "DELETE", &format!("/api/servers/{server_id}/members/{mod_id}/roles/{low}"), Some(&moderator), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&app, "DELETE", &format!("/api/servers/{server_id}/members/{mod_id}/roles/{low}"), Some(&senior), None).await;
         assert_eq!(status, StatusCode::OK);
 
         // delete_role / update_role: ceiling applies to the role as it stands.
@@ -4433,32 +4462,33 @@ mod security_batch {
             let (app, path, token) = (app.clone(), format!("/api/channels/{channel_id}/overrides"), token.to_string());
             async move { send(&app, "PUT", &path, Some(&token), Some(body)).await.0 }
         };
+        // Next version: below administrator no override touches Read, Send or Connect at all —
+        // whoever the target. What follows uses another bit (Add Reactions) for rank and scope.
+        use crate::perms::ADD_REACTIONS;
+        assert_eq!(put(&moderator, json!({ "role_id": low_role, "allow": 0, "deny": SEND_MESSAGES })).await, StatusCode::FORBIDDEN, "access bits");
+        assert_eq!(put(&senior, json!({ "user_id": mod_id, "allow": 0, "deny": READ_MESSAGES })).await, StatusCode::FORBIDDEN, "access bits");
         // Rank: not on a role or member at or above the actor (this muted the seniors).
-        assert_eq!(put(&moderator, json!({ "role_id": senior_role, "allow": 0, "deny": READ_MESSAGES })).await, StatusCode::FORBIDDEN);
-        assert_eq!(put(&moderator, json!({ "user_id": senior_id, "allow": 0, "deny": READ_MESSAGES })).await, StatusCode::FORBIDDEN);
-        assert_eq!(put(&moderator, json!({ "role_id": mod_role, "allow": 0, "deny": SEND_MESSAGES })).await, StatusCode::FORBIDDEN, "own rank is not below");
+        assert_eq!(put(&moderator, json!({ "role_id": senior_role, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::FORBIDDEN);
+        assert_eq!(put(&moderator, json!({ "user_id": senior_id, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::FORBIDDEN);
+        assert_eq!(put(&moderator, json!({ "role_id": mod_role, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::FORBIDDEN, "own rank is not below");
         // Scope: the target must belong to this server.
-        assert_eq!(put(&moderator, json!({ "role_id": foreign_role, "allow": 0, "deny": SEND_MESSAGES })).await, StatusCode::NOT_FOUND);
-        assert_eq!(put(&moderator, json!({ "user_id": outsider_id, "allow": 0, "deny": SEND_MESSAGES })).await, StatusCode::NOT_FOUND);
+        assert_eq!(put(&moderator, json!({ "role_id": foreign_role, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::NOT_FOUND);
+        assert_eq!(put(&moderator, json!({ "user_id": outsider_id, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::NOT_FOUND);
         // Ceiling covers deny as well as allow.
         assert_eq!(put(&moderator, json!({ "role_id": low_role, "allow": 0, "deny": BAN_MEMBERS })).await, StatusCode::FORBIDDEN);
-        // A moderator the senior DENIED sending in this channel cannot lift it by writing an
+        // A moderator the senior denied something in this channel cannot lift it by writing an
         // override on themselves (there is no self-exemption from the rank check)...
-        let send_msg = || {
-            let (app, path, token) = (app.clone(), format!("/api/channels/{channel_id}/messages"), moderator.clone());
-            async move { send(&app, "POST", &path, Some(&token), Some(json!({ "ciphertext": b64(b"hi") }))).await.0 }
-        };
-        assert_eq!(send_msg().await, StatusCode::OK);
-        assert_eq!(put(&senior, json!({ "user_id": mod_id, "allow": 0, "deny": SEND_MESSAGES })).await, StatusCode::OK);
-        assert_eq!(send_msg().await, StatusCode::FORBIDDEN);
-        assert_eq!(put(&moderator, json!({ "user_id": mod_id, "allow": SEND_MESSAGES, "deny": 0 })).await, StatusCode::FORBIDDEN, "lifted their own denial");
+        assert_eq!(put(&senior, json!({ "user_id": mod_id, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::OK);
+        assert_eq!(put(&moderator, json!({ "user_id": mod_id, "allow": ADD_REACTIONS, "deny": 0 })).await, StatusCode::FORBIDDEN, "lifted their own denial");
         assert_eq!(put(&moderator, json!({ "user_id": mod_id, "allow": 0, "deny": 0 })).await, StatusCode::FORBIDDEN, "cleared their own denial");
-        assert_eq!(send_msg().await, StatusCode::FORBIDDEN, "the admin's denial no longer holds");
+        let (_, list) = send(&app, "GET", &format!("/api/channels/{channel_id}/overrides"), Some(&owner), None).await;
+        let mine = list["overrides"].as_array().unwrap().iter().find(|o| o["user_id"] == mod_id.as_str()).cloned();
+        assert_eq!(mine.and_then(|o| o["deny"].as_i64()), Some(ADD_REACTIONS), "the senior's denial still holds");
         // ...while the owner (top rank) may still set an override on themselves.
         assert_eq!(put(&owner, json!({ "user_id": owner_id, "allow": 0, "deny": 0 })).await, StatusCode::OK);
         // Downward, within their own powers: fine. So is the senior acting on the moderator.
-        assert_eq!(put(&moderator, json!({ "role_id": low_role, "allow": 0, "deny": SEND_MESSAGES })).await, StatusCode::OK);
-        assert_eq!(put(&senior, json!({ "user_id": mod_id, "allow": 0, "deny": SEND_MESSAGES })).await, StatusCode::OK);
+        assert_eq!(put(&moderator, json!({ "role_id": low_role, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::OK);
+        assert_eq!(put(&senior, json!({ "user_id": mod_id, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::OK);
         let _ = outsider;
     }
 
@@ -4535,7 +4565,9 @@ mod security_batch {
         // Raise a role they hold or can edit: their own (at their rank), a fresh low one, @everyone.
         let (status, low) = role(&app, &moderator, &server_id, 0, 1).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(assign(&app, &moderator, &server_id, &mod_id, &low).await, StatusCode::OK);
+        // Next version: below administrator nobody changes their own roles; the owner hands it over.
+        assert_eq!(assign(&app, &moderator, &server_id, &mod_id, &low).await, StatusCode::FORBIDDEN);
+        assert_eq!(assign(&app, &owner, &server_id, &mod_id, &low).await, StatusCode::OK);
         let (_, roles) = send(&app, "GET", &format!("/api/servers/{server_id}/roles"), Some(&owner), None).await;
         let everyone = roles["roles"].as_array().unwrap().iter().find(|r| r["is_default"] == true).unwrap()["role_id"].as_str().unwrap().to_string();
         for target in [&mod_role, &low, &everyone] {

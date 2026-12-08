@@ -223,7 +223,7 @@ fn server_sentence(body: &str) -> Option<String> {
 
 pub(crate) fn judge(kind: &str, e: &EngineError) -> Verdict {
     match e {
-        EngineError::Client(ClientError::Transport(_) | ClientError::StaleCredential) => Verdict::Wait,
+        EngineError::Client(ClientError::Transport(_) | ClientError::NotSent { .. } | ClientError::NoAnswer(_) | ClientError::StaleCredential) => Verdict::Wait,
         EngineError::Client(ClientError::Status { status, body, .. }) => match *status {
             // Not signed in right now, rate-limited, or the server is having a moment.
             // The host's disk is full: that will not clear by retrying in a minute.

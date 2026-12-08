@@ -67,7 +67,7 @@ pub(super) enum FailKind {
 impl FailKind {
     pub(super) fn of(e: &EngineError) -> Self {
         match e {
-            EngineError::Client(ClientError::Transport(_) | ClientError::StaleCredential) => FailKind::Transport,
+            EngineError::Client(ClientError::Transport(_) | ClientError::NotSent { .. } | ClientError::NoAnswer(_) | ClientError::StaleCredential) => FailKind::Transport,
             EngineError::Client(ClientError::Status { status: 502..=504, .. }) => FailKind::Transport,
             EngineError::Client(ClientError::Status { status: 425 | 429, .. }) => FailKind::RateLimited,
             EngineError::Client(ClientError::Status { status: 400..=499, .. }) => FailKind::Refused,

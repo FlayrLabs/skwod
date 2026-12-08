@@ -19,6 +19,7 @@
 //! Everything the server sees is ciphertext, public keys, or routing metadata. Engine state is
 //! serializable for the on-device encrypted [`crate::cache::Cache`] — never for the server.
 
+mod access;
 mod accounts;
 mod b49;
 mod content;
@@ -35,6 +36,7 @@ pub use accounts::{
 };
 pub use content::{DmOp, DmOpKind, InboundReport, MAX_GROUP_DM, MAX_REPORT_EXCERPT};
 
+pub use access::{plan_access, read_access, AccessKind, ChannelAccessMode, ChannelOverride};
 pub use guard::ChannelDelete;
 pub use trust::{EventSink, SystemEvent};
 
@@ -869,6 +871,11 @@ pub struct Engine {
     /// QR pairing without a session (build 48): (poll secret b64, account user id, the nonce
     /// commitment the QR carried). Memory only.
     pending_pair: Option<(String, String, [u8; 16])>,
+    /// Build 65: the poll secret a pair request for this code was (or may have been) sent with,
+    /// `(code, secret)` — kept so that asking again for the same code is the SAME request to the
+    /// host (it answers the same device's repeat with the same request id) and never a second
+    /// device that would contest the offer. In memory only: a new client makes a new secret.
+    pair_attempt: Option<(String, String)>,
     /// Build 52: the key of a session rotation whose answer is still outstanding (the app keeps
     /// it with the record until the fresh token is stored). Sent as `x-skwod-rotation-key` with
     /// a password change and a reset register: the host keeps the unused successor only with
@@ -1078,6 +1085,7 @@ impl Engine {
             api,
             sealed_api,
             pending_pair: None,
+            pair_attempt: None,
             rotation_key: None,
             store: SignalStore::generate(),
             user_id: None,
@@ -2118,7 +2126,14 @@ impl Engine {
     /// session by signing with this device's identity key. No password is involved.
     pub async fn pair_begin(&mut self, code: &str, user_id: &str, username: &str, commitment: [u8; 16]) -> Result<(), EngineError> {
         let identity = self.store.identity_key();
-        let secret = B64.encode(skwod_crypto::random_bytes::<32>());
+        let secret = match &self.pair_attempt {
+            Some((c, s)) if c == code => s.clone(),
+            _ => {
+                let s = B64.encode(skwod_crypto::random_bytes::<32>());
+                self.pair_attempt = Some((code.to_string(), s.clone()));
+                s
+            }
+        };
         let resp = self
             .sealed_api
             .post(
@@ -4847,8 +4862,28 @@ impl Engine {
         if let Some(ch) = self.list_channels(server_id).await?.into_iter().find(|c| c.kind == "voice") {
             return Ok(ch.channel_id);
         }
+        // None we may use. The listing above leaves out channels the host says we may not read;
+        // if the skwod HAS a voice room and we are kept out of it, making another (a member who
+        // may manage channels can) would split the skwod's calls and open a room beside the
+        // private one. Answer as the host answers a member without access instead. Only a skwod
+        // whose own listing has no voice channel at all gets one made.
+        if self.has_hidden_voice_room(server_id).await? {
+            return Err(EngineError::Client(ClientError::Status { status: 403, body: r#"{"error":"forbidden"}"#.into(), retry_after: None }));
+        }
         let sk = *self.spaces.get(server_id).ok_or(EngineError::Protocol("no space key for server"))?;
         self.create_channel_of(server_id, &sk, name, "voice").await
+    }
+
+    /// Whether the host lists a voice channel in `server_id` that it marks unreadable for us
+    /// (`can_read: false`) — the voice room exists, we are kept out of it.
+    async fn has_hidden_voice_room(&mut self, server_id: &str) -> Result<bool, EngineError> {
+        let resp = self.api.get(&format!("/api/servers/{}/channels", enc(server_id))).await?;
+        Ok(resp["channels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MAX_SERVER_ARRAY)
+            .any(|c| c["type"].as_str() == Some("voice") && !listed_readable(c)))
     }
 
     /// Join a space via an invite code + its space key (hex), for a known channel. Returns whether

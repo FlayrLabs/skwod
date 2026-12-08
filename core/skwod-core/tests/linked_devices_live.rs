@@ -328,3 +328,156 @@ async fn a_new_device_pairs_by_qr_without_a_password() {
     assert!(format!("{err:?}").contains("did not match"), "{err:?}");
 
 }
+
+// ---- Build 65: QR pairing over p2p, through throwaway members, against the real server ----
+
+struct P2pServer {
+    guard: ServerGuard,
+    udp: u16,
+}
+
+/// The real server with p2p ON (its own iroh endpoint on a known loopback UDP port, no relays,
+/// no lookups) and QR pairing on: the new device's pair request and claims go over throwaway
+/// members, exactly as in the apps.
+async fn start_p2p() -> Option<P2pServer> {
+    if !build_server() {
+        eprintln!("SKIP: could not build skwod-server");
+        return None;
+    }
+    let port = free_port();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let child = Command::new(server_bin())
+        .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
+        .arg(dir.path())
+        .env("SKWOD_OPEN_SIGNUP", "1")
+        .env("SKWOD_QR_PAIRING", "1")
+        .env("SKWOD_PUBLIC_FALLBACK", "false")
+        .env("SKWOD_P2P_PORT", udp.to_string())
+        .env("SKWOD_BLOB_FREE_FLOOR_MB", "0")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let guard = ServerGuard { child, _dir: dir, base: format!("http://127.0.0.1:{port}") };
+    let http = reqwest::Client::new();
+    for _ in 0..600 {
+        if http.get(format!("{}/health", guard.base)).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
+            return Some(P2pServer { guard, udp });
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("server never became healthy");
+}
+
+/// A new device's way to the host: a p2p session to its loopback UDP port (no relays, no lookups).
+async fn new_device_session(server: &P2pServer, node: &str) -> std::sync::Arc<skwod_core::P2pSession> {
+    let node = skwod_net::invite::parse_node_id(node).unwrap();
+    let host = skwod_net::EndpointAddr::new(node).with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], server.udp)));
+    let mut cfg = skwod_net::NetConfig::member();
+    cfg.public_fallback = false;
+    cfg.discovery = skwod_net::Discovery::None;
+    skwod_core::p2p::connect_with(&cfg, host).await.expect("dial the real host over p2p")
+}
+
+/// Build 65: "adding a device ALWAYS works". Over p2p, the new device's first throwaway dial
+/// fails (as a cold dial that missed its deadline did on a real Mac): the core tries once more on
+/// a new throwaway and the pairing completes — one request, never contested, never over the
+/// member connection. When even that fails the error is typed NOT SENT and the app's retry
+/// (the same call again) still works with the same code. And a repeat of a request that may
+/// have been sent is the same request to the host (same device, same poll secret): the offer is
+/// not contested by it.
+/// (Needs the test hooks: `cargo test -p skwod-core --features test-hooks`.)
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_device_pairs_over_p2p_even_when_its_first_throwaway_dial_fails() {
+    use skwod_core::pairing::{pairing_new_offer, pairing_qr_decode, pairing_qr_encode};
+    use skwod_core::PairProgress;
+    let Some(server) = start_p2p().await else { return };
+    let base = server.guard.base.clone();
+    let caches = tempfile::tempdir().unwrap();
+    let sess = ApiClient::new(&base).signup("qrp2p", "password123").await.expect("signup");
+    let me = sess.user_id.clone();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let info = ApiClient::new(&base).with_token(&sess.token).get("/api/instance/p2p").await.unwrap();
+    assert_eq!(info["qr_pairing"], true, "{info}");
+    let node = info["node_id"].as_str().unwrap().to_string();
+
+    // Device A, already on the account (over TCP here; how it reaches the host does not matter).
+    let a = SkwodClient::new(base.clone(), fresh_token(&base, "qrp2p", "password123").await);
+    assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), KEY_A.into()).await.unwrap());
+    a.register_device().await.expect("register A");
+
+    // 1. The first throwaway dial fails; the core's one retry on a new throwaway carries it.
+    let offer = pairing_new_offer(node.clone(), None, "qrp2p".into(), me.clone(), now).unwrap();
+    let scanned = pairing_qr_decode(pairing_qr_encode(offer.clone()).unwrap(), now).unwrap();
+    a.register_pairing_offer(offer.clone()).await.unwrap();
+    let session = new_device_session(&server, &node).await;
+    let b = SkwodClient::new(session.base_url(), String::new());
+    assert!(!b.attach_cache(cache_path(&caches, "b.sqlite3"), KEY_B.into()).await.unwrap());
+    session.fail_pairing_dials_for_test(1);
+    let started = std::time::Instant::now();
+    b.pair_begin(scanned.clone(), now).await.expect("the second throwaway carried the pair request");
+    eprintln!("pair request after one failed dial: {:?}", started.elapsed());
+    let cand = a.pairing_candidate(offer.clone(), now).await.unwrap().expect("B's request, uncontested");
+    let PairProgress::Confirm { emoji } = b.pair_poll(scanned.clone()).await.expect("poll") else { panic!("B shows its emoji") };
+    assert!(a.approve_pairing(offer.clone(), cand, emoji, now).await.expect("approve"));
+    let PairProgress::Paired { device } = b.pair_poll(scanned.clone()).await.expect("poll") else { panic!("approved") };
+    assert_eq!(device.session.user_id, me);
+    let member = session.member_id_for_test().expect("the member");
+    let throwaways = session.sealed_ids_for_test();
+    assert!(!throwaways.is_empty() && !throwaways.contains(&member), "pairing never rode the member connection: {throwaways:?}");
+    session.disconnect().await;
+
+    // 2. No throwaway at all (both tries fail): typed NOT SENT, nothing reached the host, and the
+    //    same call again — what the app does while the code lasts — completes the pairing.
+    let offer2 = pairing_new_offer(node.clone(), None, "qrp2p".into(), me.clone(), now).unwrap();
+    a.register_pairing_offer(offer2.clone()).await.unwrap();
+    let session2 = new_device_session(&server, &node).await;
+    let c = SkwodClient::new(session2.base_url(), String::new());
+    assert!(!c.attach_cache(cache_path(&caches, "c.sqlite3"), "cc".repeat(32)).await.unwrap());
+    session2.fail_pairing_dials_for_test(2);
+    let err = c.pair_begin(offer2.clone(), now).await.expect_err("no throwaway could be dialed");
+    assert!(matches!(err, skwod_core::CoreError::NotSent { .. }), "typed: {err:?}");
+    assert!(a.pairing_candidate(offer2.clone(), now).await.unwrap().is_none(), "nothing reached the host");
+    assert_eq!(session2.warm_pairing().await, "ready", "Continue's warm-up");
+    c.pair_begin(offer2.clone(), now).await.expect("asked again: sent now");
+    let cand2 = a.pairing_candidate(offer2.clone(), now).await.unwrap().expect("C's request, uncontested");
+    let PairProgress::Confirm { emoji } = c.pair_poll(offer2.clone()).await.unwrap() else { panic!("C shows its emoji") };
+    assert!(a.approve_pairing(offer2.clone(), cand2, emoji, now).await.unwrap());
+    assert!(matches!(c.pair_poll(offer2.clone()).await.unwrap(), PairProgress::Paired { .. }));
+    session2.disconnect().await;
+
+}
+
+/// Build 65: over p2p, a request that may have been sent, asked again by the same device, is the
+/// same request to the host (same identity key and poll secret): the offer is not contested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_pair_request_from_the_same_device_is_one_request() {
+    use skwod_core::pairing::pairing_new_offer;
+    use skwod_core::PairProgress;
+    let Some(server) = start_p2p().await else { return };
+    let base = server.guard.base.clone();
+    let caches = tempfile::tempdir().unwrap();
+    let sess = ApiClient::new(&base).signup("qrrepeat", "password123").await.expect("signup");
+    let me = sess.user_id.clone();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let info = ApiClient::new(&base).with_token(&sess.token).get("/api/instance/p2p").await.unwrap();
+    let node = info["node_id"].as_str().unwrap().to_string();
+    let a = SkwodClient::new(base.clone(), fresh_token(&base, "qrrepeat", "password123").await);
+    assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), KEY_A.into()).await.unwrap());
+    a.register_device().await.expect("register A");
+    // A request that may have been sent, asked again by the same device: the host takes it
+    //    as the same request (same identity key and poll secret), so the offer is not contested.
+    let offer3 = pairing_new_offer(node.clone(), None, "qrrepeat".into(), me.clone(), now).unwrap();
+    a.register_pairing_offer(offer3.clone()).await.unwrap();
+    let session3 = new_device_session(&server, &node).await;
+    let d = SkwodClient::new(session3.base_url(), String::new());
+    assert!(!d.attach_cache(cache_path(&caches, "d.sqlite3"), "dd".repeat(32)).await.unwrap());
+    d.pair_begin(offer3.clone(), now).await.unwrap();
+    d.pair_begin(offer3.clone(), now).await.expect("the same device again");
+    let cand3 = a.pairing_candidate(offer3.clone(), now).await.expect("not contested by its own repeat").expect("D's request");
+    let PairProgress::Confirm { emoji } = d.pair_poll(offer3.clone()).await.unwrap() else { panic!("D shows its emoji") };
+    assert!(a.approve_pairing(offer3.clone(), cand3, emoji, now).await.unwrap());
+    assert!(matches!(d.pair_poll(offer3.clone()).await.unwrap(), PairProgress::Paired { .. }));
+    session3.disconnect().await;
+}

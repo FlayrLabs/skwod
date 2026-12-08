@@ -402,7 +402,8 @@ async fn a_new_device_pairs_over_p2p_even_when_its_first_throwaway_dial_fails() 
     let Some(server) = start_p2p().await else { return };
     let base = server.guard.base.clone();
     let caches = tempfile::tempdir().unwrap();
-    let sess = ApiClient::new(&base).signup("qrp2p", "password123").await.expect("signup");
+    let pw = random_cache_key();   // no fixed password in new tests
+    let sess = ApiClient::new(&base).signup("qrp2p", &pw).await.expect("signup");
     let me = sess.user_id.clone();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let info = ApiClient::new(&base).with_token(&sess.token).get("/api/instance/p2p").await.unwrap();
@@ -410,7 +411,7 @@ async fn a_new_device_pairs_over_p2p_even_when_its_first_throwaway_dial_fails() 
     let node = info["node_id"].as_str().unwrap().to_string();
 
     // Device A, already on the account (over TCP here; how it reaches the host does not matter).
-    let a = SkwodClient::new(base.clone(), fresh_token(&base, "qrp2p", "password123").await);
+    let a = SkwodClient::new(base.clone(), fresh_token(&base, "qrp2p", &pw).await);
     assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), random_cache_key()).await.unwrap());
     a.register_device().await.expect("register A");
 
@@ -465,12 +466,13 @@ async fn a_repeated_pair_request_from_the_same_device_is_one_request() {
     let Some(server) = start_p2p().await else { return };
     let base = server.guard.base.clone();
     let caches = tempfile::tempdir().unwrap();
-    let sess = ApiClient::new(&base).signup("qrrepeat", "password123").await.expect("signup");
+    let pw = random_cache_key();   // no fixed password in new tests
+    let sess = ApiClient::new(&base).signup("qrrepeat", &pw).await.expect("signup");
     let me = sess.user_id.clone();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let info = ApiClient::new(&base).with_token(&sess.token).get("/api/instance/p2p").await.unwrap();
     let node = info["node_id"].as_str().unwrap().to_string();
-    let a = SkwodClient::new(base.clone(), fresh_token(&base, "qrrepeat", "password123").await);
+    let a = SkwodClient::new(base.clone(), fresh_token(&base, "qrrepeat", &pw).await);
     assert!(!a.attach_cache(cache_path(&caches, "a.sqlite3"), random_cache_key()).await.unwrap());
     a.register_device().await.expect("register A");
     // A request that may have been sent, asked again by the same device: the host takes it

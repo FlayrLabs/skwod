@@ -90,7 +90,7 @@ right for almost everyone.**
 | Field | Leave it as | What it is |
 |---|---|---|
 | **Name** | `skwod` | The container's name. The commands in this guide assume `skwod`. |
-| **Repository** | `ghcr.io/flayrlabs/skwod-server:61` | Where Unraid downloads the server from: one exact **build number**, signed by Skwod's public build system. It changes only when you change it (see [Updating](#updating)). Unraid itself never checks the signature: [check it once yourself](#check-that-the-image-is-the-signed-one). If you'd rather have Unraid offer each new release, see [Automatic updates with `latest`](#automatic-updates-with-latest). |
+| **Repository** | `ghcr.io/flayrlabs/skwod-server:68` | Where Unraid downloads the server from: one exact **build number**, signed by Skwod's public build system. It changes only when you change it (see [Updating](#updating)). Unraid itself never checks the signature: [check it once yourself](#check-that-the-image-is-the-signed-one). If you'd rather have Unraid offer each new release, see [Automatic updates with `latest`](#automatic-updates-with-latest). |
 | **Network Type** | `Bridge` | Keep **Bridge**. Skwod needs no other network: see [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call) for what goes wrong on another container's network. |
 | **Data** | `/mnt/user/appdata/skwod` | Where everything lives: the encrypted messages and attachments, and the keys that *are* your server's address. **Back this folder up** (see [Backups](#backups)). |
 | **Connection port (UDP)** | `47474` | The one port your friends' apps use for chat *and* calls. You don't need to forward it on your router. Forwarding it is optional and can make connections faster (see [step 9](#9-voice-and-video-calls)). |
@@ -525,14 +525,14 @@ same members. Nobody has to be invited again.
    - **If you made an encrypted backup:** copy the `.skwodbackup` file to the new box, for
      example to `/mnt/user/backups/skwod/`, and run this in the new box's Terminal. The
      target folder must not hold a server yet (if it does, add `--replace`, which sets it aside).
-     Use the same image as the template's **Repository** (here `:61`): the restored server must
+     Use the same image as the template's **Repository** (here `:68`): the restored server must
      be started by the same version or a newer one:
 
      ```sh
      docker run --rm --user 0:0 --network none \
        -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' \
        -v /mnt/user/appdata:/appdata -v /mnt/user/backups/skwod:/backup \
-       ghcr.io/flayrlabs/skwod-server:61 \
+       ghcr.io/flayrlabs/skwod-server:68 \
        skwod restore --in /backup/skwod-2026-11-22.skwodbackup --data /appdata/skwod
      ```
 
@@ -609,7 +609,7 @@ Stop first, then export. That way nothing can be posted after the backup is made
    docker run --rm --user 0:0 --network none \
      -e SKWOD_BACKUP_PASSPHRASE='the passphrase you wrote down' \
      -v /mnt/user/appdata:/appdata -v /mnt/user/backups/skwod:/backup \
-     ghcr.io/flayrlabs/skwod-server:61 \
+     ghcr.io/flayrlabs/skwod-server:68 \
      skwod restore --in /backup/YOUR-FILE.skwodbackup --data /appdata/skwod
    ```
 
@@ -868,11 +868,11 @@ update:
 1. In the Unraid **Terminal**, print the exact image (its digest) your container runs:
 
    ```sh
-   docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/flayrlabs/skwod-server:61
+   docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/flayrlabs/skwod-server:68
    ```
 
    For build 61 it must print
-   `ghcr.io/flayrlabs/skwod-server@sha256:43f50cc262d886f5daaf12ecfd08a434faf11e11318299123891eb606ac04658`. (The digest of the build this guide names is
+   `ghcr.io/flayrlabs/skwod-server@sha256:d59ea536aaaeae9d6725725f07a7986d4a400453b237cee47a503d0f469c5435`. (The digest of the build this guide names is
    also in [`deploy/image.lock`](../deploy/image.lock); newer builds list theirs in the release
    notes.)
 2. On any computer with cosign 3 or newer, check that digest's signature. With the source code:

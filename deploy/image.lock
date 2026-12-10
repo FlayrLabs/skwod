@@ -6,5 +6,5 @@
 # from the run summary, and check it first:
 #   deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@<digest>
 # deploy/test-verify-image.sh checks that the template, this file and docs/UNRAID.md agree.
-build=68
-digest=sha256:d59ea536aaaeae9d6725725f07a7986d4a400453b237cee47a503d0f469c5435
+build=73
+digest=sha256:a7491ffe72a5319b86c83e15e06fdc20384d990ea9181ef297383a5b9e25fa2f

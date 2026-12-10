@@ -108,9 +108,64 @@ impl Engine {
                 let name = r["name_ciphertext"].as_str().and_then(|ct| self.decrypt_name(server_id, ct));
                 let permissions = r["permissions"].as_i64().unwrap_or(0);
                 let is_default = r["is_default"].as_bool().unwrap_or(false) || r["is_default"].as_i64() == Some(1);
-                Some(RoleMeta { role_id, name, permissions, is_default })
+                let position = r["position"].as_i64().unwrap_or(0);
+                let color = r["color"].as_str().filter(|c| checked_color(c).is_ok()).map(str::to_string);
+                Some(RoleMeta { role_id, name, permissions, is_default, position, color })
             })
             .collect())
+    }
+
+    /// Change a role: its name (sealed under the space key, like a new role's), permission bits,
+    /// color (`#rrggbb`) and position. `None` leaves that part as it is. The host refuses what the
+    /// caller may not do (Manage Roles, the permission ceiling, the rank rules).
+    pub async fn update_role(
+        &self,
+        server_id: &str,
+        role_id: &str,
+        name: Option<&str>,
+        permissions: Option<i64>,
+        color: Option<&str>,
+        position: Option<i64>,
+    ) -> Result<(), EngineError> {
+        let mut body = serde_json::Map::new();
+        if let Some(name) = name {
+            let name = checked_label(name, "A role name needs 1 to 100 characters, on one line.")?;
+            let sk = self.spaces.get(server_id).ok_or(EngineError::Protocol("no space key for server"))?;
+            body.insert("name_ciphertext".into(), Self::seal_name(sk, &name).into());
+        }
+        if let Some(p) = permissions {
+            body.insert("permissions".into(), p.into());
+        }
+        if let Some(c) = color {
+            body.insert("color".into(), checked_color(c)?.into());
+        }
+        if let Some(p) = position {
+            if p < 0 {
+                return Err(EngineError::Protocol("a role position is never negative"));
+            }
+            body.insert("position".into(), p.into());
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        self.api.patch(&format!("/api/roles/{}", enc(role_id)), serde_json::Value::Object(body)).await?;
+        Ok(())
+    }
+
+    /// Rename a channel of a server we hold the space key for (the new name sealed like the
+    /// first). Needs Manage Channels (and Read) in that channel on the host.
+    pub async fn rename_channel(&self, server_id: &str, channel_id: &str, name: &str) -> Result<String, EngineError> {
+        let name = checked_label(name, "A channel name needs 1 to 100 characters, on one line.")?;
+        let sk = self.spaces.get(server_id).ok_or(EngineError::Protocol("no space key for server"))?;
+        self.api.patch(&format!("/api/channels/{}", enc(channel_id)), serde_json::json!({ "name_ciphertext": Self::seal_name(sk, &name) })).await?;
+        Ok(name)
+    }
+
+    /// Delete a channel and every message in it, for everyone. Needs Manage Channels (and Read)
+    /// in that channel on the host.
+    pub async fn delete_channel(&self, channel_id: &str) -> Result<(), EngineError> {
+        self.api.delete(&format!("/api/channels/{}", enc(channel_id))).await?;
+        Ok(())
     }
 
     /// Delete a role.
@@ -629,6 +684,30 @@ pub const MAX_SERVER_NAME_BYTES: usize = 400;
 
 /// A server name as it is stored: trimmed, 1 to `MAX_SERVER_NAME_CHARS` characters, no control
 /// characters (a newline or a direction override has no place in a sidebar label).
+/// A role or channel name: trimmed, 1 to 100 characters, one line, nothing invisible.
+pub(crate) fn checked_label(name: &str, problem: &'static str) -> Result<String, EngineError> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_SERVER_NAME_CHARS
+        || name.len() > MAX_SERVER_NAME_BYTES
+        || name.chars().any(|c| c.is_control() || invisible(c) || c == '\u{2028}' || c == '\u{2029}')
+        || name.chars().all(|c| c.is_whitespace() || blank_looking(c) || ignorable(c))
+    {
+        return Err(EngineError::TooLarge(problem));
+    }
+    Ok(name.to_string())
+}
+
+/// A role color: `#` and six hex digits (what the apps write and the host stores as given).
+pub(crate) fn checked_color(color: &str) -> Result<String, EngineError> {
+    let c = color.trim();
+    if c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|d| d.is_ascii_hexdigit()) {
+        Ok(c.to_ascii_lowercase())
+    } else {
+        Err(EngineError::Protocol("a role color is # and six hex digits"))
+    }
+}
+
 pub(crate) fn checked_server_name(name: &str) -> Result<String, EngineError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_SERVER_NAME_CHARS || name.len() > MAX_SERVER_NAME_BYTES {

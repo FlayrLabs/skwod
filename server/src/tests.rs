@@ -91,6 +91,9 @@ pub fn finish_state_in(pool: Db, dir: std::sync::Arc<tempfile::TempDir>) -> AppS
     // Tests must not depend on how full the build machine's disk is: no free-space floor unless
     // a test sets one (the floor's own tests do).
     state.blob_free_floor_bytes = 0;
+    // Nor on a `SKWOD_OPEN_SIGNUP` in the developer's shell: off unless a test turns it on.
+    state.open_signup = false;
+    state.dev_no_owner = false;
     state
 }
 
@@ -3692,10 +3695,100 @@ mod join {
             .unwrap();
     }
 
+    /// What `skwod run` does on a fresh volume (`init::ensure_initialized`), on a server whose
+    /// host set `SKWOD_OPEN_SIGNUP` or not. Returns the app, its database and the setup code.
+    async fn fresh_server(open_signup: bool) -> (Router, crate::state::Db, String) {
+        let mut state = test_state().await;
+        state.open_signup = open_signup;
+        let crate::init::Bootstrap::AutoInitialized { join_code } = crate::init::ensure_initialized(&state.db).await.unwrap() else {
+            panic!("a fresh volume gets the owner setup code, open signup or not")
+        };
+        (crate::api::router(state.clone()), state.db, join_code)
+    }
+
+    async fn try_signup(app: &Router, username: &str, code: Option<&str>) -> (StatusCode, Value) {
+        send(app, "POST", "/api/auth/signup", None, Some(json!({ "password": "password123", "username": username, "join_code": code }))).await
+    }
+
+    async fn owner_id(db: &crate::state::Db) -> Option<String> {
+        let id: Option<Vec<u8>> = sqlx::query_scalar("SELECT value FROM instance_secrets WHERE name = 'owner_user_id'").fetch_optional(db).await.unwrap();
+        id.map(|v| String::from_utf8(v).unwrap())
+    }
+
+    /// Build 72: `SKWOD_OPEN_SIGNUP` on a fresh volume used to skip the owner setup code, so
+    /// the server never had an owner and the first stranger to find it had an account. Now the
+    /// code is made regardless, it is the only way in until it has been used, and whoever uses
+    /// it owns the server. Only then does open signup apply, and it makes ordinary accounts.
+    #[tokio::test]
+    async fn open_signup_applies_only_after_the_owner_signed_up() {
+        let (app, db, setup_code) = fresh_server(true).await;
+
+        // Before the owner: no code, a wrong code → nothing. No owner either.
+        assert_eq!(try_signup(&app, "stranger", None).await.0, StatusCode::FORBIDDEN, "open signup must not let anyone in before the owner");
+        assert_eq!(try_signup(&app, "stranger", Some("SKWD-AAAA-AAAA")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(owner_id(&db).await, None);
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(&db).await.unwrap();
+        assert_eq!(users, 0, "a refused signup leaves no account");
+
+        // The setup code makes the owner.
+        let (status, owner) = try_signup(&app, "owner", Some(&setup_code)).await;
+        assert_eq!(status, StatusCode::OK, "{owner}");
+        assert_eq!(owner_id(&db).await.as_deref(), owner["user_id"].as_str());
+
+        // From here on open signup applies: no code needed, and the account is not an owner.
+        let (status, guest) = try_signup(&app, "guest", None).await;
+        assert_eq!(status, StatusCode::OK, "{guest}");
+        assert_eq!(owner_id(&db).await.as_deref(), owner["user_id"].as_str(), "the owner does not change");
+        assert_ne!(guest["user_id"], owner["user_id"]);
+        // The spent setup code is refused even with open signup on, and makes no second owner.
+        assert_eq!(try_signup(&app, "latecomer", Some(&setup_code)).await.0, StatusCode::FORBIDDEN, "a spent setup code is dead");
+        assert_eq!(owner_id(&db).await.as_deref(), owner["user_id"].as_str());
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(&db).await.unwrap();
+        assert_eq!(users, 2, "owner and guest only");
+
+        // A restart finds it initialized: no new code, same rules.
+        assert_eq!(crate::init::ensure_initialized(&db).await.unwrap(), crate::init::Bootstrap::Initialized);
+    }
+
+    /// The same server without `SKWOD_OPEN_SIGNUP`: after the owner, an invite is required, and
+    /// the setup code is dead (a leaked one makes no account).
+    #[tokio::test]
+    async fn without_open_signup_the_owner_is_followed_by_invites_only() {
+        let (app, db, setup_code) = fresh_server(false).await;
+        assert_eq!(try_signup(&app, "stranger", None).await.0, StatusCode::FORBIDDEN);
+        let (status, owner) = try_signup(&app, "owner", Some(&setup_code)).await;
+        assert_eq!(status, StatusCode::OK, "{owner}");
+        assert_eq!(owner_id(&db).await.as_deref(), owner["user_id"].as_str());
+
+        assert_eq!(try_signup(&app, "guest", None).await.0, StatusCode::FORBIDDEN, "no invite, no account");
+        assert_eq!(try_signup(&app, "thief", Some(&setup_code)).await.0, StatusCode::FORBIDDEN, "a leaked setup code is dead once the owner exists");
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(&db).await.unwrap();
+        assert_eq!(users, 1);
+    }
+
+    /// The three states `signup_requires_code` tells apart, with open signup on and off.
+    #[tokio::test]
+    async fn open_signup_does_not_change_who_requires_a_code() {
+        let mut state = test_state().await;
+        state.open_signup = true;
+        // Never initialized (this harness, or a legacy deployment): as before, no code.
+        assert!(!crate::join::signup_requires_code(&state).await.unwrap());
+        set_admin_code(&state.db, "SKWD-ADMIN-CODE").await;
+        assert!(crate::join::signup_requires_code(&state).await.unwrap(), "initialized, no owner: the setup code, open signup or not");
+        let app = crate::api::router(state.clone());
+        assert_eq!(try_signup(&app, "owner", Some("SKWD-ADMIN-CODE")).await.0, StatusCode::OK);
+        assert!(!crate::join::signup_requires_code(&state).await.unwrap(), "owner exists: open signup applies");
+        state.open_signup = false;
+        assert!(crate::join::signup_requires_code(&state).await.unwrap(), "and without it, invites");
+    }
+
+    /// A never-initialized instance is only what this in-process harness (and a deployment from
+    /// before auto-init) has: `skwod run` gives every fresh volume a setup code, see the tests
+    /// above and `init::tests`.
     #[tokio::test]
     async fn signup_open_before_init_gated_after() {
         let (app, db) = test_app().await;
-        // Fresh (never-initialized) instance: open signup, no code needed.
+        // Never-initialized instance: open signup, no code needed.
         let (status, _) = send(
             &app,
             "POST",
@@ -4400,15 +4493,20 @@ mod security_batch {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = send(&app, "DELETE", &format!("/api/servers/{server_id}/members/{senior_id}/roles/{senior_role}"), Some(&moderator), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        // A legitimate move below their rank works.
+        // 0.56.3 review (F1): a role they hold is not theirs to move at all, even downward…
         let (status, _) = send(&app, "PATCH", &format!("/api/roles/{low}"), Some(&moderator), Some(patch(4))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // …while a legitimate move of a role below them that they don't hold works.
+        let (status, free) = role(&app, &moderator, &server_id, 0, 2).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(&app, "PATCH", &format!("/api/roles/{free}"), Some(&moderator), Some(patch(4))).await;
         assert_eq!(status, StatusCode::OK);
         // A refused update changes nothing (no half-applied write).
-        let (status, _) = send(&app, "PATCH", &format!("/api/roles/{low}"), Some(&moderator), Some(json!({ "color": "#fff", "position": 99 }))).await;
+        let (status, _) = send(&app, "PATCH", &format!("/api/roles/{free}"), Some(&moderator), Some(json!({ "color": "#fff", "position": 99 }))).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (_, roles) = send(&app, "GET", &format!("/api/servers/{server_id}/roles"), Some(&owner), None).await;
-        let low_row = roles["roles"].as_array().unwrap().iter().find(|r| r["role_id"] == low.as_str()).unwrap().clone();
-        assert_eq!((low_row["position"].as_i64(), low_row["color"].is_null()), (Some(4), true));
+        let free_row = roles["roles"].as_array().unwrap().iter().find(|r| r["role_id"] == free.as_str()).unwrap().clone();
+        assert_eq!((free_row["position"].as_i64(), free_row["color"].is_null()), (Some(4), true));
 
         // assign_role: not to a member at or above you either, even a role that is below you
         // (audit 2026-12-03, L12: a role can carry channel denials).
@@ -4433,6 +4531,11 @@ mod security_batch {
         assert_eq!(status, StatusCode::FORBIDDEN, "deleted a role carrying a permission the actor lacks");
         let (status, _) = send(&app, "PATCH", &format!("/api/roles/{ban_role}"), Some(&senior), Some(json!({ "permissions": 0 }))).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        // Deleting a role they hold is acting on themselves (F1); once the owner takes it off them, fine.
+        let (status, _) = send(&app, "DELETE", &format!("/api/roles/{low}"), Some(&senior), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&app, "DELETE", &format!("/api/servers/{server_id}/members/{senior_id}/roles/{low}"), Some(&owner), None).await;
+        assert_eq!(status, StatusCode::OK);
         let (status, _) = send(&app, "DELETE", &format!("/api/roles/{low}"), Some(&senior), None).await;
         assert_eq!(status, StatusCode::OK);
         // The owner is above all of it.
@@ -4486,8 +4589,12 @@ mod security_batch {
         assert_eq!(mine.and_then(|o| o["deny"].as_i64()), Some(ADD_REACTIONS), "the senior's denial still holds");
         // ...while the owner (top rank) may still set an override on themselves.
         assert_eq!(put(&owner, json!({ "user_id": owner_id, "allow": 0, "deny": 0 })).await, StatusCode::OK);
-        // Downward, within their own powers: fine. So is the senior acting on the moderator.
-        assert_eq!(put(&moderator, json!({ "role_id": low_role, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::OK);
+        // Downward, within their own powers IN THIS CHANNEL: fine. Add Reactions is denied to them
+        // here now, so denying it to others here is not theirs (0.56.3 review: stripping a right
+        // you don't hold); Attach Files they hold. So is the senior acting on the moderator.
+        assert_eq!(put(&moderator, json!({ "role_id": low_role, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::FORBIDDEN);
+        use crate::perms::ATTACH_FILES;
+        assert_eq!(put(&moderator, json!({ "role_id": low_role, "allow": 0, "deny": ATTACH_FILES })).await, StatusCode::OK);
         assert_eq!(put(&senior, json!({ "user_id": mod_id, "allow": 0, "deny": ADD_REACTIONS })).await, StatusCode::OK);
         let _ = outsider;
     }
@@ -4576,7 +4683,7 @@ mod security_batch {
         }
         // A channel override that allows ADMINISTRATOR, on a role they hold.
         let (status, _) = send(&app, "PUT", &format!("/api/channels/{channel_id}/overrides"), Some(&moderator), Some(json!({ "role_id": low, "allow": ADMINISTRATOR, "deny": 0 }))).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "Administrator is never set by an override (0.56.3)");
         // ...and they are not an administrator: BAN_MEMBERS (which ADMINISTRATOR implies) is refused.
         let (status, _) = send(&app, "POST", &format!("/api/servers/{server_id}/bans/{outsider_id}"), Some(&moderator), Some(json!({}))).await;
         assert_ne!(status, StatusCode::OK, "the moderator could ban: they hold more than MANAGE_ROLES");

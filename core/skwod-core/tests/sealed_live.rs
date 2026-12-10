@@ -69,7 +69,7 @@ async fn start() -> Option<ServerGuard> {
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
         .arg(dir.path())
-        .env("SKWOD_OPEN_SIGNUP", "1")
+        .env("SKWOD_DEV_NO_OWNER", "1")
         // p2p ON, strictly without relays (and so without n0 DNS), on a known port.
         .env("SKWOD_PUBLIC_FALLBACK", "false")
         .env("SKWOD_P2P_PORT", udp.to_string())

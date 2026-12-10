@@ -584,3 +584,188 @@ async fn postgres_checks(admin: &str) -> Details {
     }
     out
 }
+
+/// 0.56.3 build 73 rewrote migration 0025 (build 72, TestFlight only, had a first version that
+/// made roles level). Every Mac that hosted with build 72 applied that one, and sqlx refuses to
+/// start once an applied migration's text changes: that exact record is taken for the new one.
+/// Any other mismatch still stops the server.
+#[tokio::test]
+async fn a_host_that_applied_build_72s_0025_still_starts() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    let migrator = sqlx::migrate!("./migrations");
+    migrator.run(&pool).await.unwrap();
+    let set = |checksum: Vec<u8>| {
+        let pool = pool.clone();
+        async move { sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 25").bind(checksum).execute(&pool).await.unwrap() }
+    };
+    let build72 = sqlx::migrate::Migration::new(25, "ranked role default".into(), sqlx::migrate::MigrationType::Simple, crate::MIGRATION_0025_BUILD72.into(), false);
+    set(build72.checksum.to_vec()).await;
+    assert!(migrator.run(&pool).await.is_err(), "sqlx refuses a migration whose text changed");
+    crate::adopt_reworked_0025_sqlite(&pool, &migrator).await.unwrap();
+    migrator.run(&pool).await.expect("a build 72 host starts");
+    // Anything else is still refused.
+    set(vec![0u8; 48]).await;
+    crate::adopt_reworked_0025_sqlite(&pool, &migrator).await.unwrap();
+    assert!(migrator.run(&pool).await.is_err());
+    // A fresh database (no record yet) is untouched.
+    let fresh = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    crate::adopt_reworked_0025_sqlite(&fresh, &migrator).await.unwrap();
+    migrator.run(&fresh).await.unwrap();
+}
+
+/// The same on PostgreSQL (needs `SKWOD_TEST_POSTGRES`).
+#[tokio::test]
+async fn a_postgres_host_that_applied_build_72s_0025_still_starts() {
+    let Ok(admin) = std::env::var("SKWOD_TEST_POSTGRES") else {
+        eprintln!("SKIPPED on SQLite alone: needs SKWOD_TEST_POSTGRES");
+        return;
+    };
+    sqlx::any::install_default_drivers();
+    let name = format!("skwod_test_{}", crate::state::new_id().replace('-', "").to_lowercase());
+    let maintenance = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&maintenance).await.unwrap();
+    maintenance.close().await;
+    let url = format!("{}/{name}", admin.rsplit_once('/').unwrap().0);
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+    let migrator = sqlx::migrate!("./migrations-postgres");
+    migrator.run(&pool).await.unwrap();
+    let build72 = sqlx::migrate::Migration::new(25, "ranked role default".into(), sqlx::migrate::MigrationType::Simple, crate::MIGRATION_0025_BUILD72.into(), false);
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 25").bind(build72.checksum.to_vec()).execute(&pool).await.unwrap();
+    assert!(migrator.run(&pool).await.is_err(), "sqlx refuses a migration whose text changed");
+    crate::adopt_reworked_0025_pg(&pool, &migrator).await.unwrap();
+    migrator.run(&pool).await.expect("a build 72 host starts");
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 25").bind(vec![0u8; 48]).execute(&pool).await.unwrap();
+    crate::adopt_reworked_0025_pg(&pool, &migrator).await.unwrap();
+    assert!(migrator.run(&pool).await.is_err(), "anything else is still refused");
+    pool.close().await;
+}
+
+/// A build 72 SQLite host is already at the newest version, so `copy_before_migrating` takes no
+/// copy; one is taken before its 0025 record is rewritten, and the server then opens.
+#[tokio::test]
+async fn a_build_72_sqlite_host_gets_a_copy_before_its_record_is_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::ensure_data_dir(&dir.path().to_path_buf()).unwrap();
+    crate::open_db(dir.path(), None).await.unwrap().close().await;
+    let build72 = sqlx::migrate::Migration::new(25, "ranked role default".into(), sqlx::migrate::MigrationType::Simple, crate::MIGRATION_0025_BUILD72.into(), false);
+    {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect(&format!("sqlite://{}", dir.path().join("skwod.db").display())).await.unwrap();
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 25").bind(build72.checksum.to_vec()).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+    let copies = |dir: &std::path::Path| std::fs::read_dir(dir.join("snapshots")).map(|d| d.filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains("rewrite")).count()).unwrap_or(0);
+    assert_eq!(copies(dir.path()), 0);
+    crate::open_db(dir.path(), None).await.expect("a build 72 host opens").close().await;
+    assert_eq!(copies(dir.path()), 1, "a copy was kept before the rewrite");
+    // Next start: nothing to rewrite, no further copy.
+    crate::open_db(dir.path(), None).await.unwrap().close().await;
+    assert_eq!(copies(dir.path()), 1);
+}
+
+/// The migrations a build 72 host has applied: up to 25, with 25 as build 72 shipped it.
+fn build_72s(ours: &sqlx::migrate::Migrator) -> sqlx::migrate::Migrator {
+    let migrations = ours
+        .iter()
+        .filter(|m| m.version <= 25)
+        .map(|m| match m.version {
+            25 => sqlx::migrate::Migration::new(25, "ranked role default".into(), sqlx::migrate::MigrationType::Simple, crate::MIGRATION_0025_BUILD72.into(), false),
+            _ => m.clone(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(migrations.last().unwrap().version, 25);
+    sqlx::migrate::Migrator { migrations: migrations.into(), ..sqlx::migrate::Migrator::DEFAULT }
+}
+
+/// A skwod on that host: a member with an override, and someone who left and still has theirs
+/// (two, the first of which applied), as well as one that only allowed.
+const BUILD_72_SEED: &[&str] = &[
+    "INSERT INTO users (id, password_hash, created_at, updated_at) VALUES ('u1', 'x', 1, 1), ('u2', 'x', 1, 1), ('u3', 'x', 1, 1), ('u4', 'x', 1, 1)",
+    "INSERT INTO profiles (id, username) VALUES ('u1', 'owner'), ('u2', 'stays'), ('u3', 'left'), ('u4', 'gone')",
+    "INSERT INTO servers (id, owner_id, name_ciphertext, created_at, updated_at) VALUES ('sv', 'u1', x'00', 1, 1)",
+    "INSERT INTO server_members (id, server_id, user_id, created_at, updated_at) VALUES ('m1', 'sv', 'u1', 1, 1), ('m2', 'sv', 'u2', 1, 1)",
+    "INSERT INTO channels (id, server_id, name_ciphertext) VALUES ('ch', 'sv', x'00')",
+    "INSERT INTO roles (id, server_id, name_ciphertext, permissions, is_default, position) VALUES ('r', 'sv', x'00', 0, 0, 1)",
+    "INSERT INTO channel_permission_overrides (id, channel_id, role_id, user_id, allow, deny, created_at, updated_at) VALUES ('o1', 'ch', NULL, 'u2', 0, 128, 1, 1), ('o2', 'ch', NULL, 'u3', 0, 64, 1, 7), ('o3', 'ch', NULL, 'u3', 0, 512, 1, 1), ('o4', 'ch', NULL, 'u4', 128, 0, 1, 1), ('o5', 'ch', 'r', NULL, 0, 256, 1, 1)",
+];
+
+/// What the upgrade leaves behind, on either database.
+async fn assert_upgraded(db: &crate::state::Db, ours: &sqlx::migrate::Migrator) {
+    let applied: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version").fetch_all(db).await.unwrap();
+    let wanted: Vec<(i64, Vec<u8>)> = ours.iter().map(|m| (m.version, m.checksum.to_vec())).collect();
+    assert_eq!(applied, wanted, "every migration applied, 25 recorded as the new one");
+    assert_eq!(wanted.last().unwrap().0, 50);
+    let overrides: Vec<String> = sqlx::query_scalar("SELECT id FROM channel_permission_overrides ORDER BY id").fetch_all(db).await.unwrap();
+    assert_eq!(overrides, ["o1", "o5"], "members' and roles' stay; those of people who left go");
+    let carried: Vec<(String, String, String, i64, i64)> = sqlx::query_as("SELECT server_id, user_id, channel_id, deny, created_at FROM carried_denials").fetch_all(db).await.unwrap();
+    assert_eq!(carried, [("sv".into(), "u3".into(), "ch".into(), 64, 7)], "what the one who left was denied");
+}
+
+/// The whole upgrade of a build 72 host as it happens: 25 applied (build 72's), 50 pending. One
+/// start takes ONE copy, of the database before anything was rewritten, then migrates.
+#[tokio::test]
+async fn a_build_72_host_upgrades() {
+    sqlx::any::install_default_drivers();
+    let dir = tempfile::tempdir().unwrap();
+    crate::ensure_data_dir(&dir.path().to_path_buf()).unwrap();
+    let ours = sqlx::migrate!("./migrations");
+    let old = build_72s(&ours);
+    {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("skwod.db")).create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        old.run(&pool).await.unwrap();
+        for sql in BUILD_72_SEED {
+            sqlx::query(sql).execute(&pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        // Rows whose account or skwod is gone (an old SQLite file may hold some: foreign keys are
+        // off unless a connection asks for them) do not stop the host from starting.
+        for sql in [
+            "PRAGMA foreign_keys = OFF",
+            "INSERT INTO channels (id, server_id, name_ciphertext) VALUES ('lost', 'no-such-skwod', x'00')",
+            "INSERT INTO channel_permission_overrides (id, channel_id, role_id, user_id, allow, deny, created_at, updated_at) VALUES ('o6', 'ch', NULL, 'no-such-account', 0, 64, 1, 1), ('o7', 'lost', NULL, 'u3', 0, 64, 1, 1)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        pool.close().await;
+    }
+    let db = crate::open_db(dir.path(), None).await.expect("a build 72 host opens");
+    assert_upgraded(&db, &ours).await;
+    db.close().await;
+    let copies = || -> Vec<std::path::PathBuf> { std::fs::read_dir(dir.path().join("snapshots")).unwrap().filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "db")).collect() };
+    let taken = copies();
+    assert_eq!(taken.len(), 1, "one copy, not two of the same: {taken:?}");
+    let copy = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect(&format!("sqlite://{}", taken[0].display())).await.unwrap();
+    let (version, checksum): (i64, Vec<u8>) = sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version DESC LIMIT 1").fetch_one(&copy).await.unwrap();
+    assert_eq!((version, checksum.as_slice()), (25, &*old.iter().last().unwrap().checksum), "the copy is from before the rewrite");
+    copy.close().await;
+    // The next start changes nothing and copies nothing.
+    crate::open_db(dir.path(), None).await.unwrap().close().await;
+    assert_eq!(copies(), taken);
+}
+
+/// The same on PostgreSQL (needs `SKWOD_TEST_POSTGRES`; no local copy there).
+#[tokio::test]
+async fn a_build_72_postgres_host_upgrades() {
+    let Ok(admin) = std::env::var("SKWOD_TEST_POSTGRES") else {
+        eprintln!("SKIPPED on SQLite alone: needs SKWOD_TEST_POSTGRES");
+        return;
+    };
+    sqlx::any::install_default_drivers();
+    let name = format!("skwod_test_{}", crate::state::new_id().replace('-', "").to_lowercase());
+    let maintenance = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&maintenance).await.unwrap();
+    maintenance.close().await;
+    let url = format!("{}/{name}", admin.rsplit_once('/').unwrap().0);
+    let ours = sqlx::migrate!("./migrations-postgres");
+    {
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        build_72s(&ours).run(&pool).await.unwrap();
+        for sql in BUILD_72_SEED {
+            sqlx::query(&crate::tests::pg(sql)).execute(&pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        pool.close().await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::open_db(dir.path(), Some(&url)).await.expect("a build 72 host opens");
+    assert_upgraded(&db, &ours).await;
+    db.close().await;
+}

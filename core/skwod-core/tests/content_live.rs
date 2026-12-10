@@ -74,6 +74,7 @@ impl Server {
             .args(["run", "--listen", &format!("127.0.0.1:{}", self.port), "--admin-listen", "off", "--data"])
             .arg(&self.data)
             .env_remove("SKWOD_OPEN_SIGNUP")
+            .env_remove("SKWOD_DEV_NO_OWNER")
             .env("SKWOD_NO_P2P", "true")
             .env("SKWOD_BLOB_FREE_FLOOR_MB", "0")
             .stdout(std::process::Stdio::piped())

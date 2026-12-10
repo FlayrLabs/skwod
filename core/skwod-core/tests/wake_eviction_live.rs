@@ -92,6 +92,7 @@ async fn start() -> Option<Server> {
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--admin-listen", "off", "--data"])
         .arg(dir.path())
         .env_remove("SKWOD_OPEN_SIGNUP")
+        .env_remove("SKWOD_DEV_NO_OWNER")
         .env_remove("SKWOD_NO_P2P")
         .env("SKWOD_PUBLIC_FALLBACK", "false")
         .env("SKWOD_P2P_PORT", udp.to_string())

@@ -66,9 +66,10 @@ async fn launch(port: u16, data_dir: &std::path::Path) -> Option<Child> {
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
         .arg(data_dir)
-        // A throwaway test instance: open signup is asked for explicitly (`skwod run` otherwise
-        // auto-initializes a fresh volume behind a join code), and no p2p endpoint is needed.
-        .env("SKWOD_OPEN_SIGNUP", "1")
+        // A throwaway test instance with no owner and no gate, which only a debug build of the
+        // server gives (`skwod run` otherwise auto-initializes a fresh volume behind a join
+        // code), and no p2p endpoint is needed.
+        .env("SKWOD_DEV_NO_OWNER", "1")
         .env("SKWOD_NO_P2P", "true")
         .spawn()
         .ok()?;
@@ -1193,4 +1194,111 @@ async fn read_markers_reach_a_sibling_without_waking_it() {
     // The mac's own slot is never handed back to it.
     mac.process_control_inbox(&a_session.user_id).await.unwrap();
     assert!(mac.take_sibling_payloads().iter().all(|p| p.kind != "reads.v1"));
+}
+
+/// The next event named `want` on `events` within a few seconds (others are skipped).
+async fn next_event(events: &mut tokio::sync::mpsc::UnboundedReceiver<RtEvent>, want: &str) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, events.recv()).await {
+            Ok(Some(RtEvent::Message { event, payload, .. })) if event == want => return payload,
+            Ok(Some(_)) => continue,
+            other => panic!("no {want} event within 5 s: {other:?}"),
+        }
+    }
+}
+
+fn status_of<T: std::fmt::Debug>(r: Result<T, skwod_sync::EngineError>) -> u16 {
+    match r {
+        Ok(_) => 200,
+        Err(skwod_sync::EngineError::Client(skwod_sync::ClientError::Status { status, .. })) => status,
+        Err(e) => panic!("not an HTTP answer: {e:?}"),
+    }
+}
+
+/// Roles end to end through the core, as the apps drive them (0.56.3; the owner's report: a
+/// member given a role with Manage Channels still could not manage channels). The owner makes a
+/// role with the core's `create_role` (no position, as every app) and gives it to bob. Bob's
+/// other device hears `roles_changed` at once on the server's topic; bob can now create, rename
+/// and delete channels, and the owner reads bob's new channel's name and messages. A channel
+/// override denying Manage Channels stops him in that channel only; once the role is taken away
+/// he is refused again, and Kick works through a role too (a rank above members).
+#[tokio::test]
+async fn a_role_given_through_the_core_takes_effect_on_every_device() {
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut alice, _) = user(&server.base, "rlalice").await;
+    let (b_session, mut bob, _) = user(&server.base, "rlbob").await;
+    let (c_session, mut carol, _) = user(&server.base, "rlcarol").await;
+    let space = alice.create_space("space", "general").await.unwrap();
+    let sid = space.server_id.clone();
+    for (joiner, id) in [(&mut bob, &b_session.user_id), (&mut carol, &c_session.user_id)] {
+        let code = alice.invite_to_space(&sid, "token", None).await.unwrap();
+        assert!(!joiner.join_space(&code, &space.space_key_hex, &space.channel_id).await.unwrap().pending);
+        alice.approve_member(&sid, id).await.unwrap();
+    }
+    // Bob's second device: a socket on the server's topic, as every app keeps.
+    let ws_url = format!("{}/api/ws", server.base.replacen("http", "ws", 1));
+    let (rt, mut bob_events) = RealtimeClient::connect(ws_url, b_session.token.clone());
+    rt.subscribe(format!("server:{sid}"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Without the role: refused.
+    assert_eq!(status_of(bob.create_channel(&sid, "bobs").await), 403);
+    let mods = alice.create_role(&sid, "Mods", 1 | 8).await.unwrap(); // Manage Channels | Kick
+    let listed = bob.list_roles(&sid).await.unwrap();
+    let role = listed.iter().find(|r| r.role_id == mods).expect("bob lists the role");
+    assert_eq!((role.name.as_deref(), role.position), (Some("Mods"), 1), "named under the space key, ranked above members");
+    next_event(&mut bob_events, "roles_changed").await;
+
+    alice.assign_role(&sid, &b_session.user_id, &mods).await.unwrap();
+    let said = next_event(&mut bob_events, "roles_changed").await;
+    assert_eq!(said["server_id"].as_str(), Some(sid.as_str()));
+    next_event(&mut bob_events, "channels_changed").await;
+
+    // With it: bob makes a channel; the owner lists it by name and reads what bob writes there.
+    let ch = bob.create_channel(&sid, "bobs").await.unwrap();
+    next_event(&mut bob_events, "channels_changed").await;
+    let names = |list: Vec<skwod_sync::engine::ChannelMeta>| list.into_iter().map(|c| (c.channel_id, c.name)).collect::<Vec<_>>();
+    assert!(names(alice.list_channels(&sid).await.unwrap()).contains(&(ch.clone(), Some("bobs".into()))));
+    bob.sync_channel_membership(&ch, &sid, &b_session.user_id).await.unwrap();
+    bob.send_channel_message(&ch, "made by a mod").await.unwrap();
+    alice.sync_channel_membership(&ch, &sid, &a_session.user_id).await.unwrap();
+    assert_eq!(texts(alice.fetch_channel_messages(&ch, &a_session.user_id).await.unwrap()), ["made by a mod"]);
+    // Rename, seen by the others under the space key; the change is announced.
+    assert_eq!(bob.rename_channel(&sid, &ch, "  renamed ").await.unwrap(), "renamed");
+    next_event(&mut bob_events, "channels_changed").await;
+    assert!(names(carol.list_channels(&sid).await.unwrap()).contains(&(ch.clone(), Some("renamed".into()))));
+
+    // Kick works through the role: a plain member is below bob's rank.
+    let (d_session, mut dave, _) = user(&server.base, "rldave").await;
+    let code = alice.invite_to_space(&sid, "token", None).await.unwrap();
+    assert!(!dave.join_space(&code, &space.space_key_hex, &space.channel_id).await.unwrap().pending);
+    let bob_api = ApiClient::new(&server.base).with_token(&b_session.token);
+    bob_api.delete(&format!("/api/servers/{sid}/members/{}", d_session.user_id)).await.expect("a mod kicks a plain member");
+
+    // A channel override denying Manage Channels on the role: not in that channel, still elsewhere.
+    alice.set_channel_override(&space.channel_id, Some(&mods), None, 0, 1).await.unwrap();
+    next_event(&mut bob_events, "channels_changed").await;
+    assert_eq!(status_of(bob.rename_channel(&sid, &space.channel_id, "nope").await), 403);
+    assert_eq!(status_of(bob.rename_channel(&sid, &ch, "still mine").await), 200);
+
+    // The owner edits the role through the core: new name, color, and Kick taken off.
+    alice.update_role(&sid, &mods, Some("Moderators"), Some(1), Some("#FFAA00"), None).await.unwrap();
+    next_event(&mut bob_events, "roles_changed").await;
+    next_event(&mut bob_events, "channels_changed").await;
+    let role = bob.list_roles(&sid).await.unwrap().into_iter().find(|r| r.role_id == mods).unwrap();
+    assert_eq!((role.name.as_deref(), role.permissions, role.color.as_deref()), (Some("Moderators"), 1, Some("#ffaa00")));
+
+    // Taken away: refused again, and announced.
+    alice.remove_role(&sid, &b_session.user_id, &mods).await.unwrap();
+    next_event(&mut bob_events, "roles_changed").await;
+    next_event(&mut bob_events, "channels_changed").await;
+    assert_eq!(status_of(bob.rename_channel(&sid, &ch, "again").await), 403);
+    assert_eq!(status_of(bob.delete_channel(&ch).await), 403);
+    assert_eq!(status_of(bob.create_channel(&sid, "another").await), 403);
+    // The owner deletes bob's channel; it leaves everyone's list.
+    alice.delete_channel(&ch).await.unwrap();
+    next_event(&mut bob_events, "channels_changed").await;
+    assert!(!names(carol.list_channels(&sid).await.unwrap()).iter().any(|(id, _)| id == &ch));
 }

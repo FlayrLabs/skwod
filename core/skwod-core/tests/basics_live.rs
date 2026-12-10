@@ -65,7 +65,7 @@ async fn start() -> Option<ServerGuard> {
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
         .arg(dir.path())
-        .env("SKWOD_OPEN_SIGNUP", "1")
+        .env("SKWOD_DEV_NO_OWNER", "1")
         .env("SKWOD_NO_P2P", "true")
         // The machine running the tests may itself be short of disk; that floor is tested in
         // the server's own suite.
@@ -87,6 +87,13 @@ fn key(c: char) -> String {
     std::iter::repeat_n(c, 64).collect()
 }
 
+/// A fresh random password: none is written into new tests.
+fn generated_password() -> String {
+    let mut b = [0u8; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").unwrap(), &mut b).unwrap();
+    hex::encode(b)
+}
+
 struct World {
     server: ServerGuard,
     _caches: tempfile::TempDir,
@@ -94,6 +101,7 @@ struct World {
     alice_token: String,
     bob: String,
     bob_token: String,
+    bob_password: String,
     /// Alice's phone (the owner's first device), her Mac (linked), Bob's phone.
     phone: std::sync::Arc<SkwodClient>,
     mac: std::sync::Arc<SkwodClient>,
@@ -125,7 +133,8 @@ async fn world_on(server: ServerGuard) -> World {
     let caches = tempfile::tempdir().unwrap();
     let path = |n: &str| caches.path().join(n).to_string_lossy().to_string();
     let a = ApiClient::new(&server.base).signup("alice", "password123").await.expect("signup alice");
-    let b = ApiClient::new(&server.base).signup("bobby", "password123").await.expect("signup bob");
+    let bob_password = generated_password();
+    let b = ApiClient::new(&server.base).signup("bobby", &bob_password).await.expect("signup bob");
 
     // The phone's own session: the one its device binds (a session bound to no device is
     // refused once the account has one), and the one the raw uploads below go out on.
@@ -149,7 +158,7 @@ async fn world_on(server: ServerGuard) -> World {
     mac.process_control_inbox(a.user_id.clone()).await.unwrap();
 
     // Bob: joins with an approval-required code, Alice lets him in.
-    let bob_token = fresh_token(&server.base.clone(), "bobby", "password123").await;
+    let bob_token = fresh_token(&server.base.clone(), "bobby", &bob_password).await;
     let bobs = SkwodClient::new(server.base.clone(), bob_token.clone());
     bobs.attach_cache(path("bob.sqlite3"), key('c')).await.unwrap();
     bobs.register_device().await.expect("register bob");
@@ -165,6 +174,7 @@ async fn world_on(server: ServerGuard) -> World {
         alice_token: phone_token,
         bob: b.user_id,
         bob_token,
+        bob_password,
         phone,
         mac,
         bobs,
@@ -588,4 +598,67 @@ async fn every_deposit_the_engine_makes_is_anonymous() {
     }
     let with = wire.match_indices("authorization: Bearer ").count() + wire.match_indices("Authorization: Bearer ").count();
     assert!(with > 10, "the control: the clients' own requests carry theirs ({with})");
+}
+
+/// 0.56.3 report: on the Mac, a member given a role with Manage Channels could not CREATE a
+/// channel. Through the same `SkwodClient` calls the Apple app makes, on the app's own join path
+/// (an approval code, then the owner's device provisions the space key): Bob, not the owner and
+/// holding only Manage Channels, creates a text channel; it is listed by name for everyone and
+/// works both ways. Then a second channel of his, made private by the owner to Bob's role: Bob
+/// and the owner read it, the owner's other device too; it stays listed for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_with_manage_channels_creates_working_channels_through_the_core() {
+    let Some(w) = world().await else { return };
+    let sid = w.server_id.clone();
+    let names = |rows: Vec<skwod_core::ChannelInfo>| rows.into_iter().map(|c| (c.channel_id, c.name)).collect::<Vec<_>>();
+
+    // Bob's Mac, linked AFTER he was let in and provisioned (the report was from a Mac).
+    let bob_mac = SkwodClient::new(w.server.base.clone(), fresh_token(&w.server.base.clone(), "bobby", &w.bob_password).await);
+    let mac_cache = tempfile::tempdir().unwrap();
+    bob_mac.attach_cache(mac_cache.path().join("bobmac.sqlite3").to_string_lossy().to_string(), key('d')).await.unwrap();
+    assert!(bob_mac.register_device().await.is_err());
+    let code = bob_mac.begin_device_link().await.expect("begin link");
+    assert!(w.bobs.approve_device_link(code).await.expect("approve link"));
+    bob_mac.complete_device_link().await.expect("complete").expect("approved");
+    for _ in 0..3 {
+        let _ = w.bobs.process_control_inbox(w.bob.clone()).await;
+        let _ = bob_mac.process_control_inbox(w.bob.clone()).await;
+    }
+    assert!(names(bob_mac.list_channels(sid.clone()).await.unwrap()).iter().any(|(_, n)| n.as_deref() == Some("general")), "the Mac holds the space key");
+
+    // Without the permission: refused by the host.
+    assert!(w.bobs.create_channel(sid.clone(), "nope".into()).await.is_err());
+    let mods = w.phone.create_role(sid.clone(), "Channel makers".into(), 1).await.expect("role"); // Manage Channels only
+    w.phone.assign_role(sid.clone(), w.bob.clone(), mods.clone()).await.expect("assign");
+
+    let ch = w.bobs.create_channel(sid.clone(), "bobs-room".into()).await.expect("a Manage Channels member creates a channel");
+    for (who, c) in [("bob", &w.bobs), ("owner phone", &w.phone), ("owner mac", &w.mac)] {
+        let listed = names(c.list_channels(sid.clone()).await.expect("list"));
+        assert!(listed.contains(&(ch.clone(), Some("bobs-room".into()))), "{who}: {listed:?}");
+    }
+    w.bobs.sync_channel_membership(ch.clone(), sid.clone(), w.bob.clone()).await.expect("bob shares his key");
+    w.bobs.send_channel_message(ch.clone(), "made it".into()).await.expect("bob writes");
+    pump(&w).await;
+    assert_eq!(texts(&chat(&w.phone, &ch, &w.alice).await), ["made it"]);
+    w.phone.sync_channel_membership(ch.clone(), sid.clone(), w.alice.clone()).await.unwrap();
+    w.phone.send_channel_message(ch.clone(), "seen".into()).await.unwrap();
+    pump(&w).await;
+    assert!(texts(&chat(&w.bobs, &ch, &w.bob).await).contains(&"seen".to_string()));
+
+    // From Bob's linked Mac too.
+    let from_mac = bob_mac.create_channel(sid.clone(), "from-the-mac".into()).await.expect("Bob's Mac creates a channel");
+    assert!(names(w.phone.list_channels(sid.clone()).await.unwrap()).contains(&(from_mac, Some("from-the-mac".into()))));
+
+    // A private one: made by Bob, closed by the owner to Bob's role.
+    let private = w.bobs.create_channel(sid.clone(), "mods-only".into()).await.expect("second channel");
+    w.phone.set_channel_access(private.clone(), true, vec![mods.clone()], vec![]).await.expect("owner makes it private");
+    assert!(w.phone.restricted_channels(sid.clone()).await.unwrap().contains(&private));
+    for (who, c) in [("bob", &w.bobs), ("owner phone", &w.phone), ("owner mac", &w.mac)] {
+        assert!(names(c.list_channels(sid.clone()).await.unwrap()).iter().any(|(id, n)| id == &private && n.as_deref() == Some("mods-only")), "{who}");
+    }
+    w.bobs.sync_channel_membership(private.clone(), sid.clone(), w.bob.clone()).await.unwrap();
+    w.bobs.send_channel_message(private.clone(), "inner circle".into()).await.expect("bob writes in the private channel");
+    pump(&w).await;
+    assert_eq!(texts(&chat(&w.phone, &private, &w.alice).await), ["inner circle"]);
+    assert_eq!(texts(&chat(&w.mac, &private, &w.alice).await), ["inner circle"]);
 }

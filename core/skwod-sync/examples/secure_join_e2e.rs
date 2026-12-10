@@ -17,7 +17,8 @@ async fn run() {
     let host_user = format!("host{stamp}");
     let join_user = format!("join{stamp}");
 
-    // Signups (a fresh/uninitialized instance allows open signup; an init'd one needs JOIN_CODE).
+    // Signups (an instance with no owner, which is a debug server run with SKWOD_DEV_NO_OWNER=1,
+    // takes them as they are; an init'd one needs JOIN_CODE).
     let host_signup = signup(&base, &host_user, code.as_deref()).await;
     let join_signup = signup(&base, &join_user, code.as_deref()).await;
 

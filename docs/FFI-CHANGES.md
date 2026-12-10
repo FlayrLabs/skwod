@@ -951,3 +951,20 @@ hold, so in practice only the owner and administrators can make a channel privat
 setting to them. A channel is only as private as its least-updated sender: an app whose core predates
 scoped channel keys (`SECURITY.md` → "Who holds a channel's key") still hands its key to every
 member of the skwod, so what that member writes there is readable by every member.
+
+## 0.56.3 — roles and permissions that work
+
+Additive only: two fields on an existing record (with defaults) and three new functions.
+
+| Function / type | What it does |
+|---|---|
+| `RoleInfo.position: i64` (default 0), `RoleInfo.color: String?` (default none) *new fields* | Where the role ranks (higher outranks lower; members without a role rank 0) and its `#rrggbb` color. |
+| `SkwodClient.update_role(server_id, role_id, name?, permissions?, color?, position?)` *new* | `PATCH /api/roles/:id` with only the parts given; the name is sealed under the space key like a new role's. Manage Roles, the permission ceiling (no bit you don't hold) and the rank rules (no role at or above your rank, no position at or above it). |
+| `SkwodClient.rename_channel(server_id, channel_id, name) -> String` *new* | `PATCH /api/channels/:id` with the name sealed under the space key; returns it trimmed. Manage Channels and Read Messages in that channel. |
+| `SkwodClient.delete_channel(channel_id)` *new* | `DELETE /api/channels/:id`: the channel and its messages, for everyone. Same permission. |
+| Server `POST /api/servers/:id/roles` | `position` absent (what every app sends) now means 1, the lowest ranked position, when that is below the creator (else 0); before, 0 — the rank of a member with no role, so the holders of every app-made role could not kick, ban or manage roles against anyone. The answer gains `position`. Migration 0025: in every server with a non-default role at 0, every non-default role moves up by one (the order between roles is kept). |
+| Server role events | Creating, editing, deleting, assigning and removing a role announce `roles_changed` (`{ server_id }`) on the server topic, followed by `channels_changed` when channel access may have moved (all but a create, or an edit of only the name and color). Apps re-read the member's permissions on it. |
+| Server `PUT /api/channels/:id/overrides` | Below administrator: Manage Channels is protected like Read, Send and Connect (not set, not rewritten, no role carrying it assigned, removed, reordered or deleted), and an override never allows a bit the caller lacks in that channel. 403. |
+| Server `GET` / `PUT /api/channels/:id/overrides`, the cap | Leaving, a kick or a ban never fails because a channel has 1000 overrides: what keeps a member out moves to `carried_denials` (migration 0050) and comes back on rejoin. One that does not fit as an override still applies, is listed as the member's, and is replaced or cleared by a `PUT` on them. Of the 1000, at most 750 are on members (400 past that), so there is room for every role's; @everyone's always fits. The `GET` answer gains `incomplete` (true: over 1000, some members' entries that deny only minor bits were left out — never a denial of Read, Send, Connect, Manage Channels or Manage Roles, nor a grant; if those alone pass 1000 the whole list is sent and the core refuses it). |
+| Server `PATCH /api/roles/:id` | Needs to outrank everyone who holds the role (and not hold it), but for an administrator changing only its name or color: permissions and a position sent along count as unchanged when they are what the role has. |
+| Server `PATCH` / `DELETE /api/channels/:id` | Judged in that channel (its overrides apply: a denial of Manage Channels there refuses), and need Read Messages there too; `category_id` must be a category of the same server. Both announce `channels_changed`. |

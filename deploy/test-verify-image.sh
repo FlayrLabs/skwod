@@ -57,6 +57,23 @@ check "the Unraid template limits processes in the form dockerMan recognises" "g
 check "the Unraid template masks the admin password" "grep 'Target=\"SKWOD_ADMIN_PASSWORD\"' '$HERE/unraid/skwod.xml' | grep -q 'Mask=\"true\"'"
 check "the Unraid template's admin access defaults to local" "grep 'Target=\"SKWOD_ADMIN_ACCESS\"' '$HERE/unraid/skwod.xml' | grep -q 'Default=\"local|lan\"'"
 check "the Unraid template keeps the privilege drop" "grep -q -- '--cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --security-opt no-new-privileges:true --read-only' '$HERE/unraid/skwod.xml'"
+# The template offers every SKWOD_* setting the server reads (hosts were adding the upload limit
+# by hand), and the check itself notices a setting that is missing, stale or undocumented.
+check "the Unraid template lists every setting the server reads" "'$HERE/check-unraid-template.sh' >/dev/null"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/deploy/unraid" "$T/docs" "$T/server/src"
+cp "$HERE/unraid/skwod.xml" "$T/deploy/unraid/"; cp "$HERE/../docs/UNRAID.md" "$T/docs/"; cp "$HERE"/../server/src/*.rs "$T/server/src/"
+check "the template check passes on a plain copy" "SKWOD_CHECK_ROOT='$T' '$HERE/check-unraid-template.sh' >/dev/null 2>&1"
+echo 'fn f() { std::env::var("SKWOD_BRAND_NEW_LIMIT_MB"); }' >"$T/server/src/zz_new.rs"
+check "the template check fails on a setting the template lacks" "! SKWOD_CHECK_ROOT='$T' '$HERE/check-unraid-template.sh' >/dev/null 2>&1"
+rm "$T/server/src/zz_new.rs"
+grep -v 'Target="SKWOD_MAX_UPLOAD_MB"' "$HERE/unraid/skwod.xml" >"$T/deploy/unraid/skwod.xml"
+check "the template check fails when the upload limit is removed" "! SKWOD_CHECK_ROOT='$T' '$HERE/check-unraid-template.sh' >/dev/null 2>&1"
+{ grep -vx '</Container>' "$HERE/unraid/skwod.xml"; echo '  <Config Name="Old" Target="SKWOD_RENAMED_LONG_AGO" Default="" Mode="" Description="A setting the server no longer reads." Type="Variable" Display="advanced" Required="false" Mask="false"/>'; echo '</Container>'; } >"$T/deploy/unraid/skwod.xml"
+check "the template check fails on a stale name" "! SKWOD_CHECK_ROOT='$T' '$HERE/check-unraid-template.sh' >/dev/null 2>&1"
+cp "$HERE/unraid/skwod.xml" "$T/deploy/unraid/"; grep -v 'SKWOD_MAX_UPLOAD_MB' "$HERE/../docs/UNRAID.md" >"$T/docs/UNRAID.md"
+check "the template check fails on a field the guide does not list" "! SKWOD_CHECK_ROOT='$T' '$HERE/check-unraid-template.sh' >/dev/null 2>&1"
+check "the Unraid template is well-formed XML" "if command -v xmllint >/dev/null 2>&1; then xmllint --noout '$HERE/unraid/skwod.xml'; else python3 -I -c 'import sys, xml.etree.ElementTree as E; E.parse(sys.argv[1])' '$HERE/unraid/skwod.xml'; fi"
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   check "compose refuses to start without SKWOD_IMAGE" "! (cd '$HERE' && env -u SKWOD_IMAGE docker compose -f docker-compose.yml config >/dev/null 2>&1)"
   check "compose accepts a digest-pinned SKWOD_IMAGE" "(cd '$HERE' && SKWOD_IMAGE=ghcr.io/flayrlabs/skwod-server@sha256:$D docker compose -f docker-compose.yml config >/dev/null 2>&1)"

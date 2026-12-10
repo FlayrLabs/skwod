@@ -49,7 +49,7 @@ async fn space(app: &Router, owner: &str, members: &[&str]) -> (String, String) 
 }
 
 /// Create + fully upload a blob; returns its id.
-async fn upload(app: &Router, token: &str, bytes: &[u8], download_token: Option<&str>) -> String {
+pub(crate) async fn upload(app: &Router, token: &str, bytes: &[u8], download_token: Option<&str>) -> String {
     let mut body = json!({ "total_size": bytes.len() });
     if let Some(t) = download_token {
         body["download_token_hash"] = json!(hex::encode(Sha256::digest(t.as_bytes())));

@@ -565,15 +565,16 @@ async fn clear_server(
 
 /// Effective permission mask for `user_id` in `server_id` (optionally within a channel).
 /// Errors `Forbidden` if the user isn't a member at all.
-pub async fn effective_permissions(
-    state: &AppState,
-    server_id: &str,
-    user_id: &str,
-    channel_id: Option<&str>,
-) -> Result<i64, ApiError> {
+pub async fn effective_permissions(state: &AppState, server_id: &str, user_id: &str, channel_id: Option<&str>) -> Result<i64, ApiError> {
+    let mut db = state.db.acquire().await?;
+    effective_permissions_on(&mut db, server_id, user_id, channel_id).await
+}
+
+/// [`effective_permissions`] on one connection: inside a transaction, what it sees.
+async fn effective_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str, channel_id: Option<&str>) -> Result<i64, ApiError> {
     let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id = $1")
         .bind(server_id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *db)
         .await?;
     let owner = owner.ok_or(ApiError::NotFound)?;
     if owner == user_id {
@@ -584,7 +585,7 @@ pub async fn effective_permissions(
         sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
             .bind(server_id)
             .bind(user_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *db)
             .await?;
     let member_id = member_id.ok_or(ApiError::Forbidden)?;
 
@@ -596,7 +597,7 @@ pub async fn effective_permissions(
     )
     .bind(server_id)
     .bind(&member_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *db)
     .await?;
 
     let overrides = match channel_id {
@@ -613,7 +614,7 @@ pub async fn effective_permissions(
             )
             .bind(ch)
             .bind(&member_id)
-            .fetch_all(&state.db)
+            .fetch_all(&mut *db)
             .await?;
             let mut v: Vec<Override> = rows.into_iter().map(|(allow, deny)| Override { allow, deny }).collect();
             let user_override: Option<(i64, i64)> = sqlx::query_as(
@@ -621,10 +622,20 @@ pub async fn effective_permissions(
             )
             .bind(ch)
             .bind(user_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *db)
             .await?;
             if let Some((allow, deny)) = user_override {
                 v.push(Override { allow, deny });
+            }
+            // What is carried for them outside the override list (`carried_denials`): last, deny only.
+            let carried: Option<i64> = sqlx::query_scalar("SELECT deny FROM carried_denials WHERE server_id = $1 AND user_id = $2 AND channel_id = $3")
+                .bind(server_id)
+                .bind(user_id)
+                .bind(ch)
+                .fetch_optional(&mut *db)
+                .await?;
+            if let Some(deny) = carried {
+                v.push(Override { allow: 0, deny });
             }
             v
         }
@@ -717,9 +728,15 @@ pub async fn channel_audience(
 /// the user's own override (the first by id). Channels with no override get the server-level
 /// mask. Errors as [`effective_permissions`] does.
 pub async fn channel_permissions(state: &AppState, server_id: &str, user_id: &str) -> Result<ChannelPermissions, ApiError> {
+    let mut db = state.db.acquire().await?;
+    channel_permissions_on(&mut db, server_id, user_id).await
+}
+
+/// [`channel_permissions`] on one connection: inside a transaction, what it sees.
+async fn channel_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str) -> Result<ChannelPermissions, ApiError> {
     let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id = $1")
         .bind(server_id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *db)
         .await?;
     let owner = owner.ok_or(ApiError::NotFound)?;
     if owner == user_id {
@@ -729,7 +746,7 @@ pub async fn channel_permissions(state: &AppState, server_id: &str, user_id: &st
         sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
             .bind(server_id)
             .bind(user_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *db)
             .await?;
     let member_id = member_id.ok_or(ApiError::Forbidden)?;
     let role_perms: Vec<i64> = sqlx::query_scalar(
@@ -739,7 +756,7 @@ pub async fn channel_permissions(state: &AppState, server_id: &str, user_id: &st
     )
     .bind(server_id)
     .bind(&member_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *db)
     .await?;
     let mut overrides: std::collections::HashMap<String, Vec<Override>> = Default::default();
     let rows: Vec<(String, i64, i64)> = sqlx::query_as(
@@ -751,7 +768,7 @@ pub async fn channel_permissions(state: &AppState, server_id: &str, user_id: &st
     )
     .bind(server_id)
     .bind(&member_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *db)
     .await?;
     for (ch, allow, deny) in rows {
         overrides.entry(ch).or_default().push(Override { allow, deny });
@@ -763,13 +780,22 @@ pub async fn channel_permissions(state: &AppState, server_id: &str, user_id: &st
     )
     .bind(server_id)
     .bind(user_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *db)
     .await?;
     let mut seen = std::collections::HashSet::new();
     for (ch, allow, deny) in users {
         if seen.insert(ch.clone()) {
             overrides.entry(ch).or_default().push(Override { allow, deny });
         }
+    }
+    // `carried_denials`, last, as in `effective_permissions`.
+    let carried: Vec<(String, i64)> = sqlx::query_as("SELECT channel_id, deny FROM carried_denials WHERE server_id = $1 AND user_id = $2")
+        .bind(server_id)
+        .bind(user_id)
+        .fetch_all(&mut *db)
+        .await?;
+    for (ch, deny) in carried {
+        overrides.entry(ch).or_default().push(Override { allow: 0, deny });
     }
     Ok(ChannelPermissions { role_perms, overrides, all: false })
 }
@@ -793,13 +819,14 @@ impl ChannelPermissions {
 }
 
 /// Require a permission in a server context, resolving the channel's server automatically.
-pub async fn require_permission(
-    state: &AppState,
-    server_id: &str,
-    user_id: &str,
-    permission: i64,
-) -> Result<(), ApiError> {
-    let p = effective_permissions(state, server_id, user_id, None).await?;
+pub async fn require_permission(state: &AppState, server_id: &str, user_id: &str, permission: i64) -> Result<(), ApiError> {
+    let mut db = state.db.acquire().await?;
+    require_permission_on(&mut db, server_id, user_id, permission).await
+}
+
+/// [`require_permission`] on one connection: inside a transaction, what it sees.
+async fn require_permission_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str, permission: i64) -> Result<(), ApiError> {
+    let p = effective_permissions_on(db, server_id, user_id, None).await?;
     if perms::has_permission(p, permission) {
         Ok(())
     } else {
@@ -811,16 +838,106 @@ pub async fn require_permission(
 /// permission you don't hold yourself (the "permission ceiling" that stops a MANAGE_ROLES member
 /// from minting an ADMINISTRATOR role and self-assigning it). Administrators/owner can grant
 /// anything; everyone else is capped at their own effective permissions.
-pub async fn grantable_permissions(state: &AppState, server_id: &str, user_id: &str) -> Result<i64, ApiError> {
-    let p = effective_permissions(state, server_id, user_id, None).await?;
+async fn grantable_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str) -> Result<i64, ApiError> {
+    let p = effective_permissions_on(db, server_id, user_id, None).await?;
     Ok(if perms::has_permission(p, perms::ADMINISTRATOR) { perms::ALL_PERMISSIONS } else { p })
 }
 
 /// Reject an attempt to grant `bits` beyond what `user_id` may grant.
 async fn require_grantable(state: &AppState, server_id: &str, user_id: &str, bits: i64) -> Result<(), ApiError> {
-    let ceiling = grantable_permissions(state, server_id, user_id).await?;
+    let mut db = state.db.acquire().await?;
+    require_grantable_on(&mut db, server_id, user_id, bits).await
+}
+
+/// [`require_grantable`] on one connection: inside a transaction, what it sees.
+async fn require_grantable_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str, bits: i64) -> Result<(), ApiError> {
+    let ceiling = grantable_permissions_on(db, server_id, user_id).await?;
     if bits & !ceiling != 0 {
         return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Below administrator, refuse a role change that would move a bit (give it, or take it away)
+/// somewhere the actor does not hold it themselves (0.56.3 review). `mask` is what changes for the
+/// role's holders: a new role's bits, the bits an edit flips, or a role's bits when it is
+/// assigned, removed or deleted.
+///
+/// The rule: in every channel of the server, the bits of `mask` that reach a holder there must
+/// be bits the actor has in that channel. A role's bit reaches a holder in a channel unless the
+/// channel's @everyone override denies it (that denial binds every member, so a new role cannot
+/// get past it). Denials aimed at the actor alone — an override on a role they hold, or on them —
+/// do NOT bind the role's other holders: without this check a manager kept from a bit in one
+/// channel could put it on a fresh role, hand it to a second account, and have it there. The
+/// role's own overrides are checked by `refuse_access_role_change`. Bits that mean nothing in a
+/// channel (Kick, Ban, …) pass unless someone denied them to the actor in a channel.
+async fn require_reach_within_actor(state: &AppState, server_id: &str, actor: &str, mask: i64) -> Result<(), ApiError> {
+    let mut db = state.db.acquire().await?;
+    require_reach_within_actor_on(&mut db, server_id, actor, mask).await
+}
+
+/// [`require_reach_within_actor`] on one connection: inside a transaction, what it sees.
+async fn require_reach_within_actor_on(db: &mut sqlx::AnyConnection, server_id: &str, actor: &str, mask: i64) -> Result<(), ApiError> {
+    if mask == 0 || member_rank_on(db, server_id, actor).await? >= ADMIN_RANK {
+        return Ok(());
+    }
+    let mine = channel_permissions_on(db, server_id, actor).await?;
+    let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT c.id, o.deny FROM channels c
+         LEFT JOIN channel_permission_overrides o ON o.channel_id = c.id
+           AND o.role_id = (SELECT id FROM roles WHERE server_id = $1 AND is_default = 1)
+         WHERE c.server_id = $2",
+    )
+    .bind(server_id)
+    .bind(server_id)
+    .fetch_all(&mut *db)
+    .await?;
+    for (channel_id, everyone_deny) in rows {
+        let reach = mask & !everyone_deny.unwrap_or(0);
+        if reach & !mine.in_channel(&channel_id) != 0 {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+/// Below the owner, a write to a role OBJECT — its permissions, name, color or position, its
+/// deletion, or an override on it — acts on every member who holds it, so it needs what acting on
+/// each of them needs (0.56.3 review, F1/F2): the actor must strictly outrank every holder and
+/// hold it themselves never. Without this a manager's second account (or a junior manager) could
+/// clear a denial the owner put on a role the manager holds, or strip a senior through a low role
+/// the senior also holds — the member-targeted routes already refuse both.
+///
+/// `overrides_only`: the write is an override, which never binds the owner or administrators, so
+/// holders at administrator rank are not counted (an administrator may still make a channel
+/// private to a role another administrator also holds). Every other role write moves powers
+/// administrators have too (deleting the role that makes a peer an administrator demotes them),
+/// so there they count, and two administrators are equals.
+///
+/// The default role (@everyone) has no holder rows: see `update_role` and `put_override` for its
+/// own rule.
+async fn require_outranks_holders_on(db: &mut sqlx::AnyConnection, server_id: &str, actor: &str, role_id: &str, overrides_only: bool) -> Result<(), ApiError> {
+    let rank = member_rank_on(db, server_id, actor).await?;
+    if rank == OWNER_RANK {
+        return Ok(());
+    }
+    let holders: Vec<String> = sqlx::query_scalar(
+        "SELECT sm.user_id FROM member_roles mr
+         JOIN server_members sm ON sm.id = mr.server_member_id
+         WHERE mr.role_id = $1 AND sm.server_id = $2",
+    )
+    .bind(role_id)
+    .bind(server_id)
+    .fetch_all(&mut *db)
+    .await?;
+    for holder in holders {
+        let theirs = if holder == actor { rank } else { member_rank_on(db, server_id, &holder).await? };
+        if overrides_only && theirs >= ADMIN_RANK {
+            continue;
+        }
+        if holder == actor || theirs >= rank {
+            return Err(ApiError::Forbidden);
+        }
     }
     Ok(())
 }
@@ -839,14 +956,20 @@ const ADMIN_RANK: i64 = i64::MAX - 1;
 /// your own rank — without this a `MANAGE_ROLES` mod could strip an admin, and `KICK_MEMBERS` could
 /// kick admins. (`require_grantable` already stops *gaining* power; this stops *acting upward*.)
 async fn member_rank(state: &AppState, server_id: &str, user_id: &str) -> Result<i64, ApiError> {
+    let mut db = state.db.acquire().await?;
+    member_rank_on(&mut db, server_id, user_id).await
+}
+
+/// [`member_rank`] on one connection: inside a transaction, what it sees.
+async fn member_rank_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str) -> Result<i64, ApiError> {
     let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id = $1")
         .bind(server_id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *db)
         .await?;
     if owner.as_deref() == Some(user_id) {
         return Ok(OWNER_RANK);
     }
-    let p = effective_permissions(state, server_id, user_id, None).await?;
+    let p = effective_permissions_on(db, server_id, user_id, None).await?;
     if perms::has_permission(p, perms::ADMINISTRATOR) {
         return Ok(ADMIN_RANK);
     }
@@ -858,7 +981,7 @@ async fn member_rank(state: &AppState, server_id: &str, user_id: &str) -> Result
     )
     .bind(server_id)
     .bind(user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *db)
     .await?
     .flatten();
     Ok(rank.unwrap_or(0))
@@ -878,13 +1001,13 @@ async fn refuse_own_role_change(state: &AppState, server_id: &str, actor: &str, 
 /// Below administrator, no editing (position, permissions) or deleting a role you hold while it
 /// carries a channel override: reordering changes which of your roles' overrides wins, and
 /// deleting it sheds its denials (next version).
-async fn refuse_own_role_with_overrides(state: &AppState, server_id: &str, actor: &str, role_id: &str) -> Result<(), ApiError> {
-    if member_rank(state, server_id, actor).await? >= ADMIN_RANK || !holds_role(state, server_id, actor, role_id).await? {
+async fn refuse_own_role_with_overrides_on(db: &mut sqlx::AnyConnection, server_id: &str, actor: &str, role_id: &str) -> Result<(), ApiError> {
+    if member_rank_on(db, server_id, actor).await? >= ADMIN_RANK || !holds_role_on(db, server_id, actor, role_id).await? {
         return Ok(());
     }
     let any: Option<String> = sqlx::query_scalar("SELECT id FROM channel_permission_overrides WHERE role_id = $1 LIMIT 1")
         .bind(role_id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *db)
         .await?;
     if any.is_some() {
         return Err(ApiError::Forbidden);
@@ -897,21 +1020,36 @@ async fn refuse_own_role_with_overrides(state: &AppState, server_id: &str, actor
 /// Read, Send or Connect (next version). Each would let a manager into a channel — or a second
 /// account of theirs — that the owner or an administrator decided about.
 async fn refuse_access_role_change(state: &AppState, server_id: &str, actor: &str, role_id: &str) -> Result<(), ApiError> {
-    if member_rank(state, server_id, actor).await? >= ADMIN_RANK {
+    let mut db = state.db.acquire().await?;
+    refuse_access_role_change_on(&mut db, server_id, actor, role_id).await
+}
+
+/// [`refuse_access_role_change`] on one connection: inside a transaction, what it sees.
+async fn refuse_access_role_change_on(db: &mut sqlx::AnyConnection, server_id: &str, actor: &str, role_id: &str) -> Result<(), ApiError> {
+    if member_rank_on(db, server_id, actor).await? >= ADMIN_RANK {
         return Ok(());
     }
-    let rows: Vec<(i64, i64)> = sqlx::query_as("SELECT allow, deny FROM channel_permission_overrides WHERE role_id = $1")
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as("SELECT channel_id, allow, deny FROM channel_permission_overrides WHERE role_id = $1")
         .bind(role_id)
-        .fetch_all(&state.db)
+        .fetch_all(&mut *db)
         .await?;
-    if rows.iter().any(|(allow, deny)| (allow | deny) & ACCESS_BITS != 0) {
-        return Err(ApiError::Forbidden);
+    for (channel_id, allow, deny) in rows {
+        if (allow | deny) & PROTECTED_BELOW_ADMIN != 0 {
+            return Err(ApiError::Forbidden);
+        }
+        // 0.56.3 review: nor a role whose override in some channel grants or takes away a bit
+        // the actor lacks there. Handing it out (or taking it back, deleting or reordering it)
+        // would move that bit for its holders in that channel: power the actor does not have.
+        let here = effective_permissions_on(db, server_id, actor, Some(&channel_id)).await?;
+        if (allow | deny) & !here != 0 {
+            return Err(ApiError::Forbidden);
+        }
     }
     Ok(())
 }
 
 /// Whether `user_id` holds the (non-default) role `role_id` in `server_id`.
-async fn holds_role(state: &AppState, server_id: &str, user_id: &str, role_id: &str) -> Result<bool, ApiError> {
+async fn holds_role_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str, role_id: &str) -> Result<bool, ApiError> {
     let row: Option<String> = sqlx::query_scalar(
         "SELECT mr.role_id FROM member_roles mr
          JOIN server_members sm ON sm.id = mr.server_member_id
@@ -920,17 +1058,17 @@ async fn holds_role(state: &AppState, server_id: &str, user_id: &str, role_id: &
     .bind(server_id)
     .bind(user_id)
     .bind(role_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *db)
     .await?;
     Ok(row.is_some())
 }
 
 /// The `position` of a role (0 for the default/@everyone role).
-async fn role_rank(state: &AppState, role_id: &str) -> Result<i64, ApiError> {
+async fn role_rank_on(db: &mut sqlx::AnyConnection, role_id: &str) -> Result<i64, ApiError> {
     let row: Option<(i64, i64)> =
         sqlx::query_as("SELECT position, is_default FROM roles WHERE id = $1")
             .bind(role_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *db)
             .await?;
     let (position, is_default) = row.ok_or(ApiError::NotFound)?;
     Ok(if is_default == 1 { 0 } else { position })
@@ -939,7 +1077,13 @@ async fn role_rank(state: &AppState, role_id: &str) -> Result<i64, ApiError> {
 /// Require that `actor` outranks the `target` member — else Forbidden. The owner passes for
 /// everyone else; an administrator passes for everyone but the owner and other administrators.
 async fn require_outranks_member(state: &AppState, server_id: &str, actor: &str, target: &str) -> Result<(), ApiError> {
-    if member_rank(state, server_id, actor).await? <= member_rank(state, server_id, target).await? {
+    let mut db = state.db.acquire().await?;
+    require_outranks_member_on(&mut db, server_id, actor, target).await
+}
+
+/// [`require_outranks_member`] on one connection: inside a transaction, what it sees.
+async fn require_outranks_member_on(db: &mut sqlx::AnyConnection, server_id: &str, actor: &str, target: &str) -> Result<(), ApiError> {
+    if member_rank_on(db, server_id, actor).await? <= member_rank_on(db, server_id, target).await? {
         return Err(ApiError::Forbidden);
     }
     Ok(())
@@ -947,7 +1091,13 @@ async fn require_outranks_member(state: &AppState, server_id: &str, actor: &str,
 
 /// Require that `actor` outranks `role_id` — you can't edit/assign/remove a role at or above your rank.
 async fn require_outranks_role(state: &AppState, server_id: &str, actor: &str, role_id: &str) -> Result<(), ApiError> {
-    if member_rank(state, server_id, actor).await? <= role_rank(state, role_id).await? {
+    let mut db = state.db.acquire().await?;
+    require_outranks_role_on(&mut db, server_id, actor, role_id).await
+}
+
+/// [`require_outranks_role`] on one connection: inside a transaction, what it sees.
+async fn require_outranks_role_on(db: &mut sqlx::AnyConnection, server_id: &str, actor: &str, role_id: &str) -> Result<(), ApiError> {
+    if member_rank_on(db, server_id, actor).await? <= role_rank_on(db, role_id).await? {
         return Err(ApiError::Forbidden);
     }
     Ok(())
@@ -956,10 +1106,16 @@ async fn require_outranks_role(state: &AppState, server_id: &str, actor: &str, r
 /// Require that a role `position` is strictly below `actor`'s rank (and not negative). The owner
 /// and administrators may use any position below [`ADMIN_RANK`] (so no role ever ranks with them).
 async fn require_position_below(state: &AppState, server_id: &str, actor: &str, position: i64) -> Result<(), ApiError> {
+    let mut db = state.db.acquire().await?;
+    require_position_below_on(&mut db, server_id, actor, position).await
+}
+
+/// [`require_position_below`] on one connection: inside a transaction, what it sees.
+async fn require_position_below_on(db: &mut sqlx::AnyConnection, server_id: &str, actor: &str, position: i64) -> Result<(), ApiError> {
     if position < 0 {
         return Err(ApiError::BadRequest("position must not be negative"));
     }
-    if position >= ADMIN_RANK.min(member_rank(state, server_id, actor).await?) {
+    if position >= ADMIN_RANK.min(member_rank_on(db, server_id, actor).await?) {
         return Err(ApiError::Forbidden);
     }
     Ok(())
@@ -1388,6 +1544,17 @@ async fn create_channel(
     if !matches!(req.kind.as_str(), "text" | "voice" | "announcement") {
         return Err(ApiError::BadRequest("invalid channel type"));
     }
+    if let Some(category) = &req.category_id {
+        // Only a category of this same server (0.56.3 review, F6; `update_channel` checks it too).
+        let ours: Option<String> = sqlx::query_scalar("SELECT id FROM channel_categories WHERE id = $1 AND server_id = $2")
+            .bind(category)
+            .bind(&server_id)
+            .fetch_optional(&state.db)
+            .await?;
+        if ours.is_none() {
+            return Err(ApiError::BadRequest("unknown category"));
+        }
+    }
     // Next version: no voice room beside one the caller is kept out of. Calls use the skwod's
     // first voice room; a manager shut out of a private one would otherwise open another, open,
     // room and split the skwod's calls. (The core refuses this too; this holds for any client.)
@@ -1556,7 +1723,21 @@ async fn update_channel(
     Json(req): Json<UpdateChannel>,
 ) -> Result<Json<Value>, ApiError> {
     let server_id = channel_server(&state, &channel_id).await?;
-    require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_CHANNELS).await?;
+    require_channel_manager(&state, &server_id, &auth.user_id, &channel_id).await?;
+    if let Some(category) = &req.category_id {
+        // Only a category of this same server.
+        let ours: Option<String> = sqlx::query_scalar("SELECT id FROM channel_categories WHERE id = $1 AND server_id = $2")
+            .bind(category)
+            .bind(&server_id)
+            .fetch_optional(&state.db)
+            .await?;
+        if ours.is_none() {
+            return Err(ApiError::BadRequest("unknown category"));
+        }
+    }
+    if req.name_ciphertext.as_deref().is_some_and(|n| n.is_empty()) {
+        return Err(ApiError::BadRequest("invalid channel name"));
+    }
     let now = now_ms();
     if let Some(v) = &req.name_ciphertext {
         sqlx::query("UPDATE channels SET name_ciphertext = $1, updated_at = $2 WHERE id = $3")
@@ -1590,7 +1771,23 @@ async fn update_channel(
             .execute(&state.db)
             .await?;
     }
+    // A rename or a move reaches every member's channel list now, not on its next slow refresh.
+    state.rt.publish(&crate::rt::server_topic(&server_id), "channels_changed", json!({ "server_id": server_id }));
     Ok(Json(json!({ "success": true })))
+}
+
+/// Manage Channels AND Read Messages in THIS channel: the server's roles, then the channel's role
+/// and member overrides, as [`effective_permissions`] computes them (owner and administrators
+/// always). A channel override that denies Manage Channels keeps a manager's hands off that one
+/// channel, and a private channel a manager is kept out of is not theirs to rename or delete
+/// (the same pair `clear_channel` asks for).
+async fn require_channel_manager(state: &AppState, server_id: &str, user_id: &str, channel_id: &str) -> Result<(), ApiError> {
+    let p = effective_permissions(state, server_id, user_id, Some(channel_id)).await?;
+    if perms::has_permission(p, perms::MANAGE_CHANNELS | perms::READ_MESSAGES) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden)
+    }
 }
 
 async fn delete_channel(
@@ -1599,8 +1796,10 @@ async fn delete_channel(
     Path(channel_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let server_id = channel_server(&state, &channel_id).await?;
-    require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_CHANNELS).await?;
+    require_channel_manager(&state, &server_id, &auth.user_id, &channel_id).await?;
     sqlx::query("DELETE FROM channels WHERE id = $1").bind(&channel_id).execute(&state.db).await?;
+    // Every member's app drops it from the list now (before, only on its next slow refresh).
+    state.rt.publish(&crate::rt::server_topic(&server_id), "channels_changed", json!({ "server_id": server_id }));
     Ok(Json(json!({ "success": true })))
 }
 
@@ -1619,6 +1818,7 @@ async fn put_override(
     Json(req): Json<PutOverride>,
 ) -> Result<Json<Value>, ApiError> {
     let server_id = channel_server(&state, &channel_id).await?;
+    // A first look, so that nobody without the permission ever takes the write lock below.
     require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_ROLES).await?;
     if req.role_id.is_none() == req.user_id.is_none() {
         return Err(ApiError::BadRequest("exactly one of role_id or user_id"));
@@ -1626,59 +1826,97 @@ async fn put_override(
     if (req.allow | req.deny) & !perms::ALL_PERMISSIONS != 0 {
         return Err(ApiError::BadRequest("unknown permission bits"));
     }
+    // Administrator means "every channel, whatever its overrides": it has no meaning inside one
+    // (0.56.3 review, F6), from anyone.
+    if (req.allow | req.deny) & perms::ADMINISTRATOR != 0 {
+        return Err(ApiError::BadRequest("Administrator is not set by a channel override"));
+    }
+    #[cfg(test)]
+    pause::at("put_override: before the transaction", &channel_id).await;
+    // Everything that decides whether this write is allowed is read inside the transaction that
+    // makes it, with its target locked first: a member who leaves meanwhile (what keeps them out
+    // moves to `carried_denials`, which this write clears) or an override someone else sets on
+    // the target either happened before all of it or waits until after.
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    let is_member = match &req.user_id {
+        Some(user_id) => lock_member(&state, &mut tx, &server_id, user_id).await?,
+        None => false,
+    };
+    let target_role = match &req.role_id {
+        Some(role_id) => lock_role(&state, &mut tx, role_id).await?,
+        None => None,
+    };
+    // Manage Roles server-wide AND in this channel (0.56.3 review, F3): a channel override
+    // denying it to the caller is honored, and one allowing it never widens it (it only narrows).
+    require_permission_on(&mut tx, &server_id, &auth.user_id, perms::MANAGE_ROLES).await?;
+    let authority = effective_permissions_on(&mut tx, &server_id, &auth.user_id, Some(&channel_id)).await?;
+    if !perms::has_permission(authority, perms::MANAGE_ROLES) {
+        return Err(ApiError::Forbidden);
+    }
     // Ceiling: an override can't grant (allow) powers you don't hold — no channel-level escalation.
     // Nor take away (deny) powers you don't hold: a mod must not be able to mute an admin role's
     // MANAGE_* in a channel.
-    require_grantable(&state, &server_id, &auth.user_id, req.allow | req.deny).await?;
+    require_grantable_on(&mut tx, &server_id, &auth.user_id, req.allow | req.deny).await?;
     // Who may read, post in or join a channel is decided by the owner and administrators only
     // (next version): below them, no override may touch Read, Send or Connect — on anyone. A
     // moderator could otherwise let a second account of theirs into a private channel.
-    let rank = member_rank(&state, &server_id, &auth.user_id).await?;
-    if rank < ADMIN_RANK && (req.allow | req.deny) & ACCESS_BITS != 0 {
+    // Manage Channels is protected the same way (0.56.3 review): allowed by an override, it
+    // would hand someone the power to rename or delete a channel they were never given.
+    let rank = member_rank_on(&mut tx, &server_id, &auth.user_id).await?;
+    if rank < ADMIN_RANK && (req.allow | req.deny) & PROTECTED_BELOW_ADMIN != 0 {
         return Err(ApiError::Forbidden);
+    }
+    // Ceiling IN THIS CHANNEL (0.56.3 review): below administrator, an override never grants
+    // (nor denies) a bit the caller lacks here. The server-wide ceiling above is not enough: a
+    // manager whose own power is denied in this channel could otherwise allow it to someone else
+    // in it.
+    if rank < ADMIN_RANK {
+        let here = effective_permissions_on(&mut tx, &server_id, &auth.user_id, Some(&channel_id)).await?;
+        if (req.allow | req.deny) & !here != 0 {
+            return Err(ApiError::Forbidden);
+        }
     }
     // Scope: the target must belong to THIS server (a role id from another server, or a user who
     // is not a member, has no business in this channel's overrides).
     // Rank: an override on a role or member at or above the actor is acting upward — it would
     // let a mod deny an admin (or a peer) access to a channel.
     if let Some(role_id) = &req.role_id {
-        let in_server: Option<i64> = sqlx::query_scalar("SELECT is_default FROM roles WHERE id = $1 AND server_id = $2")
-            .bind(role_id)
-            .bind(&server_id)
-            .fetch_optional(&state.db)
-            .await?;
-        let is_default = in_server.ok_or(ApiError::NotFound)?;
+        let is_default = match target_role {
+            Some(Role { server_id: of, is_default, .. }) if of == server_id => is_default,
+            _ => return Err(ApiError::NotFound),
+        };
         // Never an explicit Send allow on @everyone, from anyone: it would make every member who
         // may not read the channel a drop-box sender, shown its readers' devices.
         if is_default == 1 && req.allow & perms::SEND_MESSAGES != 0 {
             return Err(ApiError::BadRequest("Send is never allowed to @everyone by an override"));
         }
-        require_outranks_role(&state, &server_id, &auth.user_id, role_id).await?;
+        require_outranks_role_on(&mut tx, &server_id, &auth.user_id, role_id).await?;
+        // …nor on a role someone at or above the caller holds (F1/F2). @everyone has no holder
+        // rows; below administrator it is refused just below, and an administrator's override on
+        // it binds nobody they do not outrank (overrides never bind administrators).
+        require_outranks_holders_on(&mut tx, &server_id, &auth.user_id, role_id, true).await?;
         // Next version: below administrator, not on @everyone nor on a role you hold. Either
         // would let a manager into a channel that keeps them out (or lift a denial set on them),
         // the same self-exemption the user-override rule below refuses.
         if rank < ADMIN_RANK
-            && (is_default == 1 || holds_role(&state, &server_id, &auth.user_id, role_id).await?)
+            && (is_default == 1 || holds_role_on(&mut tx, &server_id, &auth.user_id, role_id).await?)
         {
             return Err(ApiError::Forbidden);
         }
     }
     if let Some(user_id) = &req.user_id {
-        let member: Option<String> = sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id = $1 AND user_id = $2")
-            .bind(&server_id)
-            .bind(user_id)
-            .fetch_optional(&state.db)
-            .await?;
-        member.ok_or(ApiError::NotFound)?;
+        if !is_member {
+            return Err(ApiError::NotFound);
+        }
         if user_id == &auth.user_id {
             // No self-exemption: an override on YOURSELF replaces whatever an admin set on you,
             // so a moderator who was denied something in this channel could simply lift it.
             // Only the owner / an administrator (top rank) may set their own override.
-            if member_rank(&state, &server_id, &auth.user_id).await? < ADMIN_RANK {
+            if member_rank_on(&mut tx, &server_id, &auth.user_id).await? < ADMIN_RANK {
                 return Err(ApiError::Forbidden);
             }
         } else {
-            require_outranks_member(&state, &server_id, &auth.user_id, user_id).await?;
+            require_outranks_member_on(&mut tx, &server_id, &auth.user_id, user_id).await?;
         }
     }
     // The write replaces the target's row. Below administrator, never one that decides access:
@@ -1695,9 +1933,28 @@ async fn put_override(
         .bind(&req.role_id)
         .bind(&req.user_id)
         .bind(&req.user_id)
-        .fetch_all(&state.db)
+        .fetch_all(&mut *tx)
         .await?;
-        if old.iter().any(|(allow, deny)| (allow | deny) & ACCESS_BITS != 0) {
+        // A carried denial of theirs (`carried_denials`) is lifted by this write too, so it
+        // takes the same right: nobody sheds one here that they could not lift as an override.
+        let carried: Vec<(i64, i64)> = sqlx::query_as("SELECT CAST(0 AS BIGINT), deny FROM carried_denials WHERE server_id = $1 AND user_id = $2 AND channel_id = $3")
+            .bind(&server_id)
+            .bind(&req.user_id)
+            .bind(&channel_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let old: Vec<(i64, i64)> = old.into_iter().chain(carried).collect();
+        if old.iter().any(|(allow, deny)| (allow | deny) & PROTECTED_BELOW_ADMIN != 0) {
+            return Err(ApiError::Forbidden);
+        }
+        // 0.56.3 review: dropping a deny is a grant, and dropping an allow takes a right away.
+        // Below administrator neither may move a bit the caller lacks in this channel (the
+        // request's own allow bits were checked above).
+        let here = effective_permissions_on(&mut tx, &server_id, &auth.user_id, Some(&channel_id)).await?;
+        let (old_allow, old_deny) = old.iter().fold((0, 0), |(a, d), (oa, od)| (a | oa, d | od));
+        let lifted_denials = old_deny & !req.deny;
+        let dropped_allows = old_allow & !req.allow;
+        if (lifted_denials | dropped_allows) & !here != 0 {
             return Err(ApiError::Forbidden);
         }
     }
@@ -1705,8 +1962,9 @@ async fn put_override(
     // No natural upsert key (role_id/user_id are nullable): delete-then-insert in a tx. An
     // override that allows and denies nothing is the same as none, so it is simply removed
     // (an older server keeps the empty row, which changes nothing either).
-    let mut tx = crate::state::begin_write(&state.db).await?;
-    sqlx::query(
+    #[cfg(test)]
+    pause::at("put_override: inside the transaction", &channel_id).await;
+    let replaced = sqlx::query(
         "DELETE FROM channel_permission_overrides
          WHERE channel_id = $1 AND (role_id = $2 OR (role_id IS NULL AND $3 IS NULL))
            AND (user_id = $4 OR (user_id IS NULL AND $5 IS NULL))",
@@ -1717,15 +1975,43 @@ async fn put_override(
     .bind(&req.user_id)
     .bind(&req.user_id)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected()
+        > 0;
+    // An override set on a member (or cleared) also replaces what was carried for them here: the
+    // way to lift a carried denial. Rolled back with the rest if the new override does not fit.
+    let mut had_carried = false;
+    if let Some(user_id) = &req.user_id {
+        had_carried = sqlx::query("DELETE FROM carried_denials WHERE server_id = $1 AND user_id = $2 AND channel_id = $3")
+            .bind(&server_id)
+            .bind(user_id)
+            .bind(&channel_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+    }
     if req.allow != 0 || req.deny != 0 {
         // A bounded list: clients plan a channel's access from ALL its overrides and refuse a
-        // longer answer than this rather than act on part of it.
-        let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1")
-            .bind(&channel_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if held >= MAX_CHANNEL_OVERRIDES {
+        // longer answer than this rather than act on part of it. One that replaces another fits,
+        // and @everyone's always does: an administrator can make any channel private, however
+        // many overrides it has.
+        let fits = match &req.role_id {
+            _ if replaced => true,
+            Some(role_id) => {
+                sqlx::query_scalar::<_, i64>("SELECT is_default FROM roles WHERE id = $1").bind(role_id).fetch_optional(&mut *tx).await? == Some(1)
+                    || override_count(&mut tx, &channel_id, false).await? < MAX_CHANNEL_OVERRIDES
+            }
+            None => member_override_fits(&mut tx, &channel_id).await?,
+        };
+        if !fits {
+            // Trimming a carried denial (a denial and no grant) needs no slot: it stays carried.
+            if let (Some(user_id), true, 0) = (&req.user_id, had_carried, req.allow) {
+                carry_denial(&mut tx, &server_id, user_id, &channel_id, req.deny, now).await?;
+                tx.commit().await?;
+                state.rt.publish(&crate::rt::server_topic(&server_id), "channels_changed", json!({ "server_id": server_id }));
+                return Ok(Json(json!({ "success": true })));
+            }
             return Err(ApiError::BadRequest("too many overrides on this channel"));
         }
         sqlx::query(
@@ -1753,90 +2039,142 @@ async fn put_override(
 /// Only the owner and administrators set overrides that touch them.
 const ACCESS_BITS: i64 = perms::READ_MESSAGES | perms::SEND_MESSAGES | perms::CONNECT_VOICE;
 
-/// What leaving (kick, leave, ban) does to a member's channel access (next version), run in the
-/// removal's transaction BEFORE their membership — and so their roles — goes:
-/// - every Read/Send/Connect bit their roles actually took away on a channel (not one a higher
-///   role allowed back) becomes a deny-only override on them there (without the role, a
-///   re-invite would let them in: a sibling of removing the role, which a manager below
-///   administrator may not do). At the per-channel limit the removal is refused;
-/// - what their own overrides allow is dropped (kept, a grant would let them back into a private
-///   channel on rejoin), and what they deny stays.
-///
-/// Denials only ever restrict, and a non-member's are neither listed nor changeable.
-async fn keep_denials(tx: &mut sqlx::Transaction<'static, sqlx::Any>, server_id: &str, user_id: &str) -> Result<(), ApiError> {
-    // What their roles ACTUALLY denied, channel by channel: the same ordered logic as
-    // `effective_permissions` (role masks, then the default role's override, then held roles'
-    // by position) without their own override — compared with what they get with no role at all.
-    // Only access bits the roles took away are carried; a deny a higher role allowed back is not.
-    let member_id: Option<String> = sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
-        .bind(server_id)
-        .bind(user_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-    let Some(member_id) = member_id else { return Ok(()) };
-    let masks: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT permissions, is_default FROM roles
-         WHERE server_id = $1 AND (is_default = 1 OR id IN (SELECT role_id FROM member_roles WHERE server_member_id = $2))",
-    )
-    .bind(server_id)
-    .bind(&member_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let with_roles: Vec<i64> = masks.iter().map(|(p, _)| *p).collect();
-    let without_roles: Vec<i64> = masks.iter().filter(|(_, d)| *d == 1).map(|(p, _)| *p).collect();
-    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT o.channel_id, o.allow, o.deny, r.is_default FROM channel_permission_overrides o
-         JOIN roles r ON r.id = o.role_id
-         WHERE o.channel_id IN (SELECT id FROM channels WHERE server_id = $1) AND (r.is_default = 1
-            OR o.role_id IN (SELECT role_id FROM member_roles WHERE server_member_id = $2))
-         ORDER BY o.channel_id, r.is_default DESC, r.position, o.id",
-    )
-    .bind(server_id)
-    .bind(&member_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut by_channel: std::collections::BTreeMap<String, Vec<(Override, bool)>> = Default::default();
-    for (channel, allow, deny, is_default) in rows {
-        by_channel.entry(channel).or_default().push((Override { allow, deny }, is_default == 1));
+/// What only the owner and administrators may put in (or clear from) an override, or move by
+/// changing a role that carries one: the access bits, Manage Channels and Manage Roles (0.56.3
+/// review): a manager hands out neither channel nor override authority through an override.
+const PROTECTED_BELOW_ADMIN: i64 = ACCESS_BITS | perms::MANAGE_CHANNELS | perms::MANAGE_ROLES;
+
+/// Lock a member of a server for the rest of the transaction; false if they are not one. Taken
+/// first by every write that sets or clears what keeps a member out (an override on them) and by
+/// every removal (leave, kick, ban), so one waits for the other: an override write never sees a
+/// member still there whose denials a leave is carrying away. (`FOR UPDATE` on PostgreSQL; on
+/// SQLite the transaction holds the one write lock already.) Each transaction takes one such
+/// lock, a member's or a role's ([`lock_role`]), before anything else, so no two wait in a circle.
+async fn lock_member(state: &AppState, tx: &mut sqlx::Transaction<'static, sqlx::Any>, server_id: &str, user_id: &str) -> Result<bool, ApiError> {
+    let sql = if crate::state::is_sqlite(&state.db) {
+        "SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2"
+    } else {
+        "SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2 FOR UPDATE"
+    };
+    let found: Option<String> = sqlx::query_scalar(sql).bind(server_id).bind(user_id).fetch_optional(&mut **tx).await?;
+    Ok(found.is_some())
+}
+
+/// What [`lock_role`] read of the role.
+struct Role {
+    server_id: String,
+    is_default: i64,
+    permissions: i64,
+    position: i64,
+}
+
+/// Lock a role for the rest of the transaction (see [`lock_member`]): taken by every write that
+/// sets or clears an override on it, its deletion included, and by an edit of it. Giving it to
+/// someone waits too.
+async fn lock_role(state: &AppState, tx: &mut sqlx::Transaction<'static, sqlx::Any>, role_id: &str) -> Result<Option<Role>, ApiError> {
+    let sql = if crate::state::is_sqlite(&state.db) {
+        "SELECT server_id, is_default, permissions, position FROM roles WHERE id = $1"
+    } else {
+        "SELECT server_id, is_default, permissions, position FROM roles WHERE id = $1 FOR UPDATE"
+    };
+    let row: Option<(String, i64, i64, i64)> = sqlx::query_as(sql).bind(role_id).fetch_optional(&mut **tx).await?;
+    Ok(row.map(|(server_id, is_default, permissions, position)| Role { server_id, is_default, permissions, position }))
+}
+
+/// Points where a test holds a request still while it does something else.
+#[cfg(test)]
+pub(crate) mod pause {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio::sync::Notify;
+
+    /// `reached` is signalled when the request gets to the point; it goes on when `go` is.
+    #[derive(Clone, Default)]
+    pub(crate) struct Pause {
+        pub reached: Arc<Notify>,
+        pub go: Arc<Notify>,
     }
-    let mut denials: std::collections::BTreeMap<String, i64> = Default::default();
-    for (channel, list) in by_channel {
-        let all: Vec<Override> = list.iter().map(|(o, _)| Override { allow: o.allow, deny: o.deny }).collect();
-        let base: Vec<Override> = list.iter().filter(|(_, d)| *d).map(|(o, _)| Override { allow: o.allow, deny: o.deny }).collect();
-        let with = perms::compute_permissions(false, &with_roles, &all);
-        let without = perms::compute_permissions(false, &without_roles, &base);
-        let taken = ACCESS_BITS & without & !with;
-        if taken != 0 {
-            denials.insert(channel, taken);
+
+    fn points() -> &'static Mutex<HashMap<(&'static str, String), Pause>> {
+        static POINTS: OnceLock<Mutex<HashMap<(&'static str, String), Pause>>> = OnceLock::new();
+        POINTS.get_or_init(Default::default)
+    }
+
+    /// Hold the next request that reaches `point` for `key` (an id of the test's own).
+    pub(crate) fn next(point: &'static str, key: &str) -> Pause {
+        let pause = Pause::default();
+        points().lock().unwrap().insert((point, key.to_string()), pause.clone());
+        pause
+    }
+
+    pub(crate) async fn at(point: &'static str, key: &str) {
+        let held = points().lock().unwrap().remove(&(point, key.to_string()));
+        if let Some(pause) = held {
+            pause.reached.notify_one();
+            pause.go.notified().await;
         }
     }
-    let now = now_ms();
-    for (channel, bits) in denials {
-        let existing: Option<(String, i64)> = sqlx::query_as(
-            "SELECT id, deny FROM channel_permission_overrides WHERE channel_id = $1 AND user_id = $2 ORDER BY id LIMIT 1",
-        )
-        .bind(&channel)
+}
+
+/// How many overrides `channel` has: all of them, or only those on members.
+async fn override_count(tx: &mut sqlx::Transaction<'static, sqlx::Any>, channel: &str, members_only: bool) -> Result<i64, ApiError> {
+    let sql = if members_only {
+        "SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND user_id IS NOT NULL"
+    } else {
+        "SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1"
+    };
+    Ok(sqlx::query_scalar(sql).bind(channel).fetch_one(&mut **tx).await?)
+}
+
+/// Whether one more override on a MEMBER fits in `channel`. Members' stop short of the channel's
+/// cap, leaving room for one on every role a skwod may have (so roles can always be let in or
+/// kept out, whatever the members' overrides are).
+async fn member_override_fits(tx: &mut sqlx::Transaction<'static, sqlx::Any>, channel: &str) -> Result<bool, ApiError> {
+    Ok(override_count(tx, channel, true).await? < MAX_MEMBER_OVERRIDES && override_count(tx, channel, false).await? < MAX_CHANNEL_OVERRIDES)
+}
+
+/// Keep `bits` denied to `user_id` in `channel`, outside the channel's override list: one row per
+/// member and channel (so at most one per channel of the skwod), never refused, never dropped.
+async fn carry_denial(tx: &mut sqlx::Transaction<'static, sqlx::Any>, server_id: &str, user_id: &str, channel: &str, bits: i64, now: i64) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO carried_denials (server_id, user_id, channel_id, deny, created_at) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (server_id, user_id, channel_id) DO UPDATE SET deny = carried_denials.deny | excluded.deny",
+    )
+    .bind(server_id)
+    .bind(user_id)
+    .bind(channel)
+    .bind(bits)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// A member (re)joins: what `carry_denial` kept for them becomes overrides on them again where
+/// there is room (merged into an override they already have, or a new one below the cap). What
+/// still does not fit stays, and `effective_permissions` applies it anyway.
+async fn reapply_carried_denials(tx: &mut sqlx::Transaction<'static, sqlx::Any>, server_id: &str, user_id: &str) -> Result<(), ApiError> {
+    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT channel_id, deny FROM carried_denials WHERE server_id = $1 AND user_id = $2")
+        .bind(server_id)
         .bind(user_id)
-        .fetch_optional(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
+    #[cfg(test)]
+    pause::at("reapply_carried_denials: read", user_id).await;
+    let now = now_ms();
+    for (channel, bits) in rows {
+        let existing: Option<(String, i64)> = sqlx::query_as("SELECT id, deny FROM channel_permission_overrides WHERE channel_id = $1 AND user_id = $2 ORDER BY id LIMIT 1")
+            .bind(&channel)
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?;
         match existing {
             Some((id, deny)) => {
-                sqlx::query("UPDATE channel_permission_overrides SET deny = $1, updated_at = $2 WHERE id = $3")
-                    .bind(deny | bits)
-                    .bind(now)
-                    .bind(id)
-                    .execute(&mut **tx)
-                    .await?;
+                sqlx::query("UPDATE channel_permission_overrides SET deny = $1, updated_at = $2 WHERE id = $3").bind(deny | bits).bind(now).bind(id).execute(&mut **tx).await?;
             }
             None => {
-                // The per-channel limit holds here too (clients refuse a longer list). At the limit
-                // the removal is refused rather than the denial lost: an administrator frees a slot.
-                let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1")
-                    .bind(&channel)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                if held >= MAX_CHANNEL_OVERRIDES {
-                    return Err(ApiError::BadRequest("a channel this member is kept out of has too many overrides; remove one first"));
+                if !member_override_fits(tx, &channel).await? {
+                    continue;
                 }
                 sqlx::query(
                     "INSERT INTO channel_permission_overrides (id, channel_id, role_id, user_id, allow, deny, created_at, updated_at)
@@ -1852,29 +2190,89 @@ async fn keep_denials(tx: &mut sqlx::Transaction<'static, sqlx::Any>, server_id:
                 .await?;
             }
         }
+        sqlx::query("DELETE FROM carried_denials WHERE server_id = $1 AND user_id = $2 AND channel_id = $3").bind(server_id).bind(user_id).bind(&channel).execute(&mut **tx).await?;
     }
-    sqlx::query(
-        "DELETE FROM channel_permission_overrides
-         WHERE user_id = $1 AND deny = 0 AND channel_id IN (SELECT id FROM channels WHERE server_id = $2)",
+    Ok(())
+}
+
+/// What leaving (kick, leave, ban) does to a member's channel access, run in the removal's
+/// transaction BEFORE their membership — and so their roles — goes. Per channel, two denials go
+/// to `carried_denials`, and come back on rejoin (`reapply_carried_denials`):
+/// - every bit the overrides on their roles end up denying (@everyone's aside: it binds them
+///   again anyway). All bits, whether or not @everyone grants them: a denied bit another role
+///   gave would otherwise return with that role. Not a bit a higher role's override allowed back.
+///   An administrator's too, though nothing binds them while they are one: a member about to be
+///   demoted must not shed a denial by leaving first;
+/// - what their own override denies. What it allows is dropped (kept, a grant would let them
+///   back into a private channel on rejoin).
+///
+/// None of their overrides stay on the channels: those of someone who left would be neither
+/// listed nor changeable, yet use up the channel's cap. So the cap never refuses a removal.
+async fn keep_denials(tx: &mut sqlx::Transaction<'static, sqlx::Any>, server_id: &str, user_id: &str) -> Result<(), ApiError> {
+    let member_id: Option<String> = sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
+        .bind(server_id)
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(member_id) = member_id else { return Ok(()) };
+    // In the order `effective_permissions` applies them.
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT o.channel_id, o.allow, o.deny FROM channel_permission_overrides o
+         JOIN roles r ON r.id = o.role_id
+         WHERE o.channel_id IN (SELECT id FROM channels WHERE server_id = $1) AND r.is_default = 0
+           AND o.role_id IN (SELECT role_id FROM member_roles WHERE server_member_id = $2)
+         ORDER BY o.channel_id, r.position, o.id",
+    )
+    .bind(server_id)
+    .bind(&member_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut denials: std::collections::BTreeMap<String, i64> = Default::default();
+    for (channel, allow, deny) in rows {
+        let bits = denials.entry(channel).or_default();
+        *bits = (*bits | deny) & !allow;
+    }
+    let own: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT channel_id, deny FROM channel_permission_overrides
+         WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE server_id = $2)
+         ORDER BY channel_id, id",
     )
     .bind(user_id)
     .bind(server_id)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    sqlx::query(
-        "UPDATE channel_permission_overrides SET allow = 0
-         WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE server_id = $2)",
-    )
-    .bind(user_id)
-    .bind(server_id)
-    .execute(&mut **tx)
-    .await?;
+    // Their first by id is the one that applies.
+    let mut seen = std::collections::HashSet::new();
+    for (channel, deny) in own {
+        if seen.insert(channel.clone()) {
+            *denials.entry(channel).or_default() |= deny;
+        }
+    }
+    let now = now_ms();
+    for (channel, bits) in denials {
+        let bits = bits & perms::ALL_PERMISSIONS & !perms::ADMINISTRATOR;
+        if bits != 0 {
+            carry_denial(tx, server_id, user_id, &channel, bits, now).await?;
+        }
+    }
+    sqlx::query("DELETE FROM channel_permission_overrides WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE server_id = $2)")
+        .bind(user_id)
+        .bind(server_id)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
 /// The most overrides one channel may carry (roles and members together). The core refuses a
 /// longer list (`skwod-sync` `MAX_CHANNEL_OVERRIDES`, the same number).
 pub(crate) const MAX_CHANNEL_OVERRIDES: i64 = 1000;
+
+/// At most this many roles in one server (0.56.3): each is a row clients list and every
+/// permission check walks; nothing a real community needs comes close.
+pub(crate) const MAX_SERVER_ROLES: i64 = 250;
+
+/// The most of a channel's overrides that may be on members (see `member_override_fits`).
+pub(crate) const MAX_MEMBER_OVERRIDES: i64 = MAX_CHANNEL_OVERRIDES - MAX_SERVER_ROLES;
 
 /// Whether a channel of type `kind` is closed to @everyone by the default role's override on it
 /// (`allow`, `deny`): Read Messages denied and not allowed back in the same override — for a
@@ -1923,14 +2321,53 @@ async fn list_overrides(
         .into_iter()
         .map(|(role_id, allow, deny, is_default)| json!({ "role_id": role_id, "user_id": null, "allow": allow, "deny": deny, "is_default": is_default == 1 }))
         .collect();
-    // `effective_permissions` applies a member's FIRST override by id; list that one only.
-    let mut seen = std::collections::HashSet::new();
+    // `effective_permissions` applies a member's FIRST override by id (list that one only), then
+    // what is carried for them past the cap: listed as theirs, so it is seen and can be cleared.
+    let mut members: Vec<(String, i64, i64)> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = Default::default();
     for (user_id, allow, deny) in users {
-        if seen.insert(user_id.clone()) {
-            overrides.push(json!({ "role_id": null, "user_id": user_id, "allow": allow, "deny": deny, "is_default": false }));
+        at.entry(user_id.clone()).or_insert_with(|| {
+            members.push((user_id, allow, deny));
+            members.len() - 1
+        });
+    }
+    let carried: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT d.user_id, d.deny FROM carried_denials d
+         JOIN server_members m ON m.user_id = d.user_id AND m.server_id = d.server_id
+         WHERE d.channel_id = $1 AND d.server_id = $2
+         ORDER BY d.created_at, d.user_id",
+    )
+    .bind(&channel_id)
+    .bind(&server_id)
+    .fetch_all(&state.db)
+    .await?;
+    for (user_id, bits) in carried {
+        match at.get(&user_id) {
+            Some(&i) => {
+                members[i].1 &= !bits;
+                members[i].2 |= bits;
+            }
+            None => members.push((user_id, 0, bits)),
         }
     }
-    Ok(Json(json!({ "channel_id": channel_id, "overrides": overrides })))
+    overrides.extend(members.into_iter().map(|(user_id, allow, deny)| json!({ "role_id": null, "user_id": user_id, "allow": allow, "deny": deny, "is_default": false })));
+    // Clients refuse a list past the limit outright, rather than plan a channel's access from part
+    // of it. Past it (only carried denials, or overrides older than the members' limit, get there)
+    // the last members' entries that deny minor bits only are left out. Never a grant, nor a
+    // denial of an access or Manage bit: "make private" also denies Send to a member it sees is
+    // denied Read, and one it did not see could be left able to ask for the channel's readers.
+    // If those alone pass the limit the whole list is sent, which clients refuse, changing nothing.
+    let minor = |o: &Value| o["user_id"].is_string() && o["allow"] == 0 && o["deny"].as_i64().is_some_and(|d| d & PROTECTED_BELOW_ADMIN == 0);
+    let excess = overrides.len().saturating_sub(MAX_CHANNEL_OVERRIDES as usize);
+    let incomplete = excess > 0 && overrides.iter().filter(|o| minor(o)).count() >= excess;
+    if incomplete {
+        for _ in 0..excess {
+            if let Some(i) = overrides.iter().rposition(minor) {
+                overrides.remove(i);
+            }
+        }
+    }
+    Ok(Json(json!({ "channel_id": channel_id, "overrides": overrides, "incomplete": incomplete })))
 }
 
 // ---- roles ----
@@ -1941,8 +2378,29 @@ pub struct CreateRole {
     #[serde(default)]
     pub permissions: i64,
     pub color: Option<String>,
-    #[serde(default)]
-    pub position: i64,
+    /// Where the role ranks. Absent (what the apps send): [`DEFAULT_ROLE_POSITION`], the lowest
+    /// position that outranks members without a role, when the creator may place it there.
+    pub position: Option<i64>,
+}
+
+/// The position a role gets when its creator names none: the bottom of the ranked roles, just
+/// above members who hold no role (rank 0). Before 0.56.3 an omitted position meant 0 — a rank
+/// no higher than a plain member's — so every role the apps made gave its holders no rank at all:
+/// Kick Members, Ban Members and Manage Roles were refused for them against anyone (acting on a
+/// member or role needs a STRICTLY higher rank), whatever the owner granted.
+pub const DEFAULT_ROLE_POSITION: i64 = 1;
+
+/// Tell every member's app that roles changed (`roles_changed`), and — when the change can move
+/// who reads, posts in or joins a channel (an assignment, a permission or position change, a
+/// deletion) — that the channel listing's `can_read` answers may have changed too
+/// (`channels_changed`, which apps already re-list on). Without these an app learned of a role it
+/// was given only on its next slow refresh: the Apple app asked at most every five minutes.
+fn publish_roles_changed(state: &AppState, server_id: &str, access_may_change: bool) {
+    let topic = crate::rt::server_topic(server_id);
+    state.rt.publish(&topic, "roles_changed", json!({ "server_id": server_id }));
+    if access_may_change {
+        state.rt.publish(&topic, "channels_changed", json!({ "server_id": server_id }));
+    }
 }
 
 async fn create_role(
@@ -1957,10 +2415,21 @@ async fn create_role(
     }
     // Permission ceiling: you can't create a role granting powers you don't hold yourself.
     require_grantable(&state, &server_id, &auth.user_id, req.permissions).await?;
+    require_reach_within_actor(&state, &server_id, &auth.user_id, req.permissions).await?;
     // Hierarchy: a new role sits strictly BELOW its creator. Rank is "highest position among
     // your roles", so a role created above you (then self-assigned, or handed to an ally) would
-    // be a rank you never had.
-    require_position_below(&state, &server_id, &auth.user_id, req.position).await?;
+    // be a rank you never had. Unnamed: the bottom ranked position if that is below the creator,
+    // else 0 (a role that ranks nobody, all a creator at the bottom rank may make).
+    let position = match req.position {
+        Some(p) => p,
+        None if member_rank(&state, &server_id, &auth.user_id).await? > DEFAULT_ROLE_POSITION => DEFAULT_ROLE_POSITION,
+        None => 0,
+    };
+    require_position_below(&state, &server_id, &auth.user_id, position).await?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE server_id = $1").bind(&server_id).fetch_one(&state.db).await?;
+    if count >= MAX_SERVER_ROLES {
+        return Err(ApiError::BadRequest("this skwod has as many roles as it may have"));
+    }
     let id = new_id();
     let now = now_ms();
     sqlx::query(
@@ -1972,12 +2441,14 @@ async fn create_role(
     .bind(b64_decode(&req.name_ciphertext)?)
     .bind(&req.color)
     .bind(req.permissions)
-    .bind(req.position)
+    .bind(position)
     .bind(now)
     .bind(now)
     .execute(&state.db)
     .await?;
-    Ok(Json(json!({ "role_id": id })))
+    // Nobody holds it yet: no channel access moved.
+    publish_roles_changed(&state, &server_id, false);
+    Ok(Json(json!({ "role_id": id, "position": position })))
 }
 
 async fn list_roles(
@@ -2026,33 +2497,59 @@ async fn update_role(
     let server_id: Option<String> =
         sqlx::query_scalar("SELECT server_id FROM roles WHERE id = $1").bind(&role_id).fetch_optional(&state.db).await?;
     let server_id = server_id.ok_or(ApiError::NotFound)?;
+    // A first look, so that nobody without the permission ever takes the write lock below.
     require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_ROLES).await?;
+    #[cfg(test)]
+    pause::at("update_role: before the transaction", &role_id).await;
+    // As in `put_override`: judged in the transaction that writes, with the role locked.
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    let Role { is_default, permissions: current, position, .. } = lock_role(&state, &mut tx, &role_id).await?.ok_or(ApiError::NotFound)?;
+    require_permission_on(&mut tx, &server_id, &auth.user_id, perms::MANAGE_ROLES).await?;
     // Can't edit a role at or above your own rank (blocks zeroing an admin role's permissions).
-    require_outranks_role(&state, &server_id, &auth.user_id, &role_id).await?;
-    refuse_own_role_with_overrides(&state, &server_id, &auth.user_id, &role_id).await?;
+    require_outranks_role_on(&mut tx, &server_id, &auth.user_id, &role_id).await?;
+    // …nor one held by yourself or by anyone at or above you. Except an administrator changing
+    // only its name or color (the owner's decision): that moves nobody's powers. Whether it is
+    // only that is judged by the role as it is now, locked: permissions or a position sent with
+    // it count as unchanged only if they are what the role has.
+    let cosmetic = req.permissions.is_none_or(|v| v == current) && req.position.is_none_or(|v| v == position);
+    if !(cosmetic && member_rank_on(&mut tx, &server_id, &auth.user_id).await? >= ADMIN_RANK) {
+        require_outranks_holders_on(&mut tx, &server_id, &auth.user_id, &role_id, false).await?;
+    }
+    refuse_own_role_with_overrides_on(&mut tx, &server_id, &auth.user_id, &role_id).await?;
     // Validate everything before writing anything (no half-applied update on a refusal).
     if let Some(v) = req.permissions {
         if v & !perms::ALL_PERMISSIONS != 0 {
             return Err(ApiError::BadRequest("unknown permission bits"));
         }
-        require_grantable(&state, &server_id, &auth.user_id, v).await?;
+        require_grantable_on(&mut tx, &server_id, &auth.user_id, v).await?;
     }
     if let Some(v) = req.position {
-        require_position_below(&state, &server_id, &auth.user_id, v).await?;
+        require_position_below_on(&mut tx, &server_id, &auth.user_id, v).await?;
         // Position orders the role overrides a member's channel access is computed from.
-        refuse_access_role_change(&state, &server_id, &auth.user_id, &role_id).await?;
+        refuse_access_role_change_on(&mut tx, &server_id, &auth.user_id, &role_id).await?;
     }
     // Ceiling on the role as it stands: editing a role that carries powers you do not hold
     // (renaming it, lowering it, moving it) is acting on power above you.
-    let current: i64 = sqlx::query_scalar("SELECT permissions FROM roles WHERE id = $1").bind(&role_id).fetch_one(&state.db).await?;
-    require_grantable(&state, &server_id, &auth.user_id, current).await?;
+    require_grantable_on(&mut tx, &server_id, &auth.user_id, current).await?;
+    // The bits the edit flips (given or taken away) for every holder — for @everyone, every member.
+    if let Some(v) = req.permissions {
+        require_reach_within_actor_on(&mut tx, &server_id, &auth.user_id, v ^ current).await?;
+        // @everyone is held by everyone, seniors included, so the holder rule above cannot apply
+        // to it. Below administrator its permissions may only be ADDED to (within the actor's
+        // reach): taking a bit away from @everyone takes it from every member who has it from
+        // nowhere else, seniors among them (F2). Administrators and the owner are unaffected by
+        // @everyone's mask, so for them it is an ordinary edit.
+        if is_default == 1 && current & !v != 0 && member_rank_on(&mut tx, &server_id, &auth.user_id).await? < ADMIN_RANK {
+            return Err(ApiError::Forbidden);
+        }
+    }
     let now = now_ms();
     if let Some(v) = &req.name_ciphertext {
         sqlx::query("UPDATE roles SET name_ciphertext = $1, updated_at = $2 WHERE id = $3")
             .bind(b64_decode(v)?)
             .bind(now)
             .bind(&role_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
     if let Some(v) = req.permissions {
@@ -2060,12 +2557,12 @@ async fn update_role(
             return Err(ApiError::BadRequest("unknown permission bits"));
         }
         // Ceiling: can't raise a role to include powers you don't hold (blocks admin-ing @everyone).
-        require_grantable(&state, &server_id, &auth.user_id, v).await?;
+        require_grantable_on(&mut tx, &server_id, &auth.user_id, v).await?;
         sqlx::query("UPDATE roles SET permissions = $1, updated_at = $2 WHERE id = $3")
             .bind(v)
             .bind(now)
             .bind(&role_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
     if let Some(v) = &req.color {
@@ -2073,20 +2570,22 @@ async fn update_role(
             .bind(v)
             .bind(now)
             .bind(&role_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
     if let Some(v) = req.position {
         // Moving a role is a hierarchy change: the new position must also be below the actor.
         // (Otherwise: create a low role, take it, then raise it above the admins.)
-        require_position_below(&state, &server_id, &auth.user_id, v).await?;
+        require_position_below_on(&mut tx, &server_id, &auth.user_id, v).await?;
         sqlx::query("UPDATE roles SET position = $1, updated_at = $2 WHERE id = $3")
             .bind(v)
             .bind(now)
             .bind(&role_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
+    publish_roles_changed(&state, &server_id, req.permissions.is_some() || req.position.is_some());
     Ok(Json(json!({ "success": true })))
 }
 
@@ -2095,20 +2594,31 @@ async fn delete_role(
     auth: AuthUser,
     Path(role_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let row: Option<(String, i64, i64)> =
-        sqlx::query_as("SELECT server_id, is_default, permissions FROM roles WHERE id = $1").bind(&role_id).fetch_optional(&state.db).await?;
-    let (server_id, is_default, role_perms) = row.ok_or(ApiError::NotFound)?;
+    let server_id: Option<String> = sqlx::query_scalar("SELECT server_id FROM roles WHERE id = $1").bind(&role_id).fetch_optional(&state.db).await?;
+    let server_id = server_id.ok_or(ApiError::NotFound)?;
+    // A first look, so that nobody without the permission ever takes the write lock below.
     require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_ROLES).await?;
-    require_outranks_role(&state, &server_id, &auth.user_id, &role_id).await?;
+    #[cfg(test)]
+    pause::at("delete_role: before the transaction", &role_id).await;
+    // Deleting a role deletes the overrides on it: as in `put_override`, what decides whether
+    // that is allowed is read in the same transaction, with the role locked.
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    let Role { is_default, permissions: role_perms, .. } = lock_role(&state, &mut tx, &role_id).await?.ok_or(ApiError::NotFound)?;
+    require_permission_on(&mut tx, &server_id, &auth.user_id, perms::MANAGE_ROLES).await?;
+    require_outranks_role_on(&mut tx, &server_id, &auth.user_id, &role_id).await?;
+    require_outranks_holders_on(&mut tx, &server_id, &auth.user_id, &role_id, false).await?;
     // Ceiling: deleting a role strips its powers from everyone holding it — not for someone who
     // could not have granted those powers.
-    require_grantable(&state, &server_id, &auth.user_id, role_perms).await?;
+    require_grantable_on(&mut tx, &server_id, &auth.user_id, role_perms).await?;
     if is_default == 1 {
         return Err(ApiError::BadRequest("cannot delete the default role"));
     }
-    refuse_own_role_with_overrides(&state, &server_id, &auth.user_id, &role_id).await?;
-    refuse_access_role_change(&state, &server_id, &auth.user_id, &role_id).await?;
-    sqlx::query("DELETE FROM roles WHERE id = $1").bind(&role_id).execute(&state.db).await?;
+    refuse_own_role_with_overrides_on(&mut tx, &server_id, &auth.user_id, &role_id).await?;
+    refuse_access_role_change_on(&mut tx, &server_id, &auth.user_id, &role_id).await?;
+    require_reach_within_actor_on(&mut tx, &server_id, &auth.user_id, role_perms).await?;
+    sqlx::query("DELETE FROM roles WHERE id = $1").bind(&role_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    publish_roles_changed(&state, &server_id, true);
     Ok(Json(json!({ "success": true })))
 }
 
@@ -2137,6 +2647,7 @@ async fn assign_role(
     require_outranks_role(&state, &server_id, &auth.user_id, &role_id).await?;
     refuse_own_role_change(&state, &server_id, &auth.user_id, &user_id).await?;
     refuse_access_role_change(&state, &server_id, &auth.user_id, &role_id).await?;
+    require_reach_within_actor(&state, &server_id, &auth.user_id, role_perms).await?;
     // …and, as for removal, not to a member at or above you (audit 2026-12-03, L12): a role
     // can carry channel denials, so assigning one could lock a senior member out of a channel.
     if user_id != auth.user_id {
@@ -2149,6 +2660,7 @@ async fn assign_role(
         .bind(now_ms())
         .execute(&state.db)
         .await?;
+    publish_roles_changed(&state, &server_id, true);
     Ok(Json(json!({ "success": true })))
 }
 
@@ -2171,6 +2683,7 @@ async fn remove_role(
     require_grantable(&state, &server_id, &auth.user_id, role_perms).await?;
     refuse_own_role_change(&state, &server_id, &auth.user_id, &user_id).await?;
     refuse_access_role_change(&state, &server_id, &auth.user_id, &role_id).await?;
+    require_reach_within_actor(&state, &server_id, &auth.user_id, role_perms).await?;
     if user_id != auth.user_id {
         require_outranks_member(&state, &server_id, &auth.user_id, &user_id).await?;
     }
@@ -2183,6 +2696,7 @@ async fn remove_role(
     .bind(&user_id)
     .execute(&state.db)
     .await?;
+    publish_roles_changed(&state, &server_id, true);
     Ok(Json(json!({ "success": true })))
 }
 
@@ -2295,6 +2809,7 @@ async fn kick_member(
         require_outranks_member(&state, &server_id, &auth.user_id, &user_id).await?;
     }
     let mut tx = crate::state::begin_write(&state.db).await?;
+    lock_member(&state, &mut tx, &server_id, &user_id).await?;
     // Next version: what kept them out of a channel stays with them (see `keep_denials`).
     keep_denials(&mut tx, &server_id, &user_id).await?;
     let res = sqlx::query("DELETE FROM server_members WHERE server_id = $1 AND user_id = $2")
@@ -2368,6 +2883,7 @@ async fn ban_member(
     let reason = body.and_then(|Json(b)| b.reason).filter(|r| !r.trim().is_empty());
     let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
+    lock_member(&state, &mut tx, &server_id, &user_id).await?;
     sqlx::query(
         "INSERT INTO server_bans (server_id, user_id, banned_by, reason, created_at) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (server_id, user_id) DO NOTHING",
@@ -2897,6 +3413,7 @@ async fn accept_invite(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+    reapply_carried_denials(&mut tx, &server_id, &auth.user_id).await?;
     tx.commit().await?;
     state.rt.publish(&crate::rt::server_topic(&server_id), "member_joined", json!({ "server_id": server_id, "user_id": auth.user_id }));
     Ok(Json(json!({ "server_id": server_id,
@@ -3096,7 +3613,7 @@ async fn approve_join_request(
         }
     }
     // Idempotent membership insert.
-    sqlx::query(
+    let joined = sqlx::query(
         "INSERT INTO server_members (id, server_id, user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT(server_id, user_id) DO NOTHING",
     )
@@ -3106,7 +3623,15 @@ async fn approve_join_request(
     .bind(now)
     .bind(now)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected()
+        > 0;
+    // Only for someone who really joins: the membership just made is not visible to a removal (or
+    // an override write) until this commits. Someone who was a member already has nothing to
+    // come back, and their leaving at this moment would be raced.
+    if joined {
+        reapply_carried_denials(&mut tx, &server_id, &user_id).await?;
+    }
     tx.commit().await?;
     // Tell the joiner (so the app walks in without a relaunch) and the space (so member lists
     // refresh). A joiner whose app is closed gets a push wake.

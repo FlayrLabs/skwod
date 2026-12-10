@@ -83,6 +83,8 @@ mod shipping_audit_tests;
 mod channel_keys_tests;
 #[cfg(test)]
 mod channel_access_tests;
+#[cfg(test)]
+mod roles_tests;
 
 use clap::{Parser, Subcommand};
 use sqlx::any::AnyPoolOptions;
@@ -323,12 +325,55 @@ pub(crate) async fn after_restore_command(data: &Path, database_url: Option<&str
     ended
 }
 
+/// Migration 0025 as build 72 (0.56.3, TestFlight only) shipped it: it moved position-0 roles to
+/// 1, making them level with roles already there. 0.56.3 build 73 replaced it with one that keeps
+/// the order. sqlx refuses to start when an applied migration's text changed, and every Mac that
+/// hosted with build 72 applied the first one (the app bundles the server), so the record of it
+/// is taken for the new one: its work is done (positions moved), and nothing else about that host
+/// changes. KNOWN LIMIT: such a host keeps the order build 72's version merged (its roles that
+/// were at 0 and at 1 are level now); that cannot be told apart afterwards. A copy of the database
+/// is kept before the record is rewritten (`hostbackup::copy_before_rewriting`). Matched by
+/// exact checksum, version 25 only: any other difference still stops the server, as it should.
+pub(crate) const MIGRATION_0025_BUILD72: &str = include_str!("migration_0025_build72.sql");
+
+fn reworked_0025(migrator: &sqlx::migrate::Migrator) -> Option<(Vec<u8>, Vec<u8>)> {
+    let old = sqlx::migrate::Migration::new(25, "ranked role default".into(), sqlx::migrate::MigrationType::Simple, MIGRATION_0025_BUILD72.into(), false);
+    let new = migrator.iter().find(|m| m.version == 25)?;
+    (old.checksum != new.checksum).then(|| (old.checksum.to_vec(), new.checksum.to_vec()))
+}
+
+pub(crate) async fn adopt_reworked_0025_sqlite(pool: &sqlx::SqlitePool, migrator: &sqlx::migrate::Migrator) -> Result<(), sqlx::Error> {
+    let Some((old, new)) = reworked_0025(migrator) else { return Ok(()) };
+    let table: Option<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'").fetch_optional(pool).await?;
+    if table.is_some() {
+        let done = sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 25 AND checksum = $2").bind(&new).bind(&old).execute(pool).await?;
+        if done.rows_affected() > 0 {
+            tracing::info!("migration 0025 from build 72 recognized: kept as applied");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn adopt_reworked_0025_pg(pool: &sqlx::PgPool, migrator: &sqlx::migrate::Migrator) -> Result<(), sqlx::Error> {
+    let Some((old, new)) = reworked_0025(migrator) else { return Ok(()) };
+    let table: Option<String> = sqlx::query_scalar("SELECT table_name::text FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = '_sqlx_migrations'").fetch_optional(pool).await?;
+    if table.is_some() {
+        let done = sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 25 AND checksum = $2").bind(&new).bind(&old).execute(pool).await?;
+        if done.rows_affected() > 0 {
+            tracing::info!("migration 0025 from build 72 recognized: kept as applied");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn open_db(data: &Path, database_url: Option<&str>) -> Result<Db, sqlx::Error> {
     sqlx::any::install_default_drivers();
     match database_url {
         Some(url) if url.starts_with("postgres") => {
             let pg = PgPoolOptions::new().max_connections(16).connect(url).await?;
-            sqlx::migrate!("./migrations-postgres").run(&pg).await?;
+            let migrator = sqlx::migrate!("./migrations-postgres");
+            adopt_reworked_0025_pg(&pg, &migrator).await?;
+            migrator.run(&pg).await?;
             pg.close().await;
             AnyPoolOptions::new().max_connections(16).connect(url).await
         }
@@ -346,12 +391,24 @@ pub(crate) async fn open_db(data: &Path, database_url: Option<&str>) -> Result<D
             // run: better a server that says why it will not start than one that cannot go back.
             let migrator = sqlx::migrate!("./migrations");
             let latest = migrator.iter().map(|m| m.version).max().unwrap_or_default();
-            match hostbackup::copy_before_migrating(data, latest).await {
+            // Build 72's 0025 is about to be taken for the new one: that copy comes first, and
+            // serves for the migration too (one start takes one copy). In its own file: a start
+            // that fails after the rewrite and runs again never writes over it.
+            let copied = match reworked_0025(&migrator) {
+                Some((old, _)) => hostbackup::copy_before_rewriting(data, 25, &old).await,
+                None => Ok(None),
+            };
+            let copied = match copied {
+                Ok(None) => hostbackup::copy_before_migrating(data, latest).await,
+                done => done,
+            };
+            match copied {
                 Ok(Some(copy)) => tracing::info!(file = %copy.display(), "database copied before migrating"),
                 Ok(None) => {}
                 Err(e) => return Err(sqlx::Error::Protocol(format!("could not copy the database before updating it ({e}); free some disk space and start again"))),
             }
             let sqlite = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+            adopt_reworked_0025_sqlite(&sqlite, &migrator).await?;
             migrator.run(&sqlite).await?;
             sqlite.close().await;
             // SQLite made the file with the process's default mode: say 0600 outright, for
@@ -847,6 +904,27 @@ mod cli_tests {
         // app, which has no owner session yet, learns the server's key.
         let unclaimed = startup_lines(None, false, Some(&address));
         assert!(unclaimed.iter().any(|l| l.starts_with("Invite: ")), "{unclaimed:?}");
+    }
+
+    /// Build 72, on the path `run` takes: with `SKWOD_OPEN_SIGNUP` a fresh volume still gets its
+    /// owner setup code (it used to get none, and so never an owner), once. Only a debug build's
+    /// `SKWOD_DEV_NO_OWNER` leaves the instance without one.
+    #[tokio::test]
+    async fn open_signup_does_not_stop_a_fresh_volume_getting_its_setup_code() {
+        let mut state = crate::tests::test_state().await;
+        state.open_signup = true;
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = control::HostControl::new(state.clone(), api::router(state.clone()), dir.path().to_path_buf(), None);
+        let code = ctl.bootstrap().await.unwrap().expect("a fresh volume gets the owner setup code");
+        assert_eq!(join::authorize_join(&state, &code).await.unwrap(), join::JoinAuth::Bootstrap);
+        assert!(join::signup_requires_code(&state).await.unwrap(), "and nobody signs up without it");
+        assert_eq!(ctl.bootstrap().await.unwrap(), None, "a restart makes no second code");
+
+        let mut dev = crate::tests::test_state().await;
+        dev.dev_no_owner = true;
+        let ctl = control::HostControl::new(dev.clone(), api::router(dev.clone()), dir.path().to_path_buf(), None);
+        assert_eq!(ctl.bootstrap().await.unwrap(), None);
+        assert!(!join::signup_requires_code(&dev).await.unwrap(), "the live tests' instance: no owner, no gate");
     }
 
     /// The decision follows the database: an owner recorded there switches the links off.

@@ -790,6 +790,11 @@ pub struct RoleMeta {
     pub name: Option<String>,
     pub permissions: i64,
     pub is_default: bool,
+    /// Where the role ranks (higher outranks lower; members without a role rank 0). Acting on a
+    /// member or a role needs a strictly higher rank.
+    pub position: i64,
+    /// The role's color as the host stores it (`#rrggbb` from the apps), if any. Not encrypted.
+    pub color: Option<String>,
 }
 
 /// Build 52: may this device's user read the channel in this listing entry? Only an explicit

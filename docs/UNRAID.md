@@ -36,13 +36,15 @@ A few words used below:
 7. [Start the server and become its owner](#7-start-the-server-and-become-its-owner)
 8. [Create a skwod and invite friends](#8-create-a-skwod-and-invite-friends)
 9. [Voice and video calls](#9-voice-and-video-calls)
-10. [Updating](#updating)
-11. [Backups](#backups)
-12. [Moving to another box](#moving-to-another-box)
+10. [Storage limits](#storage-limits)
+11. [Behind your own reverse proxy](#behind-your-own-reverse-proxy)
+12. [Updating](#updating)
+13. [Backups](#backups)
+14. [Moving to another box](#moving-to-another-box)
     - [Moving your server from a Mac to Unraid](#moving-your-server-from-a-mac-to-unraid)
-13. [Troubleshooting](#troubleshooting)
-14. [Check that the image is the signed one](#check-that-the-image-is-the-signed-one)
-15. [Automatic updates with `latest`](#automatic-updates-with-latest)
+15. [Troubleshooting](#troubleshooting)
+16. [Check that the image is the signed one](#check-that-the-image-is-the-signed-one)
+17. [Automatic updates with `latest`](#automatic-updates-with-latest)
 
 ---
 
@@ -87,28 +89,71 @@ right for almost everyone.**
 
 **Main settings:**
 
-| Field | Leave it as | What it is |
-|---|---|---|
-| **Name** | `skwod` | The container's name. The commands in this guide assume `skwod`. |
-| **Repository** | `ghcr.io/flayrlabs/skwod-server:68` | Where Unraid downloads the server from: one exact **build number**, signed by Skwod's public build system. It changes only when you change it (see [Updating](#updating)). Unraid itself never checks the signature: [check it once yourself](#check-that-the-image-is-the-signed-one). If you'd rather have Unraid offer each new release, see [Automatic updates with `latest`](#automatic-updates-with-latest). |
-| **Network Type** | `Bridge` | Keep **Bridge**. Skwod needs no other network: see [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call) for what goes wrong on another container's network. |
-| **Data** | `/mnt/user/appdata/skwod` | Where everything lives: the encrypted messages and attachments, and the keys that *are* your server's address. **Back this folder up** (see [Backups](#backups)). |
-| **Connection port (UDP)** | `47474` | The one port your friends' apps use for chat *and* calls. You don't need to forward it on your router. Forwarding it is optional and can make connections faster (see [step 9](#9-voice-and-video-calls)). |
-| **Admin page access** | `local` | Who can open the admin page. **local**: only the Unraid box itself, through an SSH tunnel (step 6). **lan**: any device on your home network, with the **Admin password**; the **WebUI** button then opens it. See [step 6](#6-open-the-admin-page). |
-| **Admin password** | empty | Optional with `local`, **required** with `lan`. At least 12 characters, and not a common password: a weak one is refused, and the log says why. You sign in with it instead of the one-time token. Only a scrambled (hashed) copy is kept. Change it here and **Apply** to replace it; clear it to turn it off. |
-| **Admin page port** | `127.0.0.1:3477` | With `local`, leave it: the admin page is published on the Unraid box itself only. With `lan`, change it to `3477` (delete the `127.0.0.1:` in front) so devices on your network can reach it. **Never forward this port on your router.** |
-| **Use public relays as a fallback** | `true` | A drop-down, `true` or `false`. If a friend's app can't connect directly (common behind home routers), traffic goes through a public relay. It's still end-to-end encrypted; the relay only sees IP addresses and timing. Setting `false` is more private, but some friends may not be able to connect at all. |
+The **Key** column is the name Unraid shows next to a field in Advanced View, and the name you
+type if you [add a field by hand](#updating-from-an-older-template).
 
-**Under "Show more settings"** (leave all of these alone unless you know you need the change):
+| Field | Key | Leave it as | What it is |
+|---|---|---|---|
+| **Name** | (Unraid) | `skwod` | The container's name. The commands in this guide assume `skwod`. |
+| **Repository** | (Unraid) | `ghcr.io/flayrlabs/skwod-server:68` | Where Unraid downloads the server from: one exact **build number**, signed by Skwod's public build system. It changes only when you change it (see [Updating](#updating)). Unraid itself never checks the signature: [check it once yourself](#check-that-the-image-is-the-signed-one). If you'd rather have Unraid offer each new release, see [Automatic updates with `latest`](#automatic-updates-with-latest). |
+| **Network Type** | (Unraid) | `Bridge` | Keep **Bridge**. Skwod needs no other network: see [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call) for what goes wrong on another container's network. |
+| **Data** | path `/data` | `/mnt/user/appdata/skwod` | Where everything lives: the encrypted messages and attachments, and the keys that *are* your server's address. **Back this folder up** (see [Backups](#backups)). |
+| **Connection port (UDP)** | port `47474`/udp | `47474` | The one port your friends' apps use for chat *and* calls. You don't need to forward it on your router. Forwarding it is optional and can make connections faster (see [step 9](#9-voice-and-video-calls)). |
+| **Admin page access** | `SKWOD_ADMIN_ACCESS` | `local` | Who can open the admin page. **local**: only the Unraid box itself, through an SSH tunnel (step 6). **lan**: any device on your home network, with the **Admin password**; the **WebUI** button then opens it. See [step 6](#6-open-the-admin-page). |
+| **Admin password** | `SKWOD_ADMIN_PASSWORD` | empty | Optional with `local`, **required** with `lan`. At least 12 characters, and not a common password: a weak one is refused, and the log says why. You sign in with it instead of the one-time token. Only a scrambled (hashed) copy is kept. Change it here and **Apply** to replace it; clear it to turn it off. |
+| **Admin page port** | port `3477`/tcp | `127.0.0.1:3477` | With `local`, leave it: the admin page is published on the Unraid box itself only. With `lan`, change it to `3477` (delete the `127.0.0.1:` in front) so devices on your network can reach it. **Never forward this port on your router.** |
+| **Use public relays as a fallback** | `SKWOD_PUBLIC_FALLBACK` | `true` | A drop-down, `true` or `false`. If a friend's app can't connect directly (common behind home routers), traffic goes through a public relay. It's still end-to-end encrypted; the relay only sees IP addresses and timing. Setting `false` is more private, but some friends may not be able to connect at all. |
+| **Largest file (MB)** | `SKWOD_MAX_UPLOAD_MB` | `100` | The largest **single file** (photo, video, any attachment) a member may send, in megabytes, from `1` to `1900`. The apps show this number and refuse a bigger file; the server refuses it too. See [Storage limits](#storage-limits). If the owner set a limit in the Mac app's hosting settings, that one wins until it is cleared there. |
+| **Attachment storage per member (MB)** | `SKWOD_BLOB_QUOTA_MB` | `5120` | How much attachment storage one member's account may use in total, in megabytes (`5120` is 5 GB). A member who reaches it has to delete messages with attachments before sending more. |
+| **Free disk space to keep (MB)** | `SKWOD_BLOB_FREE_FLOOR_MB` | `1024` | The server stops storing new attachments and messages while the drive that holds **Data** has less free space than this, in megabytes (`1024` is 1 GB), so Skwod can never fill the drive. It starts again by itself once space is free. |
 
-| Field | Default | What it is |
-|---|---|---|
-| **Admin page address** | `0.0.0.0:3477` | The admin page's address *inside* the container. Who may open it is decided by **Admin page access**, not by this. |
-| **Wait for Start button** | `true` | The server lets nobody in until **you** press **Start server**, so nobody can claim it before you. After that, it starts by itself every time. |
-| **P2P port** | `47474` | Must be the same number as **Connection port (UDP)**, on both its sides (Host Port and Container Port). If you change one, change all three. |
-| **Run as (uid:gid)** | `99:100` | The low-privilege user the server runs as (Unraid's usual `nobody:users`). |
-| **Find on local network** | `false` | `true` announces the server on your home network so phones there connect a little faster; they connect without it too. The announcement only leaves the container with Network Type **Host** (see [Network Type Host or br0](#network-type-host-or-br0)); the admin page stays local even then. |
-| **Add a device by QR** | `false` | `true` turns on [adding a device by QR code](#optional-turn-on-adding-a-device-by-qr-code). |
+**Under "Show more settings"** (leave all of these alone unless you know you need the change).
+An empty field means "the server's own default".
+
+| Field | Key | Default | What it is |
+|---|---|---|---|
+| **Find on local network** | `SKWOD_LOCAL_DISCOVERY` | `false` | `true` announces the server on your home network so phones there connect a little faster; they connect without it too. The announcement only leaves the container with Network Type **Host** (see [Network Type Host or br0](#network-type-host-or-br0)); the admin page stays local even then. |
+| **Add a device by QR** | `SKWOD_QR_PAIRING` | `false` | `true` turns on [adding a device by QR code](#optional-turn-on-adding-a-device-by-qr-code). |
+| **Admin page address** | `SKWOD_ADMIN_LISTEN` | `0.0.0.0:3477` | The admin page's address *inside* the container. Who may open it is decided by **Admin page access**, not by this. |
+| **Wait for Start button** | `SKWOD_WAIT_FOR_START` | `true` | The server lets nobody in until **you** press **Start server**, so nobody can claim it before you. After that, it starts by itself every time. |
+| **P2P port** | `SKWOD_P2P_PORT` | `47474` | Must be the same number as **Connection port (UDP)**, on both its sides (Host Port and Container Port). If you change one, change all three. |
+| **Run as (uid:gid)** | `SKWOD_RUN_AS` | `99:100` | The low-privilege user the server runs as (Unraid's usual `nobody:users`). |
+| **Message storage per member (MB)** | `SKWOD_MESSAGE_QUOTA_MB` | `512` | How much message storage (encrypted text, reactions and attachment descriptions, not the attachments themselves) one member's account may use, in megabytes. `0` = no limit. One message is at most 256 KB whatever this says. |
+| **Waiting sign-ups per invite** | `SKWOD_INVITE_PENDING_SIGNUPS` | `10` | How many people who signed up with the same invite may be waiting for your approval at once (minimum `1`). Approve or remove a waiting person to free a place. Invites themselves are made in the app ([step 8](#8-create-a-skwod-and-invite-friends)). |
+| **Sign-in lifetime when unused (seconds)** | `SKWOD_SESSION_TTL_SECS` | `2592000` | A member's sign-in ends this many seconds after its **last use** (`2592000` is 30 days; minimum `60`). Members who open the app now and then stay signed in. |
+| **Sign-in lifetime at most (seconds)** | `SKWOD_SESSION_MAX_SECS` | `31536000` | …and at the latest this many seconds after signing in, however active they are (`31536000` is 1 year; minimum `60`). |
+| **Admin page: extra names** | `SKWOD_ADMIN_HOSTS` | empty | Extra names the admin page may be opened by, separated by commas (for example `tower.example.org`). IP addresses, one-word names such as `tower`, and names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` always work without it. See [Troubleshooting](#troubleshooting). |
+| **Admin page: addresses treated as this box** | `SKWOD_ADMIN_LOCAL_PEERS` | empty | IP addresses or ranges (CIDR), separated by commas, that the admin page treats like the Unraid box itself: they may see the owner setup link, and their password attempts are counted apart from the rest of the network. The page is plain HTTP, so name only your own computer (for example `192.168.1.20`). See [Troubleshooting](#troubleshooting). |
+| **Push gateway hosts** | `SKWOD_PUSH_GATEWAYS` | empty | The host names the server may call to wake members' phones, separated by commas (for example `push.example.org`), reached over https. Empty uses the gateway built in to the image; an image built without one lets the owner's own app decide. Only for people who run their own gateway ([PUSH.md](PUSH.md)). |
+| **Require device-bound sign-ins** | `SKWOD_REQUIRE_BOUND_SESSIONS` | `true` | A sign-in must prove which installed app it comes from before it can do anything but link, restore or bind a device. `false` is a temporary way out for members whose apps are older than build 45 and can't update yet. |
+| **Require device-signed requests** | `SKWOD_REQUIRE_DEVICE_PROOFS` | `true` | Clearing a channel, clearing, purging or deleting a skwod and changing the call server need a request signed by the member's own device. `false` accepts unsigned requests again (apps older than build 45). |
+| **Connection check interval (seconds)** | `SKWOD_WS_PING_SECS` | `20` | How often the server checks that each open app connection is still there, in seconds (`1` to `120`). A connection silent for about two and a half intervals is closed, and that phone gets its notifications by push again. |
+| **Delivery answer time (milliseconds)** | `SKWOD_WS_ACK_MS` | `3000` | How long an open app connection has to confirm it received a message or a call before the phone is woken by push anyway, in milliseconds (`1000` to `30000`). |
+| **Sign-in recheck interval (seconds)** | `SKWOD_WS_SESSION_RECHECK_SECS` | `60` | How often the server checks that the sign-in behind each open app connection is still valid (not signed out or removed), in seconds (`1` to `600`). |
+| **Advertised address (ip:port)** | `SKWOD_P2P_EXTERNAL_ADDR` | empty | Only with a fixed public IP address and **Connection port (UDP)** forwarded on your router: that address and port, for example `203.0.113.7:47474` (several separated by commas). It must be a numeric IP address and a port: anything else stops the server from starting. Empty lets the server find its own address. |
+| **Connection troubleshooting log** | `SKWOD_P2P_DEBUG` | `0` | `1` writes the connection layer's detailed log, which includes the IP addresses of your members and of relays. Use it only while you look for a connection problem, set it back to `0`, and remove those lines before you share a log. |
+| **Reverse proxy: public address** | `SKWOD_PUBLIC_URL` | empty | Only if you also serve Skwod through your own HTTPS reverse proxy: the public address or addresses, separated by commas (for example `chat.example.org`). See [Behind your own reverse proxy](#behind-your-own-reverse-proxy). |
+| **Reverse proxy: trusted proxies** | `SKWOD_TRUSTED_PROXIES` | empty | Only with your own reverse proxy: its IP address or range (CIDR), several separated by commas, so the server believes the visitor address the proxy passes on (`X-Forwarded-For`). Nothing is trusted by default. |
+| **Turn off connecting by key (P2P)** | `SKWOD_NO_P2P` | `false` | `true` stops the server from answering on **Connection port (UDP)**: nobody can reach it by its key, invite links stop working, and calls through the built-in call server stop. Only for a server reached purely through your own HTTPS reverse proxy. |
+| **Turn off the built-in call server** | `SKWOD_NO_MANAGED_LIVEKIT` | `false` | `true` doesn't start the voice and video server inside the container. Calls then work only if the owner saved another call server in the app ([step 9](#9-voice-and-video-calls)). |
+| **External call server UDP address** | `SKWOD_LIVEKIT_UDP_ADDR` | empty | Only when the owner saved a separate LiveKit server on your private network that sits behind a port mapping: the `ip:port` where this container reaches that server's UDP port. The built-in call server never needs it. |
+
+**What is not a setting.** People look for these; the server has no switch for them:
+
+- **Call ports and TURN.** The call server runs inside the container on its loopback address and
+  calls travel through **Connection port (UDP)**. There is no UDP or TCP port range to open and
+  no TURN server to set up ([step 9](#9-voice-and-video-calls)).
+- **The API port (3000).** The template doesn't publish it: apps reach the server by its key.
+  It is only for [your own reverse proxy](#behind-your-own-reverse-proxy).
+- **A domain.** Not needed. **Reverse proxy: public address** is the only place one goes.
+- **How long things are kept.** There is no retention setting. What the server forgets by
+  itself (undelivered mail after 30 days, used-up invites after 7 days, and so on) is fixed:
+  see [What the server stores, and for how long](SECURITY.md#what-the-server-stores-and-for-how-long).
+- **Logging.** The log level is fixed and the log never holds members' IP addresses, except
+  with **Connection troubleshooting log**. Its size is set in **Extra Parameters** (below).
+- **Open sign-up.** The template has no field for it: people join with an invite you made.
+- **Your own Apple or Google push keys** (`APNS_*`, `FCM_*`). The server can read them, but
+  they are secrets and no published app uses that mode, so the template has no fields for them.
 
 **Extra Parameters** (advanced view): **don't change these.** They are the safety settings:
 
@@ -128,7 +173,8 @@ right for almost everyone.**
 
 **Which settings to choose before Apply:** whether you want the admin page on your home network
 (**Admin page access** `lan` plus an **Admin password**, and **Admin page port** `3477`), public
-relays, and adding devices by QR. Your skwods' names and who may join are chosen later, in the app:
+relays, and adding devices by QR, and how large a file your friends may send
+(**Largest file (MB)**; [Storage limits](#storage-limits)). Your skwods' names and who may join are chosen later, in the app:
 skwod names are end-to-end encrypted, so the server never sees them, and every invite the admin
 page makes needs your approval in the app.
 
@@ -373,6 +419,50 @@ internet. Calls travel through the same encrypted connection as chat, over the o
   as the owner → **Server settings** → **Use the built-in call server**. Only the owner can,
   from their own device.
 
+## Storage limits
+
+Three fields on the main form decide how much your friends can store. All are in megabytes
+(1024 MB is 1 GB), and all take effect after **Apply** (the container restarts).
+
+| You want | Change |
+|---|---|
+| Bigger videos or files | **Largest file (MB)**, up to `1900`. Raise **Attachment storage per member (MB)** too if one file would no longer fit in it. |
+| More (or less) room per person | **Attachment storage per member (MB)**. Everybody gets the same amount. |
+| More room left for your other shares | **Free disk space to keep (MB)**. Below it, nothing new is stored until space is free again. |
+
+- A member who sends a file that is too large, or whose storage is full, is told so by the app.
+- Text has its own, separate allowance: **Message storage per member (MB)** under *Show more
+  settings*.
+- The **Mac app** can also set the largest file (the owner's **Profile → Hosting settings**). A
+  value set there is stored on the server and **wins over this field** until it's cleared there.
+- Sending a file of several hundred megabytes from a phone through a public relay was **not**
+  tested.
+
+## Behind your own reverse proxy
+
+**You don't need this.** Friends reach your server by its key, and that is the setup this guide
+and the template are made for. This section is for people who already run a reverse proxy with
+their own domain and HTTPS certificate (SWAG, Nginx Proxy Manager, Caddy) and want Skwod to
+answer at an `https://` address **as well**. It was **not** tried on a real Unraid box.
+
+1. The server's API listens on port **3000** inside the container, in plain HTTP. Let only your
+   proxy reach it, and never publish 3000 to your network or forward it on your router.
+   - A proxy that runs on the Unraid box's own network (Network Type Host): **Add another Path,
+     Port, Variable, Label or Device**, Config Type `Port`, Container Port `3000`, Host Port
+     `127.0.0.1:3000` (paste it; the box only lets you type digits), TCP.
+   - A proxy in a container of its own (the usual SWAG or Nginx Proxy Manager setup) can't reach
+     `127.0.0.1` of the Unraid box. It has to share a Docker network with Skwod and use the
+     container's address there, port 3000, with no published port at all.
+2. Point the proxy at it, with HTTPS and WebSocket support on.
+3. Under *Show more settings*, set **Reverse proxy: public address** to the name the proxy serves
+   (for example `chat.example.org`) and **Reverse proxy: trusted proxies** to the address the
+   proxy's requests arrive from.
+4. Leave **Turn off connecting by key (P2P)** on `false`: calls through the built-in call
+   server travel over the key connection.
+
+[SELF-HOSTING.md](SELF-HOSTING.md#5-a-vps-always-on-your-own-domain) shows a complete
+reverse-proxy setup (on a VPS, with Caddy).
+
 ## Updating
 
 **Back up first**, every time: make the encrypted backup under [Backups](#backups).
@@ -452,10 +542,18 @@ itself. Two things changed in December 2026:
     [Voice calls not working](#voice-calls-not-working-the-host-didnt-open-the-call), step 2),
     and keep the `-p` then.
 
-The new form fields (**Admin page access**, **Admin password**) aren't in an older install's form.
-To use them, add them with **Add another Path, Port, Variable, Label or Device** (Config Type
-`Variable`; Key `SKWOD_ADMIN_ACCESS` with value `lan`, and Key `SKWOD_ADMIN_PASSWORD`), or install
-the template again from the Apps tab (or step 2) under the same name and data folder.
+The new form fields aren't in an older install's form: **Admin page access** and **Admin password**
+(2 December 2026), and **Largest file (MB)**, the two other storage limits and everything else
+added on 8 December 2026. Nothing is lost without them: the server uses its own defaults, the
+ones in [the tables in step 3](#3-check-the-settings-mostly-leave-the-defaults). To change one,
+either:
+
+- add just that field: **Add another Path, Port, Variable, Label or Device**, Config Type
+  `Variable`, **Key** from the table's Key column (for example `SKWOD_MAX_UPLOAD_MB`), **Value**
+  what you want (for example `250`), then **Add** and **Apply**; or
+- get the whole new form: download the template again (step 2, the `curl` line), then Docker
+  tab → **Add Container** → Template **skwod**, with the same **Name** and **Data** folder as
+  before. Check **Repository** and anything you had changed, then **Apply**.
 
 Your data, address and invites stay the same either way.
 
@@ -677,13 +775,15 @@ password is missing or too weak, and the page stayed local.
 
 **The page says *"open this page by the server's address or local name"*.** You opened it by a
 name that looks like an internet name (for example a DNS name of your own domain). Use the IP
-address or the `tower` / `tower.local` name, or add that name to a variable `SKWOD_ADMIN_HOSTS`.
+address or the `tower` / `tower.local` name, or put that name in **Admin page: extra names**
+under *Show more settings* (on an older install: add a variable with Key `SKWOD_ADMIN_HOSTS`).
 
 **Signing in says *"busy, try again shortly"*, or takes a long time (with `lan`).** After many wrong
 passwords from your network, Skwod checks passwords slowly, one at a time, and turns extra
 attempts away. Someone (or something) on your network is guessing. To get in right away: either
-add a variable `SKWOD_ADMIN_LOCAL_PEERS` with **your own computer's** IP address (for example
-`192.168.1.20`), which gets its own, separate allowance, and **Apply**; or switch **Admin page
+put **your own computer's** IP address (for example `192.168.1.20`) in **Admin page: addresses
+treated as this box** under *Show more settings* (on an older install: add a variable with Key
+`SKWOD_ADMIN_LOCAL_PEERS`), which gets its own, separate allowance, and **Apply**; or switch **Admin page
 access** to `local` (and the port back to `127.0.0.1:3477`), **Apply**, and use the SSH tunnel
 and the new one-time token from the log (step 5). Then find the guessing device.
 

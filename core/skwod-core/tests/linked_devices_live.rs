@@ -69,9 +69,10 @@ async fn start() -> Option<ServerGuard> {
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
         .arg(dir.path())
-        // A throwaway test instance: open signup is asked for explicitly (`skwod run` otherwise
-        // auto-initializes a fresh volume behind a join code), and no p2p endpoint is needed.
-        .env("SKWOD_OPEN_SIGNUP", "1")
+        // A throwaway test instance with no owner and no gate, which only a debug build of the
+        // server gives (`skwod run` otherwise auto-initializes a fresh volume behind a join
+        // code), and no p2p endpoint is needed.
+        .env("SKWOD_DEV_NO_OWNER", "1")
         .env("SKWOD_NO_P2P", "true")
         .env("SKWOD_QR_PAIRING", "1")
         .spawn()
@@ -357,7 +358,7 @@ async fn start_p2p() -> Option<P2pServer> {
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
         .arg(dir.path())
-        .env("SKWOD_OPEN_SIGNUP", "1")
+        .env("SKWOD_DEV_NO_OWNER", "1")
         .env("SKWOD_QR_PAIRING", "1")
         .env("SKWOD_PUBLIC_FALLBACK", "false")
         .env("SKWOD_P2P_PORT", udp.to_string())

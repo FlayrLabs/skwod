@@ -78,7 +78,8 @@ bootstrap nodes (`router.bittorrent.com` and others, `relay.pkarr.org` among the
 not a relay), whose names are resolved through the system's DNS. Whoever runs that DNS or the network
 sees that BitTorrent's DHT is used, not which skwod.
 
-Other switches: `--no-p2p`, `--local-discovery`, `--admin-listen`, `--wait-for-start`, `SKWOD_NO_MANAGED_LIVEKIT=1`, `SKWOD_TRUSTED_PROXIES`, `SKWOD_OPEN_SIGNUP=1`, `SKWOD_LIVEKIT_BIN`,
+Other switches: `--no-p2p`, `--local-discovery`, `--admin-listen`, `--wait-for-start`, `SKWOD_NO_MANAGED_LIVEKIT=1`, `SKWOD_TRUSTED_PROXIES`, `SKWOD_OPEN_SIGNUP=1` (accounts without an invite, but only once the owner has signed up with the
+owner setup code; see `docs/SELF-HOSTING.md`), `SKWOD_LIVEKIT_BIN`,
 `SKWOD_LIVEKIT_UDP_ADDR`, `SKWOD_P2P_DEBUG=1` (lifts the address-free logging — troubleshooting only).
 
 ## Who can see which IP

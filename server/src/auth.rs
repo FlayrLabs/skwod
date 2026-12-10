@@ -8,8 +8,9 @@
 //!   outlives a year without the password. `POST /api/auth/rotate` swaps the token for a fresh
 //!   one (same sign-in, same absolute limit); clients do that every week or so, so a token
 //!   copied out of a backup stops working soon after.
-//! - Join-code gating (see `join.rs`): required once the instance is initialized via `skwod init`;
-//!   open signup on a fresh instance. Payment is not a server concern (mobile = store IAP).
+//! - Join-code gating (see `join.rs`): the first account needs the owner setup code, everyone
+//!   after it an invite (or nothing, if the host set `SKWOD_OPEN_SIGNUP`). Payment is not a
+//!   server concern (mobile = store IAP).
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -391,7 +392,8 @@ pub struct SignupRequest {
     pub username: String,
     pub password: String,
     /// Join code (admin setup code or a server invite). Required once the instance is initialized
-    /// (ADR-003); the very first signup on a fresh instance is allowed without one.
+    /// (ADR-003), which `skwod run` does to a fresh volume itself: the first signup presents the
+    /// owner setup code. Not required after that if the host set `SKWOD_OPEN_SIGNUP`.
     pub join_code: Option<String>,
 }
 
@@ -719,8 +721,9 @@ async fn signup(
     if req.password.len() > MAX_PASSWORD {
         return Err(ApiError::BadRequest("password too long"));
     }
-    // Join-code gate (ADR-003): required once the instance is initialized. We track HOW the code
-    // validated so a bootstrap (admin_setup_code) signup can claim instance ownership below.
+    // Join-code gate (ADR-003): required once the instance is initialized, except that with
+    // `SKWOD_OPEN_SIGNUP` it stops being required when the owner exists (never before). We track
+    // HOW the code validated so a bootstrap (admin_setup_code) signup can claim ownership below.
     let mut is_bootstrap = false;
     let mut invite_code = None;
     if crate::join::signup_requires_code(&state).await? {
@@ -729,6 +732,12 @@ async fn signup(
             crate::join::JoinAuth::Bootstrap => is_bootstrap = true,
             crate::join::JoinAuth::Invite => invite_code = Some(code),
             crate::join::JoinAuth::Invalid => return Err(ApiError::Forbidden),
+        }
+    } else if let Some(code) = req.join_code.as_deref() {
+        // Open signup takes accounts without a code, but the owner's spent setup code is still
+        // refused: a leaked one is dead once the owner exists, whatever the host has set.
+        if crate::join::is_spent_setup_code(&state, code).await? {
+            return Err(ApiError::Forbidden);
         }
     }
     // A name the instance owner banned (`delete_user`, `?ban=1`) is not available again.

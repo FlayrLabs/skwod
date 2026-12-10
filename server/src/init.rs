@@ -125,8 +125,6 @@ pub enum Bootstrap {
     /// deployment). Left untouched — locking it retroactively would hand ownership to whoever
     /// reads the log first — but it must be called out loudly.
     LegacyOpen,
-    /// Open signup explicitly requested with `SKWOD_OPEN_SIGNUP=1` (dev / hosted-with-own-gate).
-    OpenByChoice,
 }
 
 /// Make sure a freshly created instance is never left ownerless with open signup.
@@ -134,6 +132,10 @@ pub enum Bootstrap {
 /// `skwod run` on an empty data volume (the Dockerfile `CMD`, or anyone skipping `skwod init`)
 /// used to serve an instance where the first stranger to find it could sign up — and nobody
 /// could ever become owner. Now `run` initializes it itself, exactly like `init` does.
+///
+/// `SKWOD_OPEN_SIGNUP` does not change this (it did before build 72, and such a server never got
+/// an owner): a fresh volume always gets the owner setup code, and open signup starts to apply
+/// only once the owner has signed up with it (`join::signup_requires_code`).
 pub async fn ensure_initialized(pool: &crate::state::Db) -> Result<Bootstrap, sqlx::Error> {
     let has_code: i64 = sqlx::query_scalar(
         "SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM instance_secrets WHERE name IN ('admin_setup_code', 'owner_user_id')) THEN 1 ELSE 0 END AS BIGINT)",
@@ -149,9 +151,6 @@ pub async fn ensure_initialized(pool: &crate::state::Db) -> Result<Bootstrap, sq
             .await?;
     if has_users == 1 {
         return Ok(Bootstrap::LegacyOpen);
-    }
-    if std::env::var("SKWOD_OPEN_SIGNUP").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
-        return Ok(Bootstrap::OpenByChoice);
     }
     let join_code = generate_join_code();
     store_admin_code_hash(pool, &join_code).await?;

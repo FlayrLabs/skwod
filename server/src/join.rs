@@ -10,7 +10,15 @@
 //! - Everyone after the owner must present a **server invite**: expiring, use-limited, and
 //!   revocable (see the `invites` table). Invites default to a 7-day expiry when the host doesn't
 //!   set one, so a code that leaks doesn't work indefinitely.
-//! - A never-initialized (dev/test) instance allows open signup.
+//! - `SKWOD_OPEN_SIGNUP` (off by default) drops the invite requirement, and nothing else: it
+//!   applies only once ownership is claimed, so it can neither leave a server without an owner
+//!   nor let a stranger in before the owner. Accounts made that way are ordinary accounts: like
+//!   one made with an approval invite they start in the waiting room (`admission.rs`), until
+//!   they join a skwod with an invite or the owner lets them create one.
+//! - A never-initialized instance (no setup code was ever stored: the in-process test harness,
+//!   or a deployment from before auto-init that already had accounts) allows open signup.
+//!   `skwod run` never creates one: a fresh volume always gets a setup code. (The one exception
+//!   is a debug build started with `SKWOD_DEV_NO_OWNER=1`, for the live tests.)
 
 use sha2::{Digest, Sha256};
 
@@ -186,15 +194,24 @@ pub async fn invite_waiting(db: &crate::state::Db, server_id: &str) -> Result<Ve
     .await?)
 }
 
-/// Whether this instance requires a join code at signup. The signal is that the operator ran
-/// `skwod init` (which sets `admin_setup_code`) — that's a deployed instance where invitation
-/// should be enforced. A dev/test instance that was never initialized allows open signup.
+/// Whether a signup must present a join code right now.
+///
+/// - Never initialized (no `admin_setup_code`): no. `skwod run` and `skwod init` always store
+///   one on a fresh volume, so this is a test harness (in-process, or a debug build started with
+///   `SKWOD_DEV_NO_OWNER=1`), or a deployment from before auto-init that already had accounts
+///   (`init::Bootstrap::LegacyOpen`, left as it was).
+/// - Initialized, no owner yet: yes, always. Only the owner setup code is accepted, and
+///   `SKWOD_OPEN_SIGNUP` changes nothing, so the first account is the owner's.
+/// - Owner claimed: yes (an invite), unless the host turned on `SKWOD_OPEN_SIGNUP`.
 pub async fn signup_requires_code(state: &AppState) -> Result<bool, ApiError> {
     let has_admin: i64 =
         sqlx::query_scalar("SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM instance_secrets WHERE name = 'admin_setup_code') THEN 1 ELSE 0 END AS BIGINT)")
             .fetch_one(&state.db)
             .await?;
-    Ok(has_admin == 1)
+    if has_admin != 1 {
+        return Ok(false);
+    }
+    Ok(!(state.open_signup && owner_claimed(state).await?))
 }
 
 /// Constant-time byte comparison, so join-code checks don't leak via timing.

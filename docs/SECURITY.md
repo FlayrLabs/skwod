@@ -1288,7 +1288,11 @@ What the server can still tell about channel traffic, beyond the routing metadat
   160-byte buckets before encryption (`skwod-crypto/src/padding.rs`, applied in `store.rs` to both
   the sealed-sender and the sender-key path), so a length reveals a bucket, not a message length.
 - **What a sent file says about itself (sender's choice, audit L32).** Photos and videos are
-  re-encoded or scrubbed before they leave. Any other file (a PDF, a document, an archive) is
+  re-encoded or scrubbed before they leave. One that can't be (a format the app does not
+  rewrite, a damaged file) is not sent unless the sender, asked for that one send, says to send
+  the original as a plain file — then it goes like any other file, with whatever it records
+  (place, device, tags). A folder is sent as a zip of its files, which are not cleaned either.
+  Any other file (a PDF, a document, an archive) is
   sent as it is: its name, and whatever its own format records inside it (author, software,
   edit history), go to the recipients — inside the encryption, so never to the host.
 - **That a message has attachments, how many, and their sizes.** A channel send names the blob
@@ -1821,6 +1825,11 @@ channel keys follow the readers list as described above.
   axum's defaults, 64 MiB a message, from any signed-in account (audit 2026-12-03, M4).
 - **Invites are used up by signups.** One account per use; and at most
   `SKWOD_INVITE_PENDING_SIGNUPS` (10) accounts created with one invite may be unadmitted at once.
+- **The first account is the owner's.** A fresh volume always gets the one-time owner setup
+  code, and until it has been used no other signup is accepted. `SKWOD_OPEN_SIGNUP` (off by
+  default) drops the invite requirement only after that, and the accounts it lets in start in
+  the waiting room like any other. Until build 72 that setting made a fresh server skip the
+  setup code, so it never had an owner and the first stranger to find it got an account.
 - **Lookup, conversations and keys need a relationship**: a shared server, or a conversation in
   which both sides have written. A conversation row alone proves nothing. The one exception is
   whoever decides on a pending join request, who may look up and fetch the keys of the

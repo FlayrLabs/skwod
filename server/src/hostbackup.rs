@@ -963,6 +963,32 @@ pub async fn copy_before_migrating(data: &Path, latest: i64) -> Result<Option<Pa
     Ok(Some(dest))
 }
 
+/// A copy of the database before the record of an applied migration is rewritten (build 72's
+/// 0025, `main.rs`), in place of [`copy_before_migrating`]'s. Only when the record really is
+/// `version` with `checksum`.
+pub async fn copy_before_rewriting(data: &Path, version: i64, checksum: &[u8]) -> Result<Option<PathBuf>, BackupError> {
+    let db = data.join(DB_FILE);
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let pool = sqlite_one(&db, false).await?;
+    let found: Option<Vec<u8>> = sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+        .bind(version)
+        .fetch_optional(&pool)
+        .await
+        .unwrap_or(None);
+    pool.close().await;
+    if found.as_deref() != Some(checksum) {
+        return Ok(None);
+    }
+    let dir = data.join(SNAPSHOT_DIR);
+    ensure_private_dir(&dir)?;
+    let dest = dir.join(format!("pre-migrate-v{version:04}-rewrite-{}.db", day_of(crate::state::now_ms())));
+    copy_database(&db, &dest).await?;
+    prune(&dir, "pre-migrate-", PRE_MIGRATE_KEPT);
+    Ok(Some(dest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

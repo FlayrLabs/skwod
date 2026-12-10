@@ -209,14 +209,24 @@ impl From<skwod_sync::ClientError> for CoreError {
     }
 }
 
-/// A cached (decrypted) message crossing the FFI boundary.
+/// A role on a server: its decrypted name (None without the space key), permission bits, and
+/// (0.56.3) where it ranks and its color.
 #[derive(Debug, uniffi::Record)]
 pub struct RoleInfo {
     pub role_id: String,
     pub name: Option<String>,
     pub permissions: i64,
     pub is_default: bool,
+    /// Higher outranks lower; members without a role rank 0. Acting on a member or a role (kick,
+    /// ban, assigning, editing) needs a strictly higher rank. The default role is 0.
+    #[uniffi(default = 0)]
+    pub position: i64,
+    /// `#rrggbb`, or None.
+    #[uniffi(default = None)]
+    pub color: Option<String>,
 }
+
+/// A cached (decrypted) message crossing the FFI boundary.
 
 #[derive(Debug, uniffi::Record)]
 pub struct Message {
@@ -1940,8 +1950,43 @@ impl SkwodClient {
         let roles = self.engine.lock().await.list_roles(&server_id).await?;
         Ok(roles
             .into_iter()
-            .map(|r| RoleInfo { role_id: r.role_id, name: r.name, permissions: r.permissions, is_default: r.is_default })
+            .map(|r| RoleInfo { role_id: r.role_id, name: r.name, permissions: r.permissions, is_default: r.is_default, position: r.position, color: r.color })
             .collect())
+    }
+
+    /// Change a role (0.56.3): rename it (sealed under the space key), set its permission bits,
+    /// its color (`#rrggbb`) or its position. `None` leaves that part unchanged. Needs Manage
+    /// Roles, and the host's ceiling and rank rules: never a bit you do not hold, never a role at
+    /// or above your own rank, never a position at or above it. Members' apps hear
+    /// `roles_changed` on the server's topic.
+    pub async fn update_role(
+        &self,
+        server_id: String,
+        role_id: String,
+        name: Option<String>,
+        permissions: Option<i64>,
+        color: Option<String>,
+        position: Option<i64>,
+    ) -> Result<(), CoreError> {
+        self.engine
+            .lock()
+            .await
+            .update_role(&server_id, &role_id, name.as_deref(), permissions, color.as_deref(), position)
+            .await?;
+        Ok(())
+    }
+
+    /// Rename a channel (0.56.3). Needs Manage Channels and Read Messages in that channel. Returns
+    /// the name as stored (trimmed). Members' apps hear `channels_changed`.
+    pub async fn rename_channel(&self, server_id: String, channel_id: String, name: String) -> Result<String, CoreError> {
+        Ok(self.engine.lock().await.rename_channel(&server_id, &channel_id, &name).await?)
+    }
+
+    /// Delete a channel and all its messages, for everyone (0.56.3). Same permission as
+    /// `rename_channel`. Members' apps hear `channels_changed`.
+    pub async fn delete_channel(&self, channel_id: String) -> Result<(), CoreError> {
+        self.engine.lock().await.delete_channel(&channel_id).await?;
+        Ok(())
     }
 
     /// Delete a role.

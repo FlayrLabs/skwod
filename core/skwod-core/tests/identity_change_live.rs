@@ -64,7 +64,7 @@ async fn start() -> Option<ServerGuard> {
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
         .arg(dir.path())
-        .env("SKWOD_OPEN_SIGNUP", "1")
+        .env("SKWOD_DEV_NO_OWNER", "1")
         .env("SKWOD_NO_P2P", "true")
         .env("SKWOD_BLOB_FREE_FLOOR_MB", "0")
         .spawn()

@@ -48,7 +48,9 @@ new_bin="$(bin_for "$here")"
 [[ -x "$old_bin" && -x "$new_bin" ]] || { echo "could not build the test binaries"; exit 1; }
 
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-SKWOD_OPEN_SIGNUP=1 SKWOD_NO_P2P=true SKWOD_BLOB_FREE_FLOOR_MB=0 \
+# No owner, no gate: SKWOD_OPEN_SIGNUP on a server older than build 72, SKWOD_DEV_NO_OWNER (debug
+# builds) from then on. Each ignores the other.
+SKWOD_OPEN_SIGNUP=1 SKWOD_DEV_NO_OWNER=1 SKWOD_NO_P2P=true SKWOD_BLOB_FREE_FLOOR_MB=0 \
   "$old_server" run --listen "127.0.0.1:$port" --admin-listen off --data "$work/data" >"$work/server.log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 600); do curl -sf "http://127.0.0.1:$port/health" >/dev/null && break; sleep 0.1; done

@@ -114,6 +114,14 @@ pub struct AppState {
     /// How many accounts created with one invite may be unadmitted at once
     /// (`SKWOD_INVITE_PENDING_SIGNUPS`, default 10). See `join.rs`.
     pub invite_pending_signups: i64,
+    /// `SKWOD_OPEN_SIGNUP`: accounts may be created without an invite, but only once the
+    /// server has its owner. Until then the owner setup code is the only way in, whatever this
+    /// says (`join::signup_requires_code`). Read once at startup. Off by default.
+    pub open_signup: bool,
+    /// `SKWOD_DEV_NO_OWNER=1`, **debug builds only** (a release build cannot turn it on): `run`
+    /// does not give a fresh volume its owner setup code, so the instance has no owner and no
+    /// gate at all. The live tests of `core/` start such a server; nothing else should.
+    pub dev_no_owner: bool,
     /// How large ONE file may be, in bytes (`limits.rs`): `SKWOD_MAX_UPLOAD_MB`, default 100 MB,
     /// replaced by what the instance owner set from the app. Shared, so a change by the owner
     /// applies to every request at once.
@@ -197,6 +205,8 @@ impl AppState {
             require_device_proofs: env_on_by_default("SKWOD_REQUIRE_DEVICE_PROOFS"),
             qr_pairing: env_off_by_default("SKWOD_QR_PAIRING"),
             require_bound_sessions: env_on_by_default("SKWOD_REQUIRE_BOUND_SESSIONS"),
+            open_signup: env_off_by_default("SKWOD_OPEN_SIGNUP"),
+            dev_no_owner: cfg!(debug_assertions) && std::env::var("SKWOD_DEV_NO_OWNER").is_ok_and(|v| v == "1"),
             invite_pending_signups: env_num::<i64>("SKWOD_INVITE_PENDING_SIGNUPS").unwrap_or(crate::join::DEFAULT_INVITE_PENDING_SIGNUPS).max(1),
             session_ttl_ms: env_num::<i64>("SKWOD_SESSION_TTL_SECS").unwrap_or(30 * 24 * 60 * 60).max(60) * 1000,
             session_max_ms: env_num::<i64>("SKWOD_SESSION_MAX_SECS").unwrap_or(365 * 24 * 60 * 60).max(60) * 1000,

@@ -115,6 +115,33 @@ impl HostControl {
         crate::p2p::node_id(&self.data).ok()
     }
 
+    /// The first step of [`Self::start`]: never serve a fresh volume without an owner on the
+    /// way (see `init::ensure_initialized`). Returns the owner setup code if this call made one.
+    ///
+    /// `SKWOD_OPEN_SIGNUP` does not change what happens here: the code is made all the same,
+    /// and the setting applies once the owner has signed up (`join::signup_requires_code`).
+    /// Only a debug build started with `SKWOD_DEV_NO_OWNER=1` skips it (`AppState::dev_no_owner`).
+    pub(crate) async fn bootstrap(&self) -> Result<Option<String>, String> {
+        if self.state.dev_no_owner {
+            tracing::warn!("SKWOD_DEV_NO_OWNER is set (debug build): a fresh instance gets NO owner setup code, has no owner and takes any signup. For tests only");
+            return Ok(None);
+        }
+        let found = crate::init::ensure_initialized(&self.state.db).await.map_err(|e| format!("bootstrap check failed: {e}"))?;
+        if found == Bootstrap::LegacyOpen {
+            tracing::warn!("this instance has accounts but was never initialized: SIGNUP IS OPEN and it has no owner. Run `skwod init --data <dir>` to gate it.");
+        } else if self.state.open_signup {
+            if self.owner_claimed().await {
+                tracing::warn!("SKWOD_OPEN_SIGNUP is set and this server has its owner: anyone who can reach it can create an account without an invite");
+            } else {
+                tracing::warn!("SKWOD_OPEN_SIGNUP is set: it will apply once the owner has signed up with the owner setup code. Until then nobody else can create an account");
+            }
+        }
+        Ok(match found {
+            Bootstrap::AutoInitialized { join_code } => Some(join_code),
+            Bootstrap::Initialized | Bootstrap::LegacyOpen => None,
+        })
+    }
+
     /// Start hosting. Idempotent. Returns the owner setup code if this call created one.
     pub async fn start(&self) -> Result<Option<String>, String> {
         let mut running = self.running.lock().await;
@@ -126,22 +153,13 @@ impl HostControl {
             s.problem = None;
         });
 
-        // Never serve a fresh volume ownerless with open signup (see `init::ensure_initialized`).
-        let mut fresh_code = None;
-        match crate::init::ensure_initialized(&self.state.db).await {
-            Ok(Bootstrap::AutoInitialized { join_code }) => fresh_code = Some(join_code),
-            Ok(Bootstrap::LegacyOpen) => {
-                tracing::warn!("this instance has accounts but was never initialized: SIGNUP IS OPEN and it has no owner. Run `skwod init --data <dir>` to gate it.");
-            }
-            Ok(Bootstrap::OpenByChoice) => {
-                tracing::warn!("SKWOD_OPEN_SIGNUP is set: anyone who can reach this instance can create an account");
-            }
-            Ok(Bootstrap::Initialized) => {}
+        let fresh_code = match self.bootstrap().await {
+            Ok(code) => code,
             Err(e) => {
                 self.set(|s| s.phase = Phase::Stopped);
-                return Err(format!("bootstrap check failed: {e}"));
+                return Err(e);
             }
-        }
+        };
         if let Some(code) = &fresh_code {
             self.set(|s| s.setup_code = Some(code.clone()));
         }

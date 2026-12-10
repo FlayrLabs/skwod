@@ -87,6 +87,13 @@ fn key(c: char) -> String {
     std::iter::repeat_n(c, 64).collect()
 }
 
+/// A fresh random password: none is written into new tests.
+fn generated_password() -> String {
+    let mut b = [0u8; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").unwrap(), &mut b).unwrap();
+    hex::encode(b)
+}
+
 struct World {
     server: ServerGuard,
     _caches: tempfile::TempDir,
@@ -94,6 +101,7 @@ struct World {
     alice_token: String,
     bob: String,
     bob_token: String,
+    bob_password: String,
     /// Alice's phone (the owner's first device), her Mac (linked), Bob's phone.
     phone: std::sync::Arc<SkwodClient>,
     mac: std::sync::Arc<SkwodClient>,
@@ -125,7 +133,8 @@ async fn world_on(server: ServerGuard) -> World {
     let caches = tempfile::tempdir().unwrap();
     let path = |n: &str| caches.path().join(n).to_string_lossy().to_string();
     let a = ApiClient::new(&server.base).signup("alice", "password123").await.expect("signup alice");
-    let b = ApiClient::new(&server.base).signup("bobby", "password123").await.expect("signup bob");
+    let bob_password = generated_password();
+    let b = ApiClient::new(&server.base).signup("bobby", &bob_password).await.expect("signup bob");
 
     // The phone's own session: the one its device binds (a session bound to no device is
     // refused once the account has one), and the one the raw uploads below go out on.
@@ -149,7 +158,7 @@ async fn world_on(server: ServerGuard) -> World {
     mac.process_control_inbox(a.user_id.clone()).await.unwrap();
 
     // Bob: joins with an approval-required code, Alice lets him in.
-    let bob_token = fresh_token(&server.base.clone(), "bobby", "password123").await;
+    let bob_token = fresh_token(&server.base.clone(), "bobby", &bob_password).await;
     let bobs = SkwodClient::new(server.base.clone(), bob_token.clone());
     bobs.attach_cache(path("bob.sqlite3"), key('c')).await.unwrap();
     bobs.register_device().await.expect("register bob");
@@ -165,6 +174,7 @@ async fn world_on(server: ServerGuard) -> World {
         alice_token: phone_token,
         bob: b.user_id,
         bob_token,
+        bob_password,
         phone,
         mac,
         bobs,
@@ -603,7 +613,7 @@ async fn a_member_with_manage_channels_creates_working_channels_through_the_core
     let names = |rows: Vec<skwod_core::ChannelInfo>| rows.into_iter().map(|c| (c.channel_id, c.name)).collect::<Vec<_>>();
 
     // Bob's Mac, linked AFTER he was let in and provisioned (the report was from a Mac).
-    let bob_mac = SkwodClient::new(w.server.base.clone(), fresh_token(&w.server.base.clone(), "bobby", "password123").await);
+    let bob_mac = SkwodClient::new(w.server.base.clone(), fresh_token(&w.server.base.clone(), "bobby", &w.bob_password).await);
     let mac_cache = tempfile::tempdir().unwrap();
     bob_mac.attach_cache(mac_cache.path().join("bobmac.sqlite3").to_string_lossy().to_string(), key('d')).await.unwrap();
     assert!(bob_mac.register_device().await.is_err());

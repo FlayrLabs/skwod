@@ -132,6 +132,8 @@ pub struct Member {
     voice_stats: Arc<crate::voice::VoiceStats>,
     /// LAN listener (`lan.rs`), alive as long as the member so re-dials can use it.
     _lan: Option<swarm_discovery::DropGuard>,
+    /// The post-quantum host proof every connection must pass first (`hostproof.rs`).
+    host_proof: Option<crate::hostproof::HostProof>,
 }
 
 /// The loopback UDP port the host asks us to bind for media (it is the port in LiveKit's
@@ -169,6 +171,7 @@ impl Member {
             owned, host, conn: Mutex::new(None), live: std::sync::Mutex::new(None),
             routes: (cfg.routes.clone(), cfg.public_fallback),
             voice: Mutex::default(), voice_stats: Arc::default(), _lan: lan,
+            host_proof: cfg.host_proof.clone(),
         });
         // Remembered addresses are for the first dial of a fresh endpoint, without relays.
         let to = if cfg.public_fallback { me.host.clone() } else { cfg.routes.onto(me.host.clone()) };
@@ -283,6 +286,16 @@ impl Member {
         // Never past the caller's deadline either: the apps' backstop timer sits just after it.
         let proof_deadline = deadline.min(tokio::time::Instant::now() + PROOF_TIMEOUT);
         let _ = tokio::time::timeout_at(proof_deadline, proof).await;
+        // The post-quantum host proof, on this connection, before it goes into the slot: no
+        // request (and so no session token) is ever sent on a connection that failed it.
+        if let Some(check) = &self.host_proof {
+            let verdict = crate::hostproof::run(&conn, *self.host.id.as_bytes(), check.0.as_ref(), deadline).await;
+            tracing::debug!(verdict = ?verdict, "p2p dial: host proof");
+            if verdict == crate::hostproof::HostProofVerdict::Refused {
+                conn.close(5u32.into(), b"host proof failed");
+                return Err(NetError::HostProof);
+            }
+        }
         tracing::debug!(attempts, relay_hint = hinted.0, ip_hint = hinted.1, connected_ms, total_ms = began.elapsed().as_millis() as u64,
                         path = path_info(&conn).kind.as_str(), "p2p dial: connected");
         if self.is_closing() { conn.close(0u32.into(), b"bye"); return Err(closed()); }

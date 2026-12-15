@@ -43,6 +43,7 @@ pub fn routes() -> Router<AppState> {
         .route("/rotate", post(rotate))
         .route("/password", post(change_password))
         .route("/me", get(me))
+        .route("/capabilities", axum::routing::put(put_capabilities))
         .route("/users", get(list_users))
         .route("/users/:user_id", delete(delete_user))
         // Unauthenticated routes that take JSON: the default cap (2 MB) is two orders of
@@ -126,6 +127,8 @@ async fn delete_user(
     if owner.as_deref() == Some(user_id.as_bytes()) {
         return Err(ApiError::BadRequest("the owner's account can't be deleted"));
     }
+    // The bots this account made go with it (their accounts, everywhere).
+    crate::bots::remove_bots_where(&state, "creator_id", &user_id).await?;
     let ban = q.ban.unwrap_or(0) != 0 && !is_self;
     let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
@@ -158,6 +161,8 @@ async fn delete_user(
         return Err(ApiError::NotFound);
     }
     tx.commit().await?;
+    // A bot made while this ran lost its bot row with the account (cascade): its account goes too.
+    crate::bots::sweep_orphans(&state).await?;
     Ok(Json(serde_json::json!({ "success": true, "banned": ban, "invite_revoked": invite_revoked })))
 }
 
@@ -381,11 +386,63 @@ impl FromRequestParts<AppState> for AuthUser {
         if !crate::admission::waiting_room_allows(&parts.method, &path, &user_id) && !crate::admission::is_admitted(state, &user_id).await? {
             return Err(ApiError::NotAdmitted);
         }
+        // Bots (`bots.rs`): a deny-by-default list of routes, the host's and the skwod owner's
+        // switches, and the host's rate limits. Nothing for a person.
+        crate::bots::session_gate(state, &user_id, &parts.method, &path).await?;
         Ok(AuthUser { user_id, device_id, device_generation, session_hash })
     }
 }
 
 // ---- handlers ----
+
+/// The session capability an app sends when it can show a direct-message call ring
+/// (`dm_calls.rs`). A session without it is never sent a DM ring: not the realtime event, not
+/// the ring list, not a call wake.
+pub(crate) const CAP_DM_CALLS: &str = "dm_calls";
+
+/// Capabilities this host knows (bot accounts, direct-message call rings). Anything else an app
+/// names is ignored.
+const KNOWN_CAPABILITIES: &[&str] = &[crate::bots::CAP_BOTS, CAP_DM_CALLS];
+
+#[derive(Deserialize)]
+pub struct Capabilities {
+    pub capabilities: Vec<String>,
+}
+
+/// `PUT /api/auth/capabilities {capabilities}`: what the calling session's app understands, kept
+/// with the session and carried over by [`rotate`]. Replaces what the session said before, so an
+/// app sends everything it understands each time; names this host does not know are dropped.
+/// Answers the list it kept. An app that does not send `bots` is served member lists without bot
+/// accounts (docs/BOTS.md "How a bot gets on the roster"); one that does not send `dm_calls` is
+/// never rung for a direct-message call (`dm_calls.rs`).
+async fn put_capabilities(State(state): State<AppState>, auth: AuthUser, Json(req): Json<Capabilities>) -> Result<Json<serde_json::Value>, ApiError> {
+    if req.capabilities.len() > 32 {
+        return Err(ApiError::BadRequest("too many capabilities"));
+    }
+    let mut known: Vec<&str> = KNOWN_CAPABILITIES.iter().copied().filter(|k| req.capabilities.iter().any(|c| c == k)).collect();
+    known.sort_unstable();
+    let value = (!known.is_empty()).then(|| known.join(","));
+    // Also on the token that replaced this one, if the request was made with a token already
+    // rotated (in its grace): otherwise the live session would never get it.
+    sqlx::query(
+        "UPDATE sessions SET capabilities = $1
+          WHERE token_hash = $2 OR token_hash = (SELECT successor_hash FROM sessions WHERE token_hash = $3 AND successor_hash IS NOT NULL)",
+    )
+    .bind(&value)
+    .bind(&auth.session_hash)
+    .bind(&auth.session_hash)
+    .execute(&state.db)
+    .await?;
+    Ok(Json(serde_json::json!({ "capabilities": known })))
+}
+
+/// Did the session hashed `session_hash` say it understands `capability`? Fails closed: an
+/// unknown session or a database error is "no".
+pub(crate) async fn session_has(state: &AppState, session_hash: &[u8], capability: &str) -> bool {
+    let caps: Result<Option<Option<String>>, sqlx::Error> =
+        sqlx::query_scalar("SELECT capabilities FROM sessions WHERE token_hash = $1").bind(session_hash).fetch_optional(&state.db).await;
+    matches!(caps, Ok(Some(Some(c))) if c.split(',').any(|x| x.trim() == capability))
+}
 
 #[derive(Deserialize)]
 pub struct SignupRequest {
@@ -603,11 +660,13 @@ async fn rotate(State(state): State<AppState>, headers: axum::http::HeaderMap) -
     }
     // A session issued for "Add a device" belongs to its pairing request until it registered the
     // device: what revokes the request must find it, so it is not rotated before.
-    let claimed: Option<(Option<String>, Option<i64>, i64)> = sqlx::query_as(
+    // (device id, device generation, pre-migration, capabilities) of the token being replaced.
+    type Claimed = (Option<String>, Option<i64>, i64, Option<String>);
+    let claimed: Option<Claimed> = sqlx::query_as(
         "UPDATE sessions SET superseded = 1, expires_at = CASE WHEN expires_at < $1 THEN expires_at ELSE $1 END, rotation_key = $3, successor_hash = $4
           WHERE token_hash = $2 AND superseded = 0 AND expires_at > $5
             AND (device_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM device_pair_requests WHERE session_hash = $2 AND registered = 0))
-          RETURNING device_id, device_generation, pre_migration",
+          RETURNING device_id, device_generation, pre_migration, capabilities",
     )
     .bind(now + ROTATE_GRACE_MS)
     .bind(&old_hash)
@@ -616,13 +675,13 @@ async fn rotate(State(state): State<AppState>, headers: axum::http::HeaderMap) -
     .bind(now)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((device_id, device_generation, pre_migration)) = claimed else {
+    let Some((device_id, device_generation, pre_migration, capabilities)) = claimed else {
         return Err(ApiError::Conflict("this device is still being added"));
     };
     // The new token speaks for the same device as the one it replaces.
     sqlx::query(
-        "INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, last_used_at, origin_at, device_id, device_generation, pre_migration)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, last_used_at, origin_at, device_id, device_generation, pre_migration, capabilities)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(new_id())
     .bind(&user_id)
@@ -633,8 +692,10 @@ async fn rotate(State(state): State<AppState>, headers: axum::http::HeaderMap) -
     .bind(origin_at)
     .bind(&device_id)
     .bind(device_generation)
-    // A rotated token is the same sign-in: it keeps what the old one could do.
+    // A rotated token is the same sign-in: it keeps what the old one could do…
     .bind(pre_migration)
+    // …and what its app said it understands (`put_capabilities`).
+    .bind(&capabilities)
     .execute(&mut *tx)
     .await?;
     move_push(&mut tx, &old_hash, &new_hash, now).await?;
@@ -711,7 +772,8 @@ async fn signup(
     client.limit_unauthenticated(&state, "signup", 20)?;
     // The name is checked BEFORE it becomes a limiter key (audit M-1): the key used to be the
     // raw field, megabytes of it if the caller liked, kept in memory for the whole window.
-    if !valid_username(&req.username) {
+    // A bot's name always ends in `_bot` (`bots.rs`); a person cannot take one.
+    if !valid_username(&req.username) || req.username.to_lowercase().ends_with(crate::bots::BOT_SUFFIX) {
         return Err(ApiError::BadRequest("username must be 3-32 chars of a-z, 0-9, _"));
     }
     state.limiter.check(&format!("signup:{}", req.username), 10, crate::limiter::MINUTE)?;
@@ -831,7 +893,7 @@ async fn login(
     let failures = format!("login:{username}");
     state.limiter.take(&failures, LOGIN_FAILURES_PER_MINUTE, crate::limiter::MINUTE)?;
     let row: Option<(String, String)> =
-        sqlx::query_as("SELECT u.id, u.password_hash FROM users u JOIN profiles p ON p.id = u.id WHERE p.username = $1")
+        sqlx::query_as("SELECT u.id, u.password_hash FROM users u JOIN profiles p ON p.id = u.id WHERE p.username = $1 AND u.kind = 'user'")
             .bind(&username)
             .fetch_optional(&state.db)
             .await?;

@@ -22,6 +22,7 @@
 //! This is the interim for ADR-012 (docs/DECISIONS.md): a member-signed membership log replaces
 //! [`Roster`] and the approval records without changing the callers ([`Engine::admit`]).
 
+use super::instance_pq;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -292,7 +293,10 @@ impl Engine {
                         if !live.contains(linker) || removed_by_owner(linker_identity) {
                             continue; // a device that is gone (or retired) vouches for nobody
                         }
-                        if skwod_crypto::link::verify_link(linker_identity, user, &r.identity, sig) {
+                        // Both halves once the linker's PQ key is anchored (no EC-only link from it).
+                        let ec_ok = skwod_crypto::link::verify_link(linker_identity, user, &r.identity, sig);
+                        let pq_sig = self.pq.listed_link_pq.get(&r.identity).cloned();
+                        if self.pq_link_accepts(ec_ok, linker_identity, &skwod_crypto::link::link_message(user, &r.identity), pq_sig.as_deref()) {
                             c.vouched.insert(r.device.clone(), r.identity.clone());
                             live.insert(r.device.clone());
                             newly.push(r.device.clone());
@@ -493,7 +497,19 @@ impl Engine {
     /// and confirming it) nothing is marked and `IdentityChanged` is returned — the app shows
     /// the new number and the user compares again. Fails closed when the directory cannot be
     /// read: a verification is never recorded against a set we could not re-check.
+    ///
+    /// Refused while this device holds a post-quantum key, anchor or conflict for the contact:
+    /// then only the post-quantum number (`verify_contact_v3`) verifies.
     pub async fn verify_contact(&mut self, user_id: &str, displayed: &str) -> Result<(), EngineError> {
+        self.fetch_devices(user_id).await?;
+        if self.pq_contact_has_keys(user_id) {
+            return Err(EngineError::Protocol(super::pq::PQ_NUMBER_REQUIRED));
+        }
+        self.verify_contact_classical(user_id, displayed).await
+    }
+
+    /// The check behind [`Self::verify_contact`], also the first step of `verify_contact_v3`.
+    pub(super) async fn verify_contact_classical(&mut self, user_id: &str, displayed: &str) -> Result<(), EngineError> {
         let peer = DeviceAddress::new(user_id, "");
         self.fetch_devices(user_id).await?;
         let (ours, theirs) = self.account_fingerprints(user_id).await?;
@@ -521,7 +537,9 @@ impl Engine {
     }
 
     /// The two halves of the account safety number with `user_id`: `(ours, theirs)`.
-    pub(super) async fn account_fingerprints(&mut self, user_id: &str) -> Result<(String, String), EngineError> {
+    /// The EC identity keys a safety number covers: ours (siblings and this device), and the
+    /// contact's live and held devices.
+    pub(super) async fn safety_sets(&mut self, user_id: &str) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), EngineError> {
         let local = self.local()?;
         if user_id == local.user_id {
             return Err(EngineError::Protocol("no safety number with yourself"));
@@ -538,6 +556,12 @@ impl Engine {
         theirs.dedup();
         let mut ours: Vec<Vec<u8>> = self.siblings.values().cloned().collect();
         ours.push(self.store.identity_key());
+        Ok((ours, theirs))
+    }
+
+    pub(super) async fn account_fingerprints(&mut self, user_id: &str) -> Result<(String, String), EngineError> {
+        let (ours, theirs) = self.safety_sets(user_id).await?;
+        let local = self.local()?;
         skwod_crypto::link::account_fingerprints(&local.user_id, &ours, user_id, &theirs).ok_or(EngineError::Protocol("that user has no verified device"))
     }
 
@@ -641,6 +665,7 @@ impl Engine {
     /// until the user unblocks it (`unblock_identity_change`). The outbox sends what waited for
     /// it (`SkwodClient::accept_identity_change`).
     pub async fn accept_identity_change(&mut self, peer: &DeviceAddress, shown: &str) -> Result<(), EngineError> {
+        self.pq_require_readable()?;
         let local = self.local()?;
         self.fetch_devices(&peer.user_id).await?;
         if !self.contacts.contains_key(&peer.user_id) {
@@ -677,7 +702,7 @@ impl Engine {
     /// The identity key an approval by `user`:`device` must verify under — only a device we
     /// currently trust for that user (ourselves, a verified sibling, a chain-verified contact
     /// device of a contact who is not blocked).
-    fn approver_identity(&self, user: &str, device: &str) -> Option<Vec<u8>> {
+    pub(super) fn approver_identity(&self, user: &str, device: &str) -> Option<Vec<u8>> {
         if self.user_id.as_deref() == Some(user) {
             return if self.device_id.as_deref() == Some(device) { Some(self.store.identity_key()) } else { self.siblings.get(device).cloned() };
         }
@@ -710,6 +735,22 @@ impl Engine {
                 if roster.members.contains(user) || approver == user {
                     continue;
                 }
+                // 0.57: a bot never joins a roster, whoever signed for it.
+                // (Proven by a verified bot approval only: the host's flag never keeps a
+                // member out.)
+                if self.is_proven_bot(server_id, user) || self.is_proven_bot(server_id, approver) {
+                    continue;
+                }
+                // Nor a bot that is gone, by an approval from before it went; and once the
+                // skwod's pinned owner signed it off, only by that owner's later one.
+                // (Fail closed: an owner removal with no time on record is never passed.)
+                let (floor, owner_only) = self.bots.gone.floor(server_id, user);
+                if floor.is_some_and(|f| ts <= f) || (owner_only && owner.as_deref() != Some(approver)) {
+                    continue;
+                }
+                if floor.is_none() && self.bots.removed.contains_key(&(server_id.to_string(), user.to_string())) {
+                    continue;
+                }
                 if ts <= roster.removed_at.get(user).copied().unwrap_or(0) || ts > now + APPROVAL_SKEW_MS {
                     continue;
                 }
@@ -717,7 +758,11 @@ impl Engine {
                     continue;
                 }
                 let Some(identity) = self.approver_identity(approver, device) else { continue };
-                if !skwod_crypto::link::verify_member_approval(&identity, server_id, user, approver, ts, &sig) {
+                // Both halves once the approver's PQ key is anchored; EC alone only before.
+                let ec_ok = skwod_crypto::link::verify_member_approval(&identity, server_id, user, approver, ts, &sig);
+                let pq_sig = a["pq_signature"].as_str().and_then(|s| B64.decode(s).ok());
+                let message = skwod_crypto::link::member_approval_message(server_id, user, approver, ts);
+                if !self.pq_accepts(ec_ok, &identity, &message, pq_sig.as_deref()) {
                     continue;
                 }
                 if let Some(roster) = self.rosters.get_mut(server_id) {
@@ -750,6 +795,15 @@ impl Engine {
     /// right now. Pure given the engine state; [`Engine::admit`] fetches approvals first.
     pub(super) fn clear_devices(&mut self, server_id: &str, scope: &str, devices: Vec<DeviceAddress>) -> Vec<DeviceAddress> {
         let local_user = self.user_id.clone().unwrap_or_default();
+        // 0.57: bots, judged while the roster is in place (the gate reads it): which bot devices
+        // pass, and who made each.
+        let readers: BTreeSet<String> = devices.iter().map(|d| d.user_id.clone()).collect();
+        let bot_pass: BTreeMap<DeviceAddress, Option<String>> = devices
+            .iter()
+            .filter(|d| self.is_proven_bot(server_id, &d.user_id))
+            .filter(|d| scope.strip_prefix("channel:").is_some_and(|ch| self.bot_gate(server_id, ch, d, &readers)))
+            .map(|d| (d.clone(), self.bots_creator(&d.user_id)))
+            .collect();
         let Some(mut roster) = self.rosters.remove(server_id) else { return Vec::new() };
         let first_scope = !roster.cleared.contains_key(scope);
         let mut cleared = roster.cleared.remove(scope).unwrap_or_default();
@@ -767,6 +821,22 @@ impl Engine {
         for d in devices {
             if d.user_id == local_user {
                 out.push(d); // our own devices are governed by the sibling set
+                continue;
+            }
+            // (Proven bots only. Someone the host merely flags as a bot is held like any
+            // unapproved member, with the notice, until a member approval admits them.)
+            if self.is_proven_bot(server_id, &d.user_id) {
+                // 0.57: a bot. Never on the roster; keyed only through the bot gate, and only
+                // after "<creator> added the bot" was shown in this channel.
+                let Some(creator) = bot_pass.get(&d).cloned() else { continue };
+                if cleared.contains(&d) {
+                    out.push(d);
+                    continue;
+                }
+                if self.show_event(event(super::bots::BOT_ADDED_EVENT, &d, creator)) {
+                    cleared.insert(d.clone());
+                    out.push(d);
+                }
                 continue;
             }
             if !roster.members.contains(&d.user_id) {
@@ -816,16 +886,24 @@ impl Engine {
         // that list cannot be read are the members listed now the baseline, as before: a
         // smaller baseline holds more people, it never keys anyone extra.
         if self.ensure_roster(server_id).await.is_err() && !self.rosters.contains_key(server_id) {
-            let mut roster = Roster { members: users.clone(), ..Roster::default() };
+            let mut roster = Roster {
+                members: users.iter().filter(|u| !self.is_known_bot(server_id, u) && !self.bots.gone.recorded(server_id, u)).cloned().collect(),
+                ..Roster::default()
+            };
             roster.members.insert(local_user);
             self.baseline_without_requests(server_id, &mut roster);
             self.rosters.insert(server_id.to_string(), roster);
         }
         let unknown = users.iter().any(|u| !self.rosters[server_id].members.contains(u));
+        // A bot listed that this device has not verified yet (just approved): look now.
+        if users.iter().any(|u| !self.rosters[server_id].members.contains(u) && self.is_known_bot(server_id, u) && !self.is_proven_bot(server_id, u)) {
+            self.sync_bots_soon(server_id).await;
+        }
         if unknown {
             self.reconfirm_owner(server_id).await;
             if let Ok(v) = self.api.get(&format!("/api/servers/{}/member-approvals", enc(server_id))).await {
                 self.apply_approvals(server_id, &v["approvals"]);
+                self.pq_cosign_own_approvals(server_id, &v["approvals"]).await;
             }
         }
         self.clear_devices(server_id, scope, devices)
@@ -838,7 +916,14 @@ impl Engine {
             return Ok(());
         }
         let devices = self.fetch_member_devices(server_id).await?;
-        let mut roster = Roster { members: devices.into_iter().map(|d| d.user_id).collect(), ..Roster::default() };
+        // 0.57: someone the host flags as a bot is not part of a baseline: held (with the
+        // notice) like any unapproved member, admitted by a member approval as usual, never
+        // silently dropped. A real bot is keyed only through its signed approval.
+        // Nor a bot known gone from it: it waits for an approval from after it went.
+        let mut roster = Roster {
+            members: devices.into_iter().map(|d| d.user_id).filter(|u| !self.is_known_bot(server_id, u) && !self.bots.gone.recorded(server_id, u)).collect(),
+            ..Roster::default()
+        };
         roster.members.extend(self.user_id.clone());
         self.baseline_without_requests(server_id, &mut roster);
         self.rosters.insert(server_id.to_string(), roster);
@@ -882,17 +967,24 @@ impl Engine {
         if user_id == local.user_id {
             return Ok(());
         }
+        if self.is_proven_bot(server_id, user_id) {
+            return Err(EngineError::Protocol("a bot is added with its own approval, not as a member"));
+        }
+        // A bot the skwod's owner removed comes back only by the owner's approval: every other
+        // member's device refuses anyone else's (`apply_approvals`).
+        if self.bots.gone.floor(server_id, user_id).1 && self.trusted_owner(server_id) != Some(&local.user_id) {
+            return Err(EngineError::Protocol("the skwod's owner removed this bot: only the owner can let it in"));
+        }
         self.ensure_roster(server_id).await?;
         let ts = now_ms() as i64;
         let signature = self.store.sign_member_approval(server_id, user_id, &local.user_id, ts)?;
+        let mut body = serde_json::json!({ "user_id": user_id, "approver_device_id": local.device_id, "ts": ts, "signature": B64.encode(signature) });
+        // Hybrid PQ identity: the ML-DSA twin (an older host drops it; members then see EC only).
+        if let Some(pq) = self.pq_cosign_b64(&skwod_crypto::link::member_approval_message(server_id, user_id, &local.user_id, ts)) {
+            body["pq_signature"] = serde_json::Value::String(pq);
+        }
         // Best-effort: a server that drops the record only keeps the newcomer held for others.
-        let _ = self
-            .api
-            .post(
-                &format!("/api/servers/{}/member-approvals", enc(server_id)),
-                serde_json::json!({ "user_id": user_id, "approver_device_id": local.device_id, "ts": ts, "signature": B64.encode(signature) }),
-            )
-            .await;
+        let _ = self.api.post(&format!("/api/servers/{}/member-approvals", enc(server_id)), body).await;
         if let Some(roster) = self.rosters.get_mut(server_id) {
             roster.members.insert(user_id.to_string());
             roster.held.remove(user_id);
@@ -969,6 +1061,10 @@ impl Engine {
         if owner != pinned_owner || !skwod_crypto::instance::verify_owner_attestation(&instance_key, server_id, owner, &sig) {
             return false;
         }
+        // With a post-quantum instance key pinned, its co-signature is required too.
+        if !skwod_crypto::instance::owner_attestation_message(server_id, owner).is_some_and(|m| self.pq_cosign_ok(&instance_key, &m, attestation)) {
+            return false;
+        }
         self.owner_sources.insert(server_id.to_string(), OwnerSource::InstanceSigned);
         true
     }
@@ -982,6 +1078,8 @@ impl Engine {
             return;
         }
         self.owner_rechecked.insert(server_id.to_string(), std::time::Instant::now());
+        // Fetched (and matched to the pin) for the checks below; without it they fail closed.
+        let _ = self.pq_instance_key().await;
         if let Ok(v) = self.api.get(&format!("/api/servers/{}/owner-attestation", enc(server_id))).await {
             self.apply_owner_attestation(server_id, &v);
         }
@@ -1004,8 +1102,14 @@ impl Engine {
     /// The caller pins the first answer (see `SkwodClient::instance_owner`).
     pub async fn attested_instance_owner(&mut self) -> Option<String> {
         let instance_key = self.pinned_instance_key.clone()?;
+        let pq_key = self.pq_instance_key().await.ok()?;
         let v = self.api.get("/api/instance/owner-attestation").await.ok()?;
-        check_instance_owner(&instance_key, &v)
+        let owner = check_instance_owner(&instance_key, &v)?;
+        // With a post-quantum instance key pinned, its co-signature is required too.
+        match pq_key {
+            Some(key) => instance_pq::cosigned(&key, &instance_key, &skwod_crypto::instance::instance_owner_message(&owner), &v).then_some(owner),
+            None => Some(owner),
+        }
     }
 
     /// Record what the SERVER says the owners of our servers are (`GET /api/servers`). Display

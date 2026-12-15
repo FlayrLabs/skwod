@@ -199,6 +199,10 @@ fn parse(text: &str) -> Result<PairingOffer, CoreError> {
     let body = text.strip_prefix(PREFIX).ok_or_else(|| {
         if text.starts_with("skwod-pair:") { invalid("this pairing code needs a newer version of Skwod") } else { invalid("not a Skwod pairing code") }
     })?;
+    parse_body(body)
+}
+
+fn parse_body(body: &str) -> Result<PairingOffer, CoreError> {
     let parts: Vec<&str> = body.split('.').collect();
     let [node_id, region, username, user_id, code, expires, commitment] = parts.as_slice() else {
         return Err(invalid("malformed pairing code"));
@@ -235,6 +239,61 @@ fn parse(text: &str) -> Result<PairingOffer, CoreError> {
         expires_at,
         commitment: commitment.to_string(),
     })
+}
+
+// ---- v2: the same offer plus the skwod's post-quantum instance key id ----
+//
+// `skwod-pair:2:<the v1 fields>.<pq key id>` (52 lower-case base32 characters). The new device
+// pins the key before it dials, so its very first connection must prove it (`hostpq.rs`). The
+// v1 parser answers any other version with "needs a newer version of Skwod", so an existing
+// device keeps showing v1 while the scanning build may be older, and shows v2 from the cutover.
+
+const PREFIX_V2: &str = "skwod-pair:2:";
+const MAX_LEN_V2: usize = MAX_LEN + 1 + 52;
+
+/// A scanned pairing code of either version.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PairingScan {
+    pub offer: PairingOffer,
+    /// The skwod's post-quantum instance key id (v2 codes only): pin it before dialing
+    /// (`p2p_connect_pinned`, then `host_pq_pin_offer` with source `Pairing`).
+    pub pq_key_id: Option<String>,
+}
+
+/// The v2 QR text: `offer` plus the skwod's post-quantum instance key id.
+#[uniffi::export]
+pub fn pairing_qr_encode_v2(offer: PairingOffer, pq_key_id: String) -> Result<String, CoreError> {
+    let id = skwod_crypto::instance::parse_pq_id(pq_key_id.trim()).ok_or_else(|| invalid("malformed post-quantum key id"))?;
+    let v1 = pairing_qr_encode(offer)?;
+    let text = format!("{PREFIX_V2}{}.{}", &v1[PREFIX.len()..], skwod_crypto::instance::pq_id_b32(&id));
+    parse_any(&text)?;
+    Ok(text)
+}
+
+fn parse_any(text: &str) -> Result<PairingScan, CoreError> {
+    let Some(body) = text.strip_prefix(PREFIX_V2) else {
+        return Ok(PairingScan { offer: parse(text)?, pq_key_id: None });
+    };
+    if text.len() > MAX_LEN_V2 {
+        return Err(invalid("not a Skwod pairing code"));
+    }
+    let (v1, id) = body.rsplit_once('.').ok_or_else(|| invalid("malformed pairing code"))?;
+    // One spelling only: the canonical base32 form.
+    let parsed = skwod_crypto::instance::parse_pq_id(id).filter(|_| id.len() == 52).ok_or_else(|| invalid("malformed post-quantum key id"))?;
+    Ok(PairingScan { offer: parse_body(v1)?, pq_key_id: Some(skwod_crypto::instance::pq_id_b32(&parsed)) })
+}
+
+/// Read a scanned QR of either version, with the same expiry rules as [`pairing_qr_decode`].
+#[uniffi::export]
+pub fn pairing_qr_decode_scan(text: String, now: u64) -> Result<PairingScan, CoreError> {
+    let scan = parse_any(text.trim())?;
+    if now > scan.offer.expires_at + SKEW_SECS {
+        return Err(invalid("this code has expired — make a new one on your other device"));
+    }
+    if scan.offer.expires_at > now + PAIRING_TTL_SECS + SKEW_SECS {
+        return Err(invalid("this code claims to be valid for too long"));
+    }
+    Ok(scan)
 }
 
 /// The share link for the offer's skwod (node id + relay hint), to hand to the normal log-in path.
@@ -590,5 +649,39 @@ mod tests {
         // Stable for one offer: asking again does not reshuffle.
         let o = offer();
         assert_eq!(choices_for(&o.code, &real), choices_for(&o.code, &real));
+    }
+}
+
+#[cfg(test)]
+mod pq_pairing_tests {
+    use super::*;
+
+    fn offer(now: u64) -> PairingOffer {
+        let node = skwod_net::SecretKey::generate().public().to_z32();
+        pairing_new_offer(node, Some("https://use1-1.relay.n0.iroh.link/".into()), "flex".into(), "u-1".into(), now).unwrap()
+    }
+
+    #[test]
+    fn v2_codes_carry_the_pq_key_and_v1_readers_refuse_them_cleanly() {
+        let now = 1_000_000;
+        let o = offer(now);
+        let id = skwod_crypto::instance::pq_id_b32(&[0x5a; 32]);
+        let v2 = pairing_qr_encode_v2(o.clone(), id.clone()).unwrap();
+        assert!(v2.starts_with("skwod-pair:2:"));
+        let scan = pairing_qr_decode_scan(v2.clone(), now).unwrap();
+        assert_eq!(scan, PairingScan { offer: o.clone(), pq_key_id: Some(id.clone()) });
+        // An older reader: "needs a newer version", never a wrong offer.
+        let e = pairing_qr_decode(v2.clone(), now).unwrap_err().to_string();
+        assert!(e.contains("newer version"), "{e}");
+        // v1 still reads, without a key.
+        let v1 = pairing_qr_encode(o.clone()).unwrap();
+        assert_eq!(pairing_qr_decode_scan(v1, now).unwrap(), PairingScan { offer: o.clone(), pq_key_id: None });
+        // A bent key id refuses the code (never read as "no key").
+        for bad in [v2[..v2.len() - 1].to_string(), format!("{}A", &v2[..v2.len() - 1]), format!("{v2}a"), v2.rsplit_once('.').unwrap().0.to_string()] {
+            assert!(pairing_qr_decode_scan(bad.clone(), now).is_err(), "{bad}");
+        }
+        // Expiry rules are the same.
+        assert!(pairing_qr_decode_scan(v2.clone(), now + PAIRING_TTL_SECS + SKEW_SECS + 1).is_err());
+        assert!(pairing_qr_encode_v2(o, "nope".into()).is_err());
     }
 }

@@ -144,7 +144,10 @@ async fn instance_identity(State(state): State<AppState>) -> Result<Json<Value>,
     let id = hex::encode(&Sha256::digest(&public)[..16]);
     // `e2ee_protocol` lets a client tell "this server predates libsignal" (field absent) from a
     // compatible one BEFORE it registers a device.
-    Ok(Json(json!({ "instance_id": id, "server_public": B64.encode(&public), "e2ee_protocol": skwod_crypto::PROTOCOL_VERSION })))
+    // The post-quantum instance key and its id (what invites carry as `q=`). Older apps ignore them.
+    let (pq_key, pq_id) = crate::pq_instance::pq_instance(&state).await?.identity_fields();
+    Ok(Json(json!({ "instance_id": id, "server_public": B64.encode(&public), "e2ee_protocol": skwod_crypto::PROTOCOL_VERSION,
+                    "pq_instance_key": pq_key, "pq_instance_id": pq_id })))
 }
 
 #[derive(Deserialize)]
@@ -248,7 +251,13 @@ async fn instance_prove(
             if !allowed {
                 return Err(ApiError::Forbidden);
             }
-            proof_message_v2(&nonce, origin).ok_or(ApiError::Internal)?
+            let msg = proof_message_v2(&nonce, origin).ok_or(ApiError::Internal)?;
+            // Post-quantum: the instance PQ key signs the same nonce and origin (an origin
+            // binding, NOT a TLS-session binding: TLS ends at whatever fronts this server).
+            let pq_msg = skwod_crypto::instance::pq_host_message(&nonce, skwod_crypto::instance::HostBinding::Origin(origin));
+            let pq_signature = crate::pq_instance::cosign(&state, pq_msg).await?;
+            let sig = sign_with_instance_key(&secret, &msg)?;
+            return Ok(Json(json!({ "server_public": B64.encode(&public), "signature": B64.encode(&sig), "pq_signature": pq_signature, "pq_binding": "origin" })));
         }
         None => {
             let mut msg = Vec::with_capacity(PROOF_TAG.len() + nonce.len());
@@ -293,7 +302,8 @@ async fn address_record(State(state): State<AppState>) -> Result<Json<Value>, Ap
         }
     };
     let sig = skwod_crypto::instance::sign_address_record(&secret, &address, ts).ok_or(ApiError::Internal)?;
-    Ok(Json(json!({ "address": address, "ts": ts, "signature": B64.encode(sig) })))
+    let body = json!({ "address": address, "ts": ts, "signature": B64.encode(sig) });
+    Ok(Json(crate::pq_instance::with_cosign(&state, body, skwod_crypto::instance::address_record_message(&address, ts)).await?))
 }
 
 fn sign_with_instance_key(secret: &[u8], msg: &[u8]) -> Result<Vec<u8>, ApiError> {
@@ -571,7 +581,7 @@ pub async fn effective_permissions(state: &AppState, server_id: &str, user_id: &
 }
 
 /// [`effective_permissions`] on one connection: inside a transaction, what it sees.
-async fn effective_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str, channel_id: Option<&str>) -> Result<i64, ApiError> {
+pub(crate) async fn effective_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: &str, channel_id: Option<&str>) -> Result<i64, ApiError> {
     let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id = $1")
         .bind(server_id)
         .fetch_optional(&mut *db)
@@ -581,13 +591,22 @@ async fn effective_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str,
         return Ok(perms::ALL_PERMISSIONS);
     }
 
-    let member_id: Option<String> =
-        sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
-            .bind(server_id)
-            .bind(user_id)
-            .fetch_optional(&mut *db)
-            .await?;
-    let member_id = member_id.ok_or(ApiError::Forbidden)?;
+    let member: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT m.id, u.kind, b.creator_id FROM server_members m JOIN users u ON u.id = m.user_id
+           LEFT JOIN bots b ON b.user_id = m.user_id AND b.server_id = m.server_id
+          WHERE m.server_id = $1 AND m.user_id = $2",
+    )
+    .bind(server_id)
+    .bind(user_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let (member_id, kind, creator) = member.ok_or(ApiError::Forbidden)?;
+    // A bot (docs/BOTS.md): never its roles; its approval ∩ its creator now ∩ the bot maximum.
+    // A bot account with no bot row for this skwod has nothing.
+    if kind == "bot" {
+        let creator = creator.ok_or(ApiError::Forbidden)?;
+        return crate::bots::bot_permissions_on(db, server_id, user_id, &creator, channel_id).await;
+    }
 
     // @everyone (is_default) + explicitly assigned roles.
     let role_perms: Vec<i64> = sqlx::query_scalar(
@@ -740,7 +759,7 @@ async fn channel_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str, u
         .await?;
     let owner = owner.ok_or(ApiError::NotFound)?;
     if owner == user_id {
-        return Ok(ChannelPermissions { role_perms: vec![perms::ALL_PERMISSIONS], overrides: Default::default(), all: true });
+        return Ok(ChannelPermissions { role_perms: vec![perms::ALL_PERMISSIONS], overrides: Default::default(), all: true, fixed: None });
     }
     let member_id: Option<String> =
         sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
@@ -749,6 +768,16 @@ async fn channel_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str, u
             .fetch_optional(&mut *db)
             .await?;
     let member_id = member_id.ok_or(ApiError::Forbidden)?;
+    // A bot: each channel the way `effective_permissions` decides it (the same one function).
+    if crate::bots::is_bot_on(db, user_id).await? {
+        let channels: Vec<String> = sqlx::query_scalar("SELECT id FROM channels WHERE server_id = $1").bind(server_id).fetch_all(&mut *db).await?;
+        let mut fixed = std::collections::HashMap::new();
+        for ch in channels {
+            let p = effective_permissions_on(db, server_id, user_id, Some(&ch)).await?;
+            fixed.insert(ch, p);
+        }
+        return Ok(ChannelPermissions { role_perms: Vec::new(), overrides: Default::default(), all: false, fixed: Some(fixed) });
+    }
     let role_perms: Vec<i64> = sqlx::query_scalar(
         "SELECT permissions FROM roles
          WHERE server_id = $1 AND (is_default = 1
@@ -797,7 +826,7 @@ async fn channel_permissions_on(db: &mut sqlx::AnyConnection, server_id: &str, u
     for (ch, deny) in carried {
         overrides.entry(ch).or_default().push(Override { allow: 0, deny });
     }
-    Ok(ChannelPermissions { role_perms, overrides, all: false })
+    Ok(ChannelPermissions { role_perms, overrides, all: false, fixed: None })
 }
 
 /// What [`channel_permissions`] loaded: the asker's mask in any channel of the server.
@@ -806,6 +835,8 @@ pub struct ChannelPermissions {
     overrides: std::collections::HashMap<String, Vec<Override>>,
     /// The owner: everything everywhere.
     all: bool,
+    /// A bot: its mask per channel, computed by `effective_permissions` (0 anywhere else).
+    fixed: Option<std::collections::HashMap<String, i64>>,
 }
 
 impl ChannelPermissions {
@@ -813,6 +844,9 @@ impl ChannelPermissions {
     pub fn in_channel(&self, channel_id: &str) -> i64 {
         if self.all {
             return perms::ALL_PERMISSIONS;
+        }
+        if let Some(fixed) = &self.fixed {
+            return fixed.get(channel_id).copied().unwrap_or(0);
         }
         perms::compute_permissions(false, &self.role_perms, self.overrides.get(channel_id).map_or(&[][..], Vec::as_slice))
     }
@@ -968,6 +1002,11 @@ async fn member_rank_on(db: &mut sqlx::AnyConnection, server_id: &str, user_id: 
         .await?;
     if owner.as_deref() == Some(user_id) {
         return Ok(OWNER_RANK);
+    }
+    // A bot ranks below everyone (its roles never count).
+    if crate::bots::is_bot_on(db, user_id).await? {
+        let member: Option<i64> = sqlx::query_scalar("SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2").bind(server_id).bind(user_id).fetch_optional(&mut *db).await?;
+        return if member.is_some() { Ok(-1) } else { Err(ApiError::Forbidden) };
     }
     let p = effective_permissions_on(db, server_id, user_id, None).await?;
     if perms::has_permission(p, perms::ADMINISTRATOR) {
@@ -1152,6 +1191,8 @@ struct MemberApproval {
     approver_device_id: String,
     ts: i64,
     signature: String,
+    /// Optional ML-DSA co-signature of the same message (`pq_identity.rs`).
+    pq_signature: Option<String>,
 }
 
 /// Publish a member approval: the caller's device signed "`user_id` is a member of this server
@@ -1186,11 +1227,14 @@ async fn put_member_approval(
     {
         return Err(ApiError::BadRequest("bad approval signature"));
     }
+    let message = skwod_crypto::link::member_approval_message(&server_id, &req.user_id, &auth.user_id, req.ts);
+    let pq_signature = crate::pq_identity::device_cosign(&state, &auth.user_id, &req.approver_device_id, &identity, &message, req.pq_signature.as_deref()).await?;
     sqlx::query(
-        "INSERT INTO member_approvals (server_id, user_id, approver_user_id, approver_device_id, ts, signature, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "INSERT INTO member_approvals (server_id, user_id, approver_user_id, approver_device_id, ts, signature, created_at, pq_signature)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (server_id, user_id, approver_user_id) DO UPDATE SET
-             approver_device_id = excluded.approver_device_id, ts = excluded.ts, signature = excluded.signature, created_at = excluded.created_at",
+             approver_device_id = excluded.approver_device_id, ts = excluded.ts, signature = excluded.signature, created_at = excluded.created_at,
+             pq_signature = excluded.pq_signature",
     )
     .bind(&server_id)
     .bind(&req.user_id)
@@ -1199,6 +1243,7 @@ async fn put_member_approval(
     .bind(req.ts)
     .bind(&signature)
     .bind(now_ms())
+    .bind(pq_signature)
     .execute(&state.db)
     .await?;
     // Members' clients re-check who may hold their keys.
@@ -1212,8 +1257,10 @@ async fn put_member_approval(
 async fn instance_owner_attestation(State(state): State<AppState>, _auth: AuthUser) -> Result<Json<Value>, ApiError> {
     let owner = instance_owner(&state).await?.ok_or(ApiError::NotFound)?;
     let (secret, _public) = crate::keydir::server_signing_key(&state).await?;
-    let sig = sign_with_instance_key(&secret, &skwod_crypto::instance::instance_owner_message(&owner))?;
-    Ok(Json(json!({ "owner_id": owner, "signature": B64.encode(sig) })))
+    let msg = skwod_crypto::instance::instance_owner_message(&owner);
+    let sig = sign_with_instance_key(&secret, &msg)?;
+    let body = json!({ "owner_id": owner, "signature": B64.encode(sig) });
+    Ok(Json(crate::pq_instance::with_cosign(&state, body, msg).await?))
 }
 
 /// "This user owns this server", signed by the instance key (members only). A client uses it
@@ -1232,7 +1279,8 @@ async fn owner_attestation(
     let (secret, _public) = crate::keydir::server_signing_key(&state).await?;
     let msg = skwod_crypto::instance::owner_attestation_message(&server_id, &owner).ok_or(ApiError::Internal)?;
     let sig = sign_with_instance_key(&secret, &msg)?;
-    Ok(Json(json!({ "server_id": server_id, "owner_id": owner, "signature": B64.encode(sig) })))
+    let body = json!({ "server_id": server_id, "owner_id": owner, "signature": B64.encode(sig) });
+    Ok(Json(crate::pq_instance::with_cosign(&state, body, msg).await?))
 }
 
 /// Every member approval on record for a server (members only).
@@ -1244,16 +1292,18 @@ async fn list_member_approvals(
     if !is_server_member(&state, &server_id, &auth.user_id).await? {
         return Err(ApiError::Forbidden);
     }
-    let rows: Vec<(String, String, String, i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT user_id, approver_user_id, approver_device_id, ts, signature FROM member_approvals WHERE server_id = $1 ORDER BY created_at",
+    let rows: Vec<(String, String, String, i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT user_id, approver_user_id, approver_device_id, ts, signature, pq_signature FROM member_approvals WHERE server_id = $1 ORDER BY created_at",
     )
     .bind(&server_id)
     .fetch_all(&state.db)
     .await?;
     let approvals: Vec<Value> = rows
         .into_iter()
-        .map(|(user_id, approver_user_id, approver_device_id, ts, signature)| {
-            json!({ "user_id": user_id, "approver_user_id": approver_user_id, "approver_device_id": approver_device_id, "ts": ts, "signature": B64.encode(signature) })
+        .map(|(user_id, approver_user_id, approver_device_id, ts, signature, pq_signature)| {
+            let mut entry = json!({ "user_id": user_id, "approver_user_id": approver_user_id, "approver_device_id": approver_device_id, "ts": ts, "signature": B64.encode(signature) });
+            crate::pq_identity::put_b64(&mut entry, "pq_signature", pq_signature.as_deref());
+            entry
         })
         .collect();
     Ok(Json(json!({ "approvals": approvals })))
@@ -1264,6 +1314,10 @@ async fn list_member_approvals(
 /// member's roles', or the user's own) explicitly ALLOWS `permission`. Inherited server-level
 /// grants do not count; the effective result still has to include it (a later deny wins).
 pub async fn channel_allows_explicitly(state: &AppState, server_id: &str, user_id: &str, channel_id: &str, permission: i64) -> Result<bool, ApiError> {
+    // No override ever applies to a bot (its permissions are its approval's).
+    if crate::bots::is_bot(state, user_id).await? {
+        return Ok(false);
+    }
     let member_id: Option<String> = sqlx::query_scalar("SELECT id FROM server_members WHERE server_id = $1 AND user_id = $2")
         .bind(server_id)
         .bind(user_id)
@@ -1467,7 +1521,10 @@ async fn delete_server(
         .bind(&server_id)
         .fetch_all(&state.db)
         .await?;
+    // Its bots belong to it alone: their accounts go too.
+    crate::bots::remove_bots_where(&state, "server_id", &server_id).await?;
     sqlx::query("DELETE FROM servers WHERE id = $1").bind(&server_id).execute(&state.db).await?;
+    crate::bots::sweep_orphans(&state).await?;
     // Each member's own topic: their apps drop the server now (they re-check the server list;
     // nothing in the event is trusted beyond "look again"), and their sockets drop its topics.
     for member in &members {
@@ -1705,12 +1762,15 @@ async fn list_channels(
             })
         })
         .collect();
+    let channels = crate::channel_ops::with_bound_names(&state, &server_id, channels).await?;
     Ok(Json(json!({ "channels": channels })))
 }
 
 #[derive(Deserialize)]
 pub struct UpdateChannel {
     pub name_ciphertext: Option<String>,
+    /// 0.58: the bound name (`channel_ops`), beside the legacy one older apps read.
+    pub name_v2_ciphertext: Option<String>,
     pub topic_ciphertext: Option<String>,
     pub position: Option<i64>,
     pub category_id: Option<String>,
@@ -1741,7 +1801,7 @@ async fn update_channel(
     let now = now_ms();
     if let Some(v) = &req.name_ciphertext {
         sqlx::query("UPDATE channels SET name_ciphertext = $1, updated_at = $2 WHERE id = $3")
-            .bind(b64_decode(v)?)
+            .bind(crate::channel_ops::bounded_sealed_name(v)?)
             .bind(now)
             .bind(&channel_id)
             .execute(&state.db)
@@ -1771,6 +1831,9 @@ async fn update_channel(
             .execute(&state.db)
             .await?;
     }
+    if let Some(v) = &req.name_v2_ciphertext {
+        crate::channel_ops::store_bound_name(&state, &channel_id, v, now).await?;
+    }
     // A rename or a move reaches every member's channel list now, not on its next slow refresh.
     state.rt.publish(&crate::rt::server_topic(&server_id), "channels_changed", json!({ "server_id": server_id }));
     Ok(Json(json!({ "success": true })))
@@ -1790,17 +1853,15 @@ async fn require_channel_manager(state: &AppState, server_id: &str, user_id: &st
     }
 }
 
+/// 0.58: owner only, with a signed owner statement and a device proof (`channel_ops`).
 async fn delete_channel(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: axum::http::HeaderMap,
     Path(channel_id): Path<String>,
+    body: Option<Json<crate::channel_ops::DeleteChannel>>,
 ) -> Result<Json<Value>, ApiError> {
-    let server_id = channel_server(&state, &channel_id).await?;
-    require_channel_manager(&state, &server_id, &auth.user_id, &channel_id).await?;
-    sqlx::query("DELETE FROM channels WHERE id = $1").bind(&channel_id).execute(&state.db).await?;
-    // Every member's app drops it from the list now (before, only on its next slow refresh).
-    state.rt.publish(&crate::rt::server_topic(&server_id), "channels_changed", json!({ "server_id": server_id }));
-    Ok(Json(json!({ "success": true })))
+    crate::channel_ops::delete_channel(&state, &auth, &headers, &channel_id, body.map(|Json(b)| b)).await
 }
 
 #[derive(Deserialize)]
@@ -2746,14 +2807,20 @@ async fn list_members(
     Path(server_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     effective_permissions(&state, &server_id, &auth.user_id, None).await?;
-    let rows: Vec<(String, String, Option<Vec<u8>>, i64, String, i64)> = sqlx::query_as(
-        "SELECT m.user_id, p.username, m.nickname_ciphertext, m.created_at, p.status, p.last_seen_at
-         FROM server_members m JOIN profiles p ON p.id = m.user_id
+    let rows: Vec<(String, String, Option<Vec<u8>>, i64, String, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT m.user_id, p.username, m.nickname_ciphertext, m.created_at, p.status, p.last_seen_at, u.kind, b.creator_id
+         FROM server_members m JOIN profiles p ON p.id = m.user_id JOIN users u ON u.id = m.user_id
+         LEFT JOIN bots b ON b.user_id = m.user_id
          WHERE m.server_id = $1 ORDER BY m.created_at",
     )
     .bind(&server_id)
     .fetch_all(&state.db)
     .await?;
+    // Apps that do not understand bots never see one (docs/BOTS.md: an older app's first look
+    // takes the member list as its baseline).
+    let knows_bots = crate::bots::session_knows_bots(&state, &auth).await?;
+    // …and a bot is never told anyone's presence.
+    let caller_is_bot = crate::bots::is_bot(&state, &auth.user_id).await?;
     // Role assignments, grouped per member, so clients can render/toggle them in one fetch.
     let role_rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT sm.user_id, mr.role_id FROM member_roles mr
@@ -2770,9 +2837,10 @@ async fn list_members(
     }
     let members: Vec<Value> = rows
         .into_iter()
-        .map(|(user_id, username, nickname, created_at, status, last_seen_at)| {
+        .filter(|r| knows_bots || r.6 != "bot")
+        .map(|(user_id, username, nickname, created_at, status, last_seen_at, kind, creator_id)| {
             // Presence: a client heartbeats its status; without one for 3 minutes it reads offline.
-            let effective = if status != "offline" && now_ms() - last_seen_at <= 180_000 { status } else { "offline".to_string() };
+            let effective = if !caller_is_bot && status != "offline" && now_ms() - last_seen_at <= 180_000 { status } else { "offline".to_string() };
             let role_ids = roles_by_member.get(&user_id).cloned().unwrap_or_default();
             json!({
                 "user_id": user_id,
@@ -2781,6 +2849,8 @@ async fn list_members(
                 "role_ids": role_ids,
                 "nickname_ciphertext": nickname.map(|n| B64.encode(n)),
                 "joined_at": created_at,
+                "kind": kind,
+                "creator_id": creator_id,
             })
         })
         .collect();
@@ -2808,6 +2878,14 @@ async fn kick_member(
     if user_id != auth.user_id {
         require_outranks_member(&state, &server_id, &auth.user_id, &user_id).await?;
     }
+    // A bot belongs to this one skwod: removing it removes the bot account.
+    if crate::bots::is_bot(&state, &user_id).await? {
+        if !is_server_member(&state, &server_id, &user_id).await? {
+            return Err(ApiError::NotFound);
+        }
+        crate::bots::remove_bots(&state, &[(user_id, server_id)]).await?;
+        return Ok(Json(json!({ "success": true })));
+    }
     let mut tx = crate::state::begin_write(&state.db).await?;
     lock_member(&state, &mut tx, &server_id, &user_id).await?;
     // Next version: what kept them out of a channel stays with them (see `keep_denials`).
@@ -2822,6 +2900,8 @@ async fn kick_member(
     }
     tx.commit().await?;
     forget_member_approvals(&state, &server_id, &user_id).await?;
+    // Leaving or being removed takes the bots this member made here with them.
+    crate::bots::remove_bots_of_creator(&state, &server_id, &user_id).await?;
     // Two signals, both needed. `member_removed` on the server topic tells the REMAINING members'
     // clients to rotate their channel sender keys. `revoke` on the removed user's own topic makes
     // each of their open sockets drop this server's topics immediately; ws.rs additionally
@@ -2870,6 +2950,15 @@ async fn ban_member(
     if target_exists == 0 {
         return Err(ApiError::NotFound);
     }
+    // Banning a bot removes it (a bot can never come back on its own: only its creator makes one).
+    if crate::bots::is_bot(&state, &user_id).await? {
+        if is_server_member(&state, &server_id, &user_id).await? {
+            require_outranks_member(&state, &server_id, &auth.user_id, &user_id).await?;
+            crate::bots::remove_bots(&state, &[(user_id, server_id)]).await?;
+            return Ok(Json(json!({ "success": true })));
+        }
+        return Err(ApiError::NotFound);
+    }
     let is_member: i64 = sqlx::query_scalar("SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2) THEN 1 ELSE 0 END AS BIGINT)")
         .bind(&server_id)
         .bind(&user_id)
@@ -2916,6 +3005,7 @@ async fn ban_member(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    crate::bots::remove_bots_of_creator(&state, &server_id, &user_id).await?;
     // Same pair of signals as a kick: remaining members rotate sender keys, and the banned user's
     // live sockets lose this server's topics.
     state.rt.publish(&crate::rt::server_topic(&server_id), "member_removed", json!({ "user_id": user_id }));

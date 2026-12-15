@@ -157,7 +157,7 @@ fn is_insecure_remote(url: &str) -> bool {
 /// to wherever `Location` says, `http://` to a remote host included, without that check (and a
 /// `307`/`308` repeats the method and body: a password at sign-in). A `3xx` is handed back as
 /// the answer it is, an error.
-fn no_redirects() -> reqwest::redirect::Policy {
+pub(crate) fn no_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::none()
 }
 
@@ -668,12 +668,11 @@ impl ApiClient {
         // connect + idle-read timeouts, NOT a total-request timeout: a request to a dead address
         // must fail fast (the moved-skwod recovery path counts failures — a hung request means the
         // beacon lookup never triggers), but a slow, still-flowing blob download must not be cut off.
-        let http = reqwest::Client::builder()
+        let http = crate::outbound::http()
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(std::time::Duration::from_secs(15))
-            .redirect(no_redirects())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| crate::outbound::http().build().expect("an HTTP client with only its TLS setup builds"));
         Self { http, base: base_url.into().trim_end_matches('/').to_string(), token: None, sealed: false, sent: Default::default(), windows: Default::default() }
     }
 
@@ -761,7 +760,9 @@ impl ApiClient {
 
     /// [`ApiClient::signed`] with one more header (the rotation key of a password change).
     pub async fn signed_with_header(&self, method: reqwest::Method, path: &str, body: Option<Value>, proof: &str, name: &'static str, value: &str) -> Result<Value, ClientError> {
-        self.request_headers(method, path, body, &[("x-skwod-device-proof", proof), (name, value)]).await
+        let mut headers = proof_headers(proof);
+        headers.push((name, value));
+        self.request_headers(method, path, body, &headers).await
     }
 
     async fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, ClientError> {
@@ -781,9 +782,14 @@ impl ApiClient {
 
     async fn request_with(&self, method: reqwest::Method, path: &str, body: Option<Value>, proof: Option<&str>) -> Result<Value, ClientError> {
         match proof {
-            Some(p) => self.request_headers(method, path, body, &[("x-skwod-device-proof", p)]).await,
+            Some(p) => self.request_headers(method, path, body, &proof_headers(p)).await,
             None => self.request_headers(method, path, body, &[]).await,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn _proof_headers_for_test(proof: &str) -> Vec<(&'static str, String)> {
+        proof_headers(proof).into_iter().map(|(n, v)| (n, v.to_string())).collect()
     }
 
     async fn request_headers(&self, method: reqwest::Method, path: &str, body: Option<Value>, headers: &[(&'static str, &str)]) -> Result<Value, ClientError> {
@@ -867,11 +873,10 @@ impl ApiClient {
         }
         // An HTTP client for this one request: its connection is not pooled (it closes after the
         // answer), it has no TLS session cache shared with anything, and it keeps no cookies.
-        let http = reqwest::Client::builder()
+        let http = crate::outbound::http()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(SEALED_REQUEST_TIMEOUT)
             .pool_max_idle_per_host(0)
-            .redirect(no_redirects())
             .build()
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let mut req = http.request(method, format!("{}{path}", self.base));
@@ -971,6 +976,36 @@ impl ApiClient {
                 Err(ClientError::Status { status: status.as_u16(), body: read_body_capped(res, MAX_RESPONSE).await.unwrap_or_default(), retry_after })
             }
         }
+    }
+
+    /// Download a blob over the signed-in session (`GET /api/blobs/:id`): one this ACCOUNT
+    /// uploaded (a history transfer between our own devices). Refused unless the body is
+    /// exactly `expected` bytes; never reads more than that.
+    pub async fn blob_get(&self, blob_id: &str, expected: u64) -> Result<Vec<u8>, ClientError> {
+        if !valid_blob_id(blob_id) {
+            return Err(ClientError::Shape);
+        }
+        let mut res = self.guarded(reqwest::Method::GET, &format!("/api/blobs/{blob_id}"))?.send().await.map_err(|e| ClientError::Transport(e.to_string()))?;
+        let status = res.status();
+        if !status.is_success() {
+            let retry_after = retry_after_of(res.headers());
+            return Err(ClientError::Status { status: status.as_u16(), body: read_body_capped(res, 4096).await.unwrap_or_default(), retry_after });
+        }
+        let cap = usize::try_from(expected).map_err(|_| ClientError::Shape)?;
+        if res.content_length().is_some_and(|n| n != expected) {
+            return Err(ClientError::Shape);
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(cap.min(16 * 1024 * 1024 + 4096));
+        while let Some(chunk) = res.chunk().await.map_err(|e| ClientError::Transport(e.to_string()))? {
+            if buf.len() + chunk.len() > cap {
+                return Err(ClientError::Shape);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.len() != cap {
+            return Err(ClientError::Shape);
+        }
+        Ok(buf)
     }
 
     /// Delete a blob this account uploaded (`DELETE /api/blobs/:id`).
@@ -1582,5 +1617,18 @@ mod sealed_https_tests {
                 assert!(!c[0].contains(bad), "{bad} on a sealed request: {}", c[0]);
             }
         }
+    }
+}
+
+/// Header carrying a device proof's ML-DSA co-signature (base64). A host that predates it
+/// ignores it.
+pub const DEVICE_PQ_PROOF_HEADER: &str = "x-skwod-device-pq-proof";
+
+/// The headers of a device proof (`Engine::device_proof`): `<ts>.<EC signature>` and, after a
+/// `|`, the ML-DSA co-signature of the same operation in a header of its own.
+fn proof_headers(proof: &str) -> Vec<(&'static str, &str)> {
+    match proof.split_once('|') {
+        Some((ec, pq)) => vec![("x-skwod-device-proof", ec), (DEVICE_PQ_PROOF_HEADER, pq)],
+        None => vec![("x-skwod-device-proof", proof)],
     }
 }

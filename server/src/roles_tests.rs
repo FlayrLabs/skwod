@@ -21,7 +21,6 @@ use crate::tests::{send, test_state};
 enum Action {
     CreateChannel,
     RenameChannel,
-    DeleteChannel,
     CreateRole,
     AssignRole,
     RenameServer,
@@ -46,7 +45,9 @@ enum Action {
 fn table() -> Vec<(&'static str, i64, Vec<Action>)> {
     use Action::*;
     vec![
-        ("Manage Channels", MANAGE_CHANNELS, vec![CreateChannel, RenameChannel, DeleteChannel]),
+        // Deleting a channel is the skwod owner's alone, with a signed owner statement (0.58,
+        // `chanops_tests.rs`): no role grants it.
+        ("Manage Channels", MANAGE_CHANNELS, vec![CreateChannel, RenameChannel]),
         ("Manage Roles", MANAGE_ROLES, vec![CreateRole, AssignRole]),
         ("Manage Server", MANAGE_SERVER, vec![RenameServer]),
         ("Kick Members", KICK_MEMBERS, vec![Kick]),
@@ -62,7 +63,7 @@ fn table() -> Vec<(&'static str, i64, Vec<Action>)> {
         (
             "Administrator",
             ADMINISTRATOR,
-            vec![CreateChannel, RenameChannel, DeleteChannel, CreateRole, AssignRole, RenameServer, Kick, Ban, DeleteOthersMessage, PinMessage, CreateInvite],
+            vec![CreateChannel, RenameChannel, CreateRole, AssignRole, RenameServer, Kick, Ban, DeleteOthersMessage, PinMessage, CreateInvite],
         ),
     ]
 }
@@ -109,10 +110,6 @@ impl World {
         match action {
             Action::CreateChannel => send(app, "POST", &format!("/api/servers/{s}/channels"), Some(t), Some(json!({ "name_ciphertext": b64(b"new") }))).await.0,
             Action::RenameChannel => send(app, "PATCH", &format!("/api/channels/{c}"), Some(t), Some(json!({ "name_ciphertext": b64(b"renamed") }))).await.0,
-            Action::DeleteChannel => {
-                let doomed = channel_of(app, &self.owner, s, "text").await;
-                send(app, "DELETE", &format!("/api/channels/{doomed}"), Some(t), None).await.0
-            }
             Action::CreateRole => send(app, "POST", &format!("/api/servers/{s}/roles"), Some(t), Some(json!({ "name_ciphertext": b64(b"made") }))).await.0,
             Action::AssignRole => {
                 let who = self.target().await;
@@ -235,7 +232,7 @@ async fn editing_a_held_role_takes_effect_and_is_announced() {
 /// Channel overrides narrow a role in one channel: a denial of Manage Channels on the manager's
 /// role keeps them from renaming or deleting THAT channel only, a denial of Send on @everyone
 /// stops their posts there only, and a private channel they are kept out of is not theirs to
-/// rename or delete. Renames and deletions are announced (`channels_changed`).
+/// rename. Renames are announced (`channels_changed`); deleting is the owner's alone (0.58).
 #[tokio::test]
 async fn channel_overrides_deny_in_that_channel_only() {
     let w = World::new().await;
@@ -282,8 +279,9 @@ async fn channel_overrides_deny_in_that_channel_only() {
     assert_eq!(set_override(private.clone(), json!({ "role_id": w.everyone }), 0, READ_MESSAGES).await, StatusCode::OK);
     assert_eq!(rename(private.clone()).await, StatusCode::FORBIDDEN);
     events(&mut bus, &w.server);
-    assert_eq!(send(&w.app, "DELETE", &format!("/api/channels/{other}"), Some(&w.tester), None).await.0, StatusCode::OK);
-    assert_eq!(events(&mut bus, &w.server), ["channels_changed"], "a deletion is announced");
+    // Deleting is the owner's alone (0.58): a manager's bare DELETE is refused, announced nowhere.
+    assert_eq!(send(&w.app, "DELETE", &format!("/api/channels/{other}"), Some(&w.tester), None).await.0, StatusCode::FORBIDDEN);
+    assert!(events(&mut bus, &w.server).is_empty(), "nothing was deleted");
 }
 
 /// Where a role made without a position lands: at the bottom ranked position for the owner and

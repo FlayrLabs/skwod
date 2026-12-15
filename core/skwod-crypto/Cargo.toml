@@ -32,7 +32,13 @@ hkdf = "0.12"
 chacha20poly1305 = "0.10"    # space-name / beacon / backup AEAD (static-key metadata sealing)
 argon2 = "0.5"               # passphrase key backup
 ed25519-dalek = { version = "2", features = ["rand_core"] }   # the server INSTANCE identity the invite pins
+# Post-quantum device identity (src/pq.rs): ML-DSA-65 (FIPS 204) co-signatures and the ML-KEM-1024
+# (FIPS 203) key of the session proof. The formally verified libcrux family libsignal already uses
+# for ML-KEM; >= 0.0.9 for RUSTSEC-2026-0125 (AVX2 only; we call the portable code everywhere).
+libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["std", "mldsa65"] }
+libcrux-ml-kem = { version = "0.0.10", default-features = false, features = ["mlkem1024"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [dev-dependencies]
 hex = "0.4"
+serde_json = "1"

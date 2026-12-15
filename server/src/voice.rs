@@ -26,7 +26,7 @@ use crate::structure::{channel_server, effective_permissions, require_instance_o
 /// A room token only has to be valid at the moment of joining (LiveKit refreshes it in-session),
 /// so it is short-lived: a member removed from a space can't sit on a still-valid token for hours.
 /// Every issue re-checks membership + CONNECT_VOICE for the room's own server.
-const TOKEN_TTL_SECS: i64 = 10 * 60;
+pub(crate) const TOKEN_TTL_SECS: i64 = 10 * 60;
 
 /// LiveKit room name = this prefix + the voice channel id.
 pub(crate) const ROOM_PREFIX: &str = "skwod-";
@@ -44,7 +44,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The configured LiveKit ws URL (`wss://…`), if voice is set up on this instance.
-async fn livekit_url(state: &AppState) -> Result<Option<String>, ApiError> {
+pub(crate) async fn livekit_url(state: &AppState) -> Result<Option<String>, ApiError> {
     let url: Option<Vec<u8>> = sqlx::query_scalar("SELECT value FROM instance_secrets WHERE name = 'livekit_url'")
         .fetch_optional(&state.db)
         .await?;
@@ -148,7 +148,7 @@ async fn clear_voice_config(State(state): State<AppState>, auth: AuthUser, heade
 }
 
 /// LiveKit API key + secret, if this instance has voice configured.
-async fn livekit_creds(state: &AppState) -> Result<Option<(String, String)>, ApiError> {
+pub(crate) async fn livekit_creds(state: &AppState) -> Result<Option<(String, String)>, ApiError> {
     let key: Option<Vec<u8>> = sqlx::query_scalar("SELECT value FROM instance_secrets WHERE name = 'livekit_api_key'")
         .fetch_optional(&state.db)
         .await?;
@@ -165,10 +165,24 @@ async fn livekit_creds(state: &AppState) -> Result<Option<(String, String)>, Api
     }
 }
 
-fn sign_jwt(api_key: &str, api_secret: &str, room: &str, identity: &str, now_secs: i64, can_publish: bool) -> String {
+/// The track sources a token that may publish names (LiveKit `canPublishSources`): microphone,
+/// camera and screen sharing (with its audio). A token that may not publish names none.
+/// Screen sharing is therefore granted exactly with Speak, as the microphone is
+/// (docs/CALLS-1TO1-AND-SCREENSHARE.md "Who may share").
+pub(crate) const PUBLISH_SOURCES: [&str; 4] = ["microphone", "camera", "screen_share", "screen_share_audio"];
+
+pub(crate) fn sign_jwt(api_key: &str, api_secret: &str, room: &str, identity: &str, now_secs: i64, can_publish: bool) -> String {
+    sign_jwt_with(api_key, api_secret, room, identity, now_secs, can_publish, true)
+}
+
+/// [`sign_jwt`], saying whether the token may send LiveKit data messages. No app uses them; a
+/// direct-message call's tokens may not, so nobody the host puts in such a room can either.
+pub(crate) fn sign_jwt_with(api_key: &str, api_secret: &str, room: &str, identity: &str, now_secs: i64, can_publish: bool, can_publish_data: bool) -> String {
     let header = json!({ "alg": "HS256", "typ": "JWT" });
     // LiveKit video-grant claims. `canPublish` is gated on SPEAK_VOICE so a connect-only member
-    // can listen but not transmit.
+    // can listen but not transmit; the sources are named so that nothing beyond them (a future
+    // source kind) is granted by default.
+    let sources: &[&str] = if can_publish { &PUBLISH_SOURCES } else { &[] };
     let claims = json!({
         "iss": api_key,
         "sub": identity,
@@ -179,6 +193,8 @@ fn sign_jwt(api_key: &str, api_secret: &str, room: &str, identity: &str, now_sec
             "room": room,
             "roomJoin": true,
             "canPublish": can_publish,
+            "canPublishSources": sources,
+            "canPublishData": can_publish_data,
             "canSubscribe": true,
         },
     });

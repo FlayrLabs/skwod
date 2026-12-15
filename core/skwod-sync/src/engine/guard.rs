@@ -219,6 +219,9 @@ impl Engine {
         };
         let cleared_at = recorded.filter(|at| *at > 0 && *at <= now + CLEAR_SKEW_MS).unwrap_or(now);
         let Ok(devices) = self.fetch_member_devices(server_id).await else { return };
+        // 0.57: never to a bot that may not read this channel.
+        let _ = self.sync_bots(server_id, false).await;
+        let devices = self.without_unscoped_bots(server_id, channel_id, devices);
         let content = Content::ChannelClear { server_id: server_id.to_string(), channel_id: channel_id.to_string(), cleared_at };
         for chunk in devices.chunks(100) {
             let _ = self.send_content(chunk, &content).await;
@@ -260,6 +263,9 @@ impl Engine {
         // rests on the author, not on where the channel is placed.
         let Some(server_id) = self.channel_servers.get(channel_id).cloned() else { return };
         let Ok(devices) = self.fetch_member_devices(&server_id).await else { return };
+        // 0.57: never to a bot that may not read this channel.
+        let _ = self.sync_bots(&server_id, false).await;
+        let devices = self.without_unscoped_bots(&server_id, channel_id, devices);
         let content = Content::ChannelDelete { server_id: server_id.clone(), channel_id: channel_id.to_string(), message_id: message_id.to_string() };
         for chunk in devices.chunks(100) {
             let _ = self.send_content(chunk, &content).await;

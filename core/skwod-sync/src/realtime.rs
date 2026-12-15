@@ -121,7 +121,7 @@ async fn run(
             let _ = event_tx.send(RtEvent::Closed);
             return;
         };
-        match tokio_tungstenite::connect_async(request).await {
+        match crate::outbound::websocket(request).await {
             Ok((ws, _)) => {
                 attempt = 0;
                 let (mut sink, mut stream) = ws.split();

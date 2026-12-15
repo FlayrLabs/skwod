@@ -60,8 +60,36 @@ pub(crate) async fn bind(app: &Router, signer: &SignalStore, install: &[u8; 32],
 }
 
 pub(crate) fn proof(signer: &SignalStore, op: &str, user_id: &str, target: &str, payload: &[u8]) -> String {
-    let ts = now_ms();
-    format!("{ts}.{}", b64(&signer.sign_device_op(op, user_id, target, ts as u64, payload).unwrap()))
+    proof_ts(signer, op, user_id, target, payload, now_ms())
+}
+
+/// [`proof`] at `ts`. A device whose PQ key the test registered (`remember_pq`) adds its ML-DSA
+/// co-signature (`ec|pq`, split into the two headers by `send_proved`), as the client does.
+pub(crate) fn proof_ts(signer: &SignalStore, op: &str, user_id: &str, target: &str, payload: &[u8], ts: i64) -> String {
+    let ec = format!("{ts}.{}", b64(&signer.sign_device_op(op, user_id, target, ts as u64, payload).unwrap()));
+    match pq_of(&signer.identity_key()) {
+        Some(pq) => format!("{ec}|{}", b64(&pq.cosign(&skwod_crypto::link::device_op_message(op, user_id, target, ts as u64, payload), &signer.identity_key()))),
+        None => ec,
+    }
+}
+
+thread_local! {
+    /// Identity key → the PQ key the server holds for that device, in this test.
+    static PQ_KEYS: std::cell::RefCell<std::collections::HashMap<Vec<u8>, skwod_crypto::pq::PqSecret>> = Default::default();
+}
+
+/// The server now holds `pq` for the device with `identity_key`: its device proofs carry the
+/// co-signature from here on.
+pub(crate) fn remember_pq(identity_key: &[u8], pq: &skwod_crypto::pq::PqSecret) {
+    PQ_KEYS.with(|m| m.borrow_mut().insert(identity_key.to_vec(), pq.clone()));
+}
+
+pub(crate) fn forget_pq(identity_key: &[u8]) {
+    PQ_KEYS.with(|m| m.borrow_mut().remove(identity_key));
+}
+
+fn pq_of(identity_key: &[u8]) -> Option<skwod_crypto::pq::PqSecret> {
+    PQ_KEYS.with(|m| m.borrow().get(identity_key).cloned())
 }
 
 pub(crate) async fn register(app: &Router, token: &str, body: Value) -> String {

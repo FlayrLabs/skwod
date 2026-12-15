@@ -941,18 +941,20 @@ pub fn spawn_snapshots(data: PathBuf) -> tokio::task::JoinHandle<()> {
 }
 
 /// Called before migrations run on an EXISTING database: when the schema is about to change,
-/// keep a copy of the database as it was (`snapshots/pre-migrate-v<from>-<day>.db`). `latest`
-/// is the newest migration this binary carries. Returns the copy, if one was taken.
-pub async fn copy_before_migrating(data: &Path, latest: i64) -> Result<Option<PathBuf>, BackupError> {
+/// keep a copy of the database as it was (`snapshots/pre-migrate-v<from>-<day>.db`). `known` is
+/// every migration this binary carries: any of them not applied yet runs, also one numbered
+/// below the newest applied (0.56.3 took 0050 before 0.57's 0026 and up). Returns the copy, if
+/// one was taken.
+pub async fn copy_before_migrating(data: &Path, known: &[i64]) -> Result<Option<PathBuf>, BackupError> {
     let db = data.join(DB_FILE);
     if !db.is_file() {
         return Ok(None);
     }
     let pool = sqlite_one(&db, false).await?;
-    let applied: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1").fetch_one(&pool).await.unwrap_or(None);
+    let done: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1").fetch_all(&pool).await.unwrap_or_default();
     pool.close().await;
-    let Some(applied) = applied else { return Ok(None) };
-    if applied >= latest {
+    let Some(applied) = done.iter().copied().max() else { return Ok(None) };
+    if known.iter().all(|v| done.contains(v)) {
         return Ok(None);
     }
     let dir = data.join(SNAPSHOT_DIR);
@@ -1415,17 +1417,26 @@ mod tests {
         let data = tmp.path().join("data");
         // A brand-new database: nothing to keep.
         crate::ensure_data_dir(&data).unwrap();
-        assert!(copy_before_migrating(&data, 12).await.unwrap().is_none());
+        assert!(copy_before_migrating(&data, &[12]).await.unwrap().is_none());
         skwod(&data, "alice").await;
-        let latest: i64 = {
+        let mut known: Vec<i64> = {
             let pool = sqlite_one(&data.join(DB_FILE), false).await.unwrap();
-            let v = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations").fetch_one(&pool).await.unwrap();
+            let v = sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version").fetch_all(&pool).await.unwrap();
             pool.close().await;
             v
         };
-        assert!(copy_before_migrating(&data, latest).await.unwrap().is_none(), "up to date: no copy");
+        let latest = *known.last().unwrap();
+        assert!(copy_before_migrating(&data, &known).await.unwrap().is_none(), "up to date: no copy");
+        // An older binary, which does not know the newest migration: nothing would run.
+        assert!(copy_before_migrating(&data, &known[..known.len() - 1]).await.unwrap().is_none());
+        // A host that came through 0.56.3: 0050 is applied, 0.57's lower numbers are not.
+        let lower = (1..latest).find(|v| !known.contains(v)).expect("a gap below the newest migration");
+        let with_lower: Vec<i64> = known.iter().copied().chain([lower]).collect();
+        let copy = copy_before_migrating(&data, &with_lower).await.unwrap().expect("copied for a migration numbered below the newest");
+        std::fs::remove_file(copy).unwrap();
         // A newer binary arrives carrying one more migration.
-        let copy = copy_before_migrating(&data, latest + 1).await.unwrap().expect("copied before migrating");
+        known.push(latest + 1);
+        let copy = copy_before_migrating(&data, &known).await.unwrap().expect("copied before migrating");
         assert!(copy.file_name().unwrap().to_string_lossy().starts_with(&format!("pre-migrate-v{latest:04}-")));
         assert_eq!(usernames(copy.parent().unwrap().parent().unwrap()).await, ["alice"]);
         assert!(database_ok(&copy).await);

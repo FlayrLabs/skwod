@@ -57,6 +57,19 @@ impl Drop for ServerGuard {
     }
 }
 
+
+/// Verify `user` with the number that applies: the post-quantum one once there is one (the
+/// classical number is refused then).
+async fn verify_current(c: &SkwodClient, me: String, user: String) -> Result<(), skwod_core::CoreError> {
+    match c.safety_number_v3(user.clone()).await? {
+        Some(n) => c.verify_contact_v3(user, n).await,
+        None => {
+            let n = c.safety_number(me, user.clone(), String::new()).await?;
+            c.verify_contact(user, n).await
+        }
+    }
+}
+
 async fn start() -> Option<ServerGuard> {
     if !build_server() {
         eprintln!("SKIP: could not build skwod-server");
@@ -315,7 +328,7 @@ async fn a_restore_stops_the_old_install_and_peers_send_again_what_it_cannot_rea
     p.bobs.send_dm(dm.clone(), p.alice.clone(), p.phone_dev.clone(), "hi alice".into()).await.unwrap();
     settle(&[(&p.phone, &p.alice), (&p.bobs, &p.bob)]).await;
     assert!(texts(&p.phone, &p.channel, &p.alice).await.contains(&"bob two".to_string()));
-    p.phone.verify_contact(p.bob.clone(), p.phone.safety_number(p.alice.clone(), p.bob.clone(), String::new()).await.unwrap()).await.expect("alice verifies bob");
+    verify_current(&p.phone, p.alice.clone(), p.bob.clone()).await.expect("alice verifies bob");
     let recovery_key = skwod_core::generate_recovery_key();
     p.phone.enable_key_backup(recovery_key.clone()).await.expect("backup");
 

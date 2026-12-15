@@ -35,6 +35,12 @@ use tor_rtcompat::PreferredRuntime;
 /// NIP-78 parameterized-replaceable app data — relays keep only the latest per (pubkey, kind, d-tag).
 const KIND: u64 = 30078;
 const D_TAG: &str = "skwod-addr";
+/// The second note, published beside the first: the address AND the host's post-quantum
+/// instance key id, under its own tag (relays keep one note per tag, and builds that read only
+/// `skwod-addr` take its whole plaintext as the address, so that note stays as it was).
+const D_TAG_PQ: &str = "skwod-addr-pq";
+/// Plaintext layout version of a `skwod-addr-pq` note: `[2] ‖ PQ key id (32) ‖ address`.
+const PQ_NOTE_V: u8 = 2;
 /// A default set of public relays. Publishing to several gives redundancy; a lookup tries them in turn.
 pub const DEFAULT_RELAYS: &[&str] =
     &["wss://relay.damus.io", "wss://nos.lol", "wss://relay.nostr.band", "wss://relay.primal.net"];
@@ -82,8 +88,7 @@ pub async fn tor_probe_query(pubkey_hex: &str, content_key_hex: &str, relays: &[
         let step = async {
             let (host, port) = relay_host_port(relay)?;
             let ds = tor.connect((host.as_str(), port)).await.ok()?;
-            let (mut ws, _) = tokio_tungstenite::client_async_tls_with_config(
-                relay.as_str(), ds.compat(), None, None).await.ok()?;
+            let (mut ws, _) = crate::outbound::websocket_over(relay.as_str(), ds.compat()).await.ok()?;
             ws.send(WsMessage::Text(req.clone())).await.ok()?;
             let (mut raw, mut valid) = (0u32, 0u32);
             let mut best: Option<(u64, String)> = None;
@@ -133,7 +138,7 @@ pub async fn tor_probe(relays: &[String]) -> String {
         };
         let step = async {
             let ds = tor.connect((host.as_str(), port)).await.map_err(|e| format!("connect: {e}"))?;
-            tokio_tungstenite::client_async_tls_with_config(relay.as_str(), ds.compat(), None, None)
+            crate::outbound::websocket_over(relay.as_str(), ds.compat())
                 .await
                 .map_err(|e| format!("tls/ws: {e}"))?;
             Ok::<(), String>(())
@@ -148,6 +153,9 @@ pub async fn tor_probe(relays: &[String]) -> String {
 }
 
 async fn tor_client() -> Option<&'static TorClient<PreferredRuntime>> {
+    // Before arti builds its runtime: with no process-wide TLS provider set, it installs ring
+    // (classical key exchange only) for its own TLS. This makes it Skwod's provider instead.
+    skwod_tls::install_default();
     let init = TOR.get_or_try_init(|| async {
         // Arti's default config resolves its state/cache dirs from $HOME — which doesn't exist in an
         // Android app process, where bootstrap would fail instantly (and silently kill every beacon
@@ -229,10 +237,31 @@ fn decrypt_address(key: &[u8], content: &str) -> Option<String> {
     String::from_utf8(skwod_crypto::aead::open(&key, b"skwod-beacon-v1", &raw)?).ok()
 }
 
+/// The `skwod-addr-pq` plaintext, sealed under its own label.
+fn encrypt_address_pq(key: &[u8], address: &str, pq_id: &[u8; 32]) -> String {
+    let key: [u8; 32] = key.try_into().expect("content_key() validated the length");
+    let plain = [&[PQ_NOTE_V][..], pq_id, address.as_bytes()].concat();
+    B64.encode(skwod_crypto::aead::seal(&key, b"skwod-beacon-pq-v2", &plain))
+}
+
+/// `(address, PQ key id)` of a `skwod-addr-pq` note; `None` for anything else.
+fn decrypt_address_pq(key: &[u8], content: &str) -> Option<(String, [u8; 32])> {
+    let key: [u8; 32] = key.try_into().ok()?;
+    let plain = skwod_crypto::aead::open(&key, b"skwod-beacon-pq-v2", &B64.decode(content).ok()?)?;
+    let (&v, rest) = plain.split_first()?;
+    if v != PQ_NOTE_V || rest.len() <= 32 {
+        return None;
+    }
+    let id: [u8; 32] = rest[..32].try_into().ok()?;
+    Some((String::from_utf8(rest[32..].to_vec()).ok()?, id))
+}
+
 /// The NIP-01 event id: sha256 of the compact array `[0, pubkey, created_at, kind, tags, content]`.
-fn event_id(pubkey: &str, created_at: u64, content: &str) -> [u8; 32] {
+/// The tag (`d_tag`) is part of the signed id, so a note made for one tag never verifies as the
+/// other.
+fn event_id_tagged(d_tag: &str, pubkey: &str, created_at: u64, content: &str) -> [u8; 32] {
     let serialized =
-        serde_json::to_string(&json!([0, pubkey, created_at, KIND, [["d", D_TAG]], content]))
+        serde_json::to_string(&json!([0, pubkey, created_at, KIND, [["d", d_tag]], content]))
             .unwrap_or_default();
     Sha256::digest(serialized.as_bytes()).into()
 }
@@ -293,6 +322,7 @@ async fn ws_collect<S>(
     req: &str,
     pubkey: &str,
     xonly: &XOnlyPublicKey,
+    d_tag: &str,
 ) -> Option<(u64, String)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -313,7 +343,7 @@ where
         match v.get(0).and_then(|x| x.as_str()) {
             Some("EVENT") => {
                 if let Some((ts, content)) =
-                    v.get(2).and_then(|ev| verify_event(&secp, xonly, pubkey, ev))
+                    v.get(2).and_then(|ev| verify_event_tagged(&secp, xonly, pubkey, ev, d_tag))
                 {
                     if best.as_ref().map(|(b, _)| ts > *b).unwrap_or(true) {
                         best = Some((ts, content));
@@ -333,7 +363,7 @@ async fn publish_one(relay: &str, msg: &str, transport: Transport) -> bool {
     match transport {
         Transport::Direct => {
             let fut = async {
-                let (ws, _) = tokio_tungstenite::connect_async(relay).await.ok()?;
+                let (ws, _) = crate::outbound::websocket(relay).await.ok()?;
                 Some(ws_send(ws, msg).await)
             };
             tokio::time::timeout(Duration::from_secs(8), fut)
@@ -347,12 +377,7 @@ async fn publish_one(relay: &str, msg: &str, transport: Transport) -> bool {
                 let (host, port) = relay_host_port(relay)?;
                 let tor = tor_client().await?;
                 let ds = tor.connect((host.as_str(), port)).await.ok()?;
-                let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
-                    relay,
-                    ds.compat(),
-                    None,
-                    None,
-                )
+                let (ws, _) = crate::outbound::websocket_over(relay, ds.compat())
                 .await
                 .ok()?;
                 Some(ws_send(ws, msg).await)
@@ -371,14 +396,15 @@ async fn query_one(
     pubkey_hex: &str,
     xonly: &XOnlyPublicKey,
     transport: Transport,
+    d_tag: &str,
 ) -> Option<(u64, String)> {
-    let req = json!(["REQ", "s", { "authors": [pubkey_hex], "kinds": [KIND], "#d": [D_TAG], "limit": 3 }])
+    let req = json!(["REQ", "s", { "authors": [pubkey_hex], "kinds": [KIND], "#d": [d_tag], "limit": 3 }])
         .to_string();
     match transport {
         Transport::Direct => {
             let fut = async {
-                let (ws, _) = tokio_tungstenite::connect_async(relay).await.ok()?;
-                ws_collect(ws, &req, pubkey_hex, xonly).await
+                let (ws, _) = crate::outbound::websocket(relay).await.ok()?;
+                ws_collect(ws, &req, pubkey_hex, xonly, d_tag).await
             };
             tokio::time::timeout(Duration::from_secs(10), fut).await.ok().flatten()
         }
@@ -387,15 +413,10 @@ async fn query_one(
                 let (host, port) = relay_host_port(relay)?;
                 let tor = tor_client().await?;
                 let ds = tor.connect((host.as_str(), port)).await.ok()?;
-                let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
-                    relay,
-                    ds.compat(),
-                    None,
-                    None,
-                )
+                let (ws, _) = crate::outbound::websocket_over(relay, ds.compat())
                 .await
                 .ok()?;
-                ws_collect(ws, &req, pubkey_hex, xonly).await
+                ws_collect(ws, &req, pubkey_hex, xonly, d_tag).await
             };
             tokio::time::timeout(Duration::from_secs(45), fut).await.ok().flatten()
         }
@@ -404,10 +425,25 @@ async fn query_one(
 
 // ---- public API --------------------------------------------------------------------------------
 
+/// The signed `EVENT` message of one note under `d_tag`.
+fn signed_note(kp: &Keypair, d_tag: &str, created_at: u64, content: &str) -> String {
+    let secp = Secp256k1::new();
+    let (xonly, _) = kp.x_only_public_key();
+    let pubkey = hex::encode(xonly.serialize());
+    let id = event_id_tagged(d_tag, &pubkey, created_at, content);
+    let sig = secp.sign_schnorr_no_aux_rand(&Message::from_digest(id), kp);
+    let event = json!({
+        "id": hex::encode(id), "pubkey": pubkey, "created_at": created_at, "kind": KIND,
+        "tags": [["d", d_tag]], "content": content, "sig": hex::encode(sig.as_ref() as &[u8]),
+    });
+    json!(["EVENT", event]).to_string()
+}
+
 async fn publish_impl(
     beacon_secret_hex: &str,
     content_key_hex: &str,
     address: &str,
+    pq_id: Option<&[u8; 32]>,
     relays: &[String],
     transport: Transport,
 ) -> Result<(), BeaconError> {
@@ -415,21 +451,19 @@ async fn publish_impl(
     let sk = SecretKey::from_slice(&hex::decode(beacon_secret_hex).map_err(|_| BeaconError::Key)?)
         .map_err(|_| BeaconError::Key)?;
     let kp = Keypair::from_secret_key(&secp, &sk);
-    let (xonly, _) = kp.x_only_public_key();
-    let pubkey = hex::encode(xonly.serialize());
     let created_at = now_secs();
-    let content = encrypt_address(&content_key(content_key_hex)?, address);
-    let id = event_id(&pubkey, created_at, &content);
-    let sig = secp.sign_schnorr_no_aux_rand(&Message::from_digest(id), &kp);
-    let event = json!({
-        "id": hex::encode(id), "pubkey": pubkey, "created_at": created_at, "kind": KIND,
-        "tags": [["d", D_TAG]], "content": content, "sig": hex::encode(sig.as_ref() as &[u8]),
-    });
-    let msg = json!(["EVENT", event]).to_string();
+    let key = content_key(content_key_hex)?;
+    // The note every build reads, and (with a PQ key) the one current builds prefer.
+    let mut msgs = vec![signed_note(&kp, D_TAG, created_at, &encrypt_address(&key, address))];
+    if let Some(id) = pq_id {
+        msgs.push(signed_note(&kp, D_TAG_PQ, created_at, &encrypt_address_pq(&key, address, id)));
+    }
     let mut any = false;
     for relay in relays {
-        if publish_one(relay, &msg, transport).await {
-            any = true;
+        for msg in &msgs {
+            if publish_one(relay, msg, transport).await {
+                any = true;
+            }
         }
     }
     if any {
@@ -447,10 +481,22 @@ async fn resolve_impl(
     transport: Transport,
 ) -> Option<(u64, String)> {
     let key = content_key(content_key_hex).ok()?;
+    let (ts, content) = newest_note(beacon_pubkey_hex, relays, min_created_at, transport, D_TAG).await?;
+    Some((ts, decrypt_address(&key, &content)?))
+}
+
+/// The newest valid note under `d_tag` across `relays`, not older than `min_created_at`.
+async fn newest_note(
+    beacon_pubkey_hex: &str,
+    relays: &[String],
+    min_created_at: u64,
+    transport: Transport,
+    d_tag: &str,
+) -> Option<(u64, String)> {
     let xonly = XOnlyPublicKey::from_slice(&hex::decode(beacon_pubkey_hex).ok()?).ok()?;
     let mut best: Option<(u64, String)> = None;
     for relay in relays {
-        if let Some((ts, content)) = query_one(relay, beacon_pubkey_hex, &xonly, transport).await {
+        if let Some((ts, content)) = query_one(relay, beacon_pubkey_hex, &xonly, transport, d_tag).await {
             // Freshness floor: ignore any note older than the last address we adopted. `created_at`
             // is signed (verify_event), so a relay can't forge a newer timestamp — but it CAN
             // suppress the newest note and serve an old, still-validly-signed one to pin us to a
@@ -464,8 +510,21 @@ async fn resolve_impl(
             }
         }
     }
-    let (ts, content) = best?;
-    Some((ts, decrypt_address(&key, &content)?))
+    best
+}
+
+/// [`resolve_impl`] for the `skwod-addr-pq` note: `(created_at, address, PQ key id)`.
+async fn resolve_pq_impl(
+    beacon_pubkey_hex: &str,
+    content_key_hex: &str,
+    relays: &[String],
+    min_created_at: u64,
+    transport: Transport,
+) -> Option<(u64, String, [u8; 32])> {
+    let key = content_key(content_key_hex).ok()?;
+    let (ts, content) = newest_note(beacon_pubkey_hex, relays, min_created_at, transport, D_TAG_PQ).await?;
+    let (address, id) = decrypt_address_pq(&key, &content)?;
+    Some((ts, address, id))
 }
 
 /// Publish "my address is now `address`" directly (fast; reveals publisher IP to relays — tests/LAN).
@@ -475,7 +534,7 @@ pub async fn publish_address(
     address: &str,
     relays: &[String],
 ) -> Result<(), BeaconError> {
-    publish_impl(beacon_secret_hex, content_key_hex, address, relays, Transport::Direct).await
+    publish_impl(beacon_secret_hex, content_key_hex, address, None, relays, Transport::Direct).await
 }
 
 /// Publish over Tor so the relay never learns the host's real IP (preserves quick-tunnel anonymity).
@@ -485,7 +544,31 @@ pub async fn publish_address_private(
     address: &str,
     relays: &[String],
 ) -> Result<(), BeaconError> {
-    publish_impl(beacon_secret_hex, content_key_hex, address, relays, Transport::Tor).await
+    publish_impl(beacon_secret_hex, content_key_hex, address, None, relays, Transport::Tor).await
+}
+
+/// [`publish_address_private`] that also publishes the `skwod-addr-pq` note carrying the host's
+/// post-quantum instance key id (sealed with the address, under the same content key).
+pub async fn publish_address_pq_private(
+    beacon_secret_hex: &str,
+    content_key_hex: &str,
+    address: &str,
+    pq_id: &[u8; 32],
+    relays: &[String],
+) -> Result<(), BeaconError> {
+    publish_impl(beacon_secret_hex, content_key_hex, address, Some(pq_id), relays, Transport::Tor).await
+}
+
+/// Resolve the `skwod-addr-pq` note over Tor: `(created_at, address, PQ key id)`. The key id is a
+/// hint about what the host says its key is; the caller still makes the address prove the
+/// key it has pinned.
+pub async fn resolve_address_pq_private(
+    beacon_pubkey_hex: &str,
+    content_key_hex: &str,
+    relays: &[String],
+    min_created_at: u64,
+) -> Option<(u64, String, [u8; 32])> {
+    resolve_pq_impl(beacon_pubkey_hex, content_key_hex, relays, min_created_at, Transport::Tor).await
 }
 
 /// Resolve the current address directly (fast; reveals the looker-up's IP to relays — tests/LAN).
@@ -519,6 +602,16 @@ fn verify_event(
     expected_pubkey: &str,
     ev: &Value,
 ) -> Option<(u64, String)> {
+    verify_event_tagged(secp, xonly, expected_pubkey, ev, D_TAG)
+}
+
+fn verify_event_tagged(
+    secp: &Secp256k1<secp256k1::VerifyOnly>,
+    xonly: &XOnlyPublicKey,
+    expected_pubkey: &str,
+    ev: &Value,
+    d_tag: &str,
+) -> Option<(u64, String)> {
     let pubkey = ev.get("pubkey")?.as_str()?;
     if pubkey != expected_pubkey {
         return None;
@@ -527,7 +620,7 @@ fn verify_event(
     let content = ev.get("content")?.as_str()?.to_string();
     let id_hex = ev.get("id")?.as_str()?;
     let sig_hex = ev.get("sig")?.as_str()?;
-    let id = event_id(pubkey, created_at, &content);
+    let id = event_id_tagged(d_tag, pubkey, created_at, &content);
     if hex::encode(id) != id_hex {
         return None;
     }
@@ -552,6 +645,28 @@ mod tests {
     }
 
     #[test]
+    fn the_pq_note_carries_the_key_id_and_is_not_read_as_the_plain_note() {
+        let k = content_key(&hex::encode([7u8; 32])).unwrap();
+        let id = [3u8; 32];
+        let c = encrypt_address_pq(&k, "https://abc.example", &id);
+        assert_eq!(decrypt_address_pq(&k, &c), Some(("https://abc.example".to_string(), id)));
+        assert!(decrypt_address(&k, &c).is_none(), "an older reader never takes it for an address");
+        assert!(decrypt_address_pq(&k, &encrypt_address(&k, "https://abc.example")).is_none());
+        let other = content_key(&hex::encode([9u8; 32])).unwrap();
+        assert!(decrypt_address_pq(&other, &c).is_none());
+        // A note signed under one tag does not verify under the other.
+        let secp = Secp256k1::new();
+        let key = generate_beacon_key();
+        let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&hex::decode(&key.secret_hex).unwrap()).unwrap());
+        let xonly = XOnlyPublicKey::from_slice(&hex::decode(&key.pubkey_hex).unwrap()).unwrap();
+        let vsecp = Secp256k1::verification_only();
+        let msg: Value = serde_json::from_str(&signed_note(&kp, D_TAG_PQ, 1000, &c)).unwrap();
+        let ev = &msg[1];
+        assert!(verify_event_tagged(&vsecp, &xonly, &key.pubkey_hex, ev, D_TAG_PQ).is_some());
+        assert!(verify_event_tagged(&vsecp, &xonly, &key.pubkey_hex, ev, D_TAG).is_none());
+    }
+
+    #[test]
     fn relay_host_port_parses() {
         assert_eq!(relay_host_port("wss://relay.damus.io"), Some(("relay.damus.io".into(), 443)));
         assert_eq!(relay_host_port("wss://example.com:7000/path"), Some(("example.com".into(), 7000)));
@@ -564,7 +679,7 @@ mod tests {
         let sk = SecretKey::from_slice(&hex::decode(&key.secret_hex).unwrap()).unwrap();
         let kp = Keypair::from_secret_key(&secp, &sk);
         let content = "ciphertext";
-        let id = event_id(&key.pubkey_hex, 1000, content);
+        let id = event_id_tagged(D_TAG, &key.pubkey_hex, 1000, content);
         let sig = secp.sign_schnorr_no_aux_rand(&Message::from_digest(id), &kp);
         let xonly = XOnlyPublicKey::from_slice(&hex::decode(&key.pubkey_hex).unwrap()).unwrap();
         let vsecp = Secp256k1::verification_only();

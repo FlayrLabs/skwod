@@ -43,6 +43,8 @@ SKWOD_LOCAL_PROOF_SECRET secret handed over by the desktop apps that supervise t
 SKWOD_BACKUP_PASSPHRASE secret for skwod backup and restore, passed per command with docker exec -e; never stored in a template
 SKWOD_BACKUP_OWNER_LOGIN secret for skwod backup (the Mac app); never stored in a template
 SKWOD_TEST_POSTGRES tests only
+SKWOD_PQ_REQUIRED post-quantum cutover switch: refuses apps older than build 77, so it stays off until the cutover is announced (docs/SECURITY.md)
+SKWOD_PQ_SEAL_REQUIRED post-quantum cutover switch for mailbox seals: refuses older apps' mail, so it stays off until the cutover is announced (docs/SECURITY.md)
 SKWOD_X placeholder in a comment, not a setting
 "
 

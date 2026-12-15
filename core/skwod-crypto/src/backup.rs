@@ -288,6 +288,69 @@ pub fn recovery_verifier(backup_key: &[u8; 32]) -> Option<Vec<u8>> {
     recovery_auth_key(backup_key)?.public_key().ok().map(|k| k.serialize().to_vec())
 }
 
+// The post-quantum recovery proof key: an ML-DSA-65 key whose seed is derived the same way
+// under its own label. The server keeps its public half next to the Ed25519-curve verifier (both,
+// while older apps are about); a proof carries a co-signature by it over the same message,
+// bound to the classical verifier. `SKWOD_PQ_REQUIRED` hosts refuse a proof without it.
+
+const RECOVERY_AUTH_INFO_PQ: &[u8] = b"skwod-recovery-auth-v2";
+const RECOVERY_VERIFIER_PQ_TAG: &[u8] = b"skwod-recovery-verifier-pq-v1";
+
+fn recovery_auth_key_pq(backup_key: &[u8; 32]) -> Option<crate::pq::PqSecret> {
+    let mut seed = [0u8; 32];
+    hkdf::Hkdf::<sha2::Sha256>::new(None, backup_key).expand(RECOVERY_AUTH_INFO_PQ, &mut seed).ok()?;
+    let key = crate::pq::PqSecret::from_seed(seed);
+    seed.zeroize();
+    Some(key)
+}
+
+/// The post-quantum verifier (an encoded `PqPublic`) the server stores next to
+/// [`recovery_verifier`].
+pub fn recovery_verifier_pq(backup_key: &[u8; 32]) -> Option<Vec<u8>> {
+    Some(recovery_auth_key_pq(backup_key)?.public().as_bytes().to_vec())
+}
+
+/// What binds the PQ verifier to the classical one when it is uploaded: both proof keys sign it.
+pub fn recovery_verifier_pq_message(verifier: &[u8], verifier_pq: &[u8]) -> Vec<u8> {
+    let mut out = RECOVERY_VERIFIER_PQ_TAG.to_vec();
+    for part in [verifier, verifier_pq] {
+        out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The upload proof for the PQ verifier: (classical signature, PQ co-signature) over
+/// [`recovery_verifier_pq_message`]. Whoever holds the backup key can make it; nobody else can.
+pub fn recovery_verifier_pq_proof(backup_key: &[u8; 32]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let verifier = recovery_verifier(backup_key)?;
+    let pq = recovery_auth_key_pq(backup_key)?;
+    let verifier_pq = pq.public().as_bytes().to_vec();
+    let msg = recovery_verifier_pq_message(&verifier, &verifier_pq);
+    let ec = sign_recovery_auth(backup_key, &msg)?;
+    let pq_sig = pq.cosign(&msg, &verifier);
+    Some((verifier_pq, ec, pq_sig))
+}
+
+/// Server side: does the uploaded PQ verifier belong with `verifier`? Both signatures must hold.
+pub fn verify_recovery_verifier_pq(verifier: &[u8], verifier_pq: &[u8], ec_signature: &[u8], pq_signature: &[u8]) -> bool {
+    let Some(key) = crate::pq::PqPublic::decode(verifier_pq) else { return false };
+    let msg = recovery_verifier_pq_message(verifier, verifier_pq);
+    verify_recovery_auth(verifier, &msg, ec_signature) && key.verify_cosign(&msg, verifier, pq_signature)
+}
+
+/// The post-quantum half of a recovery proof: a co-signature of the same message
+/// ([`recovery_auth_message`]) bound to the classical verifier.
+pub fn sign_recovery_auth_pq(backup_key: &[u8; 32], message: &[u8]) -> Option<Vec<u8>> {
+    let verifier = recovery_verifier(backup_key)?;
+    Some(recovery_auth_key_pq(backup_key)?.cosign(message, &verifier))
+}
+
+/// Server side: does the PQ half of a proof hold under the stored PQ verifier?
+pub fn verify_recovery_auth_pq(verifier: &[u8], verifier_pq: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    crate::pq::PqPublic::decode(verifier_pq).is_some_and(|k| k.verify_cosign(message, verifier, signature))
+}
+
 /// What a recovery proof signs: the account, what is being done (`"rekey"` an existing device
 /// / `"register"` a fresh one), its target (the device id / the identity key), the server's
 /// nonce, and the hash of the restoring install's secret — so a proof cannot be replayed, moved
@@ -360,6 +423,34 @@ mod tests {
             assert!(!verify_recovery_auth(&verifier, &bent, &sig));
         }
         assert!(!verify_recovery_auth(b"junk", &msg, &sig));
+    }
+
+    #[test]
+    fn the_post_quantum_recovery_proof_needs_the_backup_key_and_is_bound_to_the_classical_verifier() {
+        let (key, other) = ([7u8; 32], [8u8; 32]);
+        let verifier = recovery_verifier(&key).unwrap();
+        let pq = recovery_verifier_pq(&key).unwrap();
+        assert_eq!(recovery_verifier_pq(&key).unwrap(), pq, "deterministic");
+        assert_ne!(recovery_verifier_pq(&other).unwrap(), pq);
+        // The upload proof ties the PQ verifier to the classical one, by both keys.
+        let (up, ec, pq_sig) = recovery_verifier_pq_proof(&key).unwrap();
+        assert_eq!(up, pq);
+        assert!(verify_recovery_verifier_pq(&verifier, &pq, &ec, &pq_sig));
+        let other_verifier = recovery_verifier(&other).unwrap();
+        let other_pq = recovery_verifier_pq(&other).unwrap();
+        let (_, other_ec, other_pq_sig) = recovery_verifier_pq_proof(&other).unwrap();
+        assert!(!verify_recovery_verifier_pq(&verifier, &other_pq, &ec, &other_pq_sig), "another key's PQ verifier");
+        assert!(!verify_recovery_verifier_pq(&verifier, &pq, &other_ec, &pq_sig), "classical signature by another key");
+        assert!(!verify_recovery_verifier_pq(&other_verifier, &pq, &ec, &pq_sig), "another classical verifier");
+        assert!(!verify_recovery_verifier_pq(&verifier, &pq, &ec, &other_pq_sig));
+        assert!(!verify_recovery_verifier_pq(&verifier, b"junk", &ec, &pq_sig));
+        // A proof: the same message, PQ half under the PQ verifier.
+        let msg = recovery_auth_message("u1", "rekey", b"dev", "nonce-1", &[1u8; 32]);
+        let sig = sign_recovery_auth_pq(&key, &msg).unwrap();
+        assert!(verify_recovery_auth_pq(&verifier, &pq, &msg, &sig));
+        assert!(!verify_recovery_auth_pq(&verifier, &pq, &recovery_auth_message("u1", "rekey", b"dev", "nonce-2", &[1u8; 32]), &sig));
+        assert!(!verify_recovery_auth_pq(&verifier, &pq, &msg, &sign_recovery_auth_pq(&other, &msg).unwrap()), "another backup key");
+        assert!(!verify_recovery_auth_pq(&other_verifier, &pq, &msg, &sig), "bound to the classical verifier");
     }
 
     const FAST: KdfParams = KdfParams::MIN;

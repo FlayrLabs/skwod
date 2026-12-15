@@ -127,6 +127,9 @@ pub async fn ws_handler(
     // …by an install that may still act: a superseded or removed install gets no socket
     // (409 / 410, typed like on every REST route — `auth::install_standing`).
     let user_id = crate::auth::touch_current_session(&state, &hash).await?.ok_or(ApiError::Unauthorized)?;
+    // A bot's socket passes the same gate as its REST calls (`bots.rs`): refused while the host
+    // or its skwod's owner has bots off.
+    crate::bots::session_gate(&state, &user_id, &axum::http::Method::GET, "/api/ws").await?;
     if let Some(axum::Extension(peer)) = peer {
         state.p2p_authenticated.note(&state, peer.node_bytes, &user_id, &hash).await;
     }
@@ -274,7 +277,7 @@ impl Owed {
     /// socket of the same install is subscribed to all of them (it was handed the same events
     /// and owes its own proof) — never because some socket of the session is merely open.
     async fn wake(self, state: &AppState, session_hash: &[u8], user_id: &str, on: &HashSet<String>) {
-        if self.call && !state.rings.for_user(user_id, now_ms()).is_empty() {
+        if self.call && (!state.rings.for_user(user_id, now_ms()).is_empty() || crate::dm_calls::ring_live_for(state, session_hash, user_id).await) {
             crate::gateway::wake_session(state, session_hash, Kind::Call, &[user_topic(user_id)]).await;
         }
         if self.message {
@@ -382,6 +385,9 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
     ping.tick().await;
     let mut last_heard = std::time::Instant::now();
     let mut bus = state.rt.subscribe();
+    // A bot (docs/BOTS.md) is never told anyone's presence or typing, and never shows its own.
+    // (A failed lookup counts as a bot: the only cost is presence on this one socket.)
+    let is_bot = crate::bots::is_bot(&state, &user_id).await.unwrap_or(true);
 
     // Register this live connection. The async lock is held ACROSS the status transition so a
     // quick reconnect (old socket closing while the new one opens) can never interleave — the
@@ -401,7 +407,7 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                 .await
                 .ok()
                 .flatten();
-            if let Some(status) = current.filter(|s| s != "offline") {
+            if let Some(status) = current.filter(|s| s != "offline" && !is_bot) {
                 let _ = sqlx::query("UPDATE profiles SET last_seen_at = $1 WHERE id = $2")
                     .bind(now_ms())
                     .bind(&user_id)
@@ -444,7 +450,9 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                     lag_woke = Some(now);
                     reach.stale = true;
                     reach.sync(&state, &session_hash);
-                    if std::mem::take(&mut lag_call) && !state.rings.for_user(&user_id, now_ms()).is_empty() {
+                    if std::mem::take(&mut lag_call)
+                        && (!state.rings.for_user(&user_id, now_ms()).is_empty() || crate::dm_calls::ring_live_for(&state, &session_hash, &user_id).await)
+                    {
                         crate::gateway::wake_session(&state, &session_hash, Kind::Call, &[]).await;
                     }
                     crate::gateway::wake_session(&state, &session_hash, Kind::Message, &[]).await;
@@ -550,6 +558,18 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                                         let frame = json!({ "type": "event", "topic": topic, "event": "ring", "payload": payload });
                                         let _ = sink.send(Message::Text(frame.to_string())).await;
                                     }
+                                    // Direct-message rings and calls: only to a session that
+                                    // declared it can show them (`dm_calls.rs`).
+                                    if crate::auth::session_has(&state, &session_hash, crate::auth::CAP_DM_CALLS).await {
+                                        for payload in crate::dm_calls::pending_rings(&state, &user_id).await {
+                                            let frame = json!({ "type": "event", "topic": topic, "event": "dm_ring", "payload": payload });
+                                            let _ = sink.send(Message::Text(frame.to_string())).await;
+                                        }
+                                        for payload in crate::dm_calls::visible_voice_states(&state, &user_id).await {
+                                            let frame = json!({ "type": "event", "topic": topic, "event": "dm_voice_state", "payload": payload });
+                                            let _ = sink.send(Message::Text(frame.to_string())).await;
+                                        }
+                                    }
                                 }
                             }
                             _ => {
@@ -563,6 +583,7 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                             let _ = sink.send(Message::Text(json!({"type":"unsubscribed","topic":topic}).to_string())).await;
                         }
                     }
+                    Some("typing" | "presence") if is_bot => continue,
                     Some("typing") => {
                         // Typing may only be signaled into a topic this connection is subscribed to
                         // and is still authorized for.
@@ -721,6 +742,9 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                         if !reach.topics.contains(&ev.topic) {
                             continue;
                         }
+                        if is_bot && matches!(serde_json::from_str::<Value>(&ev.frame).ok().and_then(|f| f["event"].as_str().map(str::to_string)).as_deref(), Some("presence" | "typing")) {
+                            continue;
+                        }
                         // Membership/permissions may have changed since subscribe: re-check, fail
                         // closed, and evict the topic so later events skip the query.
                         if !still_authorized(&state, &user_id, &ev.topic).await {
@@ -733,6 +757,12 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                         // A voice room's roster: only for someone who may see that channel.
                         if let Some(channel_id) = &ev.gate_channel {
                             if !crate::voice_state::may_see(&state, &user_id, channel_id).await {
+                                continue;
+                            }
+                        }
+                        // Direct-message calls: never to an app that did not say it shows them.
+                        if let Some(capability) = ev.gate_capability {
+                            if !crate::auth::session_has(&state, &session_hash, capability).await {
                                 continue;
                             }
                         }
@@ -801,7 +831,7 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
             Some(n) if *n > 1 => { *n -= 1; false }
             _ => { conns.remove(&user_id); true }
         };
-        if last {
+        if last && !is_bot {
             let _ = sqlx::query("UPDATE profiles SET status = 'offline', last_seen_at = $1 WHERE id = $2")
                 .bind(now_ms())
                 .bind(&user_id)

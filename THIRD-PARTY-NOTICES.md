@@ -28,7 +28,7 @@ trademark of Signal Messenger, LLC.
 
 | Component | Licence |
 |---|---|
-| libcrux (`libcrux-ml-kem`, `libcrux-sha3`, …) | Apache-2.0 |
+| libcrux (`libcrux-ml-kem`, `libcrux-ml-dsa`, `libcrux-sha3`, …) | Apache-2.0 |
 | curve25519-dalek, x25519-dalek, ed25519-dalek | BSD-3-Clause |
 | RustCrypto: `aes`, `cbc`, `ctr`, `aes-gcm-siv`, `chacha20poly1305`, `hmac`, `hkdf`, `sha2`, `argon2`, `subtle`, `zeroize` | MIT OR Apache-2.0 |
 | RustCrypto, server push signing (jsonwebtoken's `rust_crypto` backend): `rsa`, `p256`, `p384`, `ecdsa`, `elliptic-curve`, `primefield`, `primeorder`, `wnaf`, `rfc6979`, `sec1`, `pkcs1`, `crypto-bigint`; with `crypto-primes` (entropyxyz), `ff` and `group` (zkcrypto) | MIT OR Apache-2.0 |

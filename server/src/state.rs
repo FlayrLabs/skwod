@@ -79,6 +79,8 @@ pub struct AppState {
     /// Calls that are ringing right now (one per voice channel, ~45 s), so a device that
     /// connects late — woken by a push — still learns which room to join (`voice.rs`).
     pub rings: crate::voice::Rings,
+    /// Direct-message calls that are ringing right now (memory only; `dm_calls.rs`).
+    pub dm_rings: crate::dm_calls::DmRings,
     /// Who is in which voice room right now (in memory; `voice_state.rs`).
     pub voice_states: crate::voice_state::VoiceStates,
     /// Whether the bundled call server runs, and why not (`livekit.rs`).
@@ -111,6 +113,13 @@ pub struct AppState {
     /// "Add a device" by QR without a password (build 48, `pairing.rs`). OFF unless the operator
     /// sets `SKWOD_QR_PAIRING=1`, until the client flow has shipped and been reviewed.
     pub qr_pairing: bool,
+    /// `SKWOD_PQ_REQUIRED=1`: registrations, prekey uploads and link approvals must carry the
+    /// hybrid post-quantum fields (`pq_identity.rs`); requests without them get 426. Off by default.
+    pub pq_required: bool,
+    /// `SKWOD_PQ_SEAL_REQUIRED=1`: an unwrapped sealed envelope for a device that published a
+    /// post-quantum mailbox key is refused with 426 (`mailbox_key.rs`). Off by default: during the
+    /// additive rollout wrapped and unwrapped deposits are both accepted.
+    pub pq_seal_required: bool,
     /// How many accounts created with one invite may be unadmitted at once
     /// (`SKWOD_INVITE_PENDING_SIGNUPS`, default 10). See `join.rs`.
     pub invite_pending_signups: i64,
@@ -147,6 +156,8 @@ pub struct AppState {
     pub p2p_authenticated: crate::p2p::AuthenticatedNodes,
     /// Devices seen behaving like a build that can no longer take part (`oldbuilds.rs`).
     pub old_devices: crate::oldbuilds::OldDevices,
+    /// The post-quantum instance key, once loaded (`pq_instance.rs`).
+    pub pq_instance: Arc<tokio::sync::OnceCell<Arc<crate::pq_instance::PqInstance>>>,
     /// Tests only (build 53): the temporary directory behind `blob_dir` (and a test's database
     /// file), removed when the last clone of this state is dropped — a panicking test too.
     #[cfg(test)]
@@ -192,6 +203,7 @@ impl AppState {
             p2p: Arc::default(),
             p2p_endpoint: Arc::default(),
             rings: crate::voice::Rings::default(),
+            dm_rings: crate::dm_calls::DmRings::default(),
             voice_states: crate::voice_state::VoiceStates::default(),
             voice: Default::default(),
             voice_room_lock: Arc::default(),
@@ -204,6 +216,8 @@ impl AppState {
             usage: Default::default(),
             require_device_proofs: env_on_by_default("SKWOD_REQUIRE_DEVICE_PROOFS"),
             qr_pairing: env_off_by_default("SKWOD_QR_PAIRING"),
+            pq_required: env_off_by_default("SKWOD_PQ_REQUIRED"),
+            pq_seal_required: env_off_by_default("SKWOD_PQ_SEAL_REQUIRED"),
             require_bound_sessions: env_on_by_default("SKWOD_REQUIRE_BOUND_SESSIONS"),
             open_signup: env_off_by_default("SKWOD_OPEN_SIGNUP"),
             dev_no_owner: cfg!(debug_assertions) && std::env::var("SKWOD_DEV_NO_OWNER").is_ok_and(|v| v == "1"),
@@ -214,6 +228,7 @@ impl AppState {
             #[cfg(test)]
             test_dir: None,
             old_devices: Default::default(),
+            pq_instance: Arc::default(),
             ws_ping: std::time::Duration::from_secs(env_num::<u64>("SKWOD_WS_PING_SECS").unwrap_or(20).clamp(1, 120)),
             ws_ack: std::time::Duration::from_millis(env_num::<u64>("SKWOD_WS_ACK_MS").unwrap_or(3000).clamp(1000, 30_000)),
             ws_ack_jitter: std::time::Duration::from_millis(750),

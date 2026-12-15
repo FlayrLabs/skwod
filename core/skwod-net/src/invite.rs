@@ -41,6 +41,15 @@ pub struct Invite {
     pub lan_key: Option<crate::lan::LanKey>,
     /// Optional `r=<https url>`: the host's home relay (allow-listed, see [`is_allowed_relay`]).
     pub relay_url: Option<String>,
+    /// Optional `q=<key id>`: the id of the host's post-quantum instance key (52 lower-case
+    /// base32 characters). The member pins it before the first dial, so the very first
+    /// connection must already prove that key. Older builds ignore the parameter.
+    pub pq_key_id: Option<String>,
+}
+
+/// A `q=` value: 52 lower-case RFC 4648 base32 characters (the crypto layer checks the rest).
+pub fn valid_pq_key_id(s: &str) -> bool {
+    s.len() == 52 && s.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
 }
 
 /// Relay domains a link may name in `r=`: n0's public relays (`<region>.relay.n0.iroh.link`),
@@ -67,7 +76,7 @@ pub fn is_allowed_relay(url: &str) -> Option<String> {
 
 impl Invite {
     pub fn new(node_id: EndpointId, join_code: Option<String>) -> Self {
-        Self { node_id, join_code, fallback_url: None, lan_key: None, relay_url: None }
+        Self { node_id, join_code, fallback_url: None, lan_key: None, relay_url: None, pq_key_id: None }
     }
 
     /// Parse either spelling (see the module docs). Anything else is an error.
@@ -110,7 +119,14 @@ impl Invite {
         let fallback_url = param("u").map(str::to_string).filter(|u| u.starts_with("https://"));
         let lan_key = param("l").and_then(crate::lan::LanKey::from_hex);
         let relay_url = param("r").and_then(is_allowed_relay);
-        Ok(Self { node_id, join_code, fallback_url, lan_key, relay_url })
+        // A malformed `q=` refuses the whole link: it is a pin, and a pin that cannot be read
+        // is never treated as no pin.
+        let pq_key_id = match param("q") {
+            None => None,
+            Some(q) if valid_pq_key_id(q) => Some(q.to_string()),
+            Some(_) => return Err(NetError::Invite("malformed post-quantum key id")),
+        };
+        Ok(Self { node_id, join_code, fallback_url, lan_key, relay_url, pq_key_id })
     }
 
     /// The share form: `https://skwod.io/join#<node id>[.<join code>][&u=…][&l=…]`.
@@ -132,6 +148,10 @@ impl Invite {
         if let Some(r) = &self.relay_url {
             s.push_str("&r=");
             s.push_str(r);
+        }
+        if let Some(q) = &self.pq_key_id {
+            s.push_str("&q=");
+            s.push_str(q);
         }
         s
     }
@@ -163,6 +183,11 @@ impl std::fmt::Display for Invite {
         }
         if let Some(r) = &self.relay_url {
             write!(f, "{sep}r={r}")?;
+            sep = '&';
+        }
+        // In the query, not the fragment: older builds read the whole fragment as the join code.
+        if let Some(q) = &self.pq_key_id {
+            write!(f, "{sep}q={q}")?;
         }
         if let Some(code) = &self.join_code {
             write!(f, "#{code}")?;
@@ -381,4 +406,31 @@ mod relay_hint_tests {
         assert_eq!(dial_addr(node, Some("https://evil.example/"), true).relay_urls().count(), 0);
         assert_eq!(dial_addr(node, None, true), iroh::EndpointAddr::new(node));
     }
+
+    #[test]
+    fn pq_key_id_rides_along_and_old_parsers_ignore_it() {
+        let id = iroh::SecretKey::generate().public();
+        let q = "a".repeat(51) + "q";
+        let mut inv = Invite::new(id, Some("SKWD-AB12".into()));
+        inv.relay_url = Some("https://use1-1.relay.n0.iroh.link/".into());
+        inv.pq_key_id = Some(q.clone());
+        for link in [inv.to_string(), inv.share_link()] {
+            let back = Invite::parse(&link).unwrap();
+            assert_eq!(back, inv, "{link}");
+        }
+        // The app form keeps the fragment the bare join code (what every older build reads).
+        let app = inv.to_string();
+        assert!(app.ends_with("#SKWD-AB12"), "{app}");
+        assert!(app.contains(&format!("&q={q}")), "{app}");
+        // A malformed q= refuses the link.
+        for bad in ["A".repeat(52), "a".repeat(51), "1".repeat(52), "a".repeat(53)] {
+            let link = format!("skwod://join/{}?q={bad}#CODE", id.to_z32());
+            assert!(Invite::parse(&link).is_err(), "{bad}");
+            let link = format!("https://skwod.io/join#{}.CODE&q={bad}", id.to_z32());
+            assert!(Invite::parse(&link).is_err(), "{bad}");
+        }
+        // No q=: no pin.
+        assert_eq!(Invite::parse(&format!("skwod://join/{}#CODE", id.to_z32())).unwrap().pq_key_id, None);
+    }
+
 }

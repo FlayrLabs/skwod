@@ -29,7 +29,7 @@ const APPROVAL_TAG: &[u8] = b"skwod-link-approval-v1";
 const CONFIRM_TAG: &[u8] = b"skwod-pair-confirm-v2";
 const COMMIT_TAG: &[u8] = b"skwod-pair-commit-v1";
 
-fn framed(tag: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn framed(tag: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     let mut out = tag.to_vec();
     for p in parts {
         out.extend_from_slice(&(p.len() as u32).to_be_bytes());
@@ -106,6 +106,110 @@ pub fn verify_member_approval(
     let Ok(identity) = IdentityKey::decode(approver_identity_key) else { return false };
     is_canonical_signature(signature)
         && identity.public_key().verify_signature(&member_approval_message(server_id, member_user_id, approver_user_id, timestamp_ms), signature)
+}
+
+const OWNER_STATEMENT_TAG: &[u8] = b"skwod-owner-statement-v1";
+
+/// Version of the owner-statement layout this build signs and accepts.
+pub const OWNER_STATEMENT_V1: u8 = 1;
+/// Kind of a statement that deletes one channel (`object` is the channel id).
+pub const STATEMENT_CHANNEL_DELETE: &str = "channel-delete";
+/// Kind of a statement that sets the skwod's message retention (`object` is empty).
+pub const STATEMENT_RETENTION: &str = "retention";
+/// The retention periods a policy may name, in ms: Off, 1 day, 7, 30 and 90 days, 1 year.
+pub const RETENTION_CHOICES_MS: [i64; 6] = [0, DAY_MS, 7 * DAY_MS, 30 * DAY_MS, 90 * DAY_MS, 365 * DAY_MS];
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// Longest `body` (canonical JSON) a statement may carry.
+pub const MAX_STATEMENT_BODY: usize = 1024;
+/// Longest id field (`server_id`, `object`, `device_id`) and `kind`.
+pub const MAX_STATEMENT_ID: usize = 128;
+
+/// An **owner statement** (docs/RETENTION.md "Owner statements"): a small record one of a
+/// skwod owner's devices signs, the host stores and serves, and every client checks against
+/// the owner IT has pinned for the skwod. What it says is decided by `kind` and `body`
+/// (`"channel-delete"`: `object` is the channel, `body` is `{"deleted_at":<ms>}`).
+///
+/// The signature covers every field, length-prefixed, in this order, under the domain
+/// `"skwod-owner-statement-v1"`; `body` is signed as the exact bytes stored and served, so the
+/// host can neither reformat nor reinterpret it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerStatement {
+    pub v: u8,
+    pub kind: String,
+    pub server_id: String,
+    pub object: String,
+    pub body: String,
+    /// Strictly increasing per `(server_id, kind, object)`, chosen by the signer.
+    pub seq: u64,
+    /// The signer's clock, unix ms.
+    pub at: i64,
+    /// The owner's device that signed.
+    pub device_id: String,
+}
+
+impl OwnerStatement {
+    /// The bytes the owner's device signs.
+    pub fn message(&self) -> Vec<u8> {
+        framed(
+            OWNER_STATEMENT_TAG,
+            &[
+                &[self.v],
+                self.kind.as_bytes(),
+                self.server_id.as_bytes(),
+                self.object.as_bytes(),
+                self.body.as_bytes(),
+                &self.seq.to_be_bytes(),
+                &self.at.to_be_bytes(),
+                self.device_id.as_bytes(),
+            ],
+        )
+    }
+
+    /// Within the bounds every reader holds a statement to: version 1, non-empty ids of at most
+    /// [`MAX_STATEMENT_ID`] bytes (`object` may be empty), a body of at most
+    /// [`MAX_STATEMENT_BODY`] bytes, `seq > 0` and `at > 0`. Says nothing about the signer.
+    pub fn well_formed(&self) -> bool {
+        let id_ok = |s: &str| !s.is_empty() && s.len() <= MAX_STATEMENT_ID;
+        self.v == OWNER_STATEMENT_V1
+            && id_ok(&self.kind)
+            && id_ok(&self.server_id)
+            && id_ok(&self.device_id)
+            && self.object.len() <= MAX_STATEMENT_ID
+            && self.body.len() <= MAX_STATEMENT_BODY
+            && self.seq > 0
+            && self.at > 0
+    }
+
+    /// Is `signature` this statement, well formed, signed by the device whose identity key is
+    /// `identity_key`? Whether that device is the skwod owner's is the CALLER's check.
+    pub fn verify(&self, identity_key: &[u8], signature: &[u8]) -> bool {
+        let Ok(identity) = IdentityKey::decode(identity_key) else { return false };
+        self.well_formed() && is_canonical_signature(signature) && identity.public_key().verify_signature(&self.message(), signature)
+    }
+}
+
+/// The canonical body of a `"channel-delete"` statement.
+pub fn channel_delete_body(deleted_at: i64) -> String {
+    format!("{{\"deleted_at\":{deleted_at}}}")
+}
+
+/// `deleted_at` from a `"channel-delete"` body, only if the body is exactly the canonical form
+/// ([`channel_delete_body`]) of a positive time.
+pub fn parse_channel_delete_body(body: &str) -> Option<i64> {
+    let n: i64 = body.strip_prefix("{\"deleted_at\":")?.strip_suffix('}')?.parse().ok()?;
+    (n > 0 && channel_delete_body(n) == body).then_some(n)
+}
+
+/// The canonical body of a `"retention"` statement (`0` = Off).
+pub fn retention_body(max_age_ms: i64) -> String {
+    format!("{{\"max_age_ms\":{max_age_ms}}}")
+}
+
+/// `max_age_ms` from a `"retention"` body, only if the body is exactly the canonical form
+/// ([`retention_body`]) of one of [`RETENTION_CHOICES_MS`].
+pub fn parse_retention_body(body: &str) -> Option<i64> {
+    let n: i64 = body.strip_prefix("{\"max_age_ms\":")?.strip_suffix('}')?.parse().ok()?;
+    (RETENTION_CHOICES_MS.contains(&n) && retention_body(n) == body).then_some(n)
 }
 
 const ACCOUNT_FP_TAG: &[u8] = b"skwod-account-fingerprint-v1";
@@ -248,13 +352,13 @@ pub fn normalize_code(code: &str) -> String {
         .collect()
 }
 
-fn mac(code: &str, msg: &[u8]) -> Vec<u8> {
+pub(crate) fn mac(code: &str, msg: &[u8]) -> Vec<u8> {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(normalize_code(code).as_bytes()).expect("HMAC accepts any key length");
     m.update(msg);
     m.finalize().into_bytes().to_vec()
 }
 
-fn mac_ok(code: &str, msg: &[u8], tag: &[u8]) -> bool {
+pub(crate) fn mac_ok(code: &str, msg: &[u8], tag: &[u8]) -> bool {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(normalize_code(code).as_bytes()).expect("HMAC accepts any key length");
     m.update(msg);
     m.verify_slice(tag).is_ok()
@@ -356,6 +460,10 @@ pub fn open_bundle_with(
     dh: impl FnOnce(&libsignal_protocol::PublicKey) -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     const PUBLIC_LEN: usize = 33;
+    // A v3 bundle is never read as v2.
+    if is_bundle_v3(sealed) {
+        return None;
+    }
     let (ephemeral_public, body) = sealed.split_at_checked(PUBLIC_LEN)?;
     let ephemeral = libsignal_protocol::PublicKey::deserialize(ephemeral_public).ok()?;
     let secret = dh(&ephemeral)?;
@@ -363,8 +471,106 @@ pub fn open_bundle_with(
     crate::aead::open(&key, BUNDLE_TAG, body)
 }
 
+const BUNDLE_V3_TAG: &[u8] = b"skwod-link-bundle-v3";
+/// First bytes of a v3 (hybrid) link bundle. A v2 bundle starts with its ephemeral key's type
+/// byte (`0x05`), so the two can never be mistaken for each other.
+pub const BUNDLE_V3_MAGIC: [u8; 4] = [0xF5, b'L', b'B', 3];
+const X25519_PUBLIC_LEN: usize = 33;
+
+/// Whether `sealed` is a v3 (hybrid) link bundle by its prefix.
+pub fn is_bundle_v3(sealed: &[u8]) -> bool {
+    sealed.starts_with(&BUNDLE_V3_MAGIC)
+}
+
+/// The AEAD key of a v3 link bundle: like [`bundle_key`], with the ML-KEM shared secret of an
+/// encapsulation to the NEW device's PQ identity key (whose id its request bound to the code,
+/// `pq::request_proof_v2`) mixed into the input keying material: `ikm = X25519 ‖ ML-KEM`. The salt
+/// MAC under the code also covers both PQ key ids and the KEM ciphertext. Breaking X25519 alone
+/// no longer opens it.
+#[allow(clippy::too_many_arguments)]
+fn bundle_key_v3(
+    code: &str,
+    user_id: &str,
+    linker_identity_key: &[u8],
+    new_identity_key: &[u8],
+    linker_pq_id: &[u8; 32],
+    new_pq_id: &[u8; 32],
+    ephemeral_public: &[u8],
+    kem_ciphertext: &[u8],
+    dh: &[u8],
+    kem_secret: &[u8; 32],
+) -> [u8; 32] {
+    let ct_hash = Sha256::digest(kem_ciphertext);
+    let salt = mac(code, &framed(BUNDLE_V3_TAG, &[user_id.as_bytes(), linker_identity_key, new_identity_key, linker_pq_id, new_pq_id, ephemeral_public, &ct_hash]));
+    let mut ikm = zeroize::Zeroizing::new(Vec::with_capacity(dh.len() + 32));
+    ikm.extend_from_slice(dh);
+    ikm.extend_from_slice(kem_secret);
+    let mut key = [0u8; 32];
+    hkdf::Hkdf::<Sha256>::new(Some(&salt), &ikm).expand(BUNDLE_V3_TAG, &mut key).expect("32 bytes is a valid HKDF-SHA256 length");
+    key
+}
+
+/// [`seal_bundle`] for a new device whose PQ identity `new_pq` is bound to the code: hybrid,
+/// X25519 to its identity key AND ML-KEM-1024 to its PQ key. Output:
+/// `BUNDLE_V3_MAGIC ‖ ephemeral public (33) ‖ kem ciphertext (1568) ‖ sealed`.
+pub fn seal_bundle_v3(
+    code: &str,
+    user_id: &str,
+    linker_identity_key: &[u8],
+    new_identity_key: &[u8],
+    linker_pq_id: &[u8; 32],
+    new_pq: &crate::pq::PqPublic,
+    bundle: &[u8],
+) -> Option<Vec<u8>> {
+    use zeroize::Zeroize;
+    let recipient = IdentityKey::decode(new_identity_key).ok()?;
+    let ephemeral = libsignal_protocol::KeyPair::generate(&mut rand::rngs::OsRng.unwrap_err());
+    let ephemeral_public = ephemeral.public_key.serialize().to_vec();
+    let mut dh = ephemeral.private_key.calculate_agreement(recipient.public_key()).ok()?;
+    let (ct, mut ss) = new_pq.challenge();
+    let mut key = bundle_key_v3(code, user_id, linker_identity_key, new_identity_key, linker_pq_id, &new_pq.id(), &ephemeral_public, &ct, &dh, &ss);
+    dh.zeroize();
+    ss.zeroize();
+    let mut out = BUNDLE_V3_MAGIC.to_vec();
+    out.extend_from_slice(&ephemeral_public);
+    out.extend_from_slice(&ct);
+    out.extend(crate::aead::seal(&key, BUNDLE_V3_TAG, bundle));
+    key.zeroize();
+    Some(out)
+}
+
+/// The new device's side of [`seal_bundle_v3`]. `dh` as in [`open_bundle_with`]; `kem` opens the
+/// ciphertext with this device's PQ identity. `None` unless it is a v3 bundle made with this
+/// code, for this device and PQ key, by this linker (and its PQ key), for this account.
+#[allow(clippy::too_many_arguments)]
+pub fn open_bundle_v3_with(
+    code: &str,
+    user_id: &str,
+    linker_identity_key: &[u8],
+    new_identity_key: &[u8],
+    linker_pq_id: &[u8; 32],
+    new_pq_id: &[u8; 32],
+    sealed: &[u8],
+    dh: impl FnOnce(&libsignal_protocol::PublicKey) -> Option<Vec<u8>>,
+    kem: impl FnOnce(&[u8]) -> Option<[u8; 32]>,
+) -> Option<Vec<u8>> {
+    use zeroize::Zeroize;
+    let rest = sealed.strip_prefix(&BUNDLE_V3_MAGIC)?;
+    let (ephemeral_public, rest) = rest.split_at_checked(X25519_PUBLIC_LEN)?;
+    let (ct, body) = rest.split_at_checked(crate::pq::KEM_CIPHERTEXT_LEN)?;
+    let ephemeral = libsignal_protocol::PublicKey::deserialize(ephemeral_public).ok()?;
+    let mut secret = dh(&ephemeral)?;
+    let mut ss = kem(ct)?;
+    let mut key = bundle_key_v3(code, user_id, linker_identity_key, new_identity_key, linker_pq_id, new_pq_id, ephemeral_public, ct, &secret, &ss);
+    secret.zeroize();
+    ss.zeroize();
+    let out = crate::aead::open(&key, BUNDLE_V3_TAG, body);
+    key.zeroize();
+    out
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::SignalStore;
 
@@ -399,10 +605,129 @@ mod tests {
         assert_ne!(sealed[..33], seal_bundle(&code, "u1", &a, &b, b"space keys").unwrap()[..33]);
     }
 
+    #[test]
+    fn a_v3_link_bundle_needs_the_new_devices_pq_key_too() {
+        use crate::pq::PqSecret;
+        let (linker, device) = (SignalStore::generate(), SignalStore::generate());
+        let (code, a, b) = (generate_code(), linker.identity_key(), device.identity_key());
+        let (lpq, npq) = (PqSecret::generate(), PqSecret::generate());
+        let lid = lpq.public().id();
+        let sealed = seal_bundle_v3(&code, "u1", &a, &b, &lid, &npq.public(), b"space keys").unwrap();
+        assert!(is_bundle_v3(&sealed));
+        assert_eq!(device.open_link_bundle_v3(&code, "u1", &a, &lid, &npq, &sealed).as_deref(), Some(&b"space keys"[..]));
+        // Never read as v2, and a v2 bundle is never read as v3.
+        assert!(device.open_link_bundle(&code, "u1", &a, &sealed).is_none());
+        let v2 = seal_bundle(&code, "u1", &a, &b, b"space keys").unwrap();
+        assert!(!is_bundle_v3(&v2));
+        assert!(device.open_link_bundle_v3(&code, "u1", &a, &lid, &npq, &v2).is_none());
+
+        // Under the premise that X25519 is broken: someone with the code, the ciphertext AND the
+        // real DH secret still opens nothing without the new device's ML-KEM key.
+        let real_dh = |e: &libsignal_protocol::PublicKey| device.identity_agreement(e);
+        let other = PqSecret::generate();
+        assert!(open_bundle_v3_with(&code, "u1", &a, &b, &lid, &npq.public().id(), &sealed, real_dh, |ct| other.decapsulate(ct)).is_none(), "another ML-KEM key");
+        assert!(open_bundle_v3_with(&code, "u1", &a, &b, &lid, &npq.public().id(), &sealed, real_dh, |_| Some([0u8; 32])).is_none(), "a guessed KEM secret");
+        // Bound to both PQ ids, the code, the account, the linker, and every byte.
+        assert!(device.open_link_bundle_v3(&code, "u1", &a, &other.public().id(), &npq, &sealed).is_none(), "another linker PQ key");
+        assert!(device.open_link_bundle_v3(&code, "u1", &a, &lid, &other, &sealed).is_none(), "another new-device PQ key");
+        assert!(device.open_link_bundle_v3(&generate_code(), "u1", &a, &lid, &npq, &sealed).is_none());
+        assert!(device.open_link_bundle_v3(&code, "u2", &a, &lid, &npq, &sealed).is_none());
+        for i in [4, 40, 40 + 1568, sealed.len() - 1] {
+            let mut bent = sealed.clone();
+            bent[i] ^= 1;
+            assert!(device.open_link_bundle_v3(&code, "u1", &a, &lid, &npq, &bent).is_none(), "byte {i}");
+        }
+    }
+
     /// The best a party WITHOUT `target`'s private key can do: agree with its own.
     fn bystander_dh(bystander: &SignalStore, target_public: &[u8]) -> Option<Vec<u8>> {
         let target = IdentityKey::decode(target_public).ok()?;
         bystander.identity_agreement(target.public_key())
+    }
+
+    fn statement(device: &str) -> OwnerStatement {
+        OwnerStatement {
+            v: OWNER_STATEMENT_V1,
+            kind: STATEMENT_CHANNEL_DELETE.into(),
+            server_id: "s1".into(),
+            object: "c1".into(),
+            body: channel_delete_body(5000),
+            seq: 7,
+            at: 5000,
+            device_id: device.into(),
+        }
+    }
+
+    #[test]
+    fn owner_statement_binds_every_field() {
+        let owner = SignalStore::generate();
+        let st = statement("d1");
+        let sig = owner.sign_owner_statement(&st).unwrap();
+        let ik = owner.identity_key();
+        assert!(st.verify(&ik, &sig));
+        let changed: Vec<OwnerStatement> = vec![
+            OwnerStatement { v: 2, ..st.clone() },
+            OwnerStatement { kind: "retention".into(), ..st.clone() },
+            OwnerStatement { server_id: "s2".into(), ..st.clone() },
+            OwnerStatement { object: "c2".into(), ..st.clone() },
+            OwnerStatement { body: channel_delete_body(5001), ..st.clone() },
+            OwnerStatement { seq: 8, ..st.clone() },
+            OwnerStatement { at: 5001, ..st.clone() },
+            OwnerStatement { device_id: "d2".into(), ..st.clone() },
+        ];
+        for other in &changed {
+            assert!(!other.verify(&ik, &sig), "{other:?} verified under a signature over {st:?}");
+        }
+        // Another device's key, and a malleated (non-canonical) encoding, are refused.
+        assert!(!st.verify(&SignalStore::generate().identity_key(), &sig));
+        let mut high = sig.clone();
+        let mut carry = 0u16;
+        for (i, b) in high[32..].iter_mut().enumerate() {
+            let sum = *b as u16 + GROUP_ORDER_LE[i] as u16 + carry;
+            *b = sum as u8;
+            carry = sum >> 8;
+        }
+        assert!(!st.verify(&ik, &high));
+        // Not interchangeable with a member approval or a device op by the same key.
+        assert!(!verify_member_approval(&ik, "s1", "c1", "d1", 5000, &sig));
+        assert!(!verify_device_op(&ik, "delete-channel", "s1", "c1", 5000, &st.message(), &sig));
+        // Out-of-bounds statements are refused even when signed.
+        let empty = OwnerStatement { server_id: String::new(), ..st.clone() };
+        assert!(!empty.verify(&ik, &owner.sign_owner_statement(&empty).unwrap()));
+        let big = OwnerStatement { body: "x".repeat(MAX_STATEMENT_BODY + 1), ..st.clone() };
+        assert!(!big.verify(&ik, &owner.sign_owner_statement(&big).unwrap()));
+        let zero = OwnerStatement { seq: 0, ..st };
+        assert!(!zero.verify(&ik, &owner.sign_owner_statement(&zero).unwrap()));
+    }
+
+    #[test]
+    fn channel_delete_body_is_canonical_only() {
+        assert_eq!(parse_channel_delete_body(&channel_delete_body(42)), Some(42));
+        for bad in ["{\"deleted_at\": 42}", "{\"deleted_at\":042}", "{\"deleted_at\":-1}", "{\"deleted_at\":0}", "{\"deleted_at\":42,\"x\":1}", "{}", "", "{\"deleted_at\":+42}"] {
+            assert_eq!(parse_channel_delete_body(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn retention_body_is_canonical_and_one_of_the_choices_only() {
+        for n in RETENTION_CHOICES_MS {
+            assert_eq!(parse_retention_body(&retention_body(n)), Some(n));
+        }
+        let week = 7 * DAY_MS;
+        for bad in [
+            retention_body(DAY_MS + 1),
+            retention_body(-DAY_MS),
+            retention_body(2 * DAY_MS),
+            format!("{{\"max_age_ms\": {week}}}"),
+            format!("{{\"max_age_ms\":0{week}}}"),
+            format!("{{\"max_age_ms\":+{week}}}"),
+            format!("{{\"max_age_ms\":{week},\"x\":1}}"),
+            "{}".to_string(),
+            String::new(),
+            channel_delete_body(week),
+        ] {
+            assert_eq!(parse_retention_body(&bad), None, "{bad}");
+        }
     }
 
     #[test]

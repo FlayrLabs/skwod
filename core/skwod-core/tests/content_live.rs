@@ -900,6 +900,234 @@ async fn a_story_ends_for_everyone_by_the_servers_clock_and_can_be_deleted() {
     assert_eq!(r.sent, 1, "deleting what is already gone counts as done: {r:?}");
 }
 
+// ---- 7b. two skwods on one server (0.57: posting to several, viewing one or all) ----
+
+/// The raw rows the host keeps for a channel, as `member` sees them.
+async fn raw_rows(w: &World, token: &str, channel: &str) -> Vec<serde_json::Value> {
+    let listed: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/api/channels/{channel}/messages", w.server.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    listed["messages"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_to_two_skwods_is_two_independent_copies_each_only_for_its_own_members() {
+    let Some(w) = world().await else { return };
+    // Alice owns "Crew" (Bob and Carol are in it) and makes "Band", with Carol only.
+    let band = w.phone.create_space("Band".into(), "general".into()).await.expect("second skwod");
+    let invite = w.phone.invite_to_space(band.server_id.clone(), "code".into(), None).await.unwrap();
+    assert!(w.carols.join_by_code(invite).await.unwrap().pending);
+    w.phone.approve_join_request(band.server_id.clone(), w.carol.clone()).await.unwrap();
+    w.phone.approve_member(band.server_id.clone(), w.carol.clone()).await.unwrap();
+    w.pump().await;
+
+    // Each skwod has its own feed; Bob cannot even find Band's.
+    let crew_feed = w.phone.feed_channel(w.server_id.clone()).await.unwrap();
+    let band_feed = w.phone.feed_channel(band.server_id.clone()).await.unwrap();
+    assert_ne!(crew_feed, band_feed, "one feed per skwod");
+    assert_eq!(w.carols.feed_channel(band.server_id.clone()).await.unwrap(), band_feed);
+    assert!(w.bobs.feed_channel(band.server_id.clone()).await.is_err(), "a non-member is told nothing of Band's feed");
+    w.key_channel(&crew_feed).await;
+    for (c, me) in [(&w.phone, &w.alice), (&w.carols, &w.carol)] {
+        c.sync_channel_membership(band_feed.clone(), band.server_id.clone(), me.clone()).await.expect("key Band's feed");
+    }
+    w.pump().await;
+
+    // "Post to Crew and Band": the same body queued once per skwod's feed.
+    let body = "\u{2}skwod/feed|{\"text\":\"gig on friday\"}".to_string();
+    let in_crew = w.phone.queue_channel_message(crew_feed.clone(), body.clone(), None, vec![], vec![]).await.unwrap();
+    let in_band = w.phone.queue_channel_message(band_feed.clone(), body.clone(), None, vec![], vec![]).await.unwrap();
+    assert_ne!(in_crew, in_band);
+    assert_eq!(w.phone.flush_outbox().await.sent, 2);
+
+    // Bob (Crew only) gets exactly one copy, and none of Band's: the host refuses him its feed.
+    let bobs_crew = chat(&w.bobs, &crew_feed, &w.bob).await;
+    assert_eq!(bobs_crew.iter().filter(|m| m.content.as_deref() == Some(body.as_str())).count(), 1);
+    assert!(w.bobs.fetch_channel_messages(band_feed.clone(), w.bob.clone()).await.is_err(), "Bob cannot read Band's feed");
+    assert!(w.bobs.history(format!("channel:{band_feed}")).await.is_empty());
+    // Carol (in both) has two copies, one in each feed, under the ids Alice chose.
+    let carols_crew = chat(&w.carols, &crew_feed, &w.carol).await;
+    let carols_band = chat(&w.carols, &band_feed, &w.carol).await;
+    assert!(carols_crew.iter().any(|m| m.message_id == in_crew && m.content.as_deref() == Some(body.as_str())));
+    assert!(carols_band.iter().any(|m| m.message_id == in_band && m.content.as_deref() == Some(body.as_str())));
+
+    // The host holds two unrelated ciphertexts: same text, nothing in common it can read.
+    let raw_crew = raw_rows(&w, &w.alice_token, &crew_feed).await;
+    let raw_band = raw_rows(&w, &w.alice_token, &band_feed).await;
+    let ct = |rows: &[serde_json::Value], id: &str| rows.iter().find(|m| m["message_id"] == id).unwrap()["ciphertext"].as_str().unwrap().to_string();
+    assert_ne!(ct(&raw_crew, &in_crew), ct(&raw_band, &in_band), "sealed separately, to each skwod's feed key");
+
+    // A copied cross-post id: Bob writes Alice's id into a post of his. Every member gets it as
+    // BOB's (the author is the sender-key holder's, not anything in the body), so the apps,
+    // which merge copies only by (author, id), never merge it into or hide Alice's.
+    let xp = "0123456789abcdef0123456789abcdef";
+    let alices = w.phone.send_channel_message(crew_feed.clone(), format!("\u{2}skwod/feed|{{\"text\":\"real\",\"ts\":1,\"xp\":\"{xp}\"}}")).await.unwrap();
+    let forged = w.bobs.send_channel_message(crew_feed.clone(), format!("\u{2}skwod/feed|{{\"text\":\"forged\",\"ts\":1,\"xp\":\"{xp}\"}}")).await.unwrap();
+    let carols = chat(&w.carols, &crew_feed, &w.carol).await;
+    let author = |id: &str| carols.iter().find(|m| m.message_id == id).and_then(|m| m.author_id.clone());
+    assert_eq!(author(&alices).as_deref(), Some(w.alice.as_str()));
+    assert_eq!(author(&forged).as_deref(), Some(w.bob.as_str()), "the copied id carries Bob's name, not Alice's");
+
+    // Likes and comments are per copy. Bob likes the Crew copy; Band's has no likes.
+    w.bobs.add_reaction(crew_feed.clone(), in_crew.clone(), "like".into()).await.unwrap();
+    chat(&w.carols, &crew_feed, &w.carol).await;
+    chat(&w.carols, &band_feed, &w.carol).await;
+    assert_eq!(w.carols.channel_reactions(crew_feed.clone()).await.len(), 1);
+    assert!(w.carols.channel_reactions(band_feed.clone()).await.is_empty());
+    // A comment written in Band's feed that names the CREW copy's id stays in Band's feed: it
+    // never reaches Crew's (the apps hang a comment only off a post in its own feed).
+    let stray = format!("\u{2}skwod/comment|{{\"postId\":\"{in_crew}\",\"text\":\"band only\",\"ts\":1}}");
+    w.carols.send_channel_message(band_feed.clone(), stray.clone()).await.unwrap();
+    assert!(texts(&chat(&w.bobs, &crew_feed, &w.bob).await).iter().all(|t| *t != stray), "Bob never sees Band's comment");
+    assert!(texts(&chat(&w.phone, &crew_feed, &w.alice).await).iter().all(|t| *t != stray));
+    assert!(texts(&chat(&w.phone, &band_feed, &w.alice).await).contains(&stray), "it is in Band's feed only");
+
+    // Deleting the Crew copy leaves the Band copy.
+    w.phone.queue_channel_delete(crew_feed.clone(), in_crew.clone()).await.unwrap();
+    assert_eq!(w.phone.flush_outbox().await.sent, 1);
+    assert!(chat(&w.carols, &crew_feed, &w.carol).await.iter().find(|m| m.message_id == in_crew).is_some_and(|m| m.is_deleted));
+    assert!(chat(&w.carols, &band_feed, &w.carol).await.iter().any(|m| m.message_id == in_band && !m.is_deleted), "the other copy stays");
+    // "Delete everywhere" is the same, once per copy.
+    w.phone.queue_channel_delete(band_feed.clone(), in_band.clone()).await.unwrap();
+    assert_eq!(w.phone.flush_outbox().await.sent, 1);
+    assert!(chat(&w.carols, &band_feed, &w.carol).await.iter().find(|m| m.message_id == in_band).is_some_and(|m| m.is_deleted));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_queued_with_a_delay_is_held_back_until_it_is_due_whatever_happens_meanwhile() {
+    let Some(mut w) = world().await else { return };
+    let feed = w.phone.feed_channel(w.server_id.clone()).await.unwrap();
+    w.key_channel(&feed).await;
+    let scope = format!("channel:{feed}");
+    let body = "\u{2}skwod/feed|{\"text\":\"later\"}".to_string();
+    let id = w.phone.queue_channel_message_after(feed.clone(), body.clone(), None, vec![], vec![], 4_000).await.unwrap();
+    // In this device's feed at once…
+    assert!(w.phone.history(scope.clone()).await.iter().any(|m| m.message_id == id));
+    // …but no flush delivers it before it is due: not after an edit (which resets the retry
+    // time), not after "retry", not after a restart.
+    assert_eq!(w.phone.flush_outbox().await.sent, 0);
+    let edited = "\u{2}skwod/feed|{\"text\":\"later, edited\"}".to_string();
+    w.phone.queue_channel_edit(feed.clone(), id.clone(), edited.clone()).await.unwrap();
+    assert_eq!(w.phone.flush_outbox().await.sent, 0, "an edit does not release the hold");
+    let local = w.phone.pending_sends(Some(scope.clone())).await[0].local_id.clone();
+    w.phone.retry_send(local).await;
+    assert_eq!(w.phone.flush_outbox().await.sent, 0, "a retry does not release the hold");
+    let phone = SkwodClient::new(w.server.base.clone(), w.alice_token.clone());
+    assert!(phone.attach_cache(w.caches.path().join("phone.sqlite3").to_string_lossy().to_string(), key('a')).await.unwrap());
+    assert_eq!(phone.flush_outbox().await.sent, 0, "the hold is kept with the entry");
+    assert!(chat(&w.bobs, &feed, &w.bob).await.iter().all(|m| m.message_id != id), "Bob has nothing yet");
+    tokio::time::sleep(Duration::from_millis(4_300)).await;
+    assert_eq!(phone.flush_outbox().await.sent, 1);
+    assert!(chat(&w.bobs, &feed, &w.bob).await.iter().any(|m| m.message_id == id && m.content.as_deref() == Some(edited.as_str())));
+
+    // A like and a delete held back the same way; the delete shows on this device at once.
+    phone.queue_reaction_after(feed.clone(), id.clone(), "like".into(), false, 1_500).await.unwrap();
+    assert_eq!(phone.flush_outbox().await.sent, 0);
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    assert_eq!(phone.flush_outbox().await.sent, 1);
+    chat(&w.bobs, &feed, &w.bob).await;
+    assert_eq!(w.bobs.channel_reactions(feed.clone()).await.len(), 1, "the like arrived when due");
+    phone.queue_channel_delete_after(feed.clone(), id.clone(), 1_500).await.unwrap();
+    assert!(phone.history(scope.clone()).await.iter().find(|m| m.message_id == id).is_some_and(|m| m.is_deleted), "gone here at once");
+    assert_eq!(phone.flush_outbox().await.sent, 0);
+    assert!(chat(&w.bobs, &feed, &w.bob).await.iter().any(|m| m.message_id == id && !m.is_deleted), "not yet for Bob");
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    assert_eq!(phone.flush_outbox().await.sent, 1);
+    assert!(chat(&w.bobs, &feed, &w.bob).await.iter().find(|m| m.message_id == id).is_some_and(|m| m.is_deleted));
+
+    // A delay is capped (two minutes), and a held copy deleted before it is due is taken back.
+    let held = phone.queue_channel_message_after(feed.clone(), body.clone(), None, vec![], vec![], u64::MAX).await.unwrap();
+    phone.queue_channel_delete(feed.clone(), held.clone()).await.unwrap();
+    assert!(phone.pending_sends(None).await.is_empty(), "nothing left to send");
+
+    // A held copy that cannot be stored is not queued at all (and so never sent early): a full
+    // outbox refuses it, and it leaves no row behind.
+    w.server.stop();
+    for _ in 0..2_000 {
+        phone.queue_reaction(feed.clone(), id.clone(), "like".into(), false).await.unwrap();
+    }
+    let rows = phone.history(scope.clone()).await.len();
+    assert!(phone.queue_channel_message_after(feed.clone(), body.clone(), None, vec![], vec![], 5_000).await.is_err());
+    assert_eq!(phone.history(scope.clone()).await.len(), rows, "no row for a copy that was not queued");
+    assert_eq!(phone.pending_sends(None).await.len(), 2_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_copies_never_go_early_nor_together_and_a_withdrawn_like_sends_nothing() {
+    let Some(w) = world().await else { return };
+    let feed = w.phone.feed_channel(w.server_id.clone()).await.unwrap();
+    w.key_channel(&feed).await;
+
+    // S1: a held copy's photo is not uploaded early by a reconnect or a launch.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("photo.bin");
+    std::fs::write(&source, vec![9u8; 50_000]).unwrap();
+    let up = w.phone.prepare_upload(source.to_string_lossy().into(), dir.path().join("work").to_string_lossy().into(), false).await.unwrap();
+    let body = format!("\u{2}skwod/feed|{{\"text\":\"photo\",\"att\":{{\"blobId\":\"{}\"}}}}", up.placeholder_blob_id);
+    let id = w.phone.queue_channel_message_after(feed.clone(), body, None, vec![], vec![up.upload_id.clone()], 3_000).await.unwrap();
+    w.phone.resume_uploads().await;
+    let progress = w.phone.pending_uploads().await;
+    assert!(progress.iter().any(|p| p.upload_id == up.upload_id && p.sent == 0 && p.blob_id.is_none()), "not one byte went up: {progress:?}");
+    tokio::time::sleep(Duration::from_millis(3_300)).await;
+    assert_eq!(w.phone.flush_outbox().await.sent, 1, "uploaded and sent once due");
+    assert!(chat(&w.bobs, &feed, &w.bob).await.iter().any(|m| m.message_id == id));
+
+    // …nor after a suspend past their holds: two held copies with photos, both overdue at the
+    // reconnect, upload one per flush pass, never together.
+    let mut held_photos = Vec::new();
+    for n in 0..2 {
+        let src = dir.path().join(format!("p{n}.bin"));
+        std::fs::write(&src, vec![n as u8 + 1; 40_000]).unwrap();
+        let u = w.phone.prepare_upload(src.to_string_lossy().into(), dir.path().join("work").to_string_lossy().into(), false).await.unwrap();
+        let b = format!("\u{2}skwod/feed|{{\"text\":\"p{n}\",\"att\":{{\"blobId\":\"{}\"}}}}", u.placeholder_blob_id);
+        w.phone.queue_channel_message_after(feed.clone(), b, None, vec![], vec![u.upload_id.clone()], 800).await.unwrap();
+        held_photos.push(u.upload_id);
+    }
+    tokio::time::sleep(Duration::from_millis(1_200)).await;   // "asleep" past both holds
+    w.phone.resume_uploads().await;                          // the reconnect
+    let up_now = |p: &[skwod_core::UploadProgress]| held_photos.iter().filter(|id| p.iter().any(|x| &x.upload_id == *id && (x.sent > 0 || x.done))).count();
+    assert_eq!(up_now(&w.phone.pending_uploads().await), 0, "overdue held photos are not uploaded by the reconnect");
+    assert_eq!(w.phone.flush_outbox().await.sent, 1, "one per pass");
+    let after_one: Vec<_> = w.phone.pending_uploads().await;
+    assert!(held_photos.iter().filter(|id| after_one.iter().any(|x| &x.upload_id == *id)).count() <= 1, "the other photo is still waiting: {after_one:?}");
+    let rest = w.phone.pending_sends(None).await;
+    assert_eq!(rest.len(), 1);
+    assert!(rest[0].not_before > 0, "re-held for a fresh while");
+    w.phone.resume_uploads().await;
+    assert_eq!(up_now(&w.phone.pending_uploads().await), 0, "its photo still waits for its own pass");
+    w.phone.discard_send(rest[0].local_id.clone()).await;
+
+    // S3: held copies whose holds all ran out meanwhile (a suspend, a time offline) do not go
+    // out together: one per pass, the others held again for a fresh 5 to 60 s.
+    let a = w.phone.queue_channel_message_after(feed.clone(), "\u{2}skwod/feed|{\"text\":\"a\"}".into(), None, vec![], vec![], 1_000).await.unwrap();
+    let crew2 = w.phone.create_channel(w.server_id.clone(), "other".into()).await.unwrap();
+    w.key_channel(&crew2).await;
+    let b = w.phone.queue_channel_message_after(crew2.clone(), "b".into(), None, vec![], vec![], 1_000).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    let r = w.phone.flush_outbox().await;
+    assert_eq!(r.sent, 1, "one overdue copy per pass: {r:?}");
+    let left = w.phone.pending_sends(None).await;
+    assert_eq!(left.len(), 1);
+    assert!(left[0].message_id == a || left[0].message_id == b);
+    assert!(left[0].not_before > 0, "the other is held again: {left:?}");
+    assert_eq!(w.phone.flush_outbox().await.sent, 0, "and not sent on the next pass either");
+
+    // N3: a like withdrawn while it is still held takes it back: nothing at all goes out.
+    w.phone.discard_send(left[0].local_id.clone()).await;
+    w.phone.queue_reaction_after(feed.clone(), id.clone(), "like".into(), false, 5_000).await.unwrap();
+    w.phone.queue_reaction(feed.clone(), id.clone(), "like".into(), true).await.unwrap();
+    assert!(w.phone.pending_sends(None).await.is_empty(), "both entries gone");
+    assert_eq!(w.phone.flush_outbox().await.sent, 0);
+    chat(&w.bobs, &feed, &w.bob).await;
+    assert!(w.bobs.channel_reactions(feed.clone()).await.is_empty());
+}
+
 // ---- 8. uploads ----
 
 #[tokio::test(flavor = "multi_thread")]

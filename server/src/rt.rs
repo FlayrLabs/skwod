@@ -30,6 +30,10 @@ pub struct RtEvent {
     /// `voice_state` goes on the server's topic, but who is in a private voice channel is not
     /// every member's to know.
     pub gate_channel: Option<String>,
+    /// Delivered only to a socket whose session declared this capability (`auth::session_has`):
+    /// direct-message ring and call events, which an older app must never be handed
+    /// (`dm_calls.rs`).
+    pub gate_capability: Option<&'static str>,
     /// The same count for `ring` events alone: a socket that lagged can tell whether a ring
     /// may be among what it missed.
     pub call_no: u64,
@@ -39,7 +43,7 @@ pub struct RtEvent {
 pub fn wake_kind(event: &str) -> Option<crate::gateway::Kind> {
     match event {
         "message" | "sealed" => Some(crate::gateway::Kind::Message),
-        "ring" => Some(crate::gateway::Kind::Call),
+        "ring" | "dm_ring" => Some(crate::gateway::Kind::Call),
         _ => None,
     }
 }
@@ -91,7 +95,8 @@ impl RealtimeHub {
         }
         let security = matches!(event, "device_rekeyed" | "device_removed" | "sessions_revoked" | "account_restored");
         let gate_channel = (event == "voice_state").then(|| payload["channel_id"].as_str().unwrap_or_default().to_string());
-        let _ = self.tx.send(RtEvent { topic: topic.to_string(), frame, wake, author, wake_no: wake_no.0, call_no: wake_no.1, security, gate_channel });
+        let gate_capability = matches!(event, "dm_ring" | "dm_ring_cancel" | "dm_ring_declined" | "dm_voice_state").then_some(crate::auth::CAP_DM_CALLS);
+        let _ = self.tx.send(RtEvent { topic: topic.to_string(), frame, wake, author, wake_no: wake_no.0, call_no: wake_no.1, security, gate_channel, gate_capability });
     }
 }
 

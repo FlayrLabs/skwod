@@ -24,6 +24,7 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use skwod_crypto::certs::{self, CertAuthority};
+use skwod_crypto::pq::PqPublic;
 use skwod_crypto::{DeviceAddress, PROTOCOL_VERSION};
 use subtle::ConstantTimeEq;
 
@@ -88,6 +89,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/devices", get(list_devices))
         .route("/devices/register", post(register_device))
+        .route("/devices/pq-identity", post(enroll_pq_identity))
+        .route("/pq-identity", get(get_pq_identity))
+        .route("/devices/mailbox-key", post(crate::mailbox_key::publish))
+        .route("/mailbox-key", get(crate::mailbox_key::fetch))
         .route("/devices/:device_id", delete(delete_device))
         .route("/devices/reset/cancel", post(cancel_reset))
         .route("/devices/:device_id/rekey", post(rekey_device))
@@ -220,7 +225,7 @@ async fn may_contact(state: &AppState, caller: &str, target: &str) -> Result<boo
 /// identity key for another account goes through this (directly, or via [`directory_devices`]) —
 /// so "may this caller reach that account" has exactly one answer, and a block cuts off every
 /// path at once (bundle fetch, per-user device list, per-server member-device list).
-async fn require_contact(state: &AppState, caller: &str, target: &str) -> Result<(), ApiError> {
+pub(crate) async fn require_contact(state: &AppState, caller: &str, target: &str) -> Result<(), ApiError> {
     if may_contact(state, caller, target).await? {
         Ok(())
     } else {
@@ -234,16 +239,16 @@ async fn directory_devices(state: &AppState, caller: &str, target: &str) -> Resu
     if !may_contact(state, caller, target).await? {
         return Ok(None);
     }
-    let rows: Vec<(String, Vec<u8>, Vec<u8>, Option<String>, Option<Vec<u8>>, i64)> = sqlx::query_as(
-        "SELECT device_id, delivery_key, identity_key, linked_by, link_sig, generation FROM user_devices WHERE user_id = $1 ORDER BY created_at",
+    let rows: Vec<DirectoryRow> = sqlx::query_as(
+        "SELECT device_id, delivery_key, identity_key, linked_by, link_sig, generation, pq_identity, link_pq_sig, mailbox_key FROM user_devices WHERE user_id = $1 ORDER BY created_at",
     )
     .bind(target)
     .fetch_all(&state.db)
     .await?;
     Ok(Some(
         rows.into_iter()
-            .map(|(device_id, delivery_key, identity_key, linked_by, link_sig, generation)| {
-                json!({
+            .map(|(device_id, delivery_key, identity_key, linked_by, link_sig, generation, pq_identity, link_pq_sig, mailbox_key)| {
+                let mut entry = json!({
                     "user_id": target,
                     "device_id": device_id,
                     // Which install of the device this is: it rises when the device is
@@ -254,10 +259,25 @@ async fn directory_devices(state: &AppState, caller: &str, target: &str) -> Resu
                     "identity_key": B64.encode(identity_key),
                     "linked_by": linked_by,
                     "link_sig": link_sig.map(|s| B64.encode(s)),
-                })
+                });
+                with_pq_listing(&mut entry, pq_identity.as_deref(), link_pq_sig.as_deref(), mailbox_key.as_deref());
+                entry
             })
             .collect(),
     ))
+}
+
+/// A directory row: device id, delivery key, identity key, linked by, link signature,
+/// generation, PQ identity, link co-signature, mailbox key record.
+type DirectoryRow = (String, Vec<u8>, Vec<u8>, Option<String>, Option<Vec<u8>>, i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// A device listing entry's PQ fields, when present: the key's id (the key itself is served by
+/// `GET /pq-identity`), the link co-signature, and a hint of the device's mailbox key record (the
+/// record is served by `GET /mailbox-key`; a sender that sees the hint change looks again).
+fn with_pq_listing(entry: &mut Value, pq_identity: Option<&[u8]>, link_pq_sig: Option<&[u8]>, mailbox_key: Option<&[u8]>) {
+    crate::pq_identity::put(entry, "pq_id", crate::pq_identity::id_hex(pq_identity).map(Value::String));
+    crate::pq_identity::put_b64(entry, "link_pq_sig", link_pq_sig);
+    crate::pq_identity::put(entry, "mailbox_key_id", mailbox_key.map(|r| Value::String(skwod_crypto::mailbox::record_hint(r))));
 }
 
 /// A client that does not announce protocol v2 is a pre-libsignal build. Tell it so explicitly
@@ -320,6 +340,11 @@ pub(crate) async fn device_proof_signer(
     let Some(signer) = verified.iter().find(|d| d.as_str() == target).or(verified.first()).cloned() else {
         return Ok(None);
     };
+    // Hybrid: once the signing device has a PQ key here, its EC signature alone authorizes
+    // nothing. The ML-DSA co-signature of the same operation must verify under that key.
+    if !device_op_pq_ok(state, headers, user_id, &signer, op, target, timestamp as u64, payload).await? {
+        return Ok(None);
+    }
     // Single use. The record is keyed on WHAT WAS SIGNED (op, account, target, timestamp, payload
     // hash), not on the signature bytes: a signature can be re-encoded, and the signer can produce
     // many signatures for one message, but none of them is a new authorization. (Non-canonical
@@ -333,6 +358,35 @@ pub(crate) async fn device_proof_signer(
         .execute(&state.db)
         .await;
     Ok(recorded.is_ok().then_some(signer))
+}
+
+/// Header carrying the ML-DSA co-signature of a device proof (base64).
+pub(crate) const DEVICE_PQ_PROOF_HEADER: &str = "x-skwod-device-pq-proof";
+
+/// The PQ half of a device proof by `device_id`: required, and must verify, when the device has
+/// a PQ key on record; not looked at otherwise (an older app). The key, once set, is never
+/// cleared by anything the EC key alone can authorize (`rekey_pq_key`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn device_op_pq_ok(state: &AppState, headers: &axum::http::HeaderMap, user_id: &str, device_id: &str, op: &str, target: &str, timestamp: u64, payload: &[u8]) -> Result<bool, ApiError> {
+    let row: Option<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as("SELECT identity_key, pq_identity FROM user_devices WHERE user_id = $1 AND device_id = $2")
+        .bind(user_id)
+        .bind(device_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some((identity_key, stored)) = row else { return Ok(false) };
+    let Some(stored) = stored else { return Ok(true) };
+    // A stored key that no longer decodes is not "no key": nothing verifies under it.
+    let Some(key) = PqPublic::decode(&stored) else { return Ok(false) };
+    let Some(sig) = headers
+        .get(DEVICE_PQ_PROOF_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= 4 * skwod_crypto::pq::DSA_SIGNATURE_LEN.div_ceil(3) + 4)
+        .and_then(|v| B64.decode(v).ok())
+    else {
+        return Ok(false);
+    };
+    let message = skwod_crypto::link::device_op_message(op, user_id, target, timestamp, payload);
+    Ok(key.verify_cosign(&message, &identity_key, &sig))
 }
 
 // ---- which install may act as a device (the anti-clone rule) ----
@@ -547,6 +601,11 @@ pub struct SignedKeyUpload {
     pub id: u32,
     pub public: String,
     pub signature: String,
+    /// Optional ML-DSA co-signature of `public` (signed and last-resort prekeys).
+    pub pq_signature: Option<String>,
+    /// One-time Kyber keys of a `kyber_batch`: this key's leaf index and sibling path.
+    pub pq_index: Option<u32>,
+    pub pq_path: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -555,10 +614,23 @@ pub struct PrekeyUpload {
     pub public: String,
 }
 
+/// A batch of one-time Kyber keys: the root of the hash tree over them (`skwod_crypto::pq`), its
+/// leaf count and the co-signature of both. One batch may span several uploads.
+#[derive(Deserialize)]
+pub struct KyberBatchUpload {
+    pub root: String,
+    pub count: u32,
+    pub pq_signature: Option<String>,
+}
+
 struct SignedKey {
     id: u32,
     public: Vec<u8>,
     signature: Vec<u8>,
+    /// Co-signature (signed / last-resort prekeys), already checked against the device's PQ key.
+    pq_signature: Option<Vec<u8>>,
+    /// One-time Kyber keys of a batch: index and concatenated sibling path.
+    pq_leaf: Option<(u32, Vec<u8>)>,
 }
 
 /// The public keys of one uploaded batch as one length-prefixed blob (a field of a device-proof
@@ -575,15 +647,43 @@ fn verified_signed_key(identity_key: &[u8], up: &SignedKeyUpload, kyber: bool) -
     if !certs::verify_prekey_signature(identity_key, &public, &signature, kyber) {
         return Err(ApiError::BadRequest(if kyber { "bad kyber prekey signature" } else { "bad signed prekey signature" }));
     }
-    Ok(SignedKey { id: up.id, public, signature })
+    Ok(SignedKey { id: up.id, public, signature, pq_signature: None, pq_leaf: None })
+}
+
+/// [`verified_signed_key`] plus its optional co-signature, checked against `pq` (the device's PQ
+/// key, if it has one).
+fn cosigned_key(identity_key: &[u8], pq: Option<&skwod_crypto::pq::PqPublic>, up: &SignedKeyUpload, kyber: bool) -> Result<SignedKey, ApiError> {
+    let mut key = verified_signed_key(identity_key, up, kyber)?;
+    let sig = crate::pq_identity::signature(up.pq_signature.as_deref())?;
+    crate::pq_identity::check_cosign(pq, &key.public, identity_key, sig.as_deref())?;
+    key.pq_signature = sig;
+    Ok(key)
+}
+
+/// A verified batch, ready to be stored.
+struct KyberBatch {
+    root: [u8; 32],
+    count: u32,
+    pq_signature: Option<Vec<u8>>,
 }
 
 struct OneTimeKeys {
     ec: Vec<(u32, Vec<u8>)>,
     kyber: Vec<SignedKey>,
+    batch: Option<KyberBatch>,
 }
 
-fn verified_one_time_keys(identity_key: &[u8], ec: &[PrekeyUpload], kyber: &[SignedKeyUpload]) -> Result<OneTimeKeys, ApiError> {
+/// Decode and verify one-time prekeys, with an optional Kyber batch: every key that names a leaf index
+/// must sit at that index of the batch, and when the device has a PQ key (`pq`) the batch must
+/// carry its valid co-signature.
+fn verified_one_time_keys_pq(
+    identity_key: &[u8],
+    ec: &[PrekeyUpload],
+    kyber: &[SignedKeyUpload],
+    batch: Option<&KyberBatchUpload>,
+    pq: Option<&skwod_crypto::pq::PqPublic>,
+) -> Result<OneTimeKeys, ApiError> {
+    use skwod_crypto::pq;
     if ec.len() > MAX_PREKEYS_PER_UPLOAD || kyber.len() > MAX_PREKEYS_PER_UPLOAD {
         return Err(ApiError::BadRequest("at most 100 one-time prekeys of each kind per upload"));
     }
@@ -595,8 +695,44 @@ fn verified_one_time_keys(identity_key: &[u8], ec: &[PrekeyUpload], kyber: &[Sig
         }
         ec_out.push((pk.id, public));
     }
-    let kyber_out = kyber.iter().map(|k| verified_signed_key(identity_key, k, true)).collect::<Result<Vec<_>, _>>()?;
-    Ok(OneTimeKeys { ec: ec_out, kyber: kyber_out })
+    let batch = match batch {
+        None => None,
+        Some(b) => {
+            let root: [u8; 32] = crate::pq_identity::exact(&b.root, 32, "bad kyber_batch")?.try_into().map_err(|_| ApiError::BadRequest("bad kyber_batch"))?;
+            if b.count == 0 || b.count > pq::MAX_KYBER_BATCH {
+                return Err(ApiError::BadRequest("bad kyber_batch"));
+            }
+            let sig = crate::pq_identity::signature(b.pq_signature.as_deref())?;
+            if pq.is_some() && sig.is_none() {
+                return Err(ApiError::BadRequest("kyber_batch needs pq_signature"));
+            }
+            crate::pq_identity::check_cosign(pq, &pq::kyber_batch_message(&root, b.count), identity_key, sig.as_deref())?;
+            Some(KyberBatch { root, count: b.count, pq_signature: sig })
+        }
+    };
+    let mut kyber_out = Vec::with_capacity(kyber.len());
+    for k in kyber {
+        let mut key = verified_signed_key(identity_key, k, true)?;
+        match (k.pq_index, k.pq_path.as_ref(), batch.as_ref()) {
+            (None, None, _) => {}
+            (Some(index), Some(path), Some(b)) => {
+                if path.len() > crate::pq_identity::MAX_PATH {
+                    return Err(ApiError::BadRequest("bad pq_path"));
+                }
+                let hashes = path
+                    .iter()
+                    .map(|h| crate::pq_identity::exact(h, 32, "bad pq_path").map(|v| <[u8; 32]>::try_from(v).expect("32 bytes")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !pq::verify_kyber_batch_path(&b.root, b.count, index, &pq::kyber_leaf(key.id, &key.public), &hashes) {
+                    return Err(ApiError::BadRequest("bad pq_path"));
+                }
+                key.pq_leaf = Some((index, hashes.concat()));
+            }
+            _ => return Err(ApiError::BadRequest("pq_index and pq_path need a kyber_batch")),
+        }
+        kyber_out.push(key);
+    }
+    Ok(OneTimeKeys { ec: ec_out, kyber: kyber_out, batch })
 }
 
 async fn insert_one_time_keys(
@@ -620,10 +756,44 @@ async fn insert_one_time_keys(
         .execute(&mut **tx)
         .await?;
     }
+    // A batch spans uploads: the row for this root is made once and reused.
+    let batch_id: Option<String> = match &keys.batch {
+        None => None,
+        Some(b) => {
+            sqlx::query(
+                "INSERT INTO pq_kyber_batches (id, user_id, device_id, root, key_count, pq_signature, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (user_id, device_id, root) DO NOTHING",
+            )
+            .bind(new_id())
+            .bind(user_id)
+            .bind(device_id)
+            .bind(b.root.to_vec())
+            .bind(b.count as i64)
+            .bind(&b.pq_signature)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+            let (id, count): (String, i64) = sqlx::query_as("SELECT id, key_count FROM pq_kyber_batches WHERE user_id = $1 AND device_id = $2 AND root = $3")
+                .bind(user_id)
+                .bind(device_id)
+                .bind(b.root.to_vec())
+                .fetch_one(&mut **tx)
+                .await?;
+            // The root commits to the count, so a stored row with another count is not this batch.
+            if count != b.count as i64 {
+                return Err(ApiError::BadRequest("bad kyber_batch"));
+            }
+            Some(id)
+        }
+    };
     for k in &keys.kyber {
+        let (index, path) = match &k.pq_leaf {
+            Some((i, p)) => (Some(*i as i64), Some(p.clone())),
+            None => (None, None),
+        };
         sqlx::query(
-            "INSERT INTO one_time_prekeys (id, user_id, device_id, kind, key_id, public_key, signature, used, created_at)
-             VALUES ($1, $2, $3, 'kyber', $4, $5, $6, 0, $7)",
+            "INSERT INTO one_time_prekeys (id, user_id, device_id, kind, key_id, public_key, signature, used, created_at, pq_batch_id, pq_index, pq_path)
+             VALUES ($1, $2, $3, 'kyber', $4, $5, $6, 0, $7, $8, $9, $10)",
         )
         .bind(new_id())
         .bind(user_id)
@@ -632,9 +802,25 @@ async fn insert_one_time_keys(
         .bind(&k.public)
         .bind(&k.signature)
         .bind(now)
+        .bind(index.and(batch_id.clone()))
+        .bind(index)
+        .bind(path)
         .execute(&mut **tx)
         .await?;
     }
+    Ok(())
+}
+
+/// Batches none of whose keys are stored any more.
+async fn prune_kyber_batches(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, device_id: &str) -> Result<(), ApiError> {
+    sqlx::query(
+        "DELETE FROM pq_kyber_batches WHERE user_id = $1 AND device_id = $2
+           AND NOT EXISTS (SELECT 1 FROM one_time_prekeys k WHERE k.pq_batch_id = pq_kyber_batches.id)",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -674,7 +860,7 @@ async fn purge_device(tx: &mut sqlx::Transaction<'_, sqlx::Any>, user_id: &str, 
         .bind(device_id)
         .execute(&mut **tx)
         .await?;
-    for table in ["one_time_prekeys", "sealed_envelopes", "device_recoveries"] {
+    for table in ["one_time_prekeys", "pq_kyber_batches", "sealed_envelopes", "device_recoveries"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1 AND device_id = $2"))
             .bind(user_id)
             .bind(device_id)
@@ -714,12 +900,19 @@ pub struct RegisterDeviceRequest {
     /// A restore whose device row is gone (the device was erased): proof of the recovery key
     /// (see `recovery_key_proven`), signed for purpose `"register"` and this identity key.
     pub recovery_auth: Option<String>,
+    /// Its post-quantum half (`skwod_crypto::backup::sign_recovery_auth_pq`), if the app has one.
+    pub recovery_auth_pq: Option<String>,
     /// The registration-lock PIN is lost. The reset then goes through the cancellable waiting
     /// period, exactly as if no PIN had been set (Signal's registration lock lapses the same way).
     #[serde(default)]
     pub forgot_pin: bool,
     /// Required for every device after the account's first: an existing device's vouching.
     pub link: Option<LinkProof>,
+    /// Optional hybrid post-quantum identity of this device (`pq_identity.rs`).
+    pub pq_public: Option<String>,
+    pub pq_bind: Option<String>,
+    /// Optional batch the one-time Kyber keys belong to.
+    pub kyber_batch: Option<KyberBatchUpload>,
 }
 
 #[derive(Deserialize)]
@@ -729,6 +922,16 @@ pub struct LinkProof {
     /// That device's identity-key signature over (account, new identity key) — see
     /// `skwod_crypto::link`.
     pub signature: String,
+    /// Optional ML-DSA co-signature of the same message by the linker's PQ key.
+    pub pq_signature: Option<String>,
+}
+
+/// Under `SKWOD_PQ_REQUIRED`: every uploaded prekey carries its PQ part (co-signature, batch leaf).
+fn pq_complete(state: &AppState, signed: &[Option<&SignedKey>], one_time: &OneTimeKeys) -> Result<(), ApiError> {
+    if state.pq_required && (signed.iter().flatten().any(|k| k.pq_signature.is_none()) || one_time.kyber.iter().any(|k| k.pq_leaf.is_none())) {
+        return Err(ApiError::UpgradeRequired(crate::pq_identity::PQ_REQUIRED));
+    }
+    Ok(())
 }
 
 /// Registration-lock check: Argon2id-verified PIN with attempt counting and lockout.
@@ -812,15 +1015,25 @@ async fn register_device(
     if !certs::is_valid_identity_key(&identity_key) {
         return Err(ApiError::BadRequest("bad identity key"));
     }
-    let signed = verified_signed_key(&identity_key, req.signed_prekey.as_ref().ok_or(ApiError::BadRequest("signed_prekey required"))?, false)?;
+    // The optional PQ identity and every co-signature are checked here, before anything below
+    // can spend a proof.
+    let pq = crate::pq_identity::optional_identity(&auth.user_id, &identity_key, req.pq_public.as_deref(), req.pq_bind.as_deref())?;
+    let pq_key = pq.as_ref().map(|p| &p.key);
+    let signed = cosigned_key(&identity_key, pq_key, req.signed_prekey.as_ref().ok_or(ApiError::BadRequest("signed_prekey required"))?, false)?;
     // Post-quantum is not optional: a device without a last-resort Kyber key cannot be registered,
     // so no bundle this server serves can ever lack a KEM key.
-    let last_resort = verified_signed_key(
+    let last_resort = cosigned_key(
         &identity_key,
+        pq_key,
         req.last_resort_kyber_prekey.as_ref().ok_or(ApiError::BadRequest("last_resort_kyber_prekey required"))?,
         true,
     )?;
-    let one_time = verified_one_time_keys(&identity_key, &req.one_time_prekeys, &req.one_time_kyber_prekeys)?;
+    let one_time = verified_one_time_keys_pq(&identity_key, &req.one_time_prekeys, &req.one_time_kyber_prekeys, req.kyber_batch.as_ref(), pq_key)?;
+    let link_pq_sig = crate::pq_identity::signature(req.link.as_ref().and_then(|l| l.pq_signature.as_deref()))?;
+    if state.pq_required && (pq.is_none() || (req.link.is_some() && link_pq_sig.is_none())) {
+        return Err(ApiError::UpgradeRequired(crate::pq_identity::PQ_REQUIRED));
+    }
+    pq_complete(&state, &[Some(&signed), Some(&last_resort)], &one_time)?;
     let delivery_key = b64_decode(req.delivery_key.as_deref().ok_or(ApiError::BadRequest("delivery_key required"))?)?;
     if delivery_key.len() != 32 {
         return Err(ApiError::BadRequest("delivery_key must be 32 bytes"));
@@ -883,16 +1096,19 @@ async fn register_device(
         // A link from a device CURRENTLY on the account.
         (_, Some(proof)) if !req.force => {
             let signature = b64_decode(&proof.signature)?;
-            let linker_identity: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT identity_key FROM user_devices WHERE user_id = $1 AND device_id = $2")
+            let linker: Option<(Vec<u8>, Option<Vec<u8>>)> =
+                sqlx::query_as("SELECT identity_key, pq_identity FROM user_devices WHERE user_id = $1 AND device_id = $2")
                     .bind(&auth.user_id)
                     .bind(&proof.device_id)
                     .fetch_optional(&state.db)
                     .await?;
-            let linker_identity = linker_identity.ok_or(ApiError::LinkRequired)?;
+            let (linker_identity, linker_pq) = linker.ok_or(ApiError::LinkRequired)?;
             if !skwod_crypto::link::verify_link(&linker_identity, &auth.user_id, &identity_key, &signature) {
                 return Err(ApiError::LinkRequired);
             }
+            // The co-signature, when the linker has a PQ key, verifies under it.
+            let linker_pq = linker_pq.as_deref().and_then(skwod_crypto::pq::PqPublic::decode);
+            crate::pq_identity::check_cosign(linker_pq.as_ref(), &skwod_crypto::link::link_message(&auth.user_id, &identity_key), &linker_identity, link_pq_sig.as_deref())?;
             // Rule 6: the signature alone admits nobody (a copied identity key can make one).
             // There must be an unexpired link request for THIS identity key that the linker's
             // current install approved (`approve_link_request` is gated on its bound session)
@@ -943,6 +1159,7 @@ async fn register_device(
         // seat the restored identity as a device of its own (rule 4). No link, no hold.
         (_, None) if !req.force && req.recovery_auth.is_some() => {
             let signature = b64_decode(req.recovery_auth.as_deref().unwrap_or_default())?;
+            let pq_signature = req.recovery_auth_pq.as_deref().map(b64_decode).transpose()?;
             // What would refuse this registration anyway is looked at BEFORE the proof is
             // taken: a key in its overlap restores once, and a refusal after that would have
             // spent it on nothing. (Both are checked again inside the transaction below.)
@@ -958,7 +1175,7 @@ async fn register_device(
             if removed.is_some() {
                 return Err(ApiError::DeviceRemoved);
             }
-            match recovery_key_proven(&state, &auth, "register", &identity_key, &install_hash, &signature).await? {
+            match recovery_key_proven(&state, &auth, "register", &identity_key, &install_hash, &signature, pq_signature.as_deref()).await? {
                 RecoveryProof::Seasoned { consumed } => {
                     recovery_key_consumed = consumed;
                     Admission::Recovered
@@ -1050,7 +1267,7 @@ async fn register_device(
     if matches!(admission, Admission::ResetByPin | Admission::ResetAfterHold(..)) {
         // The account starts its device list over: every previous device, its prekeys and its
         // mailbox go, so every peer sees a new device with a new identity (safety number changes).
-        for table in ["user_devices", "one_time_prekeys", "sealed_envelopes", "device_link_requests", "device_pair_requests", "device_recoveries", "push_registrations", "push_tokens"] {
+        for table in ["user_devices", "one_time_prekeys", "pq_kyber_batches", "sealed_envelopes", "device_link_requests", "device_pair_requests", "device_recoveries", "push_registrations", "push_tokens"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1")).bind(&auth.user_id).execute(&mut *tx).await?;
         }
         // Every session of the old device set ends with it; only the resetting session's own
@@ -1120,8 +1337,9 @@ async fn register_device(
         "INSERT INTO user_devices (id, user_id, device_id, device_name_ciphertext, protocol_version, registration_id,
              identity_key, signed_prekey_id, signed_prekey, signed_prekey_sig,
              kyber_last_resort_id, kyber_last_resort, kyber_last_resort_sig, delivery_key,
-             spk_timestamp, created_at, last_active_at, linked_by, link_sig, install_hash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+             spk_timestamp, created_at, last_active_at, linked_by, link_sig, install_hash,
+             pq_identity, pq_bind, link_pq_sig, signed_prekey_pq_sig, kyber_last_resort_pq_sig)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
     )
     .bind(new_id())
     .bind(&auth.user_id)
@@ -1143,6 +1361,11 @@ async fn register_device(
     .bind(link.as_ref().map(|(d, _)| d.clone()))
     .bind(link.as_ref().map(|(_, s)| s.clone()))
     .bind(install_hash)
+    .bind(pq.as_ref().map(|p| p.public.clone()))
+    .bind(pq.as_ref().map(|p| p.bind.clone()))
+    .bind(if link.is_some() { link_pq_sig } else { None })
+    .bind(&signed.pq_signature)
+    .bind(&last_resort.pq_signature)
     .execute(&mut *tx)
     .await?;
     insert_one_time_keys(&mut tx, &auth.user_id, &device_id, &one_time, now).await?;
@@ -1198,6 +1421,7 @@ async fn register_device(
         "protocol_version": PROTOCOL_VERSION,
         "prekeys_uploaded": one_time.ec.len(),
         "kyber_prekeys_uploaded": one_time.kyber.len(),
+        "pq_id": pq.as_ref().map(|p| p.key.id_hex()),
     })))
 }
 
@@ -1224,6 +1448,13 @@ pub struct RekeyRequest {
     /// Recovery only: proof of the recovery key (see `recovery_key_proven`), signed for purpose
     /// `"rekey"` and this device id. Completes the recovery at once.
     pub recovery_auth: Option<String>,
+    /// Its post-quantum half (`skwod_crypto::backup::sign_recovery_auth_pq`), if the app has one.
+    pub recovery_auth_pq: Option<String>,
+    /// The re-keying install's PQ identity, if it has one. A re-key replaces the stored one
+    /// (or clears it when absent), with the prekeys it co-signs.
+    pub pq_public: Option<String>,
+    pub pq_bind: Option<String>,
+    pub kyber_batch: Option<KyberBatchUpload>,
 }
 
 /// The keys an install uploads when it takes a device on (a re-key), all verified by the caller.
@@ -1234,6 +1465,7 @@ struct InstallKeys<'a> {
     one_time: &'a OneTimeKeys,
     delivery_key: &'a [u8],
     install_hash: &'a [u8],
+    pq: Option<&'a crate::pq_identity::Identity>,
 }
 
 /// Move `device_id` to the calling install, inside the caller's transaction (which has taken
@@ -1246,7 +1478,9 @@ async fn move_device_here(tx: &mut sqlx::Transaction<'_, sqlx::Any>, auth: &Auth
         "UPDATE user_devices SET registration_id = $1, signed_prekey_id = $2, signed_prekey = $3, signed_prekey_sig = $4,
              kyber_last_resort_id = $5, kyber_last_resort = $6, kyber_last_resort_sig = $7, delivery_key = $8,
              spk_timestamp = $9, last_active_at = $10, generation = generation + 1,
-             device_name_ciphertext = COALESCE($13, device_name_ciphertext), install_hash = $14, legacy_unbound = 0
+             device_name_ciphertext = COALESCE($13, device_name_ciphertext), install_hash = $14, legacy_unbound = 0,
+             pq_identity = COALESCE($15, pq_identity), pq_bind = COALESCE($16, pq_bind), signed_prekey_pq_sig = $17, kyber_last_resort_pq_sig = $18,
+             mailbox_key = NULL, mailbox_key_sig = NULL, mailbox_key_pq_sig = NULL, mailbox_key_created_at = NULL
          WHERE user_id = $11 AND device_id = $12",
     )
     .bind(keys.registration_id as i64)
@@ -1263,10 +1497,14 @@ async fn move_device_here(tx: &mut sqlx::Transaction<'_, sqlx::Any>, auth: &Auth
     .bind(device_id)
     .bind(device_name)
     .bind(keys.install_hash)
+    .bind(keys.pq.map(|p| p.public.clone()))
+    .bind(keys.pq.map(|p| p.bind.clone()))
+    .bind(&keys.signed.pq_signature)
+    .bind(&keys.last_resort.pq_signature)
     .execute(&mut **tx)
     .await?;
     // Old prekeys and queued envelopes were for key material that no longer exists.
-    for table in ["one_time_prekeys", "sealed_envelopes"] {
+    for table in ["one_time_prekeys", "pq_kyber_batches", "sealed_envelopes"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1 AND device_id = $2"))
             .bind(&auth.user_id)
             .bind(device_id)
@@ -1332,9 +1570,27 @@ async fn rekey_device(
     let rekey_budget = format!("e2ee_rekey:{}", auth.user_id);
     state.limiter.has_room(&rekey_budget, 10)?;
     let identity_key = own_device_identity(&state, &auth.user_id, &device_id).await?;
-    let signed = verified_signed_key(&identity_key, &req.signed_prekey, false)?;
-    let last_resort = verified_signed_key(&identity_key, &req.last_resort_kyber_prekey, true)?;
-    let one_time = verified_one_time_keys(&identity_key, &req.one_time_prekeys, &req.one_time_kyber_prekeys)?;
+    let pq = crate::pq_identity::optional_identity(&auth.user_id, &identity_key, req.pq_public.as_deref(), req.pq_bind.as_deref())?;
+    let pq_key = pq.as_ref().map(|p| &p.key);
+    let signed = cosigned_key(&identity_key, pq_key, &req.signed_prekey, false)?;
+    let last_resort = cosigned_key(&identity_key, pq_key, &req.last_resort_kyber_prekey, true)?;
+    let one_time = verified_one_time_keys_pq(&identity_key, &req.one_time_prekeys, &req.one_time_kyber_prekeys, req.kyber_batch.as_ref(), pq_key)?;
+    if state.pq_required && pq.is_none() {
+        return Err(ApiError::UpgradeRequired(crate::pq_identity::PQ_REQUIRED));
+    }
+    // A device with a PQ key on record keeps one: a re-key without a PQ key is refused (an
+    // EC-only request never clears the requirement). Replacing the key takes the device proof,
+    // which for such a device includes the ML-DSA co-signature under the key on record
+    // (`device_proof_signer`).
+    let stored_pq: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT pq_identity FROM user_devices WHERE user_id = $1 AND device_id = $2")
+        .bind(&auth.user_id)
+        .bind(&device_id)
+        .fetch_optional(&state.db)
+        .await?;
+    if stored_pq.flatten().is_some() && pq.is_none() {
+        return Err(ApiError::Conflict("pq_identity_required"));
+    }
+    pq_complete(&state, &[Some(&signed), Some(&last_resort)], &one_time)?;
     let delivery_key = b64_decode(&req.delivery_key)?;
     if delivery_key.len() != 32 || !(1..=16380).contains(&req.registration_id) {
         return Err(ApiError::BadRequest("bad rekey parameters"));
@@ -1376,7 +1632,10 @@ async fn rekey_device(
     if require_bound_device_session(&state, &auth, &device_id).await.is_err() {
         restored = true;
         let proof = match req.recovery_auth.as_deref() {
-            Some(sig) => Some(recovery_key_proven(&state, &auth, "rekey", device_id.as_bytes(), &install_hash, &b64_decode(sig)?).await?),
+            Some(sig) => {
+                let pq_signature = req.recovery_auth_pq.as_deref().map(b64_decode).transpose()?;
+                Some(recovery_key_proven(&state, &auth, "rekey", device_id.as_bytes(), &install_hash, &b64_decode(sig)?, pq_signature.as_deref()).await?)
+            }
             None => None,
         };
         match proof {
@@ -1398,7 +1657,7 @@ async fn rekey_device(
     if !crate::auth::lock_account(&mut tx, &auth.user_id).await? {
         return Err(ApiError::Unauthorized);
     }
-    let keys = InstallKeys { registration_id: req.registration_id, signed: &signed, last_resort: &last_resort, one_time: &one_time, delivery_key: &delivery_key, install_hash: &install_hash };
+    let keys = InstallKeys { registration_id: req.registration_id, signed: &signed, last_resort: &last_resort, one_time: &one_time, delivery_key: &delivery_key, install_hash: &install_hash, pq: pq.as_ref() };
     let generation = move_device_here(&mut tx, &auth, &device_id, &keys, device_name, now).await?;
     tx.commit().await?;
     state.limiter.hit(&rekey_budget, crate::limiter::HOUR);
@@ -1460,6 +1719,15 @@ async fn backup_challenge(State(state): State<AppState>, auth: AuthUser) -> Resu
     Ok(Json(json!({ "nonce": nonce })))
 }
 
+/// The post-quantum half of a recovery proof whose classical half holds: under the key row's PQ
+/// verifier when both are there; otherwise acceptable only while PQ is not required.
+pub(crate) fn pq_half_holds(pq_required: bool, verifier: &[u8], verifier_pq: Option<&[u8]>, message: &[u8], pq_signature: Option<&[u8]>) -> bool {
+    match (verifier_pq, pq_signature) {
+        (Some(pq), Some(sig)) => skwod_crypto::backup::verify_recovery_auth_pq(verifier, pq, message, sig),
+        _ => !pq_required,
+    }
+}
+
 /// What a recovery-key proof established.
 enum RecoveryProof {
     /// A valid proof by a verifier that has been in place for the length of the hold.
@@ -1476,14 +1744,19 @@ enum RecoveryProof {
 /// fresh, bound to this purpose, target and install. A nonce is consumed only by the valid
 /// signature over it (single use); a wrong signature consumes nothing, so it cannot be used to
 /// burn anyone's challenge — attempts are bounded by the caller's own rate limits instead.
-async fn recovery_key_proven(state: &AppState, auth: &AuthUser, purpose: &str, target: &[u8], install_hash: &[u8], signature: &[u8]) -> Result<RecoveryProof, ApiError> {
+///
+/// `pq_signature`: the proof's post-quantum half. A key row with a PQ verifier and a PQ half
+/// that does not hold under it is not proven; with no PQ half, the classical proof alone counts
+/// only while the host does not set `SKWOD_PQ_REQUIRED` (which also refuses rows without a PQ
+/// verifier).
+async fn recovery_key_proven(state: &AppState, auth: &AuthUser, purpose: &str, target: &[u8], install_hash: &[u8], signature: &[u8], pq_signature: Option<&[u8]>) -> Result<RecoveryProof, ApiError> {
     state.limiter.check(&format!("e2ee_recovery_proof:{}", hex::encode(&auth.session_hash)), 20, crate::limiter::HOUR)?;
     let now = now_ms();
     // Judged by the KEY row and nothing else: the key in force, then keys in their overlap.
     // Compromised, consumed, cancelled and replaced-while-unseasoned keys are retired as of
     // the moment it happened and never appear here — whatever blobs exist under them.
-    let verifiers: Vec<(String, Vec<u8>, i64, Option<i64>)> = sqlx::query_as(&format!(
-        "SELECT id, verifier, set_at, retired_at FROM backup_keys WHERE user_id = $1 AND {KEY_VALID}
+    let verifiers: Vec<(String, Vec<u8>, i64, Option<i64>, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+        "SELECT id, verifier, set_at, retired_at, verifier_pq FROM backup_keys WHERE user_id = $1 AND {KEY_VALID}
          ORDER BY CASE WHEN retired_at IS NULL THEN 0 ELSE 1 END, set_at"
     ))
     .bind(&auth.user_id)
@@ -1496,10 +1769,10 @@ async fn recovery_key_proven(state: &AppState, auth: &AuthUser, purpose: &str, t
         .bind(now - RECOVERY_NONCE_TTL_MS)
         .fetch_all(&state.db)
         .await?;
-    let proven = verifiers.iter().find_map(|(id, verifier, set_at, retired_at)| {
+    let proven = verifiers.iter().find_map(|(id, verifier, set_at, retired_at, verifier_pq)| {
         let nonce = nonces.iter().find(|nonce| {
             let message = skwod_crypto::backup::recovery_auth_message(&auth.user_id, purpose, target, nonce, install_hash);
-            skwod_crypto::backup::verify_recovery_auth(verifier, &message, signature)
+            skwod_crypto::backup::verify_recovery_auth(verifier, &message, signature) && pq_half_holds(state.pq_required, verifier, verifier_pq.as_deref(), &message, pq_signature)
         })?;
         Some((id.clone(), *set_at, retired_at.is_none(), nonce.clone()))
     });
@@ -2142,9 +2415,12 @@ async fn rotate_delivery_key(
     Ok(Json(json!({ "success": true })))
 }
 
+/// An own-device listing row (`list_devices`), ending with the mailbox key record.
+type OwnDeviceRow = (String, Option<Vec<u8>>, i64, i64, i64, Vec<u8>, Option<String>, Option<Vec<u8>>, i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
 async fn list_devices(State(state): State<AppState>, auth: AuthUser) -> Result<Json<Value>, ApiError> {
-    let rows: Vec<(String, Option<Vec<u8>>, i64, i64, i64, Vec<u8>, Option<String>, Option<Vec<u8>>, i64)> = sqlx::query_as(
-        "SELECT device_id, device_name_ciphertext, attested, created_at, last_active_at, identity_key, linked_by, link_sig, generation
+    let rows: Vec<OwnDeviceRow> = sqlx::query_as(
+        "SELECT device_id, device_name_ciphertext, attested, created_at, last_active_at, identity_key, linked_by, link_sig, generation, pq_identity, link_pq_sig, mailbox_key
          FROM user_devices WHERE user_id = $1 ORDER BY created_at",
     )
     .bind(&auth.user_id)
@@ -2152,8 +2428,8 @@ async fn list_devices(State(state): State<AppState>, auth: AuthUser) -> Result<J
     .await?;
     let devices: Vec<Value> = rows
         .into_iter()
-        .map(|(device_id, name, attested, created_at, last_active_at, identity_key, linked_by, link_sig, generation)| {
-            json!({
+        .map(|(device_id, name, attested, created_at, last_active_at, identity_key, linked_by, link_sig, generation, pq_identity, link_pq_sig, mailbox_key)| {
+            let mut entry = json!({
                 // "This device": the session speaks for it AT ITS CURRENT GENERATION. An
                 // install that was superseded by a restore is not the device any more.
                 "current": auth.device_id.as_deref() == Some(device_id.as_str()) && auth.device_generation == Some(generation),
@@ -2166,7 +2442,9 @@ async fn list_devices(State(state): State<AppState>, auth: AuthUser) -> Result<J
                 "identity_key": B64.encode(identity_key),
                 "linked_by": linked_by,
                 "link_sig": link_sig.map(|s| B64.encode(s)),
-            })
+            });
+            with_pq_listing(&mut entry, pq_identity.as_deref(), link_pq_sig.as_deref(), mailbox_key.as_deref());
+            entry
         })
         .collect();
     let reset_requested_at: Option<Option<i64>> =
@@ -2220,6 +2498,79 @@ async fn list_devices(State(state): State<AppState>, auth: AuthUser) -> Result<J
     })))
 }
 
+// ---- hybrid post-quantum device identity ----
+
+#[derive(Deserialize)]
+pub struct PqEnroll {
+    pub device_id: String,
+    pub pq_public: String,
+    pub pq_bind: String,
+}
+
+/// `POST /devices/pq-identity`: a registered device publishes its PQ identity (`pq_identity.rs`).
+/// Needs a device proof (op `pq-enroll`, target the device, payload `pq_public ‖ pq_bind`) by
+/// that same device from its bound session, and a binding that verifies under the device's
+/// identity key. Set once: the same key again is a no-op, another key is 409
+/// `pq_identity_exists` (a re-key replaces it).
+async fn enroll_pq_identity(State(state): State<AppState>, auth: AuthUser, headers: axum::http::HeaderMap, Json(req): Json<PqEnroll>) -> Result<Json<Value>, ApiError> {
+    state.limiter.check(&format!("e2ee_pq_enroll:{}", auth.user_id), 30, crate::limiter::HOUR)?;
+    let identity_key = own_device_identity(&state, &auth.user_id, &req.device_id).await?;
+    let pq = crate::pq_identity::verified_identity(&auth.user_id, &identity_key, &req.pq_public, &req.pq_bind)?;
+    let payload = skwod_crypto::link::op_payload(&[&pq.public, &pq.bind]);
+    let signer = device_authority(&state, &auth, &headers, "pq-enroll", &req.device_id, &payload).await?;
+    if signer != req.device_id {
+        return Err(ApiError::Forbidden);
+    }
+    let set = sqlx::query(
+        "UPDATE user_devices SET pq_identity = $1, pq_bind = $2 WHERE user_id = $3 AND device_id = $4 AND identity_key = $5 AND pq_identity IS NULL",
+    )
+    .bind(&pq.public)
+    .bind(&pq.bind)
+    .bind(&auth.user_id)
+    .bind(&req.device_id)
+    .bind(&identity_key)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if set == 0 {
+        let stored: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT pq_identity FROM user_devices WHERE user_id = $1 AND device_id = $2 AND identity_key = $3")
+            .bind(&auth.user_id)
+            .bind(&req.device_id)
+            .bind(&identity_key)
+            .fetch_optional(&state.db)
+            .await?;
+        match stored {
+            None => return Err(ApiError::DeviceRemoved),
+            // The binding signatures are randomized: the same key is the same identity.
+            Some(Some(k)) if k == pq.public => {}
+            Some(_) => return Err(ApiError::Conflict("pq_identity_exists")),
+        }
+    }
+    Ok(Json(json!({ "pq_id": pq.key.id_hex() })))
+}
+
+#[derive(Deserialize)]
+pub struct PqIdentityQuery {
+    pub user_id: String,
+    pub device_id: String,
+}
+
+/// `GET /pq-identity?user_id=…&device_id=…`: a device's full PQ identity and binding (listings
+/// carry only its `pq_id`). Same access as `/users/:id/devices`; 404 when it has none.
+async fn get_pq_identity(State(state): State<AppState>, auth: AuthUser, Query(q): Query<PqIdentityQuery>) -> Result<Json<Value>, ApiError> {
+    state.limiter.check(&format!("e2ee_devices:{}", auth.user_id), 600, crate::limiter::MINUTE)?;
+    require_contact(&state, &auth.user_id, &q.user_id).await?;
+    let row: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as("SELECT pq_identity, pq_bind FROM user_devices WHERE user_id = $1 AND device_id = $2")
+        .bind(&q.user_id)
+        .bind(&q.device_id)
+        .fetch_optional(&state.db)
+        .await?;
+    match row {
+        Some((Some(public), Some(bind))) => Ok(Json(json!({ "user_id": q.user_id, "device_id": q.device_id, "pq_public": B64.encode(public), "pq_bind": B64.encode(bind) }))),
+        _ => Err(ApiError::NotFound),
+    }
+}
+
 // ---- device linking ----
 
 pub(crate) const LINK_REQUEST_TTL_MS: i64 = 10 * 60 * 1000;
@@ -2229,6 +2580,9 @@ pub struct LinkRequestCreate {
     pub identity_key: String,
     /// HMAC(link code, account ‖ identity key). The code itself never reaches the server.
     pub proof: String,
+    /// Optional: the new device's PQ identity and the proof that covers it. Relayed as is.
+    pub pq_public: Option<String>,
+    pub proof_v2: Option<String>,
 }
 
 /// A not-yet-registered device asks to be linked. Stores only public values.
@@ -2243,6 +2597,8 @@ async fn create_link_request(
     if !certs::is_valid_identity_key(&identity_key) || proof.len() != 32 {
         return Err(ApiError::BadRequest("bad link request"));
     }
+    let pq_public = crate::pq_identity::public_blob(req.pq_public.as_deref())?;
+    let proof_v2 = crate::pq_identity::opt_opaque(req.proof_v2.as_deref(), "bad proof_v2")?;
     let now = now_ms();
     sqlx::query("DELETE FROM device_link_requests WHERE user_id = $1 AND (created_at < $2 OR identity_key = $3)")
         .bind(&auth.user_id)
@@ -2251,12 +2607,14 @@ async fn create_link_request(
         .execute(&state.db)
         .await?;
     let id = new_id();
-    sqlx::query("INSERT INTO device_link_requests (id, user_id, identity_key, proof, created_at) VALUES ($1, $2, $3, $4, $5)")
+    sqlx::query("INSERT INTO device_link_requests (id, user_id, identity_key, proof, created_at, pq_public, proof_v2) VALUES ($1, $2, $3, $4, $5, $6, $7)")
         .bind(&id)
         .bind(&auth.user_id)
         .bind(&identity_key)
         .bind(&proof)
         .bind(now)
+        .bind(pq_public)
+        .bind(proof_v2)
         .execute(&state.db)
         .await?;
     state.rt.publish(&crate::rt::user_topic(&auth.user_id), "link_request", json!({}));
@@ -2265,8 +2623,8 @@ async fn create_link_request(
 
 /// The account's pending (unapproved, unexpired) link requests, for its existing devices.
 async fn list_link_requests(State(state): State<AppState>, auth: AuthUser) -> Result<Json<Value>, ApiError> {
-    let rows: Vec<(String, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT id, identity_key, proof, created_at FROM device_link_requests
+    let rows: Vec<(String, Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT id, identity_key, proof, created_at, pq_public, proof_v2 FROM device_link_requests
          WHERE user_id = $1 AND link_sig IS NULL AND created_at >= $2 ORDER BY created_at",
     )
     .bind(&auth.user_id)
@@ -2275,8 +2633,11 @@ async fn list_link_requests(State(state): State<AppState>, auth: AuthUser) -> Re
     .await?;
     let requests: Vec<Value> = rows
         .into_iter()
-        .map(|(id, identity_key, proof, created_at)| {
-            json!({ "request_id": id, "identity_key": B64.encode(identity_key), "proof": B64.encode(proof), "created_at": created_at })
+        .map(|(id, identity_key, proof, created_at, pq_public, proof_v2)| {
+            let mut entry = json!({ "request_id": id, "identity_key": B64.encode(identity_key), "proof": B64.encode(proof), "created_at": created_at });
+            crate::pq_identity::put_b64(&mut entry, "pq_public", pq_public.as_deref());
+            crate::pq_identity::put_b64(&mut entry, "proof_v2", proof_v2.as_deref());
+            entry
         })
         .collect();
     Ok(Json(json!({ "requests": requests })))
@@ -2290,6 +2651,39 @@ pub struct LinkApproval {
     /// What the approver hands the new device (sibling set, account key, space keys, owner
     /// pins), sealed under a key derived from the link code. Opaque to the server.
     pub bundle: Option<String>,
+    /// Optional PQ parts of the approval, relayed to the new device as is: the co-signature of
+    /// `signature`, the approver's PQ identity, and the v2 approval MAC.
+    pub pq_signature: Option<String>,
+    pub pq_public: Option<String>,
+    pub approval_mac_v2: Option<String>,
+}
+
+/// The PQ parts of a [`LinkApproval`], length-checked.
+pub(crate) struct ApprovalPq {
+    pub signature: Option<Vec<u8>>,
+    pub public: Option<Vec<u8>>,
+    pub mac_v2: Option<Vec<u8>>,
+}
+
+impl LinkApproval {
+    pub(crate) fn pq_parts(&self, state: &AppState) -> Result<ApprovalPq, ApiError> {
+        let parts = ApprovalPq {
+            signature: crate::pq_identity::signature(self.pq_signature.as_deref())?,
+            public: crate::pq_identity::public_blob(self.pq_public.as_deref())?,
+            mac_v2: crate::pq_identity::opt_opaque(self.approval_mac_v2.as_deref(), "bad approval_mac_v2")?,
+        };
+        if state.pq_required && (parts.signature.is_none() || parts.public.is_none() || parts.mac_v2.is_none()) {
+            return Err(ApiError::UpgradeRequired(crate::pq_identity::PQ_REQUIRED));
+        }
+        Ok(parts)
+    }
+}
+
+/// An approval's PQ parts as the new device reads them (only those present).
+pub(crate) fn with_approval_pq(out: &mut Value, signature: Option<&[u8]>, public: Option<&[u8]>, mac_v2: Option<&[u8]>) {
+    crate::pq_identity::put_b64(out, "pq_signature", signature);
+    crate::pq_identity::put_b64(out, "pq_public", public);
+    crate::pq_identity::put_b64(out, "approval_mac_v2", mac_v2);
 }
 
 pub(crate) const MAX_LINK_BUNDLE: usize = 256 * 1024;
@@ -2323,9 +2717,10 @@ async fn approve_link_request(
     if bundle.as_ref().is_some_and(|b| b.len() > MAX_LINK_BUNDLE) {
         return Err(ApiError::BadRequest("link bundle too large"));
     }
+    let pq = req.pq_parts(&state)?;
     sqlx::query(
         "UPDATE device_link_requests SET approver_device_id = $1, approver_identity_key = $2, link_sig = $3, approval_mac = $4,
-             approval_bundle = $7
+             approval_bundle = $7, approval_pq_sig = $8, approver_pq_public = $9, approval_mac_v2 = $10
          WHERE id = $5 AND user_id = $6",
     )
     .bind(&req.device_id)
@@ -2335,6 +2730,9 @@ async fn approve_link_request(
     .bind(&request_id)
     .bind(&auth.user_id)
     .bind(bundle)
+    .bind(pq.signature)
+    .bind(pq.public)
+    .bind(pq.mac_v2)
     .execute(&state.db)
     .await?;
     Ok(Json(json!({ "success": true })))
@@ -2346,8 +2744,8 @@ async fn get_link_request(
     auth: AuthUser,
     Path(request_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let row: Option<(Option<String>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT approver_device_id, approver_identity_key, link_sig, approval_mac, approval_bundle FROM device_link_requests
+    let row: Option<(Option<String>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT approver_device_id, approver_identity_key, link_sig, approval_mac, approval_bundle, approval_pq_sig, approver_pq_public, approval_mac_v2 FROM device_link_requests
          WHERE id = $1 AND user_id = $2 AND created_at >= $3",
     )
     .bind(&request_id)
@@ -2355,16 +2753,20 @@ async fn get_link_request(
     .bind(now_ms() - LINK_REQUEST_TTL_MS)
     .fetch_optional(&state.db)
     .await?;
-    let (device_id, identity, sig, mac, bundle) = row.ok_or(ApiError::NotFound)?;
+    let (device_id, identity, sig, mac, bundle, pq_sig, pq_public, mac_v2) = row.ok_or(ApiError::NotFound)?;
     Ok(Json(match (device_id, identity, sig, mac) {
-        (Some(device_id), Some(identity), Some(sig), Some(mac)) => json!({
-            "approved": true,
-            "bundle": bundle.map(|b| B64.encode(b)),
-            "device_id": device_id,
-            "identity_key": B64.encode(identity),
-            "signature": B64.encode(sig),
-            "approval_mac": B64.encode(mac),
-        }),
+        (Some(device_id), Some(identity), Some(sig), Some(mac)) => {
+            let mut out = json!({
+                "approved": true,
+                "bundle": bundle.map(|b| B64.encode(b)),
+                "device_id": device_id,
+                "identity_key": B64.encode(identity),
+                "signature": B64.encode(sig),
+                "approval_mac": B64.encode(mac),
+            });
+            with_approval_pq(&mut out, pq_sig.as_deref(), pq_public.as_deref(), mac_v2.as_deref());
+            out
+        }
         _ => json!({ "approved": false }),
     }))
 }
@@ -2468,10 +2870,25 @@ async fn member_devices(
     };
     // Sharing a server is not enough: each member goes through the same gate as a direct lookup,
     // so a member the caller blocked (or who blocked the caller) is simply absent from the list.
+    //
+    // Bot accounts (docs/BOTS.md) are left out for an app that does not understand them (an
+    // older app's first look takes this list as its roster baseline), and flagged for one that
+    // does — a flag the app does not rely on: it keys a bot only under a signed approval.
+    let bots = crate::bots::bot_ids(&state, &q.server_id).await?;
+    let knows_bots = bots.is_empty() || crate::bots::session_knows_bots(&state, &auth).await?;
     let mut devices = Vec::new();
     for member in members {
+        let is_bot = bots.contains(&member);
+        if is_bot && !knows_bots {
+            continue;
+        }
         if let Some(entries) = directory_devices(&state, &auth.user_id, &member).await? {
-            devices.extend(entries);
+            devices.extend(entries.into_iter().map(|mut e| {
+                if is_bot {
+                    e["bot"] = Value::Bool(true);
+                }
+                e
+            }));
         }
     }
     Ok(Json(match scope {
@@ -2629,17 +3046,27 @@ pub struct BundleRequest {
     pub protocol_version: Option<u32>,
     pub user_id: String,
     pub device_id: String,
+    /// Serve a one-time Kyber key only from a co-signed batch; when none is left, the last-resort
+    /// key (never an unbatched one-time key).
+    #[serde(default)]
+    pub require_pq: bool,
 }
 
-/// Atomically claim one unused one-time prekey of `kind` for a device.
-async fn claim_one_time(state: &AppState, user_id: &str, device_id: &str, kind: &str) -> Result<Option<(i64, Vec<u8>, Option<Vec<u8>>)>, ApiError> {
-    Ok(sqlx::query_as(
+/// A claimed one-time prekey: key id, public key, signature, and its batch leaf (batch id,
+/// index, path) when it has one.
+type ClaimedKey = (i64, Vec<u8>, Option<Vec<u8>>, Option<String>, Option<i64>, Option<Vec<u8>>);
+
+/// Atomically claim one unused one-time prekey of `kind` for a device (with `batched_only`, one
+/// that belongs to a Kyber batch).
+async fn claim_one_time(state: &AppState, user_id: &str, device_id: &str, kind: &str, batched_only: bool) -> Result<Option<ClaimedKey>, ApiError> {
+    let batched = if batched_only { " AND pq_batch_id IS NOT NULL" } else { "" };
+    Ok(sqlx::query_as(&format!(
         "UPDATE one_time_prekeys SET used = 1
          WHERE id = (SELECT id FROM one_time_prekeys
-                     WHERE user_id = $1 AND device_id = $2 AND kind = $3 AND used = 0
+                     WHERE user_id = $1 AND device_id = $2 AND kind = $3 AND used = 0{batched}
                      ORDER BY created_at, key_id LIMIT 1)
-         RETURNING key_id, public_key, signature",
-    )
+         RETURNING key_id, public_key, signature, pq_batch_id, pq_index, pq_path"
+    ))
     .bind(user_id)
     .bind(device_id)
     .bind(kind)
@@ -2663,37 +3090,65 @@ async fn prekey_bundle(
     state.limiter.check(&format!("e2ee_bundle_target:{}:{}", auth.user_id, req.user_id), 15, crate::limiter::MINUTE)?;
     state.limiter.check(&format!("e2ee_bundle_target_h:{}:{}", auth.user_id, req.user_id), 60, crate::limiter::HOUR)?;
 
-    let row: Option<(i64, Vec<u8>, i64, Vec<u8>, Vec<u8>, i64, Vec<u8>, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
+    let row: Option<(i64, Vec<u8>, i64, Vec<u8>, Vec<u8>, i64, Vec<u8>, Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT registration_id, identity_key, signed_prekey_id, signed_prekey, signed_prekey_sig,
-                kyber_last_resort_id, kyber_last_resort, kyber_last_resort_sig, delivery_key, spk_timestamp
+                kyber_last_resort_id, kyber_last_resort, kyber_last_resort_sig, delivery_key, spk_timestamp,
+                pq_identity, pq_bind, signed_prekey_pq_sig, kyber_last_resort_pq_sig
          FROM user_devices WHERE user_id = $1 AND device_id = $2",
     )
     .bind(&req.user_id)
     .bind(&req.device_id)
     .fetch_optional(&state.db)
     .await?;
-    let (registration_id, identity_key, spk_id, spk, spk_sig, lr_id, lr, lr_sig, delivery_key, spk_ts) = row.ok_or(ApiError::NotFound)?;
+    let (registration_id, identity_key, spk_id, spk, spk_sig, lr_id, lr, lr_sig, delivery_key, spk_ts, pq_public, pq_bind, spk_pq_sig, lr_pq_sig) = row.ok_or(ApiError::NotFound)?;
 
-    let ec = claim_one_time(&state, &req.user_id, &req.device_id, "ec").await?;
+    let ec = claim_one_time(&state, &req.user_id, &req.device_id, "ec", false).await?;
     // One-time Kyber key if any remain; otherwise the last-resort key. Never no KEM key.
-    let (kyber_id, kyber_pub, kyber_sig, kyber_last_resort) = match claim_one_time(&state, &req.user_id, &req.device_id, "kyber").await? {
-        Some((id, public, Some(sig))) => (id, public, sig, false),
-        _ => (lr_id, lr, lr_sig, true),
+    let (kyber_id, kyber_pub, kyber_sig, kyber_last_resort, leaf) = match claim_one_time(&state, &req.user_id, &req.device_id, "kyber", req.require_pq).await? {
+        Some((id, public, Some(sig), batch, index, path)) => (id, public, sig, false, batch.zip(index).map(|(b, i)| (b, i, path.unwrap_or_default()))),
+        _ => (lr_id, lr, lr_sig, true, None),
     };
 
-    Ok(Json(json!({
+    let mut kyber_prekey = json!({ "id": kyber_id, "public": B64.encode(kyber_pub), "signature": B64.encode(kyber_sig) });
+    let mut signed_prekey = json!({ "id": spk_id, "public": B64.encode(spk), "signature": B64.encode(spk_sig) });
+    crate::pq_identity::put_b64(&mut signed_prekey, "pq_signature", spk_pq_sig.as_deref());
+    let mut kyber_batch = None;
+    if kyber_last_resort {
+        crate::pq_identity::put_b64(&mut kyber_prekey, "pq_signature", lr_pq_sig.as_deref());
+    } else if let Some((batch_id, index, path)) = leaf {
+        let batch: Option<(Vec<u8>, i64, Option<Vec<u8>>)> = sqlx::query_as("SELECT root, key_count, pq_signature FROM pq_kyber_batches WHERE id = $1")
+            .bind(&batch_id)
+            .fetch_optional(&state.db)
+            .await?;
+        if let Some((root, count, sig)) = batch {
+            crate::pq_identity::put(&mut kyber_prekey, "pq_index", Some(json!(index)));
+            crate::pq_identity::put(&mut kyber_prekey, "pq_path", Some(crate::pq_identity::path_json(&path)));
+            let mut b = json!({ "root": B64.encode(root), "count": count });
+            crate::pq_identity::put_b64(&mut b, "pq_signature", sig.as_deref());
+            kyber_batch = Some(b);
+        }
+    }
+
+    let mut out = json!({
         "protocol_version": PROTOCOL_VERSION,
         "user_id": req.user_id,
         "device_id": req.device_id,
         "registration_id": registration_id,
         "identity_key": B64.encode(identity_key),
-        "signed_prekey": { "id": spk_id, "public": B64.encode(spk), "signature": B64.encode(spk_sig) },
-        "kyber_prekey": { "id": kyber_id, "public": B64.encode(kyber_pub), "signature": B64.encode(kyber_sig) },
+        "signed_prekey": signed_prekey,
+        "kyber_prekey": kyber_prekey,
         "kyber_last_resort": kyber_last_resort,
-        "one_time_prekey": ec.map(|(id, public, _)| json!({ "id": id, "public": B64.encode(public) })),
+        "one_time_prekey": ec.map(|(id, public, ..)| json!({ "id": id, "public": B64.encode(public) })),
         "delivery_key": B64.encode(delivery_key),
         "spk_timestamp": spk_ts,
-    })))
+    });
+    crate::pq_identity::put_b64(&mut out, "pq_public", pq_public.as_deref());
+    crate::pq_identity::put_b64(&mut out, "pq_bind", pq_bind.as_deref());
+    crate::pq_identity::put(&mut out, "kyber_batch", kyber_batch);
+    // The post-quantum mailbox key, next to the delivery key (absent when it has none).
+    let mailbox_key = crate::mailbox_key::stored(&state, &req.user_id, &req.device_id).await?;
+    crate::pq_identity::put(&mut out, "mailbox_key", (!mailbox_key.is_null()).then_some(mailbox_key));
+    Ok(Json(out))
 }
 
 // ---- prekey replenish / rotation ----
@@ -2705,6 +3160,9 @@ pub struct ReplenishRequest {
     pub one_time_prekeys: Vec<PrekeyUpload>,
     #[serde(default)]
     pub one_time_kyber_prekeys: Vec<SignedKeyUpload>,
+    /// Optional batch the one-time Kyber keys belong to (not part of the device proof: its
+    /// co-signature authenticates it).
+    pub kyber_batch: Option<KyberBatchUpload>,
 }
 
 async fn remaining_counts(db: impl sqlx::Executor<'_, Database = sqlx::Any> + Copy, user_id: &str, device_id: &str) -> Result<(i64, i64), ApiError> {
@@ -2729,7 +3187,9 @@ async fn replenish_prekeys(
     if req.one_time_prekeys.is_empty() && req.one_time_kyber_prekeys.is_empty() {
         return Err(ApiError::BadRequest("no prekeys supplied"));
     }
-    let keys = verified_one_time_keys(&identity_key, &req.one_time_prekeys, &req.one_time_kyber_prekeys)?;
+    let pq = crate::pq_identity::device_key(&state.db, &auth.user_id, &req.device_id).await?;
+    let keys = verified_one_time_keys_pq(&identity_key, &req.one_time_prekeys, &req.one_time_kyber_prekeys, req.kyber_batch.as_ref(), pq.as_ref())?;
+    pq_complete(&state, &[], &keys)?;
     // A session token alone must not be able to feed prekeys into a device's stock (EC one-time
     // prekeys carry no signature at all): device proof over exactly the uploaded keys.
     let payload = skwod_crypto::link::op_payload(&[
@@ -2744,6 +3204,7 @@ async fn replenish_prekeys(
         .bind(&req.device_id)
         .execute(&mut *tx)
         .await?;
+    prune_kyber_batches(&mut tx, &auth.user_id, &req.device_id).await?;
     // Replaying an existing key id is a client bug; the UNIQUE constraint surfaces it as 409.
     insert_one_time_keys(&mut tx, &auth.user_id, &req.device_id, &keys, now).await?;
     tx.commit().await?;
@@ -2792,8 +3253,10 @@ async fn rotate_spk(
     require_device_session(&state, &auth, &req.device_id).await?;
     state.limiter.check(&format!("e2ee_rotate:{}", auth.user_id), 10, crate::limiter::HOUR)?;
     let identity_key = own_device_identity(&state, &auth.user_id, &req.device_id).await?;
-    let signed = verified_signed_key(&identity_key, &req.signed_prekey, false)?;
-    let last_resort = req.last_resort_kyber_prekey.as_ref().map(|k| verified_signed_key(&identity_key, k, true)).transpose()?;
+    let pq = crate::pq_identity::device_key(&state.db, &auth.user_id, &req.device_id).await?;
+    let signed = cosigned_key(&identity_key, pq.as_ref(), &req.signed_prekey, false)?;
+    let last_resort = req.last_resort_kyber_prekey.as_ref().map(|k| cosigned_key(&identity_key, pq.as_ref(), k, true)).transpose()?;
+    pq_complete(&state, &[Some(&signed), last_resort.as_ref()], &OneTimeKeys { ec: Vec::new(), kyber: Vec::new(), batch: None })?;
     // Signed prekeys are public: a token holder could otherwise roll a device BACK to an old
     // (possibly compromised) signed prekey by replaying its signature. Device proof, bound to
     // exactly these keys, single use.
@@ -2803,7 +3266,7 @@ async fn rotate_spk(
     let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(
         "UPDATE user_devices SET signed_prekey_id = $1, signed_prekey = $2, signed_prekey_sig = $3,
-             spk_timestamp = $4, last_active_at = $5 WHERE user_id = $6 AND device_id = $7",
+             spk_timestamp = $4, last_active_at = $5, signed_prekey_pq_sig = $8 WHERE user_id = $6 AND device_id = $7",
     )
     .bind(signed.id as i64)
     .bind(&signed.public)
@@ -2812,11 +3275,12 @@ async fn rotate_spk(
     .bind(now)
     .bind(&auth.user_id)
     .bind(&req.device_id)
+    .bind(&signed.pq_signature)
     .execute(&mut *tx)
     .await?;
     if let Some(lr) = last_resort {
         sqlx::query(
-            "UPDATE user_devices SET kyber_last_resort_id = $1, kyber_last_resort = $2, kyber_last_resort_sig = $3
+            "UPDATE user_devices SET kyber_last_resort_id = $1, kyber_last_resort = $2, kyber_last_resort_sig = $3, kyber_last_resort_pq_sig = $6
              WHERE user_id = $4 AND device_id = $5",
         )
         .bind(lr.id as i64)
@@ -2824,6 +3288,7 @@ async fn rotate_spk(
         .bind(&lr.signature)
         .bind(&auth.user_id)
         .bind(&req.device_id)
+        .bind(&lr.pq_signature)
         .execute(&mut *tx)
         .await?;
     }
@@ -2833,7 +3298,7 @@ async fn rotate_spk(
 
 // ---- instance identity + sealed-sender certificate authority ----
 
-async fn load_or_create_secret(state: &AppState, name: &str, make: impl FnOnce() -> Result<Vec<u8>, ApiError>) -> Result<Vec<u8>, ApiError> {
+pub(crate) async fn load_or_create_secret(state: &AppState, name: &str, make: impl FnOnce() -> Result<Vec<u8>, ApiError>) -> Result<Vec<u8>, ApiError> {
     let existing: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT value FROM instance_secrets WHERE name = $1").bind(name).fetch_optional(&state.db).await?;
     if let Some(v) = existing {
@@ -2910,13 +3375,16 @@ async fn cert_authority(state: &AppState) -> Result<CertAuthority, ApiError> {
 async fn trust_root(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let ca = cert_authority(&state).await?;
     let (secret, public) = server_signing_key(&state).await?;
-    let signature = skwod_crypto::instance::sign(&secret, &certs::root_binding_message(&ca.trust_root_public)).ok_or(ApiError::Internal)?;
-    Ok(Json(json!({
+    let msg = certs::root_binding_message(&ca.trust_root_public);
+    let signature = skwod_crypto::instance::sign(&secret, &msg).ok_or(ApiError::Internal)?;
+    let body = json!({
         "protocol_version": PROTOCOL_VERSION,
         "trust_root_public": B64.encode(&ca.trust_root_public),
         "signature": B64.encode(signature),
         "server_public": B64.encode(public),
-    })))
+    });
+    // The post-quantum instance key co-signs the same binding (`pq_instance.rs`).
+    Ok(Json(crate::pq_instance::with_cosign(&state, body, msg).await?))
 }
 
 #[derive(Deserialize)]
@@ -3002,6 +3470,13 @@ async fn sealed_send(State(state): State<AppState>, source: crate::client_key::C
     }
     // Per source (network address / p2p node), never per account: the route stays credential-free.
     source.limit(&state, "sealed_send", SEALED_REQUESTS_PER_MINUTE)?;
+    // Wrapped (`skwod-pq-seal-v1`) and unwrapped envelopes are both stored as given; a malformed
+    // wrapped one, or (only under the operator's cutover switch) an unwrapped one for a device
+    // with a mailbox key, refuses the whole request BEFORE anything is queued (426 there:
+    // deposits carry no build header to answer per item).
+    for m in &req.messages {
+        crate::mailbox_key::check_deposit(&state, &m.user_id, &m.device_id, &b64_decode(&m.envelope)?).await?;
+    }
     let now = now_ms();
     // Below the free-space floor nothing is queued: the answer is "busy", which senders retry.
     let disk_full = crate::blobs::free_space(&state.blob_dir).is_some_and(|free| free < state.blob_free_floor_bytes);
@@ -3021,16 +3496,23 @@ async fn sealed_send(State(state): State<AppState>, source: crate::client_key::C
             continue;
         }
         let presented = b64_decode(&m.delivery_key)?;
-        let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT delivery_key FROM user_devices WHERE user_id = $1 AND device_id = $2")
+        let stored: Option<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as("SELECT delivery_key, mailbox_key FROM user_devices WHERE user_id = $1 AND device_id = $2")
             .bind(&m.user_id)
             .bind(&m.device_id)
             .fetch_optional(&state.db)
             .await?;
         // Unknown device and wrong key are indistinguishable to the caller ("gone"): the sender
-        // should refresh the device list either way, and probing reveals nothing.
-        let ok = stored.as_ref().is_some_and(|s| bool::from(s.as_slice().ct_eq(&presented)));
-        if !ok {
-            misses += 1;
+        // should refresh the device list either way, and probing reveals nothing. So is an
+        // envelope wrapped to a mailbox key that is not the device's current one (replaced, or
+        // dropped by a restore): the sender looks the key up again and wraps anew.
+        let key_ok = stored.as_ref().is_some_and(|(s, _)| bool::from(s.as_slice().ct_eq(&presented)));
+        // A wrap to a replaced key is a normal answer once a week per recipient: "gone", but not
+        // counted as a miss (its sender held the device's delivery key).
+        let wrap_ok = stored.as_ref().is_some_and(|(_, record)| crate::mailbox_key::wrapped_to_current(&envelope, record.as_deref()));
+        if !key_ok || !wrap_ok {
+            if !key_ok {
+                misses += 1;
+            }
             results.push(json!({ "user_id": m.user_id, "device_id": m.device_id, "status": "gone" }));
             continue;
         }
@@ -3169,6 +3651,12 @@ pub struct BackupPut {
     pub kdf_params: Value, // JSON: argon2id parameters used by the client
     /// Public half of the recovery proof key (33 bytes, base64). Covered by the device proof.
     pub auth_verifier: Option<String>,
+    /// The post-quantum verifier (`skwod_crypto::backup::recovery_verifier_pq`) and its upload
+    /// proof: signatures by both recovery proof keys over the pair (base64 each). Kept on the
+    /// key row of `auth_verifier`, and only with both signatures valid.
+    pub auth_verifier_pq: Option<String>,
+    pub auth_verifier_pq_ec_sig: Option<String>,
+    pub auth_verifier_pq_sig: Option<String>,
 }
 
 /// What a `backup-put` device proof signs: blob, salt, version and the Argon2id cost parameters.
@@ -3202,6 +3690,23 @@ async fn put_backup(
         None => base,
     };
     let writer = device_authority(&state, &auth, &headers, "backup-put", "backup", &payload).await?;
+    // The PQ verifier is bound to the classical one by both proof keys, so only the holder of
+    // the backup key can attach it (it is not under the device proof: older servers recompute
+    // that payload without it).
+    let verifier_pq = match (&verifier, &req.auth_verifier_pq, &req.auth_verifier_pq_ec_sig, &req.auth_verifier_pq_sig) {
+        (Some(v), Some(pq), Some(ec_sig), Some(pq_sig)) => {
+            let (pq, ec_sig, pq_sig) = (b64_decode(pq)?, b64_decode(ec_sig)?, b64_decode(pq_sig)?);
+            if !skwod_crypto::backup::verify_recovery_verifier_pq(v, &pq, &ec_sig, &pq_sig) {
+                return Err(ApiError::BadRequest("bad auth_verifier_pq"));
+            }
+            Some(pq)
+        }
+        (_, None, None, None) => None,
+        _ => return Err(ApiError::BadRequest("bad auth_verifier_pq")),
+    };
+    if state.pq_required && verifier.is_some() && verifier_pq.is_none() {
+        return Err(ApiError::UpgradeRequired(crate::pq_identity::PQ_REQUIRED));
+    }
     if salt.len() < 16 {
         return Err(ApiError::BadRequest("salt too short"));
     }
@@ -3268,6 +3773,10 @@ async fn put_backup(
             }
         };
         instant_from = Some(set_at + RESET_DELAY_MS);
+        // The same backup key always derives the same PQ verifier, so this only ever fills it in.
+        if let Some(pq) = &verifier_pq {
+            sqlx::query("UPDATE backup_keys SET verifier_pq = $1 WHERE id = $2").bind(pq).bind(&key_id).execute(&mut *tx).await?;
+        }
         // The contents: a blob is never rewritten. New contents are a new blob under the key;
         // the same contents again record nothing.
         let latest: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as("SELECT encrypted_blob, salt FROM backup_blobs WHERE key_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1")

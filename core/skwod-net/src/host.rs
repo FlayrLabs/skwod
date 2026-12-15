@@ -214,6 +214,12 @@ pub trait HostBackend: Send + Sync + 'static {
     fn authorize_room(&self, bearer: String, room: String, identity: String) -> BoxFuture<bool>;
     /// The LiveKit to bridge to, if this instance runs one.
     fn livekit(&self) -> BoxFuture<Option<LiveKitTarget>>;
+    /// The post-quantum host proof for one connection (`hostproof.rs`): the encoded answer for
+    /// `nonce`, this connection's TLS `exporter` and this host's node id, or `None` to offer no
+    /// proof (the default: a backend without a post-quantum key).
+    fn pq_host_proof(&self, _nonce: [u8; 32], _exporter: [u8; 32], _host_node_id: [u8; 32]) -> BoxFuture<Option<Vec<u8>>> {
+        Box::pin(async { None })
+    }
     /// The account `peer` (a node id) is signed in as RIGHT NOW, if any: the backend resolved a
     /// live session for a request from this node, that session is still valid, and the account
     /// is still a member. Asked when a connection opens, when its unauthenticated grace runs
@@ -1111,6 +1117,7 @@ async fn serve_connection(conn: Connection, relayed: bool, backend: Arc<dyn Host
     // One stamp per connection is spent into the record (audit M7): none more if the connection
     // already paid at admission, and a connection cannot pour stamps into it stream by stream.
     let stamped = Arc::new(std::sync::atomic::AtomicBool::new(proofs.2));
+    let pq_answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let proofs = (proofs.0, proofs.1);
     let voice = VoiceGate::new();
     let watcher = tokio::spawn(crate::member::log_path_changes(conn.clone(), "member", None));
@@ -1166,7 +1173,7 @@ async fn serve_connection(conn: Connection, relayed: bool, backend: Arc<dyn Host
                     conn.close(1u32.into(), b"too many requests");
                     break;
                 }
-                let (backend, conn, voice, slots, proofs, stamped) = (backend.clone(), conn.clone(), voice.clone(), slots.clone(), proofs.clone(), stamped.clone());
+                let (backend, conn, voice, slots, proofs, stamped, pq_answered) = (backend.clone(), conn.clone(), voice.clone(), slots.clone(), proofs.clone(), stamped.clone(), pq_answered.clone());
                 streams.spawn(async move {
                     let mut kind = [0u8; 1];
                     // A stream that never says what it is does not hold a task open.
@@ -1177,6 +1184,12 @@ async fn serve_connection(conn: Connection, relayed: bool, backend: Arc<dyn Host
                         wire::KIND_HTTP => backend.serve_http(peer, relayed, wire::join(send, recv)).await,
                         wire::KIND_LIVEKIT => livekit_stream(backend, voice, send, recv).await,
                         wire::KIND_VOICE_HELLO => voice_hello(&backend, &conn, &voice, send, recv).await,
+                        // One post-quantum host proof per connection (each costs a signature).
+                        wire::KIND_PQ_HOST => {
+                            if !pq_answered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                crate::hostproof::serve(&backend, &conn, proofs.0, send, recv).await;
+                            }
+                        }
                         // The connection pays for its slot: among strangers it now gives way
                         // only to another that paid.
                         wire::KIND_PROOF => {

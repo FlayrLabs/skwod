@@ -41,6 +41,12 @@ with keys GitHub never sees.
 | **Android** | Publisher Ed25519 signature + stable release keystore | The app verifies a signature over **the build number and SHA-256(apk)** (`sig2` in the manifest) against the key pinned in `Updater.kt` before handing the apk to the installer, refuses a build that is not newer than the installed one, and checks that the downloaded apk really is that build; the OS then refuses an apk whose signing certificate differs from the installed app's or whose version code is lower. Requests go to GitHub's release hosts only, https only, every redirect hop re-checked. |
 | **iOS** | TestFlight / App Store; the link is publisher-signed | Apple's signing for the binary. The "Update available" banner — build number, text and the TestFlight / App Store link it opens — is read only from the manifest's **signed statement** (`UpdateManifest.swift`, same publisher key as Android), and the link must be https on `testflight.apple.com` or `apps.apple.com`. Builds from before this change read the link unsigned. |
 
+**Post-quantum layer** (ML-DSA-65; "Post-quantum release signatures" below). Every mechanism in the
+table is classical (Ed25519, and Apple's and Google's own signing). A second publisher key signs
+the same statement with ML-DSA-65; the statement pins the apk, the Mac archive (and the exact
+EdDSA signature its appcast item carries) and the DMG by SHA-256, and is embedded in the appcast
+item as well. Builds that pin that key's public half refuse an update without a valid one.
+
 **The manifest's signed statement** (`tools/release/sign-manifest.sh`). `manifest.json` carries
 `signed` — base64 of a small JSON document: per platform the build number, version, notes, the
 apk's URL and SHA-256, the iOS link, plus `issued`, `expires` and the source `commit` — and
@@ -62,9 +68,10 @@ configuration and is not in this repository.
 | Android keystore passwords | `ANDROID_KEYSTORE_PROPERTIES_B64` | `apps/android/keystore.properties` |
 | Android update Ed25519 key | `UPDATE_PUBLISHER_KEY_PEM_B64` | `apps/android/update_publisher_key.pem` |
 | Sparkle EdDSA private key | `SPARKLE_PRIVATE_KEY_PEM_B64` | `apps/apple/sparkle_private_key.pem` |
+| Post-quantum release key (ML-DSA-65) | `RELEASE_MLDSA65_KEY_PEM_B64` | `apps/release_mldsa65_key.pem` |
 | App Store Connect API key (notarization + TestFlight) | key id, issuer id, `.p8` | notary profile `skwod-notary` in the login Keychain |
 
-All four local files are gitignored. **Losing the Android keystore = every user must uninstall +
+All five local key files are gitignored. **Losing the Android keystore = every user must uninstall +
 reinstall to update again**, so treat it like production infrastructure: never delete the stored
 copy.
 
@@ -115,6 +122,7 @@ non-zero on any failure):
 ./check-deps.sh                      # needs cargo-deny (cargo install --locked cargo-deny) and npm
 ./check-deps.sh --static-only        # the offline subset (says it is not the gate)
 tools/release/test-deny-expiry.sh && tools/release/test-sign-manifest.sh && tools/release/test-official-signers.sh
+tools/release/test-pq-release.sh     # needs OpenSSL 3.5+ (ML-DSA-65)
 deploy/test-verify-image.sh && deploy/test-image-release-guard.sh
 ```
 
@@ -235,6 +243,21 @@ login keychain into the data-protection keychain on first launch (`Keychain.migr
 and Apple Music full songs work on the Mac. Without it, `package-release.sh` drops the entitlement
 and the app keeps its secrets in the login keychain (`Sources/Keychain.swift`).
 
+### macOS associated domains (0.57: `skwod.io/join` opens the Mac app)
+
+`Skwod-macOS.entitlements` also asks for `com.apple.developer.associated-domains` =
+`applinks:skwod.io`, restricted the same way. `package-release.sh` keeps it only when the profile
+passed as `SKWOD_MAC_PROFILE` authorizes it, and drops it otherwise (the build still packages and
+launches; invite links keep going through the page's `skwod://` hand-off). It refuses to finish if
+the signed app claims the entitlement without such a profile. To turn it on (owner, in the Apple
+Developer portal; not scriptable): enable **Associated Domains** on the App ID `io.skwod.mac`,
+regenerate the **"Skwod Mac Developer ID"** profile, download it, and package with it. Confirm
+while regenerating that the portal offers the capability for Developer ID. Then try the first Mac
+build yourself on a fresh install (macOS caches `apple-app-site-association`): a click on a
+`https://skwod.io/join#…` link should open the app's join screen. The site lists
+`NRNU83UJ68.io.skwod.mac` in that file from 0.57 (`web/site.config.js`), which is harmless for a
+build without the entitlement.
+
 ### What the feeds do and do not guarantee (rollback, freeze)
 
 Checked against the sources — Sparkle 2.10.1 as pinned in `apps/apple/Package.resolved` (read in
@@ -293,8 +316,8 @@ Not code defects; recorded so nobody mistakes them for solved.
 
 ### The signing keys are online, plaintext files (audit M3)
 
-**Today.** Four secrets — the Android keystore and its passwords, the Android/iOS update
-publisher key, the Sparkle key — live as base64 values in one Infisical project and, after
+**Today.** Five secrets — the Android keystore and its passwords, the Android/iOS update
+publisher key, the Sparkle key, the post-quantum release key — live as base64 values in one Infisical project and, after
 `fetch-signing-keys.sh`, as plaintext files in the working tree of the build Mac
 (`apps/android/`, `apps/apple/`, mode 0600, gitignored), where they stay between releases. The
 same machine holds the `gh` login and the notary credential. They are **not offline** and not
@@ -310,7 +333,7 @@ redirects, so the token and the keys cannot be sent in clear by a typo. That is 
 change; the rest is procedure.
 
 **Until the plan below is done:** release from a machine used for nothing else, FileVault on;
-delete the four files after each release and re-fetch for the next
+delete the key files after each release and re-fetch for the next
 (`./fetch-signing-keys.sh --check` shows what is there); use a short-lived, read-only Infisical
 token scoped to that one folder; never run tools or agents with file access in a checkout that
 holds the keys.
@@ -434,10 +457,15 @@ under that one.
    the same check hosts run. **Only then** does it tag that digest `<n>` and move `latest` to it,
    after checking once more, failing closed, that this only moves it forward. The run summary
    prints the digest.
-3. **After the image is published** (a release step, by hand): put the new build and its digest
-   in `deploy/image.lock` and the new number in the Unraid template's `<Repository>` and in
-   `docs/UNRAID.md` (`deploy/test-verify-image.sh` checks they agree), after
-   `deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@<digest>` passed. `publish-release.sh`
+3. **After the image is published** (a release step, by hand): check the cosign signature
+   (`deploy/verify-image.sh --cosign-only ghcr.io/flayrlabs/skwod-server@<digest>`), sign the
+   digest with the post-quantum key (`tools/release/sign-image.sh --key apps/release_mldsa65_key.pem
+   --build <n> --digest <digest> > deploy/image-signatures/<n>.json`), then put the new build and
+   its digest in `deploy/image.lock` and the new number in the Unraid template's `<Repository>`
+   and in `docs/UNRAID.md` (`deploy/test-verify-image.sh` checks they agree, and that the locked
+   digest's post-quantum statement verifies), and run the full
+   `deploy/verify-image.sh ghcr.io/flayrlabs/skwod-server@<digest>`. Commit all of it together.
+   The workflow itself runs `--cosign-only`: the post-quantum statement is made offline, after it. `publish-release.sh`
    puts the digest in the release notes.
 4. **Tags.** `<n>` is never overwritten; the workflow refuses. The Unraid template names one `<n>`
    (Unraid never checks a signature, so nothing changes until the host chooses an update and can
@@ -486,6 +514,55 @@ builds from 41 on never ask it. Builds ≤ 40 only know that route, and only on 
 to move those installs forward, copy the contents of `releases/<n>/` into such a server's
 `<data>/releases` once, or have people install the new build by hand. The iOS app reads the TestFlight link from the
 public manifest's signed statement, never from the connected server (`Updater.swift`).
+
+## Post-quantum release signatures (ML-DSA-65)
+
+Ed25519 (the update publisher key, Sparkle's key), Sigstore's P-256 certificates and Apple's and
+Google's code signing all fall to a large quantum computer. Skwod cannot replace Sparkle's key or
+the platforms' signing, so it adds its own post-quantum signature on top, with a separate key, and
+the apps and `deploy/verify-image.sh` check it in addition. One format everywhere
+(`tools/release/mldsa65.sh`): pure ML-DSA-65 (FIPS 204), empty context, over `<label>\n` followed
+by the document's bytes; public keys as the raw 1952-byte encoding in base64.
+
+| What | Signed document | Label | Where it travels | Who checks it |
+|---|---|---|---|---|
+| Release statement | the manifest's `signed` bytes: builds, notes, the apk's URL and SHA-256, the iOS link, the Mac archive's file, URL, length, SHA-256 and EdDSA signature, the DMG's SHA-256 (`files`), issued/expires, commit | `skwod-release-manifest-mldsa65-v1` | `manifest.json` → `signed_sig_mldsa65`; the appcast item → `<skwod:releaseStatement>` + `<skwod:releaseStatementMLDSA65>` | Mac (`MacUpdateGate`, in Sparkle's `shouldProceedWithUpdate`, before download; and the freshness check), iOS (`UpdateManifest`), Android (requested from its maintainer), `verify-manifest.sh --pq-pub`, `appcast-pq.sh verify`, `package-release.sh`, `publish-release.sh` |
+| Server image | `{"kind":"skwod-server-image","image","build","digest","issued"}` | `skwod-server-image-mldsa65-v1` | `deploy/image-signatures/<n>.json` in the source repository | `deploy/verify-image.sh` (hosts, `publish-release.sh`, `test-verify-image.sh`) |
+
+**Why the Mac check binds the bytes Sparkle installs.** No Sparkle 2.10.1 callback sees the
+downloaded file before it is unpacked, and `shouldProceedWithUpdate` runs before the download. The
+statement therefore pins the item's exact EdDSA signature: Sparkle installs only an archive whose
+Ed25519 signature under the app's `SUPublicEDKey` is that one (its Developer ID fallback for key
+rotation re-checks the same signature under the new bundle's key, and refuses a bundle without
+one). Another archive with the same signature needs SHA-512(R ‖ A ‖ M′) ≡ SHA-512(R ‖ A ‖ M)
+modulo the group order — a hash second preimage, not something knowing the private key helps
+with. Delta updates are refused (their URL is not the pinned one). An update resumed from an
+earlier launch skips the callback; it was checked when it was found.
+
+**Gating.** The public half is pinned in `pqPublisherKeyB64` (`apps/apple/Sources/UpdateManifest.swift`)
+and `deploy/release-pq.pub`. While those are empty, nothing is enforced and builds behave as
+before. Once set, a Mac build with the pin refuses an appcast item without a valid statement, iOS
+ignores a manifest without the second signature, and `verify-image.sh` refuses an image digest
+without its statement. `package-release.sh` then requires the key on disk to be the pinned one;
+without any key it stops unless `SKWOD_ALLOW_NO_PQ=1`.
+
+**Making the key (once, by the owner, offline).** `tools/release/pq-release-key.sh generate`
+writes a new key (mode 600, refuses to overwrite one) and prints only its public half; `store`
+adds it to the secret store as `RELEASE_MLDSA65_KEY_PEM_B64` (create-only: an existing value is
+never replaced; read back and compared); `embed --pub <base64>` writes the public half into
+`UpdateManifest.swift` and `deploy/release-pq.pub`. `./fetch-signing-keys.sh` then restores it like
+the other keys (it reports the key as absent, not as an error, until it exists). Commit the
+embedded public key, back-sign the currently locked image digest with `sign-image.sh`, and the
+next build enforces it.
+
+**Each release.** Nothing extra by hand: `package-release.sh` signs the statement with both keys,
+pins the Mac archive and the DMG in it, embeds it in the appcast item, re-signs the feed with
+Sparkle's key (`sign_update`), and verifies all of it; `publish-release.sh` checks it again. The
+server image gets its statement in step 3 of the Docker image procedure above.
+
+**Out of scope.** App Store / TestFlight distribution and signing (Apple), Google Play and apk
+signing (Google), Developer ID and notarization (Apple): those are the platforms' own and stay
+classical. The skwod.io site and GitHub's TLS are covered by the transport work, not here.
 
 ## The server's built-in push-gateway host
 

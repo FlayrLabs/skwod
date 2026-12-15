@@ -94,6 +94,7 @@ pub fn finish_state_in(pool: Db, dir: std::sync::Arc<tempfile::TempDir>) -> AppS
     // Nor on a `SKWOD_OPEN_SIGNUP` in the developer's shell: off unless a test turns it on.
     state.open_signup = false;
     state.dev_no_owner = false;
+    state.pq_required = false;
     state
 }
 
@@ -168,14 +169,22 @@ pub fn as_current_build(method: &str, path: &str, mut body: Value) -> Value {
     body
 }
 
-/// Like [`send`], with a device-proof header (`<timestamp>.<base64 signature>`).
+/// Like [`send`], with a device-proof header (`<timestamp>.<base64 signature>`, and after a `|`
+/// the ML-DSA co-signature for `x-skwod-device-pq-proof`, as the client sends them).
 pub async fn send_proved(app: &Router, method: &str, path: &str, token: &str, body: Option<Value>, proof: &str) -> (StatusCode, Value) {
     use tower::ServiceExt;
-    let req = Request::builder()
+    let (ec, pq) = match proof.split_once('|') {
+        Some((ec, pq)) => (ec, Some(pq)),
+        None => (proof, None),
+    };
+    let mut req = Request::builder()
         .method(method)
         .uri(path)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header("x-skwod-device-proof", proof);
+        .header("x-skwod-device-proof", ec);
+    if let Some(pq) = pq {
+        req = req.header(crate::keydir::DEVICE_PQ_PROOF_HEADER, pq);
+    }
     let req = match body {
         Some(v) => req.header(header::CONTENT_TYPE, "application/json").body(Body::from(v.to_string())).unwrap(),
         None => req.body(Body::empty()).unwrap(),
@@ -418,7 +427,7 @@ mod keydir {
 
     /// A device-proof header value: `signer`'s signature authorizing `op` on `target` with `payload`.
     fn proof_at(signer: &SignalStore, op: &str, user_id: &str, target: &str, payload: &[u8], ts: i64) -> String {
-        format!("{ts}.{}", b64(&signer.sign_device_op(op, user_id, target, ts as u64, payload).unwrap()))
+        crate::accounts_tests::proof_ts(signer, op, user_id, target, payload, ts)
     }
     fn proof(signer: &SignalStore, op: &str, user_id: &str, target: &str, payload: &[u8]) -> String {
         proof_at(signer, op, user_id, target, payload, crate::state::now_ms())

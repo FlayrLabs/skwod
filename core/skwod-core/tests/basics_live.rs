@@ -410,6 +410,13 @@ async fn bob_offline_for_150_messages_catches_up_including_an_edit_and_a_delete(
         assert!(!skwod_core::message_notifies(format!("\u{2}skwod/{quiet}|{{}}")), "{quiet} must not notify");
     }
     assert!(skwod_core::message_is_hidden("\u{2}skwod/game|{}".into()) && !skwod_core::message_is_hidden("\u{2}skwod/like|{}".into()));
+    // 0.57: a kind this build does not know is shown nowhere and never announced.
+    use skwod_core::MessageKind;
+    assert_eq!(skwod_core::message_kind("see you at 8".into()), MessageKind::Chat);
+    assert_eq!(skwod_core::message_kind("\u{2}skwod/attach|{}".into()), MessageKind::Shown);
+    assert_eq!(skwod_core::message_kind("\u{2}skwod/story|{}".into()), MessageKind::Hidden);
+    assert_eq!(skwod_core::message_kind("\u{2}skwod/botcmd|{}".into()), MessageKind::Unknown);
+    assert!(!skwod_core::message_notifies("\u{2}skwod/botcmd|{}".into()) && !skwod_core::message_is_hidden("\u{2}skwod/botcmd|{}".into()));
 }
 
 /// A channel whose recent traffic is mostly a whiteboard must still open with its chat: the

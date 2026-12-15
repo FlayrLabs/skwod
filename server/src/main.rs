@@ -15,6 +15,9 @@ mod apns;
 mod fcm;
 mod auth;
 mod blobs;
+mod bots;
+mod channel_ops;
+mod dm_calls;
 mod client_key;
 mod control;
 mod gateway;
@@ -25,6 +28,7 @@ mod init;
 mod keydir;
 mod limiter;
 mod limits;
+mod mailbox_key;
 mod livekit;
 mod messages;
 mod music;
@@ -32,12 +36,19 @@ mod oldbuilds;
 mod p2p;
 mod pairing;
 mod perms;
+mod pins;
+mod pq_identity;
+mod pq_instance;
+mod pq_records;
 mod privs;
 mod push;
 mod retention;
+mod retention_policy;
 mod rt;
+mod runmark;
 mod safety;
 mod state;
+mod stickers;
 mod storage;
 mod structure;
 mod updates;
@@ -49,6 +60,20 @@ mod outbound;
 mod problems;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod pq_tests;
+#[cfg(test)]
+mod pq_instance_tests;
+#[cfg(test)]
+mod pq_recovery_tests;
+#[cfg(test)]
+mod mailbox_tests;
+#[cfg(test)]
+mod chanops_tests;
+#[cfg(test)]
+mod bots_tests;
+#[cfg(test)]
+mod retention_policy_tests;
 #[cfg(test)]
 mod migration_tests;
 #[cfg(test)]
@@ -83,6 +108,8 @@ mod shipping_audit_tests;
 mod channel_keys_tests;
 #[cfg(test)]
 mod channel_access_tests;
+#[cfg(test)]
+mod dm_calls_tests;
 #[cfg(test)]
 mod roles_tests;
 
@@ -390,7 +417,7 @@ pub(crate) async fn open_db(data: &Path, database_url: Option<&str>) -> Result<D
             // (`snapshots/pre-migrate-…`). If that copy cannot be taken the migration does not
             // run: better a server that says why it will not start than one that cannot go back.
             let migrator = sqlx::migrate!("./migrations");
-            let latest = migrator.iter().map(|m| m.version).max().unwrap_or_default();
+            let known: Vec<i64> = migrator.iter().map(|m| m.version).collect();
             // Build 72's 0025 is about to be taken for the new one: that copy comes first, and
             // serves for the migration too (one start takes one copy). In its own file: a start
             // that fails after the rewrite and runs again never writes over it.
@@ -399,7 +426,7 @@ pub(crate) async fn open_db(data: &Path, database_url: Option<&str>) -> Result<D
                 None => Ok(None),
             };
             let copied = match copied {
-                Ok(None) => hostbackup::copy_before_migrating(data, latest).await,
+                Ok(None) => hostbackup::copy_before_migrating(data, &known).await,
                 done => done,
             };
             match copied {
@@ -492,7 +519,31 @@ async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_
         }
     };
 
+    // Evidence for the next start if this run ends without a clean shutdown (`runmark.rs`).
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or_default();
+    let (mut mark, previous) = runmark::Mark::begin(&data, env!("CARGO_PKG_VERSION"), std::process::id(), started);
+    if let Some(sentence) = previous {
+        eprintln!("{sentence}");
+    }
+    match runmark::raise_open_files() {
+        Some((before, after)) if after > before => println!("[skwod] Open-files limit raised from {before} to {after}."),
+        Some((n, _)) if n < runmark::WANT_OPEN_FILES => println!("[skwod] Open-files limit is {n} (the system allows no more)."),
+        _ => {}
+    }
+    let mut ended = move || {
+        if let Some(m) = mark.take() {
+            m.clean_exit();
+        }
+    };
+
     let state = AppState::new(pool, data.join("blobs"));
+    let _disk_watch = runmark::spawn_disk_watch(data.clone(), state.blob_free_floor_bytes);
+    // The post-quantum instance key exists from the first start on (`pq_instance.rs`). A stored
+    // key that does not read stops the server rather than being replaced.
+    if pq_instance::pq_instance(&state).await.is_err() {
+        eprintln!("[skwod] the post-quantum instance key could not be loaded or created");
+        std::process::exit(1);
+    }
     // A per-file upload limit the owner set from the app replaces SKWOD_MAX_UPLOAD_MB.
     limits::load(&state).await;
     match push::enforce_gateway_policy(&state).await {
@@ -524,6 +575,7 @@ async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_
             }
             Err(e) => {
                 eprintln!("[skwod] {e}");
+                ended();
                 std::process::exit(1);
             }
         }
@@ -540,6 +592,7 @@ async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_
             Err(e) if wait_for_start => {
                 // Without the page nobody could ever press Start.
                 eprintln!("[skwod] {e}");
+                ended();
                 std::process::exit(1);
             }
             Err(e) => {
@@ -580,6 +633,7 @@ async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_
     tracing::info!("shutting down");
     let _ = tokio::time::timeout(std::time::Duration::from_secs(8), ctl.stop(false)).await;
     let _ = std::fs::remove_file(data.join(admin::LAUNCH_FILE));
+    ended();
 }
 
 async fn shutdown_signal() {
@@ -634,6 +688,9 @@ fn main() {
         std::env::remove_var(name);
     }
     private_umask();
+    // Every TLS connection this server makes (outgoing requests, the p2p transport) passes its
+    // provider explicitly; this makes it the process default too, for anything that asks for one.
+    skwod_tls::install_default();
     let cli = Cli::parse();
     // Before the runtime exists (no threads yet): the container-entrypoint step — repair the
     // volume's ownership if we were started as root, then stop being root. See `privs.rs`.

@@ -31,9 +31,12 @@
 pub mod aead;
 pub mod attachment;
 pub mod backup;
+pub mod bot;
 pub mod certs;
 pub mod instance;
 pub mod link;
+pub mod mailbox;
+pub mod pq;
 pub mod padding;
 pub mod store;
 

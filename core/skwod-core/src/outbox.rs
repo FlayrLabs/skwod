@@ -51,7 +51,8 @@ pub struct PendingSend {
     pub message_id: String,
     /// `send`, `edit`, `delete` or `reaction`.
     pub kind: String,
-    /// `sending`, `held` (waiting for the user to accept `held_for`'s new key) or `failed`.
+    /// `sending`, `held` (waiting for the user to accept `held_for`'s new key), `confirming`
+    /// (waiting for `confirming_for`'s device to confirm its session) or `failed`.
     pub state: String,
     /// For `failed`: a sentence to show.
     pub error: Option<String>,
@@ -61,6 +62,24 @@ pub struct PendingSend {
     /// for you to accept <Name>'s new key".
     #[uniffi(default = None)]
     pub held_for: Option<String>,
+    /// 0.57: held back on purpose until this time (ms; `queue_*_after`), 0 for none. Show "in a
+    /// moment" for it, not a stuck send.
+    #[uniffi(default = 0)]
+    pub not_before: i64,
+    /// 0.57: not held back itself, but queued behind an entry of the same conversation that is
+    /// (its message id): it goes out right after that one. Show "Waiting to send".
+    #[uniffi(default = None)]
+    pub waiting_behind: Option<String>,
+    /// For `confirming`: the contact whose device has not yet confirmed its session (it is
+    /// waiting, not failed). Show "Waiting to confirm <Name>'s device…".
+    #[uniffi(default = None)]
+    pub confirming_for: Option<String>,
+    /// 0.57: for a `reaction`, the emoji queued and whether it removes it, so the app can show
+    /// a reaction that has not gone out yet (a staggered like) as it will be.
+    #[uniffi(default = None)]
+    pub reaction: Option<String>,
+    #[uniffi(default = false)]
+    pub remove: bool,
 }
 
 /// What a flush did.
@@ -104,6 +123,13 @@ pub(crate) struct Entry {
     pub created_at: i64,
     /// On hold for this contact's new security key (build 55; absent in older entries).
     pub held: Option<String>,
+    /// 0.57: held back on purpose until this time (ms; `queue_*_after`). Unlike `next_at`, which
+    /// edits, retries and a released hold reset, nothing clears it: no flush delivers the entry
+    /// before it. 0 (absent in older entries) for none.
+    pub not_before: i64,
+    /// Waiting for this contact's device to confirm its session (post-quantum session proof),
+    /// since this time (ms): not a failure, no attempt counted, until [`CONFIRM_DEADLINE_MS`].
+    pub confirming: Option<(String, i64)>,
 }
 
 fn strings(v: &serde_json::Value) -> Vec<String> {
@@ -143,8 +169,15 @@ impl Entry {
         body["attempts"] = self.attempts.into();
         body["error"] = self.error.clone().into();
         body["next_at"] = self.next_at.into();
+        if self.not_before > 0 {
+            body["not_before"] = self.not_before.into();
+        }
         if let Some(user) = &self.held {
             body["held_for"] = user.clone().into();
+        }
+        if let Some((user, since)) = &self.confirming {
+            body["confirming_for"] = user.clone().into();
+            body["confirming_since"] = (*since).into();
         }
         OutboxItem { local_id: self.local_id.clone(), scope: self.scope.clone(), content: body.to_string(), reply_to_id: None, created_at: self.created_at }
     }
@@ -178,6 +211,8 @@ impl Entry {
             next_at: v["next_at"].as_i64().unwrap_or(0),
             created_at: item.created_at,
             held: s("held_for"),
+            not_before: v["not_before"].as_i64().unwrap_or(0),
+            confirming: s("confirming_for").map(|u| (u, v["confirming_since"].as_i64().unwrap_or(0))),
         })
     }
 }
@@ -221,6 +256,32 @@ fn server_sentence(body: &str) -> Option<String> {
     Some(format!("{}…", cut.trim_end()))
 }
 
+/// What a send waiting for a contact's device to confirm its session does on this pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmStep {
+    /// Past the deadline: "Not sent".
+    Fail,
+    /// The device is still unconfirmed: keeps its place, and its conversation waits behind it.
+    Wait,
+    /// The session is proven (or a fresh one can be set up): try again now.
+    Go,
+}
+
+pub(crate) fn confirm_step(confirming: Option<&(String, i64)>, now: i64, still_unconfirmed: bool) -> ConfirmStep {
+    match confirming {
+        None => ConfirmStep::Go,
+        Some((_, since)) if now - since > CONFIRM_DEADLINE_MS => ConfirmStep::Fail,
+        Some(_) if still_unconfirmed => ConfirmStep::Wait,
+        Some(_) => ConfirmStep::Go,
+    }
+}
+
+/// A send refused again because `user`'s device is unconfirmed: waiting, since it was first
+/// refused (the deadline never restarts).
+pub(crate) fn still_confirming(previous: Option<&(String, i64)>, user: String, now: i64) -> (String, i64) {
+    (user, previous.map_or(now, |(_, since)| *since))
+}
+
 pub(crate) fn judge(kind: &str, e: &EngineError) -> Verdict {
     match e {
         EngineError::Client(ClientError::Transport(_) | ClientError::NotSent { .. } | ClientError::NoAnswer(_) | ClientError::StaleCredential) => Verdict::Wait,
@@ -245,6 +306,15 @@ pub(crate) fn judge(kind: &str, e: &EngineError) -> Verdict {
         // (A direct message to a contact whose key change is on hold never gets here: the flush
         // keeps it `held`. This is the rest — e.g. a key the user blocked.)
         EngineError::IdentityChanged(_) => Verdict::Fatal(IDENTITY_FAILURE.into()),
+        // A device needs the latest Skwod (its post-quantum mailbox key cannot be confirmed), or
+        // this device's own stored post-quantum state needs its repair. Neither clears by trying
+        // again in a minute: said at once, never retried silently. (The conversation also gets
+        // a row naming the device: `device_needs_update`.)
+        EngineError::Protocol(s) if *s == skwod_sync::MAILBOX_UNAVAILABLE => Verdict::Fatal(MAILBOX_FAILURE.into()),
+        EngineError::Protocol(s) if *s == skwod_sync::MAILBOX_UNREADABLE => Verdict::Fatal(MAILBOX_UNREADABLE_FAILURE.into()),
+        // The contact's device answered its session challenge wrongly, or never: said at once.
+        // (Waiting for an answer is `SESSION_UNCONFIRMED`, which the flush keeps waiting.)
+        EngineError::Protocol(s) if *s == skwod_sync::SESSION_FAILED => Verdict::Fatal(CONFIRM_FAILURE.into()),
         other => Verdict::Soft(format!("Couldn't send: {other}")),
     }
 }
@@ -252,8 +322,25 @@ pub(crate) fn judge(kind: &str, e: &EngineError) -> Verdict {
 /// The sentence for an operation refused on a contact's keys that is not on hold. Keeps the
 /// words "safety number" (what builds ≤ 54 of the apps match on).
 pub(crate) const IDENTITY_FAILURE: &str = "Not sent: their security key changed. Check their safety number, then send again.";
+/// The sentence for a send no device took because each needs the latest Skwod.
+pub(crate) const MAILBOX_FAILURE: &str = "Not sent: their device needs the latest Skwod. The conversation shows which one.";
+/// The sentence for a send refused while this device's post-quantum state needs its repair.
+pub(crate) const MAILBOX_UNREADABLE_FAILURE: &str = "Not sent: this device's encryption state needs a repair. Open Profile → Encryption.";
+/// How long a send waits for a contact's device to confirm its session before it fails (the
+/// same deadline as for what that device sends, `skwod_sync`'s session proof).
+pub(crate) const CONFIRM_DEADLINE_MS: i64 = 72 * 3_600_000;
+/// The sentence for a send whose contact's device did not confirm its session in time.
+pub(crate) const CONFIRM_FAILURE: &str = "Not sent: their device did not confirm its encryption. The conversation shows which one.";
 /// The sentence for a direct message whose contact's new key the user blocked.
 pub(crate) const KEY_BLOCKED_FAILURE: &str = "Not sent: you blocked their new security key.";
+
+/// The contacts a pairwise operation goes to.
+fn dm_peers(op: &Op) -> &[String] {
+    match op {
+        Op::DmSend { peers, .. } | Op::DmEdit { peers, .. } | Op::DmDelete { peers } | Op::DmReaction { peers, .. } => peers,
+        _ => &[],
+    }
+}
 
 /// Does this operation go to a contact pairwise (and so wait on hold for their new key)?
 fn is_dm(op: &Op) -> bool {
@@ -268,6 +355,29 @@ fn retry_after_ms(e: Option<&EngineError>) -> i64 {
     }
 }
 
+/// The longest a queued send may be held back on purpose (`queue_*_after`).
+pub const MAX_SEND_DELAY_MS: u64 = 120_000;
+
+/// Is a deliberate hold still in force at `now`? A hold further ahead than the longest one ever
+/// set (the clock went back) counts as due, so a rolled-back clock never stalls an entry.
+fn hold_active(not_before: i64, now: i64) -> bool {
+    not_before > now && not_before <= now.saturating_add(MAX_SEND_DELAY_MS as i64)
+}
+
+/// A fresh hold for a held entry that came due together with another one: 5 to 60 seconds.
+fn respace_ms() -> i64 {
+    let r = u64::from_le_bytes(skwod_crypto::random_bytes::<8>());
+    5_000 + (r % 55_001) as i64
+}
+
+/// `not_before` for a hold of `delay_ms` from now (capped); 0 for none.
+fn hold_until(delay_ms: u64) -> i64 {
+    match delay_ms.min(MAX_SEND_DELAY_MS) {
+        0 => 0,
+        d => now_ms() + d as i64,
+    }
+}
+
 fn backoff_ms(attempts: u32) -> i64 {
     (2_000i64 << attempts.min(8)).min(MAX_BACKOFF_MS)
 }
@@ -275,6 +385,30 @@ fn backoff_ms(attempts: u32) -> i64 {
 impl SkwodClient {
     pub(crate) fn outbox_all(&self) -> Vec<Entry> {
         self.with_cache(|c| c.outbox_pending().unwrap_or_default()).unwrap_or_default().iter().filter_map(Entry::from_item).collect()
+    }
+
+    /// The uploads only a flush may run: those of every queued send that was held back on
+    /// purpose (`not_before` set: still held OR already overdue, as after a suspend — a flush
+    /// releases one such entry per pass and re-holds the others), and of every send queued
+    /// behind one in the same conversation. `resume_uploads` leaves them alone.
+    pub(crate) fn held_upload_ids(&self) -> std::collections::HashSet<String> {
+        let mut behind_hold: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut out = std::collections::HashSet::new();
+        for e in self.outbox_all() {
+            if e.failed {
+                continue;
+            }
+            let gated = e.not_before > 0 || behind_hold.contains(&e.scope);
+            if e.not_before > 0 {
+                behind_hold.insert(e.scope.clone());
+            }
+            if gated {
+                if let Op::ChannelSend { uploads, .. } | Op::DmSend { uploads, .. } = e.op {
+                    out.extend(uploads);
+                }
+            }
+        }
+        out
     }
 
     fn outbox_save(&self, e: &Entry) {
@@ -287,6 +421,13 @@ impl SkwodClient {
     }
 
     fn enqueue(&self, scope: String, message_id: String, op: Op) -> Result<Entry, CoreError> {
+        self.enqueue_at(scope, message_id, op, 0)
+    }
+
+    /// Queue an entry held back until `not_before` (0: none). The hold is written WITH the entry,
+    /// in one write: an entry that is on disk at all is on disk with its hold. Read back to be
+    /// sure; if it is not there as written, it is taken out again and refused (never sent early).
+    fn enqueue_at(&self, scope: String, message_id: String, op: Op, not_before: i64) -> Result<Entry, CoreError> {
         let entry = Entry {
             local_id: skwod_crypto::new_distribution_id().to_string(),
             scope,
@@ -298,6 +439,8 @@ impl SkwodClient {
             next_at: 0,
             created_at: next_queued_ms(),
             held: None,
+            not_before,
+            confirming: None,
         };
         let stored = self.with_cache(|c| {
             if c.outbox_pending().map(|p| p.len()).unwrap_or(0) >= MAX_QUEUED {
@@ -306,6 +449,14 @@ impl SkwodClient {
             c.outbox_enqueue(&entry.to_item()).map_err(CoreError::from)
         });
         match stored {
+            Some(Ok(())) if not_before > 0 => {
+                if self.outbox_all().iter().any(|e| e.local_id == entry.local_id && e.not_before == not_before) {
+                    Ok(entry)
+                } else {
+                    self.outbox_drop(&entry.local_id);
+                    Err(CoreError::Invalid { detail: "That couldn't be queued. Try again.".into() })
+                }
+            }
             Some(Ok(())) => Ok(entry),
             Some(Err(e)) => Err(e),
             // A queue that is not on disk is not a queue.
@@ -420,15 +571,78 @@ impl SkwodClient {
         blob_ids: Vec<String>,
         upload_ids: Vec<String>,
     ) -> Result<String, CoreError> {
+        self.queue_channel_send(channel_id, text, reply_to_id, blob_ids, upload_ids, 0)
+    }
+
+    /// 0.57: [`Self::queue_channel_message`], held back for `delay_ms` (at most
+    /// [`MAX_SEND_DELAY_MS`]): the message is in this device's history at once, but no flush
+    /// delivers it (nor uploads its `upload_ids`) before then. Used to stagger the copies of a
+    /// post sent to several skwods, so the host does not see them arrive together. The hold is
+    /// written with the entry (`not_before`): a restart, an edit or a retry neither loses nor
+    /// shortens it, and if it cannot be stored the message is not queued at all. Like any waiting
+    /// entry it holds back what is queued after it in the same conversation. The app flushes
+    /// again when it is due.
+    pub async fn queue_channel_message_after(
+        &self,
+        channel_id: String,
+        text: String,
+        reply_to_id: Option<String>,
+        blob_ids: Vec<String>,
+        upload_ids: Vec<String>,
+        delay_ms: u64,
+    ) -> Result<String, CoreError> {
+        self.queue_channel_send(channel_id, text, reply_to_id, blob_ids, upload_ids, hold_until(delay_ms))
+    }
+
+    /// 0.57: [`Self::queue_reaction`], held back for `delay_ms` like
+    /// [`Self::queue_channel_message_after`] (a like on the copies of one post, staggered).
+    pub async fn queue_reaction_after(&self, channel_id: String, message_id: String, emoji: String, remove: bool, delay_ms: u64) -> Result<(), CoreError> {
+        self.queue_channel_reaction(channel_id, message_id, emoji, remove, hold_until(delay_ms))
+    }
+
+    /// A reaction that undoes one still waiting in the outbox (a like withdrawn during its hold)
+    /// takes that one back instead: neither goes out, and the host sees nothing at all.
+    fn queue_channel_reaction(&self, channel_id: String, message_id: String, emoji: String, remove: bool, not_before: i64) -> Result<(), CoreError> {
+        let _whole = self.cache_use.critical();
+        let scope = format!("channel:{channel_id}");
+        let undone = self.outbox_all().into_iter().find(|e| {
+            e.scope == scope && e.message_id == message_id && !e.failed && e.attempts == 0
+                && matches!(&e.op, Op::ChannelReaction { emoji: queued, remove: r } if *queued == emoji && *r != remove)
+        });
+        if let Some(e) = undone {
+            self.outbox_drop(&e.local_id);
+            return Ok(());
+        }
+        self.enqueue_at(scope, message_id, Op::ChannelReaction { emoji, remove }, not_before)?;
+        Ok(())
+    }
+
+    /// 0.57: [`Self::queue_channel_delete`], held back for `delay_ms` like
+    /// [`Self::queue_channel_message_after`] (the copies of one post deleted, staggered). It is
+    /// shown as removed on this device at once; a copy that never went out is just taken back.
+    pub async fn queue_channel_delete_after(&self, channel_id: String, message_id: String, delay_ms: u64) -> Result<(), CoreError> {
+        self.queue_channel_delete_at(channel_id, message_id, hold_until(delay_ms))
+    }
+
+    fn queue_channel_send(
+        &self,
+        channel_id: String,
+        text: String,
+        reply_to_id: Option<String>,
+        blob_ids: Vec<String>,
+        upload_ids: Vec<String>,
+        not_before: i64,
+    ) -> Result<String, CoreError> {
         let _whole = self.cache_use.critical();   // the entry and the row, or neither
         if text.len() > skwod_sync::MAX_TEXT {
             return Err(CoreError::Invalid { detail: "That message is too big to send. Shorten it, or send the photo or file as an attachment.".into() });
         }
         let id = skwod_crypto::new_distribution_id().to_string();
-        let entry = self.enqueue(
+        let entry = self.enqueue_at(
             format!("channel:{channel_id}"),
             id.clone(),
             Op::ChannelSend { text: text.clone(), reply_to_id: reply_to_id.clone(), blob_ids, uploads: upload_ids },
+            not_before,
         )?;
         self.store_meta(&Self::message_scope(&channel_id, &text), &id, SELF_AUTHOR, Some(&text), entry.created_at, reply_to_id.as_deref(), false, false);
         Ok(id)
@@ -460,6 +674,10 @@ impl SkwodClient {
     /// Queue the deletion of a channel message (a chat line, a post, a story, a comment) this
     /// account wrote; it is shown as removed at once.
     pub async fn queue_channel_delete(&self, channel_id: String, message_id: String) -> Result<(), CoreError> {
+        self.queue_channel_delete_at(channel_id, message_id, 0)
+    }
+
+    fn queue_channel_delete_at(&self, channel_id: String, message_id: String, not_before: i64) -> Result<(), CoreError> {
         let _whole = self.cache_use.critical();   // the entry and the row, or neither
         let scope = format!("channel:{channel_id}");
         // Never sent: just take it back.
@@ -471,7 +689,7 @@ impl SkwodClient {
             self.undo_optimistic(send);
             return Ok(());
         }
-        self.enqueue(scope.clone(), message_id.clone(), Op::ChannelDelete)?;
+        self.enqueue_at(scope.clone(), message_id.clone(), Op::ChannelDelete, not_before)?;
         // Tombstone it where this device holds it (chat or game state).
         let aux = format!("aux:{channel_id}");
         let in_aux = self.with_cache(|c| c.message(&aux, &message_id).ok().flatten().is_some()).unwrap_or(false);
@@ -481,8 +699,7 @@ impl SkwodClient {
 
     /// Queue adding (or removing) this account's `emoji` reaction on a channel message.
     pub async fn queue_reaction(&self, channel_id: String, message_id: String, emoji: String, remove: bool) -> Result<(), CoreError> {
-        self.enqueue(format!("channel:{channel_id}"), message_id, Op::ChannelReaction { emoji, remove })?;
-        Ok(())
+        self.queue_channel_reaction(channel_id, message_id, emoji, remove, 0)
     }
 
     /// Queue a direct message (optionally a reply). `peer_user_ids`: the other person, or the
@@ -547,6 +764,11 @@ impl SkwodClient {
         // Conversations with something still waiting: everything behind it waits too.
         let mut held: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut offline = false;
+        // At most ONE deliberately held entry goes out per pass, whatever conversation it is
+        // in: after a suspend or a time offline, the copies whose holds all ran out meanwhile
+        // must not go out together (that is what the holds were for). The others are spaced out
+        // again with fresh random holds.
+        let mut released_hold = false;
         for mut e in self.outbox_all() {
             if e.failed {
                 report.failed += 1;
@@ -564,10 +786,44 @@ impl SkwodClient {
                 e.next_at = 0;
                 self.outbox_save(&e);
             }
-            if offline || held.contains(&e.scope) || e.next_at > now_ms() {
+            // Waiting for a contact's device to confirm its session: stays so (and keeps its place)
+            // while that device is still unconfirmed, and fails after the deadline. Retried as
+            // soon as the session is proven (or a fresh one is set up from a co-signed bundle).
+            if let Some((user, _)) = e.confirming.clone() {
+                let still = self.engine.lock().await.session_confirming_with(&user);
+                match confirm_step(e.confirming.as_ref(), now_ms(), still) {
+                    ConfirmStep::Fail => {
+                        e.failed = true;
+                        e.error = Some(CONFIRM_FAILURE.into());
+                        e.confirming = None;
+                        self.outbox_save(&e);
+                        report.failed += 1;
+                        continue;
+                    }
+                    ConfirmStep::Wait => {
+                        held.insert(e.scope.clone());
+                        report.pending += 1;
+                        continue;
+                    }
+                    ConfirmStep::Go => {}
+                }
+            }
+            // `not_before`: held back on purpose; nothing that resets `next_at` releases it.
+            let now = now_ms();
+            if offline || held.contains(&e.scope) || e.next_at > now || hold_active(e.not_before, now) {
                 held.insert(e.scope.clone());
                 report.pending += 1;
                 continue;
+            }
+            if e.not_before > 0 {
+                if released_hold {
+                    e.not_before = now + respace_ms();
+                    self.outbox_save(&e);
+                    held.insert(e.scope.clone());
+                    report.pending += 1;
+                    continue;
+                }
+                released_hold = true;
             }
             let result = self.deliver(&e).await;
             // A direct message refused on the contact's keys: on hold while the contact is held
@@ -590,6 +846,22 @@ impl SkwodClient {
                     e.error = Some(KEY_BLOCKED_FAILURE.into());
                     self.outbox_save(&e);
                     report.failed += 1;
+                    continue;
+                }
+            }
+            // Refused only because a contact's device has not confirmed its session yet: waiting,
+            // not failed, and no attempt counted. (A wrong proof, or a session that failed, is
+            // another error, and fails at once below.)
+            if let (true, Err(EngineError::Protocol(m))) = (is_dm(&e.op), result.as_ref()) {
+                if *m == skwod_sync::SESSION_UNCONFIRMED {
+                    let user = {
+                        let engine = self.engine.lock().await;
+                        dm_peers(&e.op).iter().find(|u| engine.session_confirming_with(u)).or(dm_peers(&e.op).first()).cloned().unwrap_or_default()
+                    };
+                    e.confirming = Some(still_confirming(e.confirming.as_ref(), user, now_ms()));
+                    self.outbox_save(&e);
+                    held.insert(e.scope.clone());
+                    report.pending += 1;
                     continue;
                 }
             }
@@ -673,10 +945,25 @@ impl SkwodClient {
 /// What the UI is shown of the queue. An operation queued behind one that is on hold in the
 /// same conversation waits for the same decision, and is shown as held for it too.
 pub(crate) fn pending_view(entries: Vec<Entry>) -> Vec<PendingSend> {
+    pending_view_at(entries, now_ms())
+}
+
+pub(crate) fn pending_view_at(entries: Vec<Entry>, now: i64) -> Vec<PendingSend> {
     let mut held_scopes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Per conversation: the first entry still held back on purpose (its message id).
+    let mut holding: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     entries
         .into_iter()
         .map(|e| {
+            let deliberate = !e.failed && hold_active(e.not_before, now);
+            let waiting_behind = if deliberate || e.failed { None } else { holding.get(&e.scope).cloned() };
+            if deliberate {
+                holding.entry(e.scope.clone()).or_insert_with(|| e.message_id.clone());
+            }
+            let (reaction, remove) = match &e.op {
+                Op::ChannelReaction { emoji, remove } | Op::DmReaction { emoji, remove, .. } => (Some(emoji.clone()), *remove),
+                _ => (None, false),
+            };
             let held_for = if e.failed {
                 None
             } else if let Some(user) = &e.held {
@@ -685,16 +972,31 @@ pub(crate) fn pending_view(entries: Vec<Entry>) -> Vec<PendingSend> {
             } else {
                 held_scopes.get(&e.scope).cloned()
             };
+            let confirming_for = if e.failed { None } else { e.confirming.as_ref().map(|(u, _)| u.clone()) };
             PendingSend {
                 kind: e.kind().to_string(),
-                state: if e.failed { "failed" } else if held_for.is_some() { "held" } else { "sending" }.to_string(),
+                state: if e.failed {
+                    "failed"
+                } else if held_for.is_some() {
+                    "held"
+                } else if confirming_for.is_some() {
+                    "confirming"
+                } else {
+                    "sending"
+                }
+                .to_string(),
                 held_for,
+                confirming_for,
                 local_id: e.local_id,
                 scope: e.scope,
                 message_id: e.message_id,
                 error: e.error,
                 attempts: e.attempts,
                 created_at: e.created_at,
+                not_before: if deliberate { e.not_before } else { 0 },
+                waiting_behind,
+                reaction,
+                remove,
             }
         })
         .collect()
@@ -764,11 +1066,60 @@ mod tests {
                 next_at: 5,
                 created_at: 9,
                 held: (i % 4 == 1).then(|| "bob".to_string()),
+                not_before: if i % 2 == 1 { 1_000 + i as i64 } else { 0 },
+                confirming: (i % 3 == 2).then(|| ("carol".to_string(), 77)),
             };
             assert_eq!(Entry::from_item(&e.to_item()), Some(e));
         }
+        // An entry an older build wrote has no `not_before`: it is held back by nothing.
+        let old = OutboxItem {
+            local_id: "o".into(),
+            scope: "channel:c".into(),
+            content: r#"{"kind":"channel_delete","message_id":"m","failed":false,"attempts":0,"error":null,"next_at":0}"#.into(),
+            reply_to_id: None,
+            created_at: 1,
+        };
+        assert_eq!(Entry::from_item(&old).map(|e| e.not_before), Some(0));
         let junk = OutboxItem { local_id: "x".into(), scope: "channel:c".into(), content: "plain text from an older build".into(), reply_to_id: None, created_at: 1 };
         assert_eq!(Entry::from_item(&junk), None, "an entry this build cannot read is skipped, not sent as garbage");
+    }
+
+    /// 0.57: a hold is in force until it is due; one further ahead than any hold ever set (the
+    /// clock went back) counts as due, so it can never stall an entry.
+    #[test]
+    fn a_hold_runs_out_and_a_rolled_back_clock_never_stalls_it() {
+        assert!(hold_active(5_000, 1_000));
+        assert!(!hold_active(5_000, 5_000));
+        assert!(!hold_active(0, 1_000));
+        let now = 1_000_000;
+        assert!(hold_active(now + MAX_SEND_DELAY_MS as i64, now));
+        assert!(!hold_active(now + MAX_SEND_DELAY_MS as i64 + 1, now), "the clock went back: due");
+        let mut far = entry("a", "channel:1", None, false);
+        far.not_before = now + 10 * MAX_SEND_DELAY_MS as i64;
+        assert_eq!(pending_view_at(vec![far], now)[0].not_before, 0, "shown as due, not held");
+        for _ in 0..100 {
+            assert!((5_000..=60_000).contains(&respace_ms()));
+        }
+    }
+
+    /// 0.57: a copy held back on purpose says until when; what queued behind it in the same
+    /// conversation says it waits for it; another conversation does not; once due, neither.
+    #[test]
+    fn what_waits_behind_a_deliberately_held_copy_says_so() {
+        let mut held = entry("a", "channel:1", None, false);
+        held.not_before = 5_000;
+        let view = pending_view_at(vec![held.clone(), entry("b", "channel:1", None, false), entry("c", "channel:2", None, false)], 1_000);
+        assert_eq!(view[0].not_before, 5_000);
+        assert_eq!(view[0].waiting_behind, None);
+        assert_eq!(view[1].waiting_behind.as_deref(), Some("m-a"));
+        assert_eq!(view[1].not_before, 0);
+        assert_eq!(view[2].waiting_behind, None);
+        let due = pending_view_at(vec![held, entry("b", "channel:1", None, false)], 6_000);
+        assert_eq!((due[0].not_before, due[1].waiting_behind.clone()), (0, None), "due: plain sending");
+        let mut like = entry("r", "channel:1", None, false);
+        like.op = Op::ChannelReaction { emoji: "like".into(), remove: true };
+        let view = pending_view_at(vec![like], 0);
+        assert_eq!((view[0].reaction.as_deref(), view[0].remove), (Some("like"), true));
     }
 
     fn entry(local_id: &str, scope: &str, held: Option<&str>, failed: bool) -> Entry {
@@ -783,7 +1134,45 @@ mod tests {
             next_at: 0,
             created_at: 1,
             held: held.map(str::to_string),
+            not_before: 0,
+            confirming: None,
         }
+    }
+
+    /// A send waiting for a contact's device to confirm its session is shown as waiting (with
+    /// the contact), not as failed; the state round-trips; a failed one shows no contact.
+    #[test]
+    fn a_send_waiting_for_a_device_to_confirm_waits_retries_and_fails_after_the_deadline() {
+        let t0 = 1_000_000;
+        // First refusal: waiting since now. A later refusal keeps the first time.
+        let w = still_confirming(None, "bob".into(), t0);
+        assert_eq!(w, ("bob".to_string(), t0));
+        let w = still_confirming(Some(&w), "bob".into(), t0 + 5_000);
+        assert_eq!(w.1, t0);
+        // While the device is unconfirmed it waits (in its place); once proven it goes.
+        assert_eq!(confirm_step(Some(&w), t0 + 60_000, true), ConfirmStep::Wait);
+        assert_eq!(confirm_step(Some(&w), t0 + 60_000, false), ConfirmStep::Go);
+        // Past the deadline it fails, proven or not.
+        assert_eq!(confirm_step(Some(&w), t0 + CONFIRM_DEADLINE_MS + 1, true), ConfirmStep::Fail);
+        assert_eq!(confirm_step(None, t0, true), ConfirmStep::Go);
+        // Any other refusal on the session fails at once with the user-facing reason.
+        assert!(matches!(judge("send", &EngineError::Protocol(skwod_sync::SESSION_FAILED)), Verdict::Fatal(s) if s == CONFIRM_FAILURE));
+    }
+
+    #[test]
+    fn a_send_waiting_for_a_device_to_confirm_is_shown_as_confirming() {
+        let mut waiting = entry("a", "dm:1", None, false);
+        waiting.confirming = Some(("bob".into(), 5));
+        let back = Entry::from_item(&waiting.to_item()).unwrap();
+        assert_eq!(back.confirming, Some(("bob".into(), 5)));
+        let mut failed = entry("b", "dm:1", None, true);
+        failed.confirming = Some(("bob".into(), 5));
+        let view = pending_view(vec![waiting, failed]);
+        assert_eq!((view[0].state.as_str(), view[0].confirming_for.as_deref()), ("confirming", Some("bob")));
+        assert_eq!((view[1].state.as_str(), view[1].confirming_for.as_deref()), ("failed", None));
+        assert_eq!(CONFIRM_DEADLINE_MS, 72 * 3_600_000);
+        // A failed proof is not waited on.
+        assert_eq!(judge("send", &EngineError::Protocol(skwod_sync::SESSION_FAILED)), Verdict::Fatal(CONFIRM_FAILURE.into()));
     }
 
     /// Build 55: a held send is shown as held, and so is what queued behind it in the same
@@ -819,6 +1208,9 @@ mod tests {
         assert_eq!(judge("send", &status(403, r#"{"error":"forbidden"}"#)), Verdict::Fatal("You are not allowed to do that here.".into()));
         assert!(matches!(judge("send", &EngineError::TooLarge("too big")), Verdict::Fatal(s) if s == "too big"));
         assert!(matches!(judge("send", &EngineError::IdentityChanged("u".into())), Verdict::Fatal(s) if s.contains("safety number")));
+        // A device that needs the latest Skwod, or this device's own repair: said at once.
+        assert!(matches!(judge("send", &EngineError::Protocol(skwod_sync::MAILBOX_UNAVAILABLE)), Verdict::Fatal(s) if s == MAILBOX_FAILURE));
+        assert!(matches!(judge("send", &EngineError::Protocol(skwod_sync::MAILBOX_UNREADABLE)), Verdict::Fatal(s) if s == MAILBOX_UNREADABLE_FAILURE));
         assert!(matches!(judge("send", &EngineError::Protocol("no space key for server")), Verdict::Soft(_)));
         assert!(backoff_ms(0) == 2_000 && backoff_ms(3) == 16_000 && backoff_ms(30) == MAX_BACKOFF_MS);
         let limited = |after| EngineError::Client(ClientError::Status { status: 429, body: String::new(), retry_after: after });

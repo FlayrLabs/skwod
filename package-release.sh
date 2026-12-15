@@ -53,11 +53,17 @@
 #                         Publish a release — or re-sign and re-publish the manifest — before it runs out.
 #   SKWOD_MAC_PROFILE     a Developer ID provisioning profile for io.skwod.mac (see "keychain" below)
 #   SKWOD_UPDATE_KEY      path to the Android update publisher key (default apps/android/update_publisher_key.pem)
+#   SKWOD_PQ_KEY          path to the post-quantum release key, ML-DSA-65 (default apps/release_mldsa65_key.pem)
+#   SKWOD_ALLOW_NO_PQ=1   package without post-quantum signatures, as before. Only possible while the apps
+#                         pin no post-quantum key (pqPublisherKeyB64 in UpdateManifest.swift is empty).
 #
 # Signing keys (never committed; restore with ./fetch-signing-keys.sh — see RELEASE-SIGNING.md):
 #   apps/apple/sparkle_private_key.pem      Sparkle EdDSA (public half: SUPublicEDKey in Info-macOS.plist)
 #   apps/android/skwod-release.keystore     Android apk signing (+ keystore.properties)
 #   apps/android/update_publisher_key.pem   Ed25519 over build number + SHA256(apk) (public half: Updater.kt)
+#   apps/release_mldsa65_key.pem            ML-DSA-65 over the manifest statement, which pins the apk, the Mac
+#                                           archive and the DMG (public half: pqPublisherKeyB64 in
+#                                           UpdateManifest.swift, deploy/release-pq.pub)
 #   login keychain                          "Developer ID Application: Flayr Labs LLC" + notary profile skwod-notary
 # Build 52: never with STATIC_ONLY in the environment. A partial dependency check (no cargo deny,
 # no npm audit) must not be able to stand in for the release gate, whatever exported it.
@@ -154,6 +160,29 @@ LOCAL_UPDATE_PUB=$(openssl pkey -in "$UPDATE_KEY" -pubout -outform DER 2>/dev/nu
 PINNED_IOS_PUB=$(grep -oE 'publisherKeyB64 = "[^"]+"' "$HERE/apps/apple/Sources/UpdateManifest.swift" | sed -E 's/.*"([^"]+)"/\1/')
 [ "$PINNED_IOS_PUB" = "$LOCAL_UPDATE_PUB" ] \
   || die "the update publisher key on disk is not the one pinned in UpdateManifest.swift (publisherKeyB64)"
+# The post-quantum release key (ML-DSA-65). Once the apps pin its public half, every release must
+# carry its signatures: a Mac build with the pin refuses an update without one, and so does the
+# iOS update link. Before that it is added whenever the key is here (older builds ignore it).
+PQ_KEY="${SKWOD_PQ_KEY:-$HERE/apps/release_mldsa65_key.pem}"
+PINNED_PQ_PUB=$(grep -oE 'static let pqPublisherKeyB64 = "[^"]*"' "$HERE/apps/apple/Sources/UpdateManifest.swift" | sed -E 's/.*"([^"]*)"/\1/')
+DEPLOY_PQ_PUB="$(grep -v '^[[:space:]]*#' "$HERE/deploy/release-pq.pub" 2>/dev/null | tr -d ' \t\r\n' || true)"
+PQ=0
+if [ -n "$PINNED_PQ_PUB" ]; then
+  [ -s "$PQ_KEY" ] || die "the apps pin a post-quantum release key but $PQ_KEY is missing — run ./fetch-signing-keys.sh"
+  "$HERE/tools/release/mldsa65.sh" check >/dev/null || die "need OpenSSL 3.5+ for the post-quantum signatures (brew install openssl@3)"
+  [ "$("$HERE/tools/release/mldsa65.sh" pub "$PQ_KEY")" = "$PINNED_PQ_PUB" ] \
+    || die "the post-quantum key on disk is not the one pinned in UpdateManifest.swift (pqPublisherKeyB64)"
+  [ "$DEPLOY_PQ_PUB" = "$PINNED_PQ_PUB" ] || die "deploy/release-pq.pub and pqPublisherKeyB64 in UpdateManifest.swift differ (tools/release/pq-release-key.sh embed)"
+  PQ=1
+elif [ -s "$PQ_KEY" ]; then
+  "$HERE/tools/release/mldsa65.sh" check >/dev/null || die "need OpenSSL 3.5+ for the post-quantum signatures (brew install openssl@3)"
+  echo "⚠️  $PQ_KEY is here but the apps pin no post-quantum key yet: signing anyway; no build enforces it." >&2
+  PQ=1
+elif [ "${SKWOD_ALLOW_NO_PQ:-0}" = "1" ]; then
+  echo "⚠️  SKWOD_ALLOW_NO_PQ=1: this release carries NO post-quantum signatures." >&2
+else
+  die "no post-quantum release key ($PQ_KEY). Make it once (tools/release/pq-release-key.sh, RELEASE-SIGNING.md) and fetch it, or set SKWOD_ALLOW_NO_PQ=1 to package without"
+fi
 
 NOTARIZE=1
 if [ "${SKWOD_SKIP_NOTARIZE:-0}" = "1" ]; then
@@ -273,6 +302,20 @@ else
   /usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" "$ENT"
   echo "  keychain: login-keychain fallback (no SKWOD_MAC_PROFILE; keychain-access-groups dropped)"
 fi
+# associated domains (0.57: a clicked https://skwod.io/join link opens the Mac app). Also
+# RESTRICTED: kept ONLY when SKWOD_MAC_PROFILE authorizes it, i.e. the App ID io.skwod.mac has the
+# Associated Domains capability and the profile was regenerated after it was switched on. Otherwise
+# it is DROPPED, the build still packages and launches, and the join page keeps forwarding to
+# skwod:// as before. Nothing to pass: the profile decides.
+MAC_APPLINKS=0
+if [ -n "${SKWOD_MAC_PROFILE:-}" ] \
+   && grep -q "com.apple.developer.associated-domains" <<<"$(security cms -D -i "$SKWOD_MAC_PROFILE" 2>/dev/null)"; then
+  MAC_APPLINKS=1
+  echo "  links: applinks:skwod.io (the profile authorizes Associated Domains)"
+else
+  /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.associated-domains" "$ENT"
+  echo "  links: associated domains dropped (no profile, or it lacks Associated Domains); skwod.io/join forwards to skwod://"
+fi
 
 echo "▸ signing ($SIGN_ID)…"
 sign() { # codesign narrates every replaced signature on stderr; keep only real complaints
@@ -303,7 +346,10 @@ done
 if [ -z "${SKWOD_MAC_PROFILE:-}" ] && grep -q "keychain-access-groups" <<<"$GOT_ENT"; then
   die "the signed app claims keychain-access-groups without a provisioning profile — it would not launch"
 fi
-echo "  ✓ signed; entitlements: microphone, camera$( [ -n "${SKWOD_MAC_PROFILE:-}" ] && echo ", keychain group" )"
+if [ "$MAC_APPLINKS" = 0 ] && grep -q "com.apple.developer.associated-domains" <<<"$GOT_ENT"; then
+  die "the signed app claims associated domains its profile does not authorize — it would not launch"
+fi
+echo "  ✓ signed; entitlements: microphone, camera$( [ -n "${SKWOD_MAC_PROFILE:-}" ] && echo ", keychain group" )$( [ "$MAC_APPLINKS" = 1 ] && echo ", applinks:skwod.io" )"
 
 notarize() { # <file> — submit, wait, and insist on "Accepted"
   # notarytool exits 0 as long as it TALKED to Apple, even when the verdict is "Invalid".
@@ -412,7 +458,30 @@ MANIFEST_ARGS=(--key "$UPDATE_KEY" --build "$BUILD" --version "$VERSION" --apk-f
   --valid-days "${SKWOD_MANIFEST_VALID_DAYS:-120}")
 [ -z "${SKWOD_TESTFLIGHT_URL:-}" ] || MANIFEST_ARGS+=(--testflight "$SKWOD_TESTFLIGHT_URL")
 [ "$UNVERIFIED_SOURCE" = "1" ] || MANIFEST_ARGS+=(--commit "$SOURCE_COMMIT")
+if [ "$PQ" = 1 ]; then
+  # Under the post-quantum signature, the statement also pins the Mac archive exactly as the
+  # appcast item names it (file, URL, length, SHA-256, EdDSA signature) and the DMG's SHA-256.
+  read -r MAC_ITEM_URL MAC_ITEM_ED MAC_ITEM_LEN < <(/usr/bin/python3 - "$OUT/appcast.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET   # the feed generate_appcast just wrote locally
+ns = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+items = ET.parse(sys.argv[1]).getroot().findall("./channel/item")
+assert len(items) == 1
+enc = items[0].find("enclosure")
+print(enc.get("url"), enc.get(ns + "edSignature"), enc.get("length"))
+PY
+  ) || die "appcast.xml is not a one-item Sparkle feed"
+  MANIFEST_ARGS+=(--pq-key "$PQ_KEY" --mac-file "$MAC_ZIP" --mac-url "$MAC_ITEM_URL" --mac-sha256 "$(sha256 "$OUT/$MAC_ZIP")"
+    --mac-length "$MAC_ITEM_LEN" --mac-ed-signature "$MAC_ITEM_ED" --file "$MAC_DMG=$(sha256 "$OUT/$MAC_DMG")")
+fi
 "$HERE/tools/release/sign-manifest.sh" "${MANIFEST_ARGS[@]}" > "$OUT/manifest.json" || die "signing the manifest failed"
+if [ "$PQ" = 1 ]; then
+  # The same statement and its ML-DSA-65 signature go into the appcast item, where the Mac checks
+  # them before Sparkle downloads anything (tools/release/appcast-pq.sh, SparkleUpdater). That
+  # edit voids Sparkle's feed signature, so the feed is signed again with the Sparkle key; step 5
+  # checks the new feed signature with openssl.
+  "$HERE/tools/release/appcast-pq.sh" embed --manifest "$OUT/manifest.json" "$OUT/appcast.xml" || die "embedding the statement in the appcast failed"
+  "$SPARKLE_BIN/sign_update" --ed-key-file "$SPARKLE_KEY" "$OUT/appcast.xml" >/dev/null || die "re-signing the appcast failed"
+fi
 printf '%s\n' "${NOTES:-skwod $VERSION ($BUILD)}" > "$OUT/release-notes.md"
 
 # ---- 5. verify, the way the apps will ----
@@ -465,6 +534,16 @@ echo "  ✓ appcast.xml: the feed itself is EdDSA-signed ($APPCAST_LEN bytes cov
   --apk-sha256 "$APK_SHA" --apk-url "$DOWNLOAD_BASE/$APK" ${SKWOD_TESTFLIGHT_URL:+--testflight "$SKWOD_TESTFLIGHT_URL"} >/dev/null \
   || die "manifest.json's signed statement does not verify against the pinned publisher key"
 echo "  ✓ manifest.json: the statement (build, apk, iOS link, expiry) verifies against the pinned publisher key"
+if [ "$PQ" = 1 ]; then
+  PQ_CHECK_PUB="${PINNED_PQ_PUB:-$("$HERE/tools/release/mldsa65.sh" pub "$PQ_KEY")}"
+  "$HERE/tools/release/verify-manifest.sh" --pub "$PINNED_UPDATE_PUB" --pq-pub "$PQ_CHECK_PUB" "$OUT/manifest.json" --build "$BUILD" \
+    --apk-sha256 "$APK_SHA" --check-file "$OUT/$APK" --check-file "$OUT/$MAC_ZIP" --check-file "$OUT/$MAC_DMG" >/dev/null \
+    || die "manifest.json's post-quantum signature or file pins do not verify"
+  echo "  ✓ manifest.json: ML-DSA-65 signature verifies; it pins the apk, the Mac zip and the DMG"
+  "$HERE/tools/release/appcast-pq.sh" verify --pq-pub "$PQ_CHECK_PUB" "$OUT/appcast.xml" --zip "$OUT/$MAC_ZIP" \
+    --url "$DOWNLOAD_BASE/$MAC_ZIP" --build "$BUILD" --manifest "$OUT/manifest.json" | sed 's/^/  /' \
+    || die "the appcast item's post-quantum statement does not verify or does not pin this archive"
+fi
 # …and through the Android updater's own code:
 # manifest: through the Android verifier itself (UpdaterTest.packagedReleaseVerifiesWithThePinnedKey).
 ( cd "$HERE/apps/android" && SKWOD_RELEASE_DIR="$OUT" ./gradlew --quiet :app:testReleaseUnitTest -Pskwod.selfUpdate=true ${FCM_ARGS[@]+"${FCM_ARGS[@]}"} \

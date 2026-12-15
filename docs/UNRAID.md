@@ -125,6 +125,7 @@ An empty field means "the server's own default".
 | **Admin page: extra names** | `SKWOD_ADMIN_HOSTS` | empty | Extra names the admin page may be opened by, separated by commas (for example `tower.example.org`). IP addresses, one-word names such as `tower`, and names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` always work without it. See [Troubleshooting](#troubleshooting). |
 | **Admin page: addresses treated as this box** | `SKWOD_ADMIN_LOCAL_PEERS` | empty | IP addresses or ranges (CIDR), separated by commas, that the admin page treats like the Unraid box itself: they may see the owner setup link, and their password attempts are counted apart from the rest of the network. The page is plain HTTP, so name only your own computer (for example `192.168.1.20`). See [Troubleshooting](#troubleshooting). |
 | **Push gateway hosts** | `SKWOD_PUSH_GATEWAYS` | empty | The host names the server may call to wake members' phones, separated by commas (for example `push.example.org`), reached over https. Empty uses the gateway built in to the image; an image built without one lets the owner's own app decide. Only for people who run their own gateway ([PUSH.md](PUSH.md)). |
+| **Bots** | `SKWOD_BOTS` | empty | Empty: you turn bots on or off in the app (your skwod's **Bots** screen; off until you do). `1` forces them on for this server, `0` forces them off, and the switch in the app is then locked. Even when on, each skwod's owner decides for their own skwod. |
 | **Require device-bound sign-ins** | `SKWOD_REQUIRE_BOUND_SESSIONS` | `true` | A sign-in must prove which installed app it comes from before it can do anything but link, restore or bind a device. `false` is a temporary way out for members whose apps are older than build 45 and can't update yet. |
 | **Require device-signed requests** | `SKWOD_REQUIRE_DEVICE_PROOFS` | `true` | Clearing a channel, clearing, purging or deleting a skwod and changing the call server need a request signed by the member's own device. `false` accepts unsigned requests again (apps older than build 45). |
 | **Connection check interval (seconds)** | `SKWOD_WS_PING_SECS` | `20` | How often the server checks that each open app connection is still there, in seconds (`1` to `120`). A connection silent for about two and a half intervals is closed, and that phone gets its notifications by push again. |
@@ -999,6 +1000,11 @@ update:
    ```
 
    It must end without an error. If it fails, stop the container and don't use that image.
+3. Post-quantum check. cosign's signature rests on elliptic-curve keys. Releases from the one
+   that publishes `deploy/release-pq.pub` on also sign each image digest with an ML-DSA-65 key
+   (`deploy/image-signatures/<build>.json`), and `deploy/verify-image.sh` then requires that
+   signature as well, with OpenSSL 3.5 or newer. Without the source code there is no
+   one-line equivalent: use the script.
 
 ## Automatic updates with `latest`
 

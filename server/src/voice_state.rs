@@ -72,6 +72,9 @@ impl VoiceMember {
 struct Inner {
     /// voice channel id → (server id, roster in join order). Empty rooms are not kept.
     rooms: HashMap<String, (String, Vec<VoiceMember>)>,
+    /// Direct-message calls (0.57): conversation id → roster. Kept apart from the rooms so a
+    /// server's snapshot can never include one (`dm_calls.rs`).
+    dm_rooms: HashMap<String, Vec<VoiceMember>>,
     /// Poll fast until this (unix ms).
     hot_until: i64,
 }
@@ -102,7 +105,7 @@ impl VoiceStates {
 
     fn busy(&self, now: i64) -> bool {
         let g = self.lock();
-        !g.rooms.is_empty() || g.hot_until > now
+        !g.rooms.is_empty() || !g.dm_rooms.is_empty() || g.hot_until > now
     }
 
     /// Replace one room's roster. `Some(payload)` when it changed (the event to publish).
@@ -121,6 +124,39 @@ impl VoiceStates {
             g.rooms.insert(channel_id.to_string(), (server_id.to_string(), members.clone()));
         }
         Some(payload(server_id, channel_id, &members))
+    }
+
+    /// Replace one direct-message call's roster. `Some(payload)` when it changed.
+    fn set_dm(&self, conversation_id: &str, mut members: Vec<VoiceMember>) -> Option<Value> {
+        members.sort_by(|a, b| a.joined_at.cmp(&b.joined_at).then_with(|| a.user_id.cmp(&b.user_id)));
+        members.dedup_by(|a, b| a.user_id == b.user_id);
+        members.truncate(crate::dm_calls::MAX_CALL_PEOPLE);
+        let mut g = self.lock();
+        if g.dm_rooms.get(conversation_id).cloned().unwrap_or_default() == members {
+            return None;
+        }
+        if members.is_empty() {
+            g.dm_rooms.remove(conversation_id);
+        } else {
+            g.dm_rooms.insert(conversation_id.to_string(), members.clone());
+        }
+        Some(dm_payload(conversation_id, &members))
+    }
+
+    /// Every direct-message call currently listed.
+    fn dm_rooms(&self) -> Vec<String> {
+        self.lock().dm_rooms.keys().cloned().collect()
+    }
+
+    /// `(conversation id, dm_voice_state payload)` of every direct-message call going on.
+    pub fn dm_snapshot(&self) -> Vec<(String, Value)> {
+        let g = self.lock();
+        g.dm_rooms.iter().map(|(c, m)| (c.clone(), dm_payload(c, m))).collect()
+    }
+
+    fn any_room(&self) -> bool {
+        let g = self.lock();
+        !g.rooms.is_empty() || !g.dm_rooms.is_empty()
     }
 
     /// Every room currently listed: (channel id, server id).
@@ -144,6 +180,10 @@ fn payload(server_id: &str, channel_id: &str, members: &[VoiceMember]) -> Value 
         "channel_id": channel_id,
         "participants": members.iter().map(VoiceMember::json).collect::<Vec<_>>(),
     })
+}
+
+fn dm_payload(conversation_id: &str, members: &[VoiceMember]) -> Value {
+    json!({ "conversation_id": conversation_id, "participants": members.iter().map(VoiceMember::json).collect::<Vec<_>>() })
 }
 
 /// An enum LiveKit may send as its name or its number.
@@ -182,7 +222,32 @@ pub(crate) type Listing = Vec<(String, Vec<Value>)>;
 /// `voice_state` for each room whose roster changed. Returns whether any room is non-empty.
 pub(crate) async fn apply_listing(state: &AppState, listing: Listing) -> bool {
     let mut seen = std::collections::HashSet::new();
+    let mut seen_dm = std::collections::HashSet::new();
     for (room, participants) in listing {
+        // A direct-message call (tested before the rooms' prefix, which it also starts with):
+        // listed only with the conversation's current participants, published to them alone.
+        if let Some(conversation_id) = room.strip_prefix(crate::dm_calls::DM_ROOM_PREFIX) {
+            let Ok(people) = sqlx::query_scalar::<_, String>("SELECT user_id FROM dm_participants WHERE conversation_id = $1")
+                .bind(conversation_id)
+                .fetch_all(&state.db)
+                .await
+            else {
+                // Could not tell: keep what was listed, decide at the next look.
+                seen_dm.insert(conversation_id.to_string());
+                continue;
+            };
+            seen_dm.insert(conversation_id.to_string());
+            let members: Vec<VoiceMember> = participants
+                .iter()
+                .take(MAX_LISTED * 2)
+                .filter_map(parse_participant)
+                .filter(|m| people.contains(&m.user_id))
+                .collect();
+            if let Some(event) = state.voice_states.set_dm(conversation_id, members) {
+                crate::dm_calls::publish_voice_state(state, conversation_id, event).await;
+            }
+            continue;
+        }
         let Some(channel_id) = room.strip_prefix(ROOM_PREFIX) else { continue };
         let server_id: Option<String> = sqlx::query_scalar("SELECT server_id FROM channels WHERE id = $1 AND type = 'voice'")
             .bind(channel_id)
@@ -210,7 +275,14 @@ pub(crate) async fn apply_listing(state: &AppState, listing: Listing) -> bool {
             }
         }
     }
-    !state.voice_states.rooms().is_empty()
+    for conversation_id in state.voice_states.dm_rooms() {
+        if !seen_dm.contains(&conversation_id) {
+            if let Some(event) = state.voice_states.set_dm(&conversation_id, Vec::new()) {
+                crate::dm_calls::publish_voice_state(state, &conversation_id, event).await;
+            }
+        }
+    }
+    state.voice_states.any_room()
 }
 
 /// Who is in one of this instance's voice rooms without the right to be: no longer a member of
@@ -220,6 +292,17 @@ pub(crate) async fn apply_listing(state: &AppState, listing: Listing) -> bool {
 pub(crate) async fn unauthorized(state: &AppState, listing: &Listing) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (room, participants) in listing {
+        // A direct-message call: whoever no longer has standing in it (left the group, a block
+        // in a 1:1, no longer someone the other may reach). Only a definite "no" evicts.
+        if let Some(conversation_id) = room.strip_prefix(crate::dm_calls::DM_ROOM_PREFIX) {
+            for p in participants.iter().take(MAX_LISTED * 2) {
+                let Some(m) = parse_participant(p) else { continue };
+                if matches!(crate::dm_calls::standing(state, conversation_id, &m.user_id).await, Ok(false)) {
+                    out.push((room.clone(), m.user_id));
+                }
+            }
+            continue;
+        }
         let Some(channel_id) = room.strip_prefix(ROOM_PREFIX) else { continue };
         let Ok(server_id) = crate::structure::channel_server(state, channel_id).await else { continue };
         for p in participants.iter().take(MAX_LISTED * 2) {
@@ -330,7 +413,7 @@ pub(crate) async fn reconcile_once(state: &AppState) -> bool {
             apply_listing(state, listing).await
         }
         Ok(None) => apply_listing(state, Vec::new()).await,
-        Err(()) => !state.voice_states.rooms().is_empty(),
+        Err(()) => state.voice_states.any_room(),
     }
 }
 

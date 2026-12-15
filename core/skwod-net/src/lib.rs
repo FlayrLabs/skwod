@@ -24,6 +24,7 @@
 
 pub mod endpoint;
 pub mod host;
+pub mod hostproof;
 pub mod invite;
 pub mod lan;
 pub mod member;
@@ -36,6 +37,7 @@ mod wire;
 
 pub use endpoint::{bind, load_or_create_secret_key, Discovery, NetConfig, NetPlan, Role};
 pub use host::{Host, HostBackend, LiveKitTarget};
+pub use hostproof::{HostProof, HostProofCheck, HostProofVerdict};
 pub use invite::Invite;
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 /// The pinned iroh API, for callers that need more than the re-exports (watchers, relay maps).
@@ -66,6 +68,10 @@ pub enum NetError {
     /// The loopback port the call's media needs is taken on this device.
     #[error("another call holds this device's media port")]
     VoicePort,
+    /// The host did not prove it holds the post-quantum key this device expects for it
+    /// (`hostproof.rs`). The connection was closed before anything was sent on it.
+    #[error("the host could not prove its post-quantum key")]
+    HostProof,
 }
 
 pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;

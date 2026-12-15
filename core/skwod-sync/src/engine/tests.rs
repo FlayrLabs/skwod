@@ -16,6 +16,33 @@ mod pacing_tests;
 #[path = "tests_shipaudit.rs"]
 mod shipaudit_tests;
 
+/// 0.57: custom stickers, sealed under the space key (in a file of their own; uses the helpers below).
+#[path = "tests_stickers.rs"]
+mod stickers_tests;
+
+/// 0.57: the bot gates (in a file of their own; uses the helpers below).
+#[path = "tests_bots.rs"]
+mod bots_tests;
+
+/// 0.57: direct-message call keys.
+#[path = "tests_dmcall.rs"]
+mod dmcall_tests;
+/// 0.57: message history for a new device (in a file of their own; uses the helpers below).
+#[path = "tests_history.rs"]
+mod history_tests;
+#[path = "tests_pq.rs"]
+mod pq_tests;
+#[path = "tests_instance_pq.rs"]
+mod instance_pq_tests;
+/// Post-quantum session proof (in a file of its own; uses the helpers below).
+#[path = "tests_session_pq.rs"]
+mod session_pq_tests;
+#[path = "tests_chanchain.rs"]
+mod chanchain_tests;
+/// Post-quantum mailbox layer (in a file of its own; uses the helpers below).
+#[path = "tests_mailbox.rs"]
+mod mailbox_tests;
+
 fn engine(user: &str, device: &str) -> Engine {
     let mut e = Engine::new(ApiClient::new("http://localhost".to_string()));
     e.user_id = Some(user.to_string());
@@ -3897,6 +3924,9 @@ async fn a_re_deposit_after_gone_is_a_new_anonymous_window_after_a_pause() {
     let local = alice.local().unwrap();
     alice.store.process_bundle(&local, &bob, &bundle_of(&mut bob_store)).unwrap();
     alice.peer_delivery.insert(bob.name().unwrap(), vec![1u8; 32]);
+    // Bob's mailbox key was just looked up (none): no lookup in this send. A lookup is a
+    // signed-in request and ends the window like any other (`tests_mailbox.rs`).
+    alice.mailbox.absent.insert(bob_store.identity_key(), now_ms());
     mock.take();
 
     let chat = Content::Chat { conversation_id: "c".into(), message_id: "m".into(), text: "hi".into(), sent_at: 1, sync_peer: None };
@@ -3910,8 +3940,17 @@ async fn a_re_deposit_after_gone_is_a_new_anonymous_window_after_a_pause() {
 
     // The control: a send that made no signed-in request keeps its window (a burst stays a batch).
     let again = alice.send_content(std::slice::from_ref(&bob), &chat).await.unwrap();
-    assert_eq!(again, vec![bob]);
+    assert_eq!(again, vec![bob.clone()]);
     assert_eq!(alice.sealed_api.windows_ended_for_test(), 1);
+
+    // A mailbox-key lookup (signed in, naming bob) before the deposit ends the window too: the
+    // deposit never shares an endpoint with the request that named its recipient.
+    alice.mailbox.absent.clear();
+    mock.take();
+    assert_eq!(alice.send_content(std::slice::from_ref(&bob), &chat).await.unwrap(), vec![bob]);
+    let paths: Vec<String> = mock.take().into_iter().map(|(_, p)| p).collect();
+    assert_eq!(paths, vec!["/api/e2ee/mailbox-key?user_id=bob&device_id=b1", "/api/e2ee/sealed/send"]);
+    assert_eq!(alice.sealed_api.windows_ended_for_test(), 2);
 }
 
 // ---- 0.53.1: account notices are announced once per install, not once per load ----
@@ -4890,4 +4929,57 @@ async fn an_older_host_without_the_echo_still_works() {
     let listed = alice.fetch_channel_devices("srv", "c", KeyAudience::Read).await.unwrap();
     assert_eq!(listed, [addr("bob", "b1")]);
     assert!(alice.sync_channel_key("c", "srv").await.is_ok());
+}
+
+/// 0.57: every `\u{2}skwod/<kind>|` body is a known kind (listed explicitly) or Unknown; an unknown
+/// kind is never announced and never moved to the hidden scope.
+#[test]
+fn body_kinds_are_an_explicit_list_and_unknown_is_quiet() {
+    assert_eq!(BodyKind::of("hello"), BodyKind::Chat);
+    assert_eq!(BodyKind::of(""), BodyKind::Chat);
+    // The core strips the control character from a member's imitation of its own rows.
+    assert_eq!(BodyKind::of("skwod/sys|{}"), BodyKind::Chat);
+    assert_eq!(BodyKind::of("\u{2}hello"), BodyKind::Chat);
+    for k in ["attach", "music", "sys", "undecryptable"] {
+        assert_eq!(BodyKind::of(&format!("\u{2}skwod/{k}|{{}}")), BodyKind::Shown(k), "{k}");
+    }
+    for k in ["addr", "avatar", "comment", "feed", "game", "like", "press", "story"] {
+        assert_eq!(BodyKind::of(&format!("\u{2}skwod/{k}|{{}}")), BodyKind::Hidden(k), "{k}");
+    }
+    // Later kinds, near misses, and malformed tags.
+    for t in ["\u{2}skwod/botcmd|{}", "\u{2}skwod/Attach|{}", "\u{2}skwod/attach {}", "\u{2}skwod/", "\u{2}skwod/|x",
+        "\u{2}skwod/attachment|{}", "\u{2}skwod/ attach|", "\u{2}skwod/feed", "\u{2}skwod/é|x"] {
+        assert_eq!(BodyKind::of(t), BodyKind::Unknown, "{t:?}");
+        assert_eq!(Traffic::of(t), Traffic { hidden: false, quiet: true }, "{t:?}");
+        assert!(!Traffic::notifies(t), "{t:?}");
+    }
+    // A bar far past any known kind's length is not looked for (a long body is not scanned).
+    let long = format!("\u{2}skwod/{}|x", "a".repeat(5000));
+    assert_eq!(BodyKind::of(&long), BodyKind::Unknown);
+    // Known kinds keep the rules they had.
+    assert!(Traffic::of("\u{2}skwod/game|{}").hidden);
+    for k in ["attach", "music", "feed", "story"] {
+        assert!(Traffic::notifies(&format!("\u{2}skwod/{k}|{{}}")), "{k}");
+    }
+    for k in ["comment", "like", "avatar", "addr", "press", "sys", "undecryptable"] {
+        let t = Traffic::of(&format!("\u{2}skwod/{k}|{{}}"));
+        assert!(t.quiet && !t.hidden, "{k}");
+    }
+    assert!(Traffic::notifies("skwod/sys|{}"), "a member's text notifies like any message");
+}
+
+/// Build 78: a create takes only a name a rename would take, and says why before anything is
+/// sent (before, any name went to the host and one the bound-name check refused later showed as
+/// the legacy name everywhere).
+#[tokio::test]
+async fn a_channel_name_is_checked_before_a_create_is_sent() {
+    let mut e = engine("alice", "a1");
+    for bad in ["", "   ", &"x".repeat(101), "two\nlines", "zero\u{200B}width"] {
+        match e.create_channel("srv", bad).await {
+            Err(EngineError::TooLarge(why)) => assert!(why.starts_with("A channel name needs 1 to 100 characters"), "{why}"),
+            other => panic!("{bad:?}: {other:?}"),
+        }
+    }
+    // A good name gets as far as the space key (none here), never the name check.
+    assert!(matches!(e.create_channel("srv", "general").await, Err(EngineError::Protocol("no space key for server"))));
 }

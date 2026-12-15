@@ -173,6 +173,9 @@ pub struct CreateReq {
     proof: String,
     /// 32 random bytes only the new device knows.
     poll_secret: String,
+    /// Optional: the new device's PQ identity and the proof that covers it. Relayed as is.
+    pq_public: Option<String>,
+    proof_v2: Option<String>,
 }
 
 /// Open a pair request (no session). Accepted only for a registered, unexpired offer for that
@@ -198,6 +201,10 @@ pub async fn create(
     {
         return Ok(decoy());
     }
+    // Malformed PQ parts are answered like any other malformed request.
+    let (Ok(pq_public), Ok(proof_v2)) = (crate::pq_identity::public_blob(req.pq_public.as_deref()), crate::pq_identity::opt_opaque(req.proof_v2.as_deref(), "bad proof_v2")) else {
+        return Ok(decoy());
+    };
     let poll_hash = Sha256::digest(&poll_secret).to_vec();
     sweep(&state, now).await?;
 
@@ -227,7 +234,7 @@ pub async fn create(
     }
     let id = new_id();
     let inserted = sqlx::query(
-        "INSERT INTO device_pair_requests (id, offer_id, user_id, identity_key, proof, poll_hash, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO device_pair_requests (id, offer_id, user_id, identity_key, proof, poll_hash, created_at, pq_public, proof_v2) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(&req.offer_id)
@@ -236,6 +243,8 @@ pub async fn create(
     .bind(&proof)
     .bind(&poll_hash)
     .bind(now)
+    .bind(pq_public)
+    .bind(proof_v2)
     .execute(&state.db)
     .await;
     match inserted.map_err(ApiError::from) {
@@ -270,8 +279,8 @@ pub async fn by_offer(State(state): State<AppState>, auth: AuthUser, Path(offer_
     enabled(&state)?;
     state.limiter.check(&format!("e2ee_pair_read:{}", auth.user_id), 120, crate::limiter::MINUTE)?;
     let now = now_ms();
-    let row: Option<(String, Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT r.id, r.identity_key, r.proof, r.contested, r.link_sig, r.nonce FROM device_pair_requests r
+    let row: Option<(String, Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT r.id, r.identity_key, r.proof, r.contested, r.link_sig, r.nonce, r.pq_public, r.proof_v2 FROM device_pair_requests r
          JOIN device_pair_offers o ON o.offer_id = r.offer_id AND o.user_id = r.user_id
          WHERE r.offer_id = $1 AND r.user_id = $2 AND r.created_at >= $3 AND o.expires_at >= $4 AND r.denied = 0",
     )
@@ -281,15 +290,18 @@ pub async fn by_offer(State(state): State<AppState>, auth: AuthUser, Path(offer_
     .bind(now)
     .fetch_optional(&state.db)
     .await?;
-    let (id, identity_key, proof, contested, sig, nonce) = row.ok_or(ApiError::NotFound)?;
-    Ok(Json(json!({
+    let (id, identity_key, proof, contested, sig, nonce, pq_public, proof_v2) = row.ok_or(ApiError::NotFound)?;
+    let mut out = json!({
         "request_id": id,
         "identity_key": B64.encode(identity_key),
         "proof": B64.encode(proof),
         "contested": contested != 0,
         "revealed": nonce.is_some(),
         "approved": sig.is_some(),
-    })))
+    });
+    crate::pq_identity::put_b64(&mut out, "pq_public", pq_public.as_deref());
+    crate::pq_identity::put_b64(&mut out, "proof_v2", proof_v2.as_deref());
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -382,6 +394,7 @@ pub async fn approve(
     if approval_mac.len() != 32 || bundle.as_ref().is_some_and(|b| b.len() > MAX_LINK_BUNDLE) {
         return Err(ApiError::BadRequest("bad pair approval"));
     }
+    let pq = a.pq_parts(&state)?;
     let now = now_ms();
     let row: Option<(String, Vec<u8>, i64, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT r.offer_id, r.identity_key, r.contested, r.nonce FROM device_pair_requests r
@@ -406,7 +419,8 @@ pub async fn approve(
         return Err(ApiError::BadRequest("bad pair approval"));
     }
     let done = sqlx::query(
-        "UPDATE device_pair_requests SET approver_device_id = $1, approver_identity_key = $2, link_sig = $3, approval_mac = $4, approval_bundle = $5
+        "UPDATE device_pair_requests SET approver_device_id = $1, approver_identity_key = $2, link_sig = $3, approval_mac = $4, approval_bundle = $5,
+             approval_pq_sig = $8, approver_pq_public = $9, approval_mac_v2 = $10
          WHERE id = $6 AND user_id = $7 AND contested = 0 AND denied = 0 AND link_sig IS NULL",
     )
     .bind(&a.device_id)
@@ -416,6 +430,9 @@ pub async fn approve(
     .bind(bundle)
     .bind(&request_id)
     .bind(&auth.user_id)
+    .bind(pq.signature)
+    .bind(pq.public)
+    .bind(pq.mac_v2)
     .execute(&state.db)
     .await?
     .rows_affected();
@@ -452,6 +469,10 @@ pub struct ClaimReq {
     timestamp: i64,
     /// By the request's identity key over [`claim_payload`] (device-op [`CLAIM_OP`]).
     signature: String,
+    /// Its ML-DSA co-signature, under the PQ key the request bound to the code. Required when
+    /// the request carries one (an older app's request carries none).
+    #[serde(default)]
+    pq_signature: Option<String>,
 }
 
 /// The new device polls: `approved: false` until approved; then the approval and ONE session,
@@ -500,6 +521,19 @@ pub async fn claim(
     if !signed {
         return Ok(not_yet());
     }
+    // Hybrid: a request that bound a PQ key is claimed only with that key's co-signature too.
+    let pq_public: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT pq_public FROM device_pair_requests WHERE id = $1").bind(&request_id).fetch_optional(&state.db).await?;
+    if let Some(stored) = pq_public.flatten() {
+        let ok = skwod_crypto::pq::PqPublic::decode(&stored).is_some_and(|key| {
+            let sig = req.pq_signature.as_deref().filter(|s| s.len() <= 4 * skwod_crypto::pq::DSA_SIGNATURE_LEN.div_ceil(3) + 4).and_then(|s| b64_decode(s).ok());
+            sig.is_some_and(|sig| {
+                key.verify_cosign(&skwod_crypto::link::device_op_message(CLAIM_OP, &user_id, &request_id, req.timestamp as u64, &claim_payload(&offer_id, &secret)), &identity_key, &sig)
+            })
+        });
+        if !ok {
+            return Ok(not_yet());
+        }
+    }
     // From here on the caller is the request's own device.
     let now = now_ms();
     if contested != 0 || claimed != 0 || denied != 0 || created_at < now - LINK_REQUEST_TTL_MS || !offer_live(&state, &offer_id, now).await? {
@@ -547,7 +581,13 @@ pub async fn claim(
         return Err(ApiError::NotFound);
     }
     tx.commit().await?;
-    Ok(Json(json!({
+    let (pq_sig, pq_public, mac_v2): (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT approval_pq_sig, approver_pq_public, approval_mac_v2 FROM device_pair_requests WHERE id = $1")
+            .bind(&request_id)
+            .fetch_optional(&state.db)
+            .await?
+            .unwrap_or_default();
+    let mut out = json!({
         "approved": true,
         "bundle": bundle.map(|b| B64.encode(b)),
         "device_id": device_id,
@@ -556,7 +596,9 @@ pub async fn claim(
         "approval_mac": B64.encode(mac),
         "nonce": nonce.map(|n| B64.encode(n)),
         "session": session,
-    })))
+    });
+    crate::keydir::with_approval_pq(&mut out, pq_sig.as_deref(), pq_public.as_deref(), mac_v2.as_deref());
+    Ok(Json(out))
 }
 
 /// Contest `offer_id` directly (a race the HTTP path cannot stage deterministically).

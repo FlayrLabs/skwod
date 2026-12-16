@@ -22,12 +22,26 @@
 mod access;
 mod accounts;
 mod b49;
+mod bots;
+mod chanops;
 mod content;
+mod dmcall;
 mod guard;
+mod history;
+mod instance_pq;
 mod keyhold;
+mod mailbox;
+pub use mailbox::{MAILBOX_UNAVAILABLE, MAILBOX_UNREADABLE};
+pub use session_pq::{SESSION_FAILED, SESSION_UNCONFIRMED};
 mod pacing;
+mod pq;
+mod session_pq;
+mod chanchain;
+pub use chanchain::{ChainStore, ChainWrite, Integrity as ChannelIntegrity, CHECKPOINT_PREFIX};
 mod legacy;
 mod rest;
+mod retention;
+mod stickers;
 mod trust;
 
 pub use accounts::{
@@ -38,7 +52,14 @@ pub use content::{DmOp, DmOpKind, InboundReport, MAX_GROUP_DM, MAX_REPORT_EXCERP
 
 pub use access::{plan_access, read_access, AccessKind, ChannelAccessMode, ChannelOverride};
 pub use guard::ChannelDelete;
+pub use bots::{BotSelf, BotSetupInfo, BotView, BotsAvailability, BOTS_ENABLED_OP, BOT_ADDED_EVENT, HOST_BOTS_OP};
+pub use history::{CancelledTransfer, ExportJob, HistoryChunk, ImportJob, IncomingRequest, IncomingState, TransferState, STATUS_CANCELLED, STATUS_DECLINED, STATUS_FAILED, STATUS_IMPORTED};
+pub use chanops::{checked_channel_name, PinRecord, DELETE_CHANNEL_OP, MAX_PINS};
+pub use retention::{RetentionChange, RetentionPolicy, RETENTION_OP};
+pub use stickers::{clean_sticker_name, sticker_mime, OpenedSticker, StickerEntry, MAX_STICKER_IMAGE, MAX_STICKER_NAME};
+pub use dmcall::{DmRing, CAP_DM_CALLS, MAX_CALL_PEOPLE};
 pub use trust::{EventSink, SystemEvent};
+pub use pq::{AnchorSource, DevicePq, PqStatus, PqTrust, PQ_REQUIRED};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -485,6 +506,43 @@ enum Content {
     /// "I have applied this `SiblingSync`": its digest (`accounts::sibling_sync_digest`). Ends
     /// the re-sends only while it matches what the sender would send now.
     SiblingSyncAck { digest: [u8; 32] },
+    // ---- 0.57, appended; older builds cannot decode it and drop it ----
+    /// A per-call media key for the sender's outgoing frames in a DIRECT-MESSAGE call
+    /// (`dmcall.rs`). Its own variant, so a key for a conversation's call can never be taken
+    /// for a voice room's, or the reverse. Accepted only from someone this device has the
+    /// conversation bound to.
+    DmVoiceKey { conversation_id: String, call_id: String, index: u32, key: Vec<u8> },
+    // ---- 0.57 (message history for a new device, `history.rs`), appended; older builds cannot
+    // decode these and drop them: an older device neither asks, offers nor answers ----
+    /// From one of our own verified devices: "send me your message history". `auto`: the
+    /// request a newly linked device sends by itself (answered only where the user armed it).
+    HistoryRequest { request_id: [u8; 16], window_days: Option<u32>, auto: bool },
+    /// The answer: the archive is on the host; here is how to open it (`crate::history`).
+    /// `chunks`: (blob id, sealed length, SHA-256 of the sealed chunk), in order.
+    HistoryOffer { v: u8, request_id: [u8; 16], transfer_id: [u8; 16], epoch: u64, manifest: Vec<u8>, archive_key: [u8; 32], chunks: Vec<(String, u64, [u8; 32])> },
+    /// How a transfer or request ended (`history::STATUS_*`): imported, declined, cancelled, failed.
+    HistoryStatus { id: [u8; 16], status: u8 },
+    // ---- hybrid post-quantum device identity (`pq.rs`), appended; older builds cannot decode
+    // these and drop them ----
+    /// The sender's PQ identity (`skwod_crypto::pq::PqPublic`) and its binding to the sender's
+    /// identity key and account. `flags`: `pq::PQF_PREKEYS` (its prekeys on the host carry PQ
+    /// co-signatures); other bits are reserved and kept.
+    PqIdentity { pq_public: Vec<u8>, bind: Vec<u8>, flags: u8 },
+    /// "I hold your PQ identity `pq_id` (with those `flags`)": the sender stops re-sending it.
+    PqAck { pq_id: [u8; 32], flags: u8 },
+    // ---- post-quantum server identity (`instance_pq.rs`), appended; older builds cannot decode
+    // it and drop it ----
+    /// "For the server with Ed25519 key `instance_key` I pinned the PQ key `pq_id`", with the
+    /// sender's PQ co-signature of `skwod_crypto::instance::pq_endorsement_message` when it owns
+    /// a space there (empty otherwise).
+    HostPqKey { instance_key: Vec<u8>, pq_id: [u8; 32], endorsement: Vec<u8> },
+    // ---- post-quantum session proof (`session_pq.rs`), appended; older builds cannot decode
+    // these and drop them ----
+    /// "Prove you hold your PQ key on the session with this base key": an ML-KEM-1024
+    /// ciphertext to the recipient's anchored key, and the sender's own PQ key id.
+    PqChallenge { base_key_hash: [u8; 32], ct: Vec<u8>, challenger_pq_id: [u8; 32], legacy: bool },
+    /// The answer: `skwod_crypto::pq::SessionChallenge::proof` for that session.
+    PqProof { base_key_hash: [u8; 32], tag: Vec<u8> },
 }
 
 impl Content {
@@ -611,7 +669,7 @@ pub struct DmConversation {
 ///   snapshots). Kept in its own local cache scope so it cannot push chat out of the window
 ///   the user sees, and never notified;
 /// - `quiet`: part of the channel but not worth a notification (a like, a comment, an avatar
-///   or address update, a system row).
+///   or address update, a press of a bot's button, a system row).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Traffic {
     pub hidden: bool,
@@ -620,18 +678,68 @@ pub struct Traffic {
 
 impl Traffic {
     pub fn of(text: &str) -> Self {
-        let Some(kind) = text.strip_prefix("\u{2}skwod/").and_then(|r| r.split_once('|')).map(|(k, _)| k) else { return Self::default() };
-        match kind {
-            "game" => Self { hidden: true, quiet: true },
-            "comment" | "like" | "avatar" | "addr" | "sys" | "undecryptable" => Self { hidden: false, quiet: true },
-            // A post, a story, an attachment, a shared track: people want to hear about those.
-            _ => Self::default(),
+        match BodyKind::of(text) {
+            BodyKind::Chat => Self::default(),
+            // 0.57: a kind this build does not know (a later feature) is never announced. It is
+            // not `hidden` either: that moves a row to another cache scope, and the row must still
+            // be in the conversation for the build that learns the kind.
+            BodyKind::Unknown => Self { hidden: false, quiet: true },
+            BodyKind::Shown(kind) | BodyKind::Hidden(kind) => match kind {
+                "game" => Self { hidden: true, quiet: true },
+                "comment" | "like" | "avatar" | "addr" | "press" | "sys" | "undecryptable" => Self { hidden: false, quiet: true },
+                // A post, a story, an attachment, a shared track: people want to hear about those.
+                _ => Self::default(),
+            },
         }
     }
 
     /// Should the user be notified of a message with this body from someone else?
     pub fn notifies(text: &str) -> bool {
         !Self::of(text).quiet
+    }
+}
+
+/// What an app does with a decrypted body, by its `\u{2}skwod/<kind>|` tag (0.57,
+/// `docs/SECURITY.md` → "Message kinds and the trailer (0.57)"). Apps hide every kind they do not know instead of drawing its raw
+/// body, so a later feature's messages look right (as nothing) to people who have not updated.
+///
+/// The lists are explicit on purpose: a kind is shown only if it is named here. Every
+/// `\u{2}skwod/` body that is not a known kind, including a malformed one (no `|`), is
+/// `Unknown`. A body without the prefix is chat. The core strips the control character from a
+/// member's message that imitates one of its own rows (`sys`, `undecryptable`), so those arrive
+/// here as chat text, which is what they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyKind<'a> {
+    /// Plain text, shown as a message.
+    Chat,
+    /// A kind drawn in the conversation (an attachment, a song, one of the core's own rows).
+    Shown(&'a str),
+    /// A kind that is never drawn as a message (feed and story posts, comments, likes, game
+    /// moves, avatar and address pointers). The app may use it elsewhere (the feed).
+    Hidden(&'a str),
+    /// A tag this build does not know: drawn nowhere, never announced, never counted as unread.
+    Unknown,
+}
+
+/// The `\u{2}skwod/<kind>|` tags drawn in a conversation.
+pub const SHOWN_KINDS: &[&str] = &["attach", "music", "sys", "undecryptable"];
+/// The tags that are known and never drawn as a message.
+pub const HIDDEN_KINDS: &[&str] = &["addr", "avatar", "comment", "feed", "game", "like", "press", "story"];
+
+impl<'a> BodyKind<'a> {
+    pub fn of(text: &'a str) -> Self {
+        let Some(rest) = text.strip_prefix("\u{2}skwod/") else { return Self::Chat };
+        // A known kind is at most 13 bytes; never scan a long body for a bar that is not there.
+        let head = &rest.as_bytes()[..rest.len().min(32)];
+        let Some(bar) = head.iter().position(|&b| b == b'|') else { return Self::Unknown };
+        let kind = &rest[..bar];
+        if let Some(k) = SHOWN_KINDS.iter().find(|k| **k == kind) {
+            Self::Shown(k)
+        } else if let Some(k) = HIDDEN_KINDS.iter().find(|k| **k == kind) {
+            Self::Hidden(k)
+        } else {
+            Self::Unknown
+        }
     }
 }
 
@@ -734,9 +842,19 @@ struct BackupState {
     siblings: BTreeMap<String, Vec<u8>>,
 }
 
+/// Which call a voice key belongs to. Typed: the host mints both channel ids and conversation
+/// ids, so the two kinds of call are never told apart by an id string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallScope {
+    /// A voice room: the voice channel's id.
+    Channel(String),
+    /// A direct-message call: the conversation's id.
+    Dm(String),
+}
+
 /// Per-call voice key state (in memory only; a call does not outlive the process).
 struct VoiceCall {
-    channel_id: String,
+    scope: CallScope,
     call_id: String,
     own_key: Vec<u8>,
     own_index: u32,
@@ -813,6 +931,8 @@ pub struct ChannelMeta {
     pub kind: String,
     /// `Some("feed")` for the server's hidden feed channel.
     pub purpose: Option<String>,
+    /// 0.58: `name` is a bound name (`skwod/channel-name-v2`), not the legacy shared-AAD form.
+    pub name_bound: bool,
 }
 
 /// A decrypted inbound message with the metadata needed to persist + dedupe it locally.
@@ -898,6 +1018,10 @@ pub struct Engine {
     expected_provisioner: HashMap<String, String>,
     /// The server's Ed25519 instance key pinned by the invite (if the app supplied one).
     pinned_instance_key: Option<Vec<u8>>,
+    /// The server's post-quantum instance key, pinned by id (`instance_pq.rs`).
+    instance_pq: instance_pq::InstancePq,
+    /// What other devices said about that pin (`instance_pq.rs`, section `0xB1`).
+    host_pq_checks: instance_pq::HostPqChecks,
     /// The sealed-sender trust root, pinned once verified against the instance key.
     trust_root: Option<Vec<u8>>,
     /// Our current sender certificate and its expiry (ms).
@@ -961,7 +1085,11 @@ pub struct Engine {
     /// reported (device name → when): one notice an hour per device, however many arrive.
     identity_rejects: HashMap<String, Instant>,
     /// Voice keys for calls we have not joined: (sender user, channel, call, index, key, when).
-    pending_voice: Vec<(String, String, String, u32, Vec<u8>, Instant)>,
+    pending_voice: Vec<(String, CallScope, String, u32, Vec<u8>, Instant)>,
+    /// The app opted in to direct-message call rings on this session (`enable_dm_calls`). The
+    /// host keeps ONE capability list per session and every declaration replaces it, so each
+    /// one carries everything this app understands (`dmcall::capability_list`).
+    dm_calls_on: bool,
     /// Provenance of each owner pin in `expected_provisioner`; no entry = `legacy-unknown`.
     owner_sources: BTreeMap<String, trust::OwnerSource>,
     /// When a `legacy-unknown` owner pin was last put to the instance for re-confirmation.
@@ -1003,6 +1131,8 @@ pub struct Engine {
     acct: accounts::AccountsState,
     /// What we sent, to send it again.
     sent: Box<dyn SentStore>,
+    /// Where the channel-chain rows live (`chanchain.rs`); none: they ride in the state.
+    chain_store: Option<Box<dyn chanchain::ChainStore>>,
     /// Persists the state (and an outgoing message) before anything encrypted leaves.
     state_sink: Option<StateSink>,
     /// This session has been bound to this device (in memory: once per engine).
@@ -1032,6 +1162,12 @@ pub struct Engine {
     b45: Build45Ext,
     /// Build 49: server-name versions, sibling-state inbox and pending verifications (`b49`).
     b49: b49::Build49State,
+    /// 0.58: bound channel names, accepted owner statements, wiped channels (`chanops`).
+    chanops: chanops::ChanOps,
+    /// 0.57: bot approvals, bots statements, known bots, setups, a bot's own pins (`bots`).
+    bots: bots::BotsState,
+    /// 0.57: message history transfers (`history.rs`, section `0xBB`).
+    history: history::HistoryState,
     /// What the server's last "waiting" answer in this run said: contested or not. In memory
     /// only — `None` after a launch until the waiting screen has asked again (and it asks at
     /// once), so a request contested while the app was closed never shows a countdown.
@@ -1051,8 +1187,9 @@ pub struct Engine {
     /// backup was written and removed since — so a device vouched for by such a signature alone
     /// joins `unconfirmed_siblings` instead of the siblings. Persisted with them.
     restored_install: bool,
-    /// Identity keys of devices THIS install linked after its restore: their link signatures
-    /// are its own, and admit them as usual. Persisted with the above; bounded.
+    /// Identity keys of devices THIS install linked (after its restore, if it was restored):
+    /// their link signatures are its own, and admit them as usual. Cleared by a restore.
+    /// Persisted with the above; bounded.
     linked_here: BTreeSet<Vec<u8>>,
     /// This engine runs in the notification extension: it reads mail and creates, rotates and
     /// uploads NO keys ([`Engine::set_passive`]). In memory, never persisted.
@@ -1063,6 +1200,14 @@ pub struct Engine {
     /// Decisions about contacts' key changes (Blocks, accept times, siblings' accepts that
     /// wait). Persisted in its own section, and in the key backup.
     keyhold: keyhold::KeyHoldState,
+    /// Hybrid post-quantum device identity: ours, and the anchors for other devices.
+    pq: pq::PqState,
+    /// Post-quantum mailbox layer: our mailbox keys and those recorded for other devices.
+    mailbox: mailbox::MailboxState,
+    /// Post-quantum session proofs (`session_pq.rs`).
+    spq: session_pq::SessionPqState,
+    /// Channel authorship chains (`chanchain.rs`).
+    cc: chanchain::ChainState,
     /// 0.54: holds on contacts' prekey bundles, how owed deliveries last failed, and the
     /// backoff of session repairs (`pacing.rs`). Persisted; not in the backup.
     pacing: pacing::PacingState,
@@ -1099,6 +1244,8 @@ impl Engine {
             spaces: HashMap::new(),
             expected_provisioner: HashMap::new(),
             pinned_instance_key: None,
+            instance_pq: Default::default(),
+            host_pq_checks: Default::default(),
             trust_root: None,
             cert: None,
             peer_delivery: HashMap::new(),
@@ -1127,6 +1274,7 @@ impl Engine {
             dir_refreshed: HashMap::new(),
             identity_rejects: HashMap::new(),
             pending_voice: Vec::new(),
+            dm_calls_on: false,
             owner_sources: BTreeMap::new(),
             owner_rechecked: HashMap::new(),
             claimed_owners: HashMap::new(),
@@ -1142,6 +1290,7 @@ impl Engine {
             recv_order: std::collections::VecDeque::new(),
             acct: accounts::AccountsState::default(),
             sent: Box::new(MemorySentStore::default()),
+            chain_store: None,
             state_sink: None,
             bound: false,
             ledger: accounts::NoticeLedger::default(),
@@ -1154,6 +1303,9 @@ impl Engine {
             servers_checked: None,
             b45: Build45Ext::default(),
             b49: b49::Build49State::default(),
+            chanops: chanops::ChanOps::default(),
+            bots: bots::BotsState::default(),
+            history: history::HistoryState::default(),
             recovery_contested: None,
             unconfirmed_siblings: BTreeMap::new(),
             restored_install: false,
@@ -1161,6 +1313,10 @@ impl Engine {
             passive: false,
             reports: Vec::new(),
             keyhold: keyhold::KeyHoldState::default(),
+            pq: pq::PqState::default(),
+            mailbox: mailbox::MailboxState::default(),
+            spq: session_pq::SessionPqState::fresh(),
+            cc: chanchain::ChainState::default(),
             pacing: pacing::PacingState::default(),
             held_arrivals: Vec::new(),
             releasable: BTreeSet::new(),
@@ -1173,10 +1329,14 @@ impl Engine {
         let sink = self.event_sink.take();
         let state_sink = self.state_sink.take();
         let sent = std::mem::replace(&mut self.sent, Box::new(MemorySentStore::default()));
+        let chain_store = self.chain_store.take();
         *self = Engine::new(self.api.clone());
         self.event_sink = sink;
         self.state_sink = state_sink;
         self.sent = sent;
+        // (Its rows belong to the identity just dropped: they start over.)
+        self.chain_store = chain_store;
+        self.cc = chanchain::ChainState { loaded: true, had_header: true, wipe: true, ..Default::default() };
     }
 
     /// Another way to the same host (see `SkwodClient::go_online`): the session is bound again.
@@ -1272,11 +1432,31 @@ impl Engine {
         // sections stay last). Skipped by a build that does not know it.
         // (Audit M2, written first so the later sections keep their order at the end.)
         // 0.53.1: the account notices already raised (written first, same reason).
+        // 0.58: owner statements and bound channel names (written first, same reason).
+        // 0.57: bots (written first, same reason).
+        for (tag, body) in self.bots.export() {
+            accounts::write_section(&mut out, tag, &body);
+        }
+        // 0.57: message history transfers (written first, same reason).
+        accounts::write_section(&mut out, history::SECTION_HISTORY, &self.history.export());
+        accounts::write_section(&mut out, chanops::SECTION_OWNER_STATEMENTS, &self.chanops.export_statements());
+        accounts::write_section(&mut out, chanops::SECTION_CHANNEL_NAMES, &self.chanops.export_names());
         accounts::write_section(&mut out, accounts::SECTION_NOTICES, &postcard::to_stdvec(&self.ledger).expect("engine state serialization is infallible"));
         // 0.54: bundle holds, delivery failures, repair backoff (written first, same reason).
         accounts::write_section(&mut out, pacing::SECTION_PACING, &self.pacing_export());
         // Build 55: key-change decisions (written first, same reason).
         accounts::write_section(&mut out, keyhold::SECTION_KEYHOLD, &self.keyhold_export());
+        // Hybrid post-quantum identity (written first, same reason).
+        accounts::write_section(&mut out, pq::SECTION_PQ_IDENTITY, &self.pq.export_identity());
+        accounts::write_section(&mut out, pq::SECTION_PQ_ANCHORS, &self.pq.export_anchors());
+        // The pinned post-quantum instance key (written first, same reason).
+        accounts::write_section(&mut out, instance_pq::SECTION_INSTANCE_PQ, &self.instance_pq.export());
+        accounts::write_section(&mut out, instance_pq::SECTION_INSTANCE_PQ_CHECKS, &self.host_pq_checks.export());
+        // Post-quantum mailbox keys (written first, same reason).
+        accounts::write_section(&mut out, mailbox::SECTION_MAILBOX, &self.mailbox.export());
+        // Post-quantum session proofs (written first, same reason).
+        accounts::write_section(&mut out, session_pq::SECTION_SESSION_PQ, &self.spq.export());
+        accounts::write_section(&mut out, chanchain::SECTION_CHANNEL_CHAIN, &self.cc_export());
         // Next version: the account key's epoch, the keys it replaced, a rotation still due.
         accounts::write_section(&mut out, accounts::SECTION_ACCOUNT_KEY, &self.acct.key_ring.export());
         accounts::write_section(&mut out, accounts::SECTION_NAME_BINDING, &self.acct.names.export());
@@ -1346,11 +1526,33 @@ impl Engine {
             // Absent (a build ≤ 48 state): no name versions seen, nothing from siblings.
             self.b49 = Self::b49_import(section(b49::SECTION_BUILD49));
             self.b49.reads = section(b49::SECTION_READS).and_then(|body| postcard::from_bytes(body).ok()).unwrap_or_default();
+            // Absent (a state from before 0.58): nothing accepted, wiped or bound.
+            self.chanops = chanops::ChanOps::import(section(chanops::SECTION_OWNER_STATEMENTS), section(chanops::SECTION_CHANNEL_NAMES));
+            // Absent (a state from before 0.57): no bot known, approved or set up.
+            self.bots = bots::BotsState::import(section(bots::SECTION_BOTS), section(bots::SECTION_BOTS_REMOVED), section(bots::SECTION_BOTS_GONE), section(bots::SECTION_BOTS_BOUNDS));
+            self.history = history::HistoryState::import(section(history::SECTION_HISTORY));
             // Absent (a build ≤ 53 state): nothing raised yet — each standing notice once more.
             self.ledger = section(accounts::SECTION_NOTICES).and_then(|body| postcard::from_bytes(body).ok()).unwrap_or_default();
             // Absent (a build ≤ 54 state): no key blocked, no sibling accept waiting. The holds
             // themselves follow from the contacts, which every build keeps.
             self.keyhold = keyhold::KeyHoldState::import(section(keyhold::SECTION_KEYHOLD));
+            // Absent (a state from before PQ identity): none yet; made at the next maintenance.
+            // A present section that does not decode is kept byte for byte and that part of PQ
+            // is switched off (never defaulted, which would drop pinned keys; never failing the
+            // load, which would cost the identity and sessions).
+            self.pq = pq::PqState::import(section(pq::SECTION_PQ_IDENTITY), section(pq::SECTION_PQ_ANCHORS));
+            // Absent: no PQ instance key pinned. Present but unreadable: kept byte for byte, and
+            // the host's post-quantum checks fail closed (never "no pin"), as for PQ above.
+            self.instance_pq = instance_pq::InstancePq::import(section(instance_pq::SECTION_INSTANCE_PQ));
+            self.host_pq_checks = instance_pq::HostPqChecks::import(section(instance_pq::SECTION_INSTANCE_PQ_CHECKS));
+            // Absent: no mailbox key yet (made at the next maintenance), none recorded for anyone.
+            // Present but undecodable: kept byte for byte and the mailbox layer fails closed
+            // (never defaulted, which would forget which devices must only get wrapped mail).
+            self.mailbox = mailbox::MailboxState::import(section(mailbox::SECTION_MAILBOX));
+            // Absent: a state from before session proofs. Its sessions are grandfathered once
+            // the store is in place (below).
+            self.spq = session_pq::SessionPqState::import(section(session_pq::SECTION_SESSION_PQ));
+            self.cc = chanchain::ChainState::import(section(chanchain::SECTION_CHANNEL_CHAIN));
             // Absent (a build ≤ 0.54 state): the key is at epoch 0, nothing kept from before.
             self.acct.key_ring = accounts::AccountKeyRing::import(section(accounts::SECTION_ACCOUNT_KEY));
             self.acct.names = accounts::NameBinding::import(section(accounts::SECTION_NAME_BINDING));
@@ -1402,6 +1604,9 @@ impl Engine {
             // Review 0.54 M3: what was held is kept within its age and byte budgets from the
             // start, whatever wrote the state.
             self.prune_held();
+            // Sessions from before session proofs (no section yet) are grandfathered; a no-op
+            // once done, and never while the stored section is unreadable.
+            self.spq_initialize();
             return LoadOutcome::Restored;
         }
         match legacy::parse(bytes) {
@@ -1481,6 +1686,11 @@ impl Engine {
         let store = SignalStore::from_bytes(&b.identity)?;
         // Before anything is replaced: not a backup older than one this install has seen.
         let backup_seq = self.check_backup_fresh(tail)?.max(self.guard.backup_seq);
+        // Nor one whose PQ sections do not decode: refused while this device is untouched,
+        // so its pins are never traded for none.
+        if !Self::pq_backup_readable(tail) || !Self::mailbox_backup_readable(tail) {
+            return Err(EngineError::Protocol(pq::PQ_BACKUP_UNREADABLE));
+        }
         let interim_device = self.device_id.clone();
         // The install secret is this INSTALL's, not the identity's: a restore request filed
         // before the backup could be fetched (`request_backup_access`) was made with its hash,
@@ -1566,12 +1776,16 @@ impl Engine {
     /// A recovery-key proof for `purpose` on `target`: a signature, by the key derived from the
     /// backup key, over a nonce the server just issued. `None` when we hold no backup key or
     /// the account's backup has no verifier (made before build 44).
-    async fn recovery_auth(&mut self, purpose: &str, target: &[u8]) -> Option<String> {
+    ///
+    /// With it, its post-quantum half over the same message (`recovery_auth_pq`): a server that
+    /// keeps a PQ verifier for the key checks it; an older one ignores the field.
+    async fn recovery_auth(&mut self, purpose: &str, target: &[u8]) -> Option<(String, Option<String>)> {
         let key = self.acct.recovery_backup_key?;
         let user_id = self.user_id.clone()?;
         let v = self.api.post("/api/e2ee/key-backup/challenge", serde_json::json!({})).await.ok()?;
         let message = skwod_crypto::backup::recovery_auth_message(&user_id, purpose, target, v["nonce"].as_str()?, &self.install_hash());
-        skwod_crypto::backup::sign_recovery_auth(&key, &message).map(|sig| B64.encode(sig))
+        let ec = skwod_crypto::backup::sign_recovery_auth(&key, &message).map(|sig| B64.encode(sig))?;
+        Some((ec, skwod_crypto::backup::sign_recovery_auth_pq(&key, &message).map(|sig| B64.encode(sig))))
     }
 
     /// The short code of the restore THIS install is asking for (`XXXX-XXXX`): show it next to
@@ -1650,8 +1864,9 @@ impl Engine {
             body["pin"] = serde_json::json!(pin);
         }
         // Proof of the recovery key: with it the server moves the device here at once.
-        if let Some(auth) = self.recovery_auth("rekey", device_id.as_bytes()).await {
+        if let Some((auth, auth_pq)) = self.recovery_auth("rekey", device_id.as_bytes()).await {
             body["recovery_auth"] = serde_json::json!(auth);
+            body["recovery_auth_pq"] = serde_json::json!(auth_pq);
         }
         // Signed by the restored identity over exactly these keys and this install's secret
         // hash: the server refuses a rekey on a session token alone.
@@ -1664,7 +1879,10 @@ impl Engine {
                 return Err(e.into());
             }
         };
-        let proof = format!("{ts}.{}", B64.encode(signature));
+        let mut proof = format!("{ts}.{}", B64.encode(signature));
+        if let Some(pq) = self.pq_device_op_cosign("rekey", &user_id, device_id, ts, &payload) {
+            proof = format!("{proof}|{pq}");
+        }
         let resp = self.api.signed(reqwest::Method::POST, &format!("/api/e2ee/devices/{}/rekey", enc(device_id)), Some(body), &proof).await;
         if resp.is_err() {
             restore_store(self);
@@ -1728,6 +1946,11 @@ impl Engine {
 
     async fn finish_restore(&mut self) {
         self.acct.restored_at = Some(now_ms() as i64);
+        // The host dropped the device's mailbox key with the move: publish a fresh one now (after
+        // the PQ identity it is checked against), not at the next maintenance, so peers stop
+        // wrapping to a key this install may not hold (they are answered "gone" until then).
+        let _ = self.pq_enroll().await;
+        let _ = self.mailbox_maintain(now_ms()).await;
         self.reconfirm_restored().await;
         self.announce_restore().await;
         // Restored devices of the account wait for a confirmation (audit M2): say so once, so
@@ -1805,6 +2028,8 @@ impl Engine {
     /// together with the device-proof payload a REKEY must sign: every key in the body plus
     /// `delivery_key`, so the proof cannot be reused with other keys.
     fn key_upload_body(&mut self) -> Result<(serde_json::Value, Vec<u8>), EngineError> {
+        // A device registering now gets its PQ identity first, so its first prekeys are co-signed.
+        let pq_secret = self.pq_secret();
         let signed = self.store.generate_signed_prekey()?;
         let last_resort = self.store.generate_last_resort_kyber()?;
         let one_time = self.store.generate_one_time_prekeys(PREKEY_BATCH)?;
@@ -1826,6 +2051,14 @@ impl Engine {
             "one_time_prekeys": one_time.iter().map(Self::b64_prekey).collect::<Vec<_>>(),
             "one_time_kyber_prekeys": one_time_kyber.iter().map(Self::b64_kyber).collect::<Vec<_>>(),
         });
+        let mut body = body;
+        self.pq_sign_prekeys(&mut body);
+        if let (Some(user_id), Some(pq_secret)) = (self.user_id.clone(), pq_secret) {
+            if let Ok(bind) = self.store.sign_pq_bind(&pq_secret, &user_id) {
+                body["pq_public"] = serde_json::Value::String(B64.encode(pq_secret.public().as_bytes()));
+                body["pq_bind"] = serde_json::Value::String(B64.encode(bind));
+            }
+        }
         Ok((body, payload))
     }
 
@@ -1899,6 +2132,9 @@ impl Engine {
         body["install_hash"] = serde_json::json!(B64.encode(self.install_hash()));
         if let Some((device_id, signature)) = &link {
             body["link"] = serde_json::json!({ "device_id": device_id, "signature": B64.encode(signature) });
+            if let Some(pq) = self.pq.pending_link_pq.take() {
+                body["link"]["pq_signature"] = serde_json::Value::String(B64.encode(pq));
+            }
         }
         if let Some((pin, forgot_pin)) = reset {
             body["force"] = serde_json::json!(true);
@@ -1912,8 +2148,9 @@ impl Engine {
         // A restore whose device row is gone: proof of the recovery key admits it.
         if recovered {
             let identity = self.store.identity_key();
-            if let Some(auth) = self.recovery_auth("register", &identity).await {
+            if let Some((auth, auth_pq)) = self.recovery_auth("register", &identity).await {
                 body["recovery_auth"] = serde_json::json!(auth);
+                body["recovery_auth_pq"] = serde_json::json!(auth_pq);
             }
         }
         // A first (or reset) device makes the account key; a linked one got it with the approval
@@ -1938,12 +2175,22 @@ impl Engine {
         self.delivery = rest::DeliveryRotation { rotated_at: now_ms(), due_since: None };
         self.note_recovery_key_consumed(&resp);
         let device_id = resp["device_id"].as_str().ok_or(EngineError::Protocol("missing device_id"))?.to_string();
+        // The prekeys just registered carry PQ co-signatures (`key_upload_body`).
+        self.pq.id.prekeys_signed = self.pq.id.seed.is_some();
+        // A host that stored our PQ key says so (`pq_id`); an older one does not.
+        // Sticky: once a host took the key it is a PQ host for this device (`pq_link_accepts`).
+        self.pq.id.server_has_key |= self.pq.id.seed.is_some() && resp["pq_id"].is_string();
         let user_id = resp["user_id"].as_str().ok_or(EngineError::Protocol("missing user_id"))?.to_string();
         self.device_id = Some(device_id.clone());
         self.user_id = Some(user_id);
         self.cert = None;
         // The registering session IS this device's, as far as the server is concerned.
         self.bound = true;
+        // A first registration does not know the account id until now, so the PQ key is
+        // published right after (an older host simply does not have the route).
+        if !self.pq.id.server_has_key {
+            let _ = self.pq_enroll().await;
+        }
         Ok(device_id)
     }
 
@@ -1964,6 +2211,8 @@ impl Engine {
         if !pressure && self.last_maintenance.is_some_and(|t| t.elapsed() < MAINTENANCE_INTERVAL) {
             return Ok(());
         }
+        // Slots of devices their accounts no longer list (Directory only).
+        self.pq_prune();
         let device_id = self.local()?.device_id;
         self.ensure_bound().await?;
         let counts = self.api.get(&format!("/api/e2ee/prekeys/count?device_id={}", enc(&device_id))).await.map_err(|e| self.fatal(e.into()))?;
@@ -1986,19 +2235,13 @@ impl Engine {
                 }
                 return Err(e);
             }
-            let uploaded = self
-                .api
-                .signed(
-                    reqwest::Method::POST,
-                    "/api/e2ee/prekeys/replenish",
-                    Some(serde_json::json!({
-                        "device_id": device_id,
-                        "one_time_prekeys": ec.iter().map(Self::b64_prekey).collect::<Vec<_>>(),
-                        "one_time_kyber_prekeys": kyber.iter().map(Self::b64_kyber).collect::<Vec<_>>(),
-                    })),
-                    &proof,
-                )
-                .await;
+            let mut body = serde_json::json!({
+                "device_id": device_id,
+                "one_time_prekeys": ec.iter().map(Self::b64_prekey).collect::<Vec<_>>(),
+                "one_time_kyber_prekeys": kyber.iter().map(Self::b64_kyber).collect::<Vec<_>>(),
+            });
+            self.pq_sign_prekeys(&mut body);
+            let uploaded = self.api.signed(reqwest::Method::POST, "/api/e2ee/prekeys/replenish", Some(body), &proof).await;
             if let Err(e) = uploaded {
                 if let Ok(store) = SignalStore::from_bytes(&snapshot) {
                     self.store = store;
@@ -2010,7 +2253,10 @@ impl Engine {
             self.store.prune_one_time_prekeys(accounts::ONE_TIME_PREKEYS_KEPT);
         }
         let age = now_ms().saturating_sub(self.store.signed_prekey_created_ms().unwrap_or(0));
-        if age > SIGNED_PREKEY_ROTATION_MS || pressure {
+        // A device that got its PQ identity after its prekeys were made rotates them once, so the
+        // served prekeys carry PQ co-signatures.
+        let pq_due = self.pq.id.seed.is_some() && !self.pq.id.prekeys_signed;
+        if age > SIGNED_PREKEY_ROTATION_MS || pressure || pq_due {
             if pressure {
                 self.last_pressure_rotation = Some(Instant::now());
             }
@@ -2028,19 +2274,13 @@ impl Engine {
                 }
                 return Err(e);
             }
-            let rotated = self
-                .api
-                .signed(
-                    reqwest::Method::POST,
-                    "/api/e2ee/spk/rotate",
-                    Some(serde_json::json!({
-                        "device_id": device_id,
-                        "signed_prekey": Self::b64_signed(&signed),
-                        "last_resort_kyber_prekey": Self::b64_kyber(&last_resort),
-                    })),
-                    &proof,
-                )
-                .await;
+            let mut body = serde_json::json!({
+                "device_id": device_id,
+                "signed_prekey": Self::b64_signed(&signed),
+                "last_resort_kyber_prekey": Self::b64_kyber(&last_resort),
+            });
+            self.pq_sign_prekeys(&mut body);
+            let rotated = self.api.signed(reqwest::Method::POST, "/api/e2ee/spk/rotate", Some(body), &proof).await;
             if let Err(e) = rotated {
                 if let Ok(store) = SignalStore::from_bytes(&snapshot) {
                     self.store = store;
@@ -2048,7 +2288,15 @@ impl Engine {
                 return Err(e.into());
             }
             self.store.prune_rotated_keys();
+            self.pq.id.prekeys_signed = self.pq.id.seed.is_some();
         }
+        // Hybrid PQ identity: publish it, announce it to peers (retried at the next pass).
+        self.pq_fold_legacy();
+        let _ = self.pq_enroll().await;
+        // Tell peers which PQ key we pinned for this server (they compare it with theirs).
+        self.host_pq_tell().await;
+        // Post-quantum mailbox key: published, rotated weekly, old ones deleted after overlap.
+        let _ = self.mailbox_maintain(now_ms()).await;
         self.last_maintenance = Some(Instant::now());
         Ok(())
     }
@@ -2089,16 +2337,17 @@ impl Engine {
             None => skwod_crypto::link::generate_code(),
         };
         let identity = self.store.identity_key();
-        let resp = self
-            .api
-            .post(
-                "/api/e2ee/link-requests",
-                serde_json::json!({
-                    "identity_key": B64.encode(&identity),
-                    "proof": B64.encode(skwod_crypto::link::request_proof(&code, &user_id, &identity)),
-                }),
-            )
-            .await?;
+        // Hybrid PQ identity: the request also binds our PQ key to the code (`proof_v2`), so the
+        // approving device can anchor it on the code alone. An older device ignores both fields.
+        let mut request = serde_json::json!({
+            "identity_key": B64.encode(&identity),
+            "proof": B64.encode(skwod_crypto::link::request_proof(&code, &user_id, &identity)),
+        });
+        if let Some(pq_public) = self.pq_public() {
+            request["pq_public"] = serde_json::json!(B64.encode(pq_public.as_bytes()));
+            request["proof_v2"] = serde_json::json!(B64.encode(skwod_crypto::pq::request_proof_v2(&code, &user_id, &identity, &pq_public.id())));
+        }
+        let resp = self.api.post("/api/e2ee/link-requests", request).await?;
         let request_id = resp["request_id"].as_str().ok_or(EngineError::Protocol("link request response"))?.to_string();
         self.pending_link = Some((code.clone(), request_id));
         Ok(code)
@@ -2173,7 +2422,11 @@ impl Engine {
         let ts = now_ms();
         let payload = skwod_crypto::link::op_payload(&[offer_id.as_bytes(), &<sha2::Sha256 as sha2::Digest>::digest(&raw_secret)]);
         let signature = self.store.sign_device_op("pair-claim", &user_id, &request_id, ts, &payload)?;
-        let body = serde_json::json!({ "poll_secret": secret, "timestamp": ts, "signature": B64.encode(signature) });
+        let mut body = serde_json::json!({ "poll_secret": secret, "timestamp": ts, "signature": B64.encode(signature) });
+        // Its ML-DSA twin, under the PQ key this device bound to the pairing code.
+        if let Some(pq) = self.pq_device_op_cosign("pair-claim", &user_id, &request_id, ts, &payload) {
+            body["pq_signature"] = serde_json::json!(pq);
+        }
         let v = match self.sealed_api.post(&format!("/api/e2ee/pair-requests/{}/claim", enc(&request_id)), body).await {
             Ok(v) => v,
             Err(ClientError::Status { status: 404, .. }) => {
@@ -2237,11 +2490,52 @@ impl Engine {
             self.pending_link = None;
             return Err(EngineError::Protocol("link approval did not come from the device the code was entered on"));
         }
+        // Hybrid PQ identity: a linker that bound its PQ key to the code is anchored as `Code`, and
+        // its link must then carry a valid PQ co-signature.
+        // Any PQ field present means a PQ linker: then all of it must verify (it is never quietly
+        // taken as a classical approval). With none, the linker runs an older build.
+        let link_pq = field("pq_signature").ok();
+        let pq_fields = ["pq_public", "approval_mac_v2", "pq_signature"].iter().any(|f| !v[*f].is_null());
+        let mut linker_pq = None;
+        // (Without a readable PQ identity of our own we offered none, and the linker's PQ parts
+        // cannot be checked against it: the link is classical for this device.)
+        if let (true, Some(own_pq)) = (pq_fields, self.pq_public().map(|p| p.id())) {
+            let key = field("pq_public").ok().and_then(|b| skwod_crypto::pq::PqPublic::decode(&b));
+            let link_message = skwod_crypto::link::link_message(&user_id, &identity);
+            // With `approval_mac_v2` the linker bound its key to the code (anchored as `Code`).
+            // Without it (a QR pairing, where this device offered no key) the co-signature must
+            // still verify under the key sent, but nothing is anchored from it: it only travels
+            // on with the registration for the siblings to check against their own anchors.
+            let mac2 = field("approval_mac_v2").ok();
+            let ok = match (key.as_ref(), link_pq.as_deref()) {
+                (Some(key), Some(sig)) => {
+                    key.verify_cosign(&link_message, &linker_identity, sig)
+                        && mac2.as_ref().is_none_or(|mac2| skwod_crypto::pq::verify_approval_mac_v2(&code, &user_id, &linker_identity, &identity, &key.id(), &own_pq, mac2))
+                }
+                _ => false,
+            };
+            if !ok {
+                self.pending_link = None;
+                return Err(EngineError::Protocol("link approval did not come from the device the code was entered on"));
+            }
+            if let (Some(key), Some(_)) = (key, mac2) {
+                self.pq_note_linking(&user_id, &linker_identity);
+                if self.pq_anchor_key(&user_id, &linker_identity, &key, pq::AnchorSource::Code, 0) == pq::AnchorOutcome::Refused {
+                    self.pending_link = None;
+                    return Err(EngineError::Protocol(pq::PQ_TABLE_FULL));
+                }
+                linker_pq = Some(key);
+            }
+        }
         // What the approving device handed over with its approval: its sibling set, the account
         // key, space keys and owner pins — sealed under the link code, so the server could
         // neither read nor replace it. Taken BEFORE registering (the name is sealed under the
         // account key).
-        self.apply_link_bundle(&code, &user_id, &linker_identity, v["bundle"].as_str());
+        if let Err(e) = self.apply_link_bundle(&code, &user_id, &linker_identity, linker_pq.as_ref(), v["bundle"].as_str()) {
+            self.pending_link = None;
+            return Err(e);
+        }
+        self.pq.pending_link_pq = link_pq;
         let device_id = match self.register_with(Some((linker_device.clone(), signature)), None, false).await {
             // A retry of a registration whose answer was lost: the row is already ours.
             Err(e) if already_a_device(&e).is_some() => self.adopt_own_row(e).await?,
@@ -2252,6 +2546,8 @@ impl Engine {
         // Tell the linker its set arrived (it re-sends until it hears this).
         let linker = DeviceAddress::new(user_id, linker_device);
         let _ = self.send_content(std::slice::from_ref(&linker), &Content::SiblingsAck).await;
+        // 0.57: ask for message history (answered only where the user switched it on).
+        self.history_note_linked();
         Ok(device_id)
     }
 
@@ -2260,6 +2556,7 @@ impl Engine {
     /// pending request matches the code — a wrong code, an expired request, or a request made by
     /// someone who is not holding the device that shows that code.
     pub async fn approve_link(&mut self, code: &str) -> Result<bool, EngineError> {
+        self.pq_require_readable()?;
         self.approve_link_inner(code).await
     }
 
@@ -2302,21 +2599,22 @@ impl Engine {
     /// On an EXISTING device: approve pair request `request_id` for exactly `identity` (the key
     /// whose emoji were confirmed). The server refuses a contested offer or another key.
     pub async fn approve_pair(&mut self, code: &str, request_id: &str, identity: &[u8]) -> Result<(), EngineError> {
+        self.pq_require_readable()?;
         let local = self.local()?;
         self.ensure_bound().await?;
         let signature = self.store.sign_link(&local.user_id, identity)?;
-        if self.restored_install && self.linked_here.len() < 64 {
+        if self.linked_here.len() < 64 {
             self.linked_here.insert(identity.to_vec());
         }
         let mac = skwod_crypto::link::approval_mac(code, &local.user_id, &self.store.identity_key(), identity);
-        let bundle = self.link_bundle_for(code, &local.user_id, identity);
-        self.api
-            .post(
-                &format!("/api/e2ee/pair-requests/{}/approve", enc(request_id)),
-                serde_json::json!({ "device_id": local.device_id, "signature": B64.encode(signature), "approval_mac": B64.encode(mac), "bundle": bundle, "identity_key": B64.encode(identity) }),
-            )
-            .await?;
+        // QR pairing carries no PQ key of the new device in this version: classical bundle.
+        let bundle = self.link_bundle_for(code, &local.user_id, identity, None);
+        let mut body = serde_json::json!({ "device_id": local.device_id, "signature": B64.encode(signature), "approval_mac": B64.encode(mac), "bundle": bundle, "identity_key": B64.encode(identity) });
+        self.pq_link_approval(code, &local.user_id, identity, None, &mut body)?;
+        self.api.post(&format!("/api/e2ee/pair-requests/{}/approve", enc(request_id)), body).await?;
         self.last_sibling_check = None;
+        // 0.57: an armed "send my message history" is for exactly this device.
+        self.history_bind_arm(identity);
         Ok(())
     }
 
@@ -2358,23 +2656,28 @@ impl Engine {
             if !skwod_crypto::link::verify_request_proof(code, &local.user_id, &identity, &proof) {
                 continue;
             }
+            // A PQ key it offers must be bound to the code too, or the request is passed over.
+            let Ok(pq_offer) = Self::pq_link_offer(code, &local.user_id, &identity, r) else { continue };
             let signature = self.store.sign_link(&local.user_id, &identity)?;
-            // Signed by THIS install after its restore: a link of its own (audit M2).
-            if self.restored_install && self.linked_here.len() < 64 {
+            // Signed by THIS install (after its restore, if it was restored): a link of its
+            // own (audit M2). Also what admits it on a host that does not relay the link's PQ
+            // co-signature.
+            if self.linked_here.len() < 64 {
                 self.linked_here.insert(identity.clone());
             }
             let mac = skwod_crypto::link::approval_mac(code, &local.user_id, &self.store.identity_key(), &identity);
             // The new device has no device id yet, so nothing sealed can reach it: the sibling
             // set, account key, space keys and owner pins ride with the approval instead.
-            let bundle = self.link_bundle_for(code, &local.user_id, &identity);
+            let bundle = self.link_bundle_for(code, &local.user_id, &identity, pq_offer.as_ref());
+            let mut body = serde_json::json!({ "device_id": local.device_id, "signature": B64.encode(signature), "approval_mac": B64.encode(mac), "bundle": bundle });
+            self.pq_link_approval(code, &local.user_id, &identity, pq_offer, &mut body)?;
             self.api
-                .post(
-                    &format!("/api/e2ee/link-requests/{}/approve", enc(id)),
-                    serde_json::json!({ "device_id": local.device_id, "signature": B64.encode(signature), "approval_mac": B64.encode(mac), "bundle": bundle }),
-                )
+                .post(&format!("/api/e2ee/link-requests/{}/approve", enc(id)), body)
                 .await
                 .map_err(|e| self.fatal(e.into()))?;
             self.last_sibling_check = None; // pick the new device up on the next sync
+            // 0.57: an armed "send my message history" is for exactly this device.
+            self.history_bind_arm(&identity);
             return Ok(true);
         }
         Ok(false)
@@ -2393,7 +2696,13 @@ impl Engine {
     pub fn device_proof(&self, op: &str, target: &str, payload: &[u8]) -> Result<String, EngineError> {
         let user_id = self.user_id.clone().ok_or(EngineError::NotRegistered)?;
         let ts = now_ms();
-        Ok(format!("{ts}.{}", B64.encode(self.store.sign_device_op(op, &user_id, target, ts, payload)?)))
+        let ec = format!("{ts}.{}", B64.encode(self.store.sign_device_op(op, &user_id, target, ts, payload)?));
+        // The ML-DSA twin of the same operation (`x-skwod-device-pq-proof`): a host holding this
+        // device's PQ key requires it; an older host ignores it.
+        Ok(match self.pq_device_op_cosign(op, &user_id, target, ts, payload) {
+            Some(pq) => format!("{ec}|{pq}"),
+            None => ec,
+        })
     }
 
     /// Set, change (`current_pin` required) or remove (`pin = None`) the registration-lock PIN.
@@ -2490,6 +2799,7 @@ impl Engine {
     /// then stops. If a different request is pending for the device by now, nothing is signed:
     /// [`EngineError::RecoveryChanged`], and the request that IS pending is raised as a new notice.
     pub async fn approve_recovery(&mut self, device_id: &str, request_id: &str) -> Result<(), EngineError> {
+        self.pq_require_readable()?;
         self.recovery_decision(device_id, request_id, "approve").await
     }
 
@@ -2563,6 +2873,21 @@ impl Engine {
     /// recovery_verifier`), stored with the backup and covered by the signature: it is what
     /// lets a later restore prove the recovery key and complete at once.
     pub async fn put_backup(&mut self, blob: &[u8], salt: &[u8], version: i64, kdf: skwod_crypto::backup::KdfParams, verifier: Option<&[u8]>) -> Result<(), EngineError> {
+        self.put_backup_pq(blob, salt, version, kdf, verifier, None).await
+    }
+
+    /// [`Self::put_backup`] with the post-quantum verifier and its upload proof
+    /// (`skwod_crypto::backup::recovery_verifier_pq_proof`): separate fields, outside the device
+    /// proof, so an older server (which ignores them) still checks that proof as before.
+    pub async fn put_backup_pq(
+        &mut self,
+        blob: &[u8],
+        salt: &[u8],
+        version: i64,
+        kdf: skwod_crypto::backup::KdfParams,
+        verifier: Option<&[u8]>,
+        verifier_pq: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), EngineError> {
         self.local()?;
         self.ensure_bound().await?;
         let payload = skwod_crypto::link::op_payload(&[
@@ -2579,13 +2904,18 @@ impl Engine {
         };
         let proof = self.device_proof("backup-put", "backup", &payload)?;
         self.acct.recovery_key_needed = false;
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "auth_verifier": verifier.map(|v| B64.encode(v)),
             "encrypted_blob": B64.encode(blob),
             "salt": B64.encode(salt),
             "version": version,
             "kdf_params": { "m_kib": kdf.m_kib, "t": kdf.t, "p": kdf.p },
         });
+        if let (Some(_), Some((pq, ec_sig, pq_sig))) = (verifier, verifier_pq) {
+            body["auth_verifier_pq"] = serde_json::json!(B64.encode(pq));
+            body["auth_verifier_pq_ec_sig"] = serde_json::json!(B64.encode(ec_sig));
+            body["auth_verifier_pq_sig"] = serde_json::json!(B64.encode(pq_sig));
+        }
         let resp = self.api.signed(reqwest::Method::PUT, "/api/e2ee/key-backup", Some(body), &proof).await?;
         self.note_own_recovery_key_change(&resp);
         self.backup_uploaded();
@@ -2692,6 +3022,7 @@ impl Engine {
     /// (it then sends back the current set and removals). A device that was removed is never
     /// brought back by this.
     pub async fn confirm_restored_sibling(&mut self, device_id: &str) -> Result<(), EngineError> {
+        self.pq_require_readable()?;
         let local = self.local()?;
         let identity = self.unconfirmed_siblings.get(device_id).cloned().ok_or(EngineError::Protocol("not a restored device waiting for confirmation"))?;
         if self.own_tombstoned(&identity) {
@@ -2827,6 +3158,15 @@ impl Engine {
             })
             .filter(|r| r.device_id != local.device_id)
             .collect();
+        // Hybrid PQ identity: the listed PQ key ids and link co-signatures of our devices.
+        for d in v["devices"].as_array().into_iter().flatten().take(MAX_SERVER_ARRAY) {
+            let Some(identity) = d["identity_key"].as_str().and_then(|s| B64.decode(s).ok()) else { continue };
+            self.pq_note_listed(&local.user_id, &identity, d["pq_id"].as_str());
+            self.mailbox_note_listed(&identity, d["mailbox_key_id"].as_str());
+            if let Some(sig) = d["link_pq_sig"].as_str().and_then(|s| B64.decode(s).ok()) {
+                self.pq.listed_link_pq.insert(identity, sig);
+            }
+        }
         // Devices the server no longer lists are no longer siblings: what they gave us goes and
         // what they held of ours rotates.
         // A restored sibling still unconfirmed that the server no longer lists is simply dropped
@@ -2886,7 +3226,13 @@ impl Engine {
                 }
                 let linker_identity = if linker == &local.device_id { Some(own_identity.clone()) } else { self.siblings.get(linker).cloned() };
                 let Some(linker_identity) = linker_identity.filter(|k| !self.own_tombstoned(k)) else { continue };
-                if skwod_crypto::link::verify_link(&linker_identity, &local.user_id, &r.identity, sig) {
+                // Both halves once the linker's PQ key is anchored (our own key included).
+                let ec_ok = skwod_crypto::link::verify_link(&linker_identity, &local.user_id, &r.identity, sig);
+                let pq_sig = self.pq.listed_link_pq.get(&r.identity).cloned();
+                // A device this install itself linked (recorded locally, never from the host) may
+                // carry a link signed before this device had its PQ key.
+                let ours_here = linker == &local.device_id && self.linked_here.contains(&r.identity);
+                if (ours_here && ec_ok) || self.pq_link_accepts(ec_ok, &linker_identity, &skwod_crypto::link::link_message(&local.user_id, &r.identity), pq_sig.as_deref()) {
                     self.siblings.insert(r.device_id.clone(), r.identity.clone());
                     newly.push(r.device_id.clone());
                     progressed = true;
@@ -2986,6 +3332,12 @@ impl Engine {
         if !certs::verify_root_binding(&instance_key, &root, &signature) {
             return Err(EngineError::Protocol("sealed-sender trust root is not signed by the server identity"));
         }
+        // A pinned post-quantum instance key must have co-signed the same binding.
+        if let Some(key) = self.pq_instance_key().await? {
+            if !instance_pq::cosigned(&key, &instance_key, &certs::root_binding_message(&root), &v) {
+                return Err(EngineError::Protocol("sealed-sender trust root is not signed by the server's post-quantum identity"));
+            }
+        }
         self.pinned_instance_key = Some(instance_key);
         self.trust_root = Some(root.clone());
         Ok(root)
@@ -3032,6 +3384,11 @@ impl Engine {
             let addr = DeviceAddress::new(user, device);
             let Ok(name) = addr.name() else { continue };
             self.peer_delivery.insert(name, delivery);
+            self.pq_note_listed(user, &identity, d["pq_id"].as_str());
+            self.mailbox_note_listed(&identity, d["mailbox_key_id"].as_str());
+            if let Some(sig) = d["link_pq_sig"].as_str().and_then(|s| B64.decode(s).ok()) {
+                self.pq.listed_link_pq.insert(identity.clone(), sig);
+            }
             if self.user_id.as_deref() == Some(user) {
                 out.push((addr, identity)); // own devices: the sibling set decides (send_content)
                 continue;
@@ -3077,10 +3434,12 @@ impl Engine {
     /// Every device of every member of `server_id`. Fails (rather than returning an empty list) on
     /// a malformed response: callers decide who may hold a key from this, so it must fail closed.
     async fn fetch_member_devices(&mut self, server_id: &str) -> Result<Vec<DeviceAddress>, EngineError> {
+        self.ensure_bot_capability().await;
         let v = self.api.get(&format!("/api/e2ee/member-devices?server_id={}", enc(server_id))).await?;
         if !v["devices"].is_array() {
             return Err(EngineError::Protocol("no member devices"));
         }
+        self.note_bot_flags(server_id, &v["devices"]);
         Ok(self.ingest_devices(None, &v["devices"]).into_iter().map(|(d, _)| d).collect())
     }
 
@@ -3099,6 +3458,7 @@ impl Engine {
             KeyAudience::Read => "read",
             KeyAudience::Voice => "voice",
         };
+        self.ensure_bot_capability().await;
         let v = self
             .api
             .get(&format!("/api/e2ee/member-devices?server_id={}&channel_id={}&need={need}", enc(server_id), enc(channel_id)))
@@ -3110,6 +3470,7 @@ impl Engine {
         if v.get("channel_id").is_some_and(|c| c.as_str() != Some(channel_id)) {
             return Err(EngineError::Protocol("member devices for another channel"));
         }
+        self.note_bot_flags(server_id, &v["devices"]);
         Ok(self.ingest_devices(None, &v["devices"]).into_iter().map(|(d, _)| d).collect())
     }
 
@@ -3154,7 +3515,7 @@ impl Engine {
             .api
             .post(
                 "/api/e2ee/prekey-bundle",
-                serde_json::json!({ "protocol_version": PROTOCOL_VERSION, "user_id": peer.user_id, "device_id": peer.device_id }),
+                serde_json::json!({ "protocol_version": PROTOCOL_VERSION, "user_id": peer.user_id, "device_id": peer.device_id, "require_pq": self.pq_anchor(&pin).is_some() }),
             )
             .await
         {
@@ -3207,10 +3568,22 @@ impl Engine {
         if bundle.identity_key != pin {
             return Err(EngineError::IdentityChanged(peer.user_id.clone()));
         }
+        // Hybrid PQ identity: an anchored device's prekeys must carry valid PQ co-signatures.
+        let (pq_verified, cosigned) = self.pq_check_bundle_full(peer, &pin, &v)?;
         if self.store.known_identity(peer).is_none() {
             self.note_legacy_peer(peer);
         }
         self.store.process_bundle(&local, peer, &bundle)?;
+        if pq_verified {
+            self.pq_note_initiated(peer);
+        }
+        // Responder-authenticated when co-signed under the anchored key; otherwise (an older
+        // host drops the co-signatures) the responder is asked for a session proof.
+        self.spq_note_initiated(peer, &bundle.kyber_pre_key.public, cosigned);
+        // The device's mailbox key, served next to its delivery key (checked like any other).
+        if v["mailbox_key"].is_object() {
+            self.mailbox_take(peer, &pin, &v["mailbox_key"], now_ms());
+        }
         self.peer_delivery.insert(name, bytes(&v["delivery_key"])?);
         Ok(())
     }
@@ -3240,12 +3613,27 @@ impl Engine {
 
     /// Seal one encoded payload for `peer`: `(envelope, peer's delivery key)`.
     async fn seal_for(&mut self, peer: &DeviceAddress, payload: &[u8]) -> Result<(Vec<u8>, Vec<u8>), EngineError> {
-        self.ensure_session(peer).await?;
+        // Never on a session the peer has not proven (a fresh one is set up from its bundle).
+        let control_on = self.spq_control_for(peer, payload);
+        if control_on.is_none() {
+            self.spq_before_send(peer);
+        }
+        if control_on.is_none() || !self.peer_delivery.contains_key(&peer.name()?) {
+            // (A session proof's message goes on a session already there: none is set up for it.)
+            self.ensure_session(peer).await?;
+        }
+        if control_on.is_none() {
+            self.spq_may_send(peer)?;
+        }
         let cert = self.ensure_cert().await?;
         // Checked again at the moment of encryption, inside the store: the key on record and
         // the session must both be for the key pinned for this device.
         let pin = self.pinned_identity(peer).ok_or_else(|| EngineError::IdentityChanged(peer.user_id.clone()))?;
-        let envelope = self.store.sealed_encrypt(peer, &pin, &cert, payload)?;
+        let envelope = match control_on {
+            // A session proof's challenge or answer: on the very session it is about.
+            Some(base) => self.store.sealed_encrypt_on(peer, &base, &pin, &cert, payload)?,
+            None => self.store.sealed_encrypt(peer, &pin, &cert, payload)?,
+        };
         let delivery = self.peer_delivery.get(&peer.name()?).cloned().ok_or(EngineError::Protocol("no delivery key"))?;
         Ok((envelope, delivery))
     }
@@ -3264,13 +3652,24 @@ impl Engine {
     /// Errors only when nothing could be delivered and a hard error (e.g. a blocked identity
     /// change) explains why.
     async fn send_content(&mut self, targets: &[DeviceAddress], content: &Content) -> Result<Vec<DeviceAddress>, EngineError> {
-        self.send_content_with(targets, content, None).await
+        self.send_content_with(targets, content, None, false).await
+    }
+
+    /// [`Self::send_content`] for an owed-delivery retry: the message named any device that
+    /// needs the latest Skwod when it was first sent, so a retry adds no notice.
+    async fn send_content_quietly(&mut self, targets: &[DeviceAddress], content: &Content) -> Result<Vec<DeviceAddress>, EngineError> {
+        self.send_content_with(targets, content, None, true).await
     }
 
     /// [`Self::send_content`], persisting `row` (an outgoing message) together with the engine
     /// state before anything leaves.
-    async fn send_content_with(&mut self, targets: &[DeviceAddress], content: &Content, row: Option<&OutgoingRow>) -> Result<Vec<DeviceAddress>, EngineError> {
+    async fn send_content_with(&mut self, targets: &[DeviceAddress], content: &Content, row: Option<&OutgoingRow>, retry: bool) -> Result<Vec<DeviceAddress>, EngineError> {
         let local = self.local()?;
+        // A message the user sent is said to have missed a device that needs the latest Skwod
+        // (`device_needs_update`); key hand-offs, receipts and other plumbing are not.
+        // (A message is what a person sees as one: `keyhold::is_visible`.) An owed-delivery
+        // retry names nobody again.
+        let names_device = !retry && keyhold::is_visible(content);
         // THE INVARIANT: a send that reaches no recipient device is an error, never `Ok` —
         // here, under every pairwise send there is. No device to send to at all: an error.
         // A device that may not be sent to (not vouched for, or of a verified contact whose
@@ -3292,6 +3691,9 @@ impl Engine {
         // id would join the deposits to the lookups, and so to this account.
         let mut seen = self.api.requests_sent();
         let mut todo: Vec<(DeviceAddress, serde_json::Value)> = Vec::new();
+        // The v1 envelope inside each deposit, by device: a deposit wrapped to a mailbox key the
+        // host no longer holds for the device is answered "gone" and wrapped anew.
+        let mut inner: HashMap<String, Vec<u8>> = HashMap::new();
         let mut first_err = None;
         for peer in targets {
             if peer == &local || todo.iter().any(|(p, _)| p == peer) {
@@ -3309,21 +3711,33 @@ impl Engine {
                 first_err.get_or_insert(EngineError::IdentityChanged(peer.user_id.clone()));
                 continue;
             }
-            match self.seal_for(peer, &payload).await {
-                Ok((envelope, delivery)) => {
+            let sealed = match self.seal_for(peer, &payload).await {
+                // The post-quantum outer layer, around the v1 envelope (which is what a resend
+                // request names, so that is what is remembered).
+                Ok((envelope, delivery)) => self.mailbox_seal(peer, &envelope).await.map(|wire| (envelope, wire, delivery)),
+                Err(e) => Err(e),
+            };
+            match sealed {
+                Ok((envelope, wire, delivery)) => {
                     // So it can be asked for again by the hash of exactly these bytes.
                     self.remember_envelope(&envelope, content, peer);
+                    if let Ok(name) = peer.name() {
+                        inner.insert(name, envelope);
+                    }
                     todo.push((
                         peer.clone(),
                         serde_json::json!({
                             "user_id": peer.user_id,
                             "device_id": peer.device_id,
                             "delivery_key": B64.encode(delivery),
-                            "envelope": B64.encode(envelope),
+                            "envelope": B64.encode(wire),
                         }),
                     ));
                 }
                 Err(e) => {
+                    if names_device && matches!(e, EngineError::Protocol(mailbox::MAILBOX_UNAVAILABLE)) {
+                        self.mailbox_needs_update(peer);
+                    }
                     first_err.get_or_insert(e);
                 }
             }
@@ -3378,10 +3792,43 @@ impl Engine {
                 }
                 let mut retry = Vec::new();
                 for (peer, mut sent) in gone {
-                    if let Some(key) = peer.name().ok().and_then(|n| self.peer_delivery.get(&n)) {
-                        sent["delivery_key"] = serde_json::json!(B64.encode(key));
-                        retry.push((peer, sent));
+                    let Some(key) = peer.name().ok().and_then(|n| self.peer_delivery.get(&n)).cloned() else { continue };
+                    sent["delivery_key"] = serde_json::json!(B64.encode(key));
+                    // A wrapped deposit may have been "gone" for its mailbox key (replaced, or
+                    // dropped by a restore): look the key up again and wrap anew. If no usable
+                    // key comes of it, the device is not sent to (never unwrapped).
+                    let wrapped_to = |w: &[u8]| match skwod_crypto::mailbox::classify(w) {
+                        skwod_crypto::mailbox::Outer::Wrapped { key_id } => Some(key_id),
+                        _ => None,
+                    };
+                    if let Some(refused) = sent["envelope"].as_str().and_then(|e| B64.decode(e).ok()).and_then(|w| wrapped_to(&w)) {
+                        let (Some(envelope), Some(pin)) = (peer.name().ok().and_then(|n| inner.get(&n).cloned()), self.pinned_identity(&peer)) else { continue };
+                        self.mailbox_mark_stale(&pin);
+                        self.mailbox.host_none.remove(&pin);
+                        match self.mailbox_seal(&peer, &envelope).await {
+                            // The host refused that key and now holds none for the device: it
+                            // dropped its key (a restore onto an older build, say). Said, never
+                            // retried silently, and never sent unwrapped. (Wrapped to the same
+                            // key while the host still serves it: the "gone" was for the
+                            // delivery key, and the deposit goes again as it is.)
+                            Ok(wire) if wrapped_to(&wire) == Some(refused) && self.mailbox.host_none.contains(&pin) => {
+                                if names_device {
+                                    self.mailbox_needs_update(&peer);
+                                }
+                                first_err.get_or_insert(EngineError::Protocol(mailbox::MAILBOX_UNAVAILABLE));
+                                continue;
+                            }
+                            Ok(wire) => sent["envelope"] = serde_json::json!(B64.encode(wire)),
+                            Err(e) => {
+                                if names_device && matches!(e, EngineError::Protocol(mailbox::MAILBOX_UNAVAILABLE)) {
+                                    self.mailbox_needs_update(&peer);
+                                }
+                                first_err.get_or_insert(e);
+                                continue;
+                            }
+                        }
                     }
+                    retry.push((peer, sent));
                 }
                 if !retry.is_empty() {
                     // Review M2: the lookup just made names the account that was told "gone":
@@ -3443,6 +3890,10 @@ impl Engine {
             if bytes.len() > MAX_WIRE_ENVELOPE {
                 continue;
             }
+            // The post-quantum outer layer: unwrapped here, so everything below (replay
+            // digests, resend requests) sees the v1 envelope the sender remembered. A wrapped
+            // envelope that does not open is dropped; it is never opened any other way.
+            let Some(bytes) = self.mailbox_open(&local, &bytes) else { continue };
             let received_at = e["created_at"].as_i64().unwrap_or(now as i64);
             if let Some(sender) = self.receive_envelope(&local, &root, now, &bytes, received_at).await {
                 if undecryptable.len() < 200 {
@@ -3483,6 +3934,10 @@ impl Engine {
         }
         self.sync_siblings().await;
         self.retry_deliveries(false).await;
+        // Post-quantum session proofs: challenges due again, and holds past their age.
+        self.spq_maintain().await;
+        // Channel checkpoints due.
+        self.cc_maintain().await;
         Ok(outcome)
     }
 
@@ -3555,15 +4010,31 @@ impl Engine {
         // session with it) for this device: retire both, or the real device could never be
         // heard again.
         self.reconcile_identity(&sender, &pin);
+        // (Left over only if handling an earlier message was given up half way.)
+        self.spq.arrived_on = None;
         match self.store.sealed_decrypt_opened(local, &opened, &pin) {
             Ok(m) => {
                 self.note_legacy_peer(&m.sender);
+                if let Some(base) = m.base_key.as_deref().filter(|_| m.session_new) {
+                    self.spq_session_set_up(&m.sender, base);
+                }
+                // Post-quantum session proof: from a peer whose PQ key is anchored, nothing that
+                // arrives on a session not yet bound to that key is acted on (it is held until
+                // the proof, `session_pq.rs`). The identity key alone does not show the session
+                // is theirs.
+                match self.spq_admit(&m.sender, m.base_key.as_deref(), m.kyber_prekey.as_deref(), m.session_replaced, &m.plaintext, received_at).await {
+                    session_pq::Admit::Deliver => {}
+                    session_pq::Admit::Held | session_pq::Admit::Refused => return None,
+                }
                 // They started a NEW session over one we already had: their side was lost
                 // (a restore, a reinstall). An implicit session reset — whatever we handed
                 // them over the old one, sender keys above all, goes out again. Safe to act
-                // on: the new session is with the pinned key, so it is theirs.
+                // on: the new session is with the pinned key and (for a peer with an anchored
+                // PQ key) proven, so it is theirs.
                 if m.session_replaced {
                     self.forget_holder(&m.sender);
+                    // Its mailbox keys may be new too (a restore): look again before the next send.
+                    self.mailbox_mark_stale(&pin);
                 }
                 // The session with them works: the next repair's backoff starts over — but no
                 // sooner than the floor after the last one (traffic that is half readable must
@@ -3574,7 +4045,10 @@ impl Engine {
                         b.until_ms = b.until_ms.min(now as i64 + pacing::REPAIR_MIN_MS);
                     }
                 }
+                // A challenge is answered only for the session it arrived on.
+                self.spq.arrived_on = m.base_key.clone();
                 self.handle_content(local, m.sender, &m.plaintext, received_at).await;
+                self.spq.arrived_on = None;
                 None
             }
             Err(SealedError { sender: Some(sender), error }) if !matches!(error, CryptoError::Duplicate | CryptoError::SelfSend | CryptoError::UntrustedIdentity(_)) => {
@@ -3699,7 +4173,11 @@ impl Engine {
     /// Is `user_id` someone THIS device accepts as a member of `server_id` — on its own roster,
     /// never on the server's list?
     fn accepted_member(&self, server_id: &str, user_id: &str) -> bool {
-        self.user_id.as_deref() == Some(user_id) || self.rosters.get(server_id).is_some_and(|r| r.members.contains(user_id))
+        // 0.57: a PROVEN bot is never a member, even if it got onto the roster before its
+        // approval was seen (an approval clicked on its "waiting" notice, a host that hid the
+        // flag): from then on only the bot gate applies to it.
+        self.user_id.as_deref() == Some(user_id)
+            || (self.rosters.get(server_id).is_some_and(|r| r.members.contains(user_id)) && !self.is_proven_bot(server_id, user_id))
     }
 
     /// May `user_id` speak in `channel_id`? Only as an accepted member of the server the
@@ -3717,6 +4195,7 @@ impl Engine {
         self.reconfirm_owner(&server_id).await;
         if let Ok(v) = self.api.get(&format!("/api/servers/{}/member-approvals", enc(&server_id))).await {
             self.apply_approvals(&server_id, &v["approvals"]);
+            self.pq_cosign_own_approvals(&server_id, &v["approvals"]).await;
         }
         self.accepted_member(&server_id, user_id)
     }
@@ -3885,7 +4364,7 @@ impl Engine {
                 if channel_id.is_empty() || channel_id.len() > 128 {
                     return;
                 }
-                if !from_own_device && !self.accepted_speaker(&channel_id, &sender.user_id).await {
+                if !from_own_device && !self.accepted_speaker(&channel_id, &sender.user_id).await && !self.bot_speaker(&channel_id, &sender).await {
                     return;
                 }
                 // A distribution id is bound once (to one sender and one channel) and can
@@ -3910,7 +4389,9 @@ impl Engine {
                     self.reconfirm_owner(&server_id).await;
                 }
                 let from_expected_host = self.trusted_owner(&server_id) == Some(&sender.user_id);
-                if (from_expected_host || from_own_device) && !self.spaces.contains_key(&server_id) {
+                // A bot device: from the creator device it pinned at setup, for its own skwod.
+                let from_bot_creator = self.space_key_from_creator(&server_id, &sender);
+                if (from_expected_host || from_own_device || from_bot_creator) && !self.spaces.contains_key(&server_id) {
                     self.spaces.insert(server_id, key);
                 }
             }
@@ -3923,26 +4404,18 @@ impl Engine {
                 if key.len() != 32 || index >= VOICE_KEYRING || call_id.len() > 128 || channel_id.len() > 128 {
                     return;
                 }
-                // Only for a call THIS device is in. A key for any other call id never creates a
-                // call entry (which used to evict the live one once eight bogus ids arrived); it
-                // waits briefly in a small per-sender buffer in case we are just joining.
-                match self.voice.iter_mut().find(|c| c.channel_id == channel_id && c.call_id == call_id) {
-                    Some(call) => {
-                        call.peers.entry(sender.user_id).or_default().insert(index, key);
-                    }
-                    None => {
-                        self.pending_voice.retain(|p| p.5.elapsed() < PENDING_VOICE_TTL);
-                        let of_sender: Vec<usize> =
-                            self.pending_voice.iter().enumerate().filter(|(_, p)| p.0 == sender.user_id).map(|(i, _)| i).collect();
-                        if of_sender.len() >= MAX_PENDING_VOICE_PER_SENDER {
-                            self.pending_voice.remove(of_sender[0]);
-                        }
-                        if self.pending_voice.len() >= MAX_PENDING_VOICE {
-                            self.pending_voice.remove(0);
-                        }
-                        self.pending_voice.push((sender.user_id, channel_id, call_id, index, key, Instant::now()));
-                    }
+                self.take_voice_key(sender, CallScope::Channel(channel_id), call_id, index, key);
+            }
+            Content::DmVoiceKey { conversation_id, call_id, index, key } => {
+                if key.len() != 32 || index >= VOICE_KEYRING || call_id.len() > 128 || conversation_id.len() > 128 {
+                    return;
                 }
+                // Only from someone this device has the conversation bound to (the people it is
+                // with, fixed at its first use here) — never from whoever the host lists.
+                if !self.conversation_binding(&conversation_id).is_some_and(|b| b.contains(&sender.user_id)) {
+                    return;
+                }
+                self.take_voice_key(sender, CallScope::Dm(conversation_id), call_id, index, key);
             }
             Content::SiblingState { v, share, chunk, verified, identities, app } => {
                 // Only one of our own verified devices (its sealed-sender identity is the sibling
@@ -3954,6 +4427,37 @@ impl Engine {
             Content::SiblingStateRequest => {
                 if from_own_device && sender.device_id != local.device_id {
                     self.on_sibling_request(&sender);
+                }
+            }
+            // 0.57: history transfer — only between our own verified devices (`history.rs`).
+            Content::HistoryRequest { request_id, window_days, auto } => {
+                if from_own_device && sender.device_id != local.device_id {
+                    self.on_history_request(&sender, request_id, window_days, auto);
+                }
+            }
+            Content::HistoryOffer { v, request_id, transfer_id, epoch, manifest, archive_key, chunks } => {
+                if from_own_device && sender.device_id != local.device_id {
+                    self.on_history_offer(local, &sender, history::OfferIn { v, request_id, transfer_id, epoch, manifest, archive_key, chunks });
+                }
+            }
+            Content::PqIdentity { pq_public, bind, flags } => self.on_pq_identity(&sender, pq_public, bind, flags).await,
+            Content::PqAck { pq_id, flags } => self.on_pq_ack(&sender, pq_id, flags),
+            Content::PqChallenge { base_key_hash, ct, challenger_pq_id, legacy } => {
+                let arrived_on = self.spq.arrived_on.take();
+                self.on_pq_challenge(&sender, arrived_on.as_deref(), base_key_hash, ct, challenger_pq_id, legacy).await;
+            }
+            Content::PqProof { base_key_hash, tag } => {
+                let arrived_on = self.spq.arrived_on.take();
+                self.on_pq_proof(local, &sender, arrived_on.as_deref(), base_key_hash, tag).await;
+            }
+            Content::HostPqKey { instance_key, pq_id, endorsement } => {
+                if instance_key.len() <= 64 && endorsement.len() <= 8192 {
+                    self.on_host_pq_key(&sender, instance_key, pq_id, endorsement);
+                }
+            }
+            Content::HistoryStatus { id, status } => {
+                if from_own_device && sender.device_id != local.device_id {
+                    self.on_history_status(&sender, id, status);
                 }
             }
             Content::KeyDecision { user, fingerprint, keys, accept, at } => {
@@ -4253,14 +4757,28 @@ impl Engine {
                 }
             }
         }
-        let rotated = self.membership_rotation_needed(&scope, &devices);
+        // 0.57: a bot holder that no longer passes the bot gate (bots turned off, approval
+        // narrowed or gone, creator no longer a reader) is rotated away from, whatever the host
+        // still lists.
+        let readers: BTreeSet<String> = devices.iter().map(|d| d.user_id.clone()).collect();
+        if self.send_keys.get(&scope).is_some_and(|k| k.holders.iter().any(|d| d.user_id != local.user_id && !self.accepted_member(server_id, &d.user_id))) {
+            let _ = self.sync_bots(server_id, false).await;
+        }
+        let bot_revoked = self.bot_holder_revoked(server_id, channel_id, &scope, &readers);
+        let rotated = self.membership_rotation_needed(&scope, &devices) || bot_revoked;
         if rotated {
             // Devices that held the old key and are not readers now: when they were keyed no
             // longer counts. Should they be let back in, a retry request from them reaches back
             // only to their new key, never into the time they could not read
             // (`on_retry_request`).
-            let dropped: Vec<String> =
-                self.send_keys.get(&scope).into_iter().flat_map(|k| k.holders.iter()).filter(|d| !devices.contains(d)).filter_map(|d| d.name().ok()).collect();
+            let dropped: Vec<String> = self
+                .send_keys
+                .get(&scope)
+                .into_iter()
+                .flat_map(|k| k.holders.iter())
+                .filter(|d| !devices.contains(d) || (!self.accepted_member(server_id, &d.user_id) && d.user_id != local.user_id && !self.bot_gate(server_id, channel_id, d, &readers)))
+                .filter_map(|d| d.name().ok())
+                .collect();
             for name in dropped {
                 self.acct.keyed_at.remove(&format!("{scope}|{name}"));
             }
@@ -4369,7 +4887,10 @@ impl Engine {
         let body = ChannelBody { id: message_id.to_string(), reply_to: reply_to.map(str::to_string), edited, text: text.to_string() };
         let plaintext = postcard::to_stdvec(&body).map_err(|_| EngineError::Serde)?;
         let mut wire = vec![CHANNEL_WIRE_V3];
-        wire.extend(self.store.group_encrypt(&local, id, &plaintext)?);
+        let sealed = self.store.group_encrypt(&local, id, &plaintext)?;
+        // Into this device's channel ledger (`chanchain.rs`) before it leaves.
+        self.cc_note_sealed(channel_id, message_id, text, &plaintext, &sealed);
+        wire.extend(sealed);
         Ok(B64.encode(wire))
     }
 
@@ -4421,8 +4942,12 @@ impl Engine {
         self.remember_channel_message(channel_id, &message_id, reply_to_id, false, text);
         // (Game state is filed apart from the conversation; see `Traffic`.)
         let scope = if Traffic::of(text).hidden { format!("aux:{channel_id}") } else { format!("channel:{channel_id}") };
-        let row = OutgoingRow { scope, message_id: message_id.clone(), text: text.to_string(), created_at: now_ms() as i64, reply_to_id: reply_to_id.map(str::to_string) };
-        self.checkpoint(Some(&row))?;
+        // Our own integrity checkpoint (`chanchain.rs`) is not a message either: the ratchet state
+        // is saved, no row is. Filed, it came back with the whiteboard's and games' messages.
+        let row = chanchain::checkpoint_payload(text)
+            .is_none()
+            .then(|| OutgoingRow { scope, message_id: message_id.clone(), text: text.to_string(), created_at: now_ms() as i64, reply_to_id: reply_to_id.map(str::to_string) });
+        self.checkpoint(row.as_ref())?;
         // Nothing about WHAT this is goes to the server: a chat line, a like and a chess move
         // are the same opaque envelope there (see `Traffic`).
         let mut body = serde_json::json!({
@@ -4450,6 +4975,11 @@ impl Engine {
             ));
         }
         self.unsent = None;
+        // Into this device's ledger for the channel; a checkpoint goes out when one is due.
+        if chanchain::checkpoint_payload(text).is_none() {
+            self.cc_record(channel_id, chanchain::Op::Post, &message_id);
+            self.cc_send_due(channel_id, false).await;
+        }
         Ok(resp["created_at"].as_i64().unwrap_or_else(|| now_ms() as i64))
     }
 
@@ -4473,6 +5003,7 @@ impl Engine {
             .patch(&format!("/api/messages/{}", enc(message_id)), serde_json::json!({ "ciphertext": ciphertext, "author_device_id": self.device_id }))
             .await
             .map_err(|e| self.fatal(e.into()))?;
+        self.cc_record(channel_id, chanchain::Op::Edit, message_id);
         Ok(())
     }
 
@@ -4510,6 +5041,8 @@ impl Engine {
         // Strict: the whole plaintext is one `ChannelBody`, or it is not one.
         if let Ok((body, [])) = postcard::take_from_bytes::<ChannelBody>(&plaintext) {
             self.note_v3(mark, scope, sender, &dist, chain, iteration);
+            // Checked against (or, for a checkpoint, taken into) the author's chain.
+            self.cc_on_read(scope, sender, *id.as_bytes(), iteration, &body.id, &plaintext, &body.text);
             return Ok(ChannelPlaintext { text: body.text, meta: Some((body.id, body.reply_to, body.edited)) });
         }
         if version != CHANNEL_WIRE_V2 {
@@ -4597,6 +5130,10 @@ impl Engine {
     /// the page). Messages we cannot decrypt (no sender key yet, already consumed, pre-upgrade
     /// ciphertext) are skipped but still counted in `rows`, so a caller can keep paging.
     pub async fn channel_page(&mut self, channel_id: &str, my_user_id: &str, cursor: PageCursor) -> Result<ChannelPage, EngineError> {
+        // 0.58: deleted by its owner and wiped here: nothing the host still serves comes back.
+        if self.channel_wiped(channel_id) {
+            return Ok(ChannelPage::default());
+        }
         let scope = format!("channel:{channel_id}");
         let at = match cursor {
             PageCursor::Before(t) => format!("before={t}"),
@@ -4609,6 +5146,11 @@ impl Engine {
         // server (its own roster). Without a roster nothing can be attributed: fail closed.
         let server_id = self.channel_server(channel_id).await?;
         self.ensure_roster(&server_id).await?;
+        // 0.57: rows by someone off the roster may be a bot's: look at the skwod's bots (at most
+        // every 30 seconds).
+        if msgs.iter().any(|m| m["author_id"].as_str().is_some_and(|a| !self.accepted_member(&server_id, a))) {
+            let _ = self.sync_bots(&server_id, false).await;
+        }
         // Decrypt in the order the messages were written: a sender key only ratchets forward.
         msgs.sort_by_key(|m| (m["created_at"].as_i64().unwrap_or_default(), m["updated_at"].as_i64().unwrap_or_default()));
         // `cleared_at` in the response is the SERVER saying the channel was cleared. It is not
@@ -4618,6 +5160,8 @@ impl Engine {
         let mut page = ChannelPage { rows: msgs.len(), min_created_at: i64::MAX, cleared_at: None, ..Default::default() };
         // What we could not decrypt, per author device: asked for again after the loop.
         let mut missing: BTreeMap<DeviceAddress, Vec<String>> = BTreeMap::new();
+        // Rows opened on this page: the author device decryption confirmed for each.
+        let mut opened_by: BTreeMap<String, DeviceAddress> = BTreeMap::new();
         let reaction_key = self.channel_servers.get(channel_id).and_then(|sid| self.spaces.get(sid)).copied();
         for m in &msgs {
             let mid = m["message_id"].as_str().unwrap_or_default().to_string();
@@ -4628,7 +5172,7 @@ impl Engine {
                 let (Some(user_id), Some(emoji_hash)) = (r["user_id"].as_str(), r["emoji_hash"].as_str()) else { continue };
                 // Only a reaction that opens for this message and this user is one; and only
                 // an accepted member's.
-                if !self.accepted_member(&server_id, user_id) {
+                if !self.accepted_reactor(&server_id, channel_id, user_id) {
                     continue;
                 }
                 let Some(emoji) = Self::open_reaction(reaction_key.as_ref(), &mid, user_id, emoji_hash, r["emoji_ciphertext"].as_str()) else { continue };
@@ -4636,7 +5180,7 @@ impl Engine {
             }
             // Whatever the server serves under the name of someone who is not an accepted
             // member — a message, a tombstone — is not a row of this channel.
-            if !m["author_id"].as_str().is_some_and(|author| self.accepted_member(&server_id, author)) {
+            if !m["author_id"].as_str().is_some_and(|author| self.accepted_row_author(&server_id, channel_id, author, m["author_device_id"].as_str())) {
                 continue;
             }
             // A deleted message tombstones for EVERY device (including the author's other devices).
@@ -4707,7 +5251,16 @@ impl Engine {
                 }
                 Err(_) => continue,
             };
+            // A checkpoint (`chanchain.rs`): taken in `open_channel_message`, never passed on
+            // (a build without checkpoints passes it on, like any hidden kind).
+            if chanchain::checkpoint_payload(&pt.text).is_some() && !self.cc.off {
+                continue;
+            }
             let Some((reply_to_id, is_edited)) = Self::row_metadata(&mid, pt.meta) else { continue };
+            // The body names this row: into what this device read from its author.
+            if self.cc_commit_read(channel_id, &mid, &peer) {
+                opened_by.insert(mid.clone(), peer.clone());
+            }
             page.messages.push(InboundMessage {
                 message_id: mid,
                 author_id: author.to_string(),
@@ -4722,6 +5275,17 @@ impl Engine {
         }
         if !missing.is_empty() {
             self.ask_channel_again(channel_id, missing).await;
+        }
+        // Removed or reordered against the authors' checkpoints: only on a page of rows as
+        // written (oldest first, as sorted above), never on a catch-up page of changed rows.
+        if matches!(cursor, PageCursor::Before(_)) {
+            // Every row is a position, whoever the host says wrote it; only decryption says who.
+            let rows: Vec<(String, Option<DeviceAddress>)> = msgs
+                .iter()
+                .filter_map(|m| m["message_id"].as_str().filter(|id| !id.is_empty()))
+                .map(|id| (id.to_string(), opened_by.get(id).cloned()))
+                .collect();
+            self.cc_check_page(channel_id, &rows);
         }
         Ok(page)
     }
@@ -4801,6 +5365,10 @@ impl Engine {
         let channel_id = chan["channel_id"].as_str().ok_or(EngineError::Protocol("no channel_id"))?.to_string();
         self.confirm_channel(&channel_id, server_id);
         self.ensure_send_key(&format!("channel:{channel_id}"))?;
+        // 0.58: and its bound name (create-then-seal). The feed channel's name is never shown.
+        if purpose.is_none() && chan["existing"].as_bool() != Some(true) {
+            self.bind_new_channel_name(server_id, &channel_id, key, name).await;
+        }
         Ok(channel_id)
     }
 
@@ -4830,8 +5398,11 @@ impl Engine {
 
     /// Add a channel to an existing server we hold the space key for. Returns the channel id.
     pub async fn create_channel(&mut self, server_id: &str, name: &str) -> Result<String, EngineError> {
+        // The same rule a rename has (build 78): before, a create took any name, and one the
+        // bound-name check later refused showed as the legacy name everywhere.
+        let name = chanops::checked_channel_name(name)?;
         let sk = *self.spaces.get(server_id).ok_or(EngineError::Protocol("no space key for server"))?;
-        self.create_channel_of(server_id, &sk, name, "text").await
+        self.create_channel_of(server_id, &sk, &name, "text").await
     }
 
     /// The ONE channel this server's feed (posts, stories, likes, comments) lives in — the same
@@ -4995,22 +5566,25 @@ impl Engine {
                 }
             }
         }
-        Ok(arr
-            .into_iter()
-            .take(MAX_SERVER_ARRAY)
-            .filter_map(|c| {
-                // Build 52: a channel the host says we may not read is left out (it would only
-                // open to an error). Absent (an older host): listed, as before.
-                if !listed_readable(&c) {
-                    return None;
-                }
-                let channel_id = c["channel_id"].as_str().filter(|id| !foreign.contains(*id))?.to_string();
-                let name = c["name_ciphertext"].as_str().and_then(|ct| self.decrypt_name(server_id, ct));
-                let kind = c["type"].as_str().unwrap_or("text").to_string();
-                let purpose = c["purpose"].as_str().map(str::to_string);
-                Some(ChannelMeta { channel_id, name, kind, purpose })
-            })
-            .collect())
+        let mut out = Vec::new();
+        for c in arr.into_iter().take(MAX_SERVER_ARRAY) {
+            // Build 52: a channel the host says we may not read is left out (it would only
+            // open to an error). Absent (an older host): listed, as before.
+            if !listed_readable(&c) {
+                continue;
+            }
+            let Some(channel_id) = c["channel_id"].as_str().filter(|id| !foreign.contains(*id)).map(str::to_string) else { continue };
+            // 0.58: a channel an owner statement deleted here is never listed again.
+            if self.channel_wiped(&channel_id) {
+                continue;
+            }
+            // 0.58: the bound name when there is one (`chanops`), else the legacy one.
+            let (name, name_bound) = self.listed_channel_name(server_id, &channel_id, &c);
+            let kind = c["type"].as_str().unwrap_or("text").to_string();
+            let purpose = c["purpose"].as_str().map(str::to_string);
+            out.push(ChannelMeta { channel_id, name, kind, purpose, name_bound });
+        }
+        Ok(out)
     }
 
     /// Ask the host of `server_id` to provision us (after a token/username auto-join, where the
@@ -5162,7 +5736,13 @@ impl Engine {
     }
 
     fn voice_call(&mut self, channel_id: &str, call_id: &str) -> &mut VoiceCall {
-        if let Some(i) = self.voice.iter().position(|c| c.channel_id == channel_id && c.call_id == call_id) {
+        self.call_entry(&CallScope::Channel(channel_id.to_string()), call_id)
+    }
+
+    /// The key state of call `call_id` in `scope`, made (with a fresh random own key) if this
+    /// device has none yet.
+    fn call_entry(&mut self, scope: &CallScope, call_id: &str) -> &mut VoiceCall {
+        if let Some(i) = self.voice.iter().position(|c| &c.scope == scope && c.call_id == call_id) {
             return &mut self.voice[i];
         }
         if self.voice.len() >= MAX_VOICE_CALLS {
@@ -5171,13 +5751,13 @@ impl Engine {
         // Keys that reached us just before we joined this call.
         let mut peers: BTreeMap<String, BTreeMap<u32, Vec<u8>>> = BTreeMap::new();
         self.pending_voice.retain(|p| p.5.elapsed() < PENDING_VOICE_TTL);
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_voice).into_iter().partition(|p| p.1 == channel_id && p.2 == call_id);
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_voice).into_iter().partition(|p| &p.1 == scope && p.2 == call_id);
         self.pending_voice = rest;
         for (user, _, _, index, key, _) in mine {
             peers.entry(user).or_default().insert(index, key);
         }
         self.voice.push(VoiceCall {
-            channel_id: channel_id.to_string(),
+            scope: scope.clone(),
             call_id: call_id.to_string(),
             own_key: skwod_crypto::random_bytes::<32>().to_vec(),
             own_index: 0,

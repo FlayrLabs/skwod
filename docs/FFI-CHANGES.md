@@ -879,6 +879,39 @@ Metadata); over https each is made on a new connection. They may take a dial lon
 in a batch, and fail (as unreachable) rather than use the member connection when no throwaway can
 be dialed. The apps need no change: they make no anonymous request themselves.
 
+## 0.58 — threads and message retention (`threads.rs`, `retention.rs`)
+
+`THREADS-PINS-REPLIES.md` ("Threads"), `RETENTION.md`, `SECURITY.md` → "Threads and message
+retention (0.58)". Additive: nothing existing changes signature; the new record fields have
+defaults.
+
+| Function / type | What it does |
+|---|---|
+| `MessageTrailer` | New `thread_root: String?` (trailer key `t`, default `null`): read by `message_trailer`, written by `encode_trailer` (ids of 1 to 64 characters of `[A-Za-z0-9._:-]`; anything else is left out / read as absent). |
+| `Message` | New `thread_root: String?` (default `null`): set only when the trailer's `t` names a message this device holds in the same channel that is not itself a thread reply. Hide such a row from the channel's main list and show it in its thread; `null` = an ordinary message (or reply). |
+| `thread_summary(channel_id) -> [ThreadSummary]` *new* | The channel's threads from the newest 5,000 messages held: newest activity first. |
+| `ThreadSummary { root_id, reply_count: u32, last_reply_at: i64, last_repliers: [String], following: bool, unread: u32 }` *new record* | `last_repliers`: newest first, each once, at most 3 (`__me__` for this account). `unread`: replies from others after the thread's read marker. |
+| `thread_messages(channel_id, root_id) -> [Message]` *new* | The root (if held) then its replies, oldest first. |
+| `followed_threads(channel_id) -> [String]` *new* | Roots whose replies notify this account: started it, wrote in it, or "Follow"; minus "Unfollow". A thread reply notifies only if its `thread_root` is in this set or it mentions this account; the same set decides whether its replies count toward the channel's unread number. |
+| `set_thread_follow(channel_id, root_id, follow: bool)` *new* | Local only. `Invalid` for a non-channel id or a malformed root id. |
+| `mark_thread_read(channel_id, root_id, read_at: i64)` *new* | Local only; never moves back. |
+| `edit_channel_message` | Same signature; an edit of a thread reply keeps its `t` when the new text carries none. |
+| `retention_policy(server_id) -> RetentionPolicy?` *new* | Fetch and check the skwod's retention statement (signed by the pinned owner, newest `seq`, not post-dated), then purge locally. `null`: none set or a server from before 0.58 (hide the setting). Call on `retention_changed` and when the settings open. |
+| `set_retention_policy(server_id, max_age_ms) -> RetentionPolicy` *new* | The skwod's **owner** only (refused locally otherwise, and on an older server). `max_age_ms`: `0` (Off), 1, 7, 30, 90 or 365 days in ms; anything else is refused. |
+| `apply_retention(server_id) -> u32` *new* | Run the local purge now (fetching the policy at most every 30 s; offline, the accepted policy still applies). Returns how many messages went. Call at launch for each skwod. |
+| `RetentionPolicy { max_age_ms: i64, set_at: i64, set_by_device: String }` *new record* | `max_age_ms = 0` is Off. `set_at = 0` / `set_by_device = ""` until fetched since launch. |
+| `fetch_channel_messages`, `load_older_channel_messages` | Same signatures. Under a policy, a row the host dates older than the period is not stored, and after each sync the channel's rows first stored here longer ago than the period are deleted (with their reactions). |
+| `list_channels` | Also reads the skwod's retention statement (at most every 30 s) and purges. |
+
+Cache: a new `first_seen_at` column on message rows (added in place; existing rows take the time
+it was added). System rows: new `kind: "retention_changed"` (`user_id`: the owner, `max_age_ms`),
+written by the core into each confirmed channel when a newly accepted policy changes the period;
+show "<Owner> set messages to be deleted after <period>" or "… turned off automatic deletion".
+
+Realtime: new `retention_changed { server_id }` on `server:<id>` (call `retention_policy`).
+Nothing else changes for older apps: thread replies show as ordinary replies there, and they keep
+their messages until they update.
+
 ## Build 55 — a contact's key change is held until this member decides
 
 `SECURITY.md` → "A contact's key change is held until each member decides".
@@ -920,7 +953,7 @@ keeps working: the new variants reach it as an error variant it does not know (i
 `message` is `detail=` followed by the same words), and the core's own retry on a new throwaway
 helps it all the same.
 
-## Next version — who can access a channel
+## Build 66 (0.56.1) — who can access a channel
 
 Additive only: no existing record or function changed. `SECURITY.md` → "Who holds a channel's key"
 and "Who can access a channel".
@@ -968,3 +1001,260 @@ Additive only: two fields on an existing record (with defaults) and three new fu
 | Server `GET` / `PUT /api/channels/:id/overrides`, the cap | Leaving, a kick or a ban never fails because a channel has 1000 overrides: what keeps a member out moves to `carried_denials` (migration 0050) and comes back on rejoin. One that does not fit as an override still applies, is listed as the member's, and is replaced or cleared by a `PUT` on them. Of the 1000, at most 750 are on members (400 past that), so there is room for every role's; @everyone's always fits. The `GET` answer gains `incomplete` (true: over 1000, some members' entries that deny only minor bits were left out — never a denial of Read, Send, Connect, Manage Channels or Manage Roles, nor a grant; if those alone pass 1000 the whole list is sent and the core refuses it). |
 | Server `PATCH /api/roles/:id` | Needs to outrank everyone who holds the role (and not hold it), but for an administrator changing only its name or color: permissions and a position sent along count as unchanged when they are what the role has. |
 | Server `PATCH` / `DELETE /api/channels/:id` | Judged in that channel (its overrides apply: a denial of Manage Channels there refuses), and need Read Messages there too; `category_id` must be a category of the same server. Both announce `channels_changed`. |
+
+**In 0.57 and later** the two channel functions above are the 0.58 ones (`## 0.58 — rename and
+delete channels`): `rename_channel(channel_id, name, topic?)` seals a bound name, and
+`delete_channel(channel_id)` is the skwod owner's alone, with a signed owner statement (the host
+refuses a bare `DELETE`, by a manager too). `update_role` and the `RoleInfo` fields are as above.
+
+## 0.57
+
+`SECURITY.md` → "Message kinds and the trailer (0.57)"; `THREADS-PINS-REPLIES.md` → "The trailer key registry". Additive, plus one
+changed rule.
+
+### Added
+
+| Function / type | Purpose |
+|---|---|
+| `message_kind(text) -> MessageKind` *new free function* | `Chat`, `Shown`, `Hidden` or `Unknown` for a decrypted body, by its `\u{2}skwod/<kind>|` tag. The known kinds are an explicit list (`Shown`: `attach`, `music`, `sys`, `undecryptable`; `Hidden`: `addr`, `avatar`, `comment`, `feed`, `game`, `like`, `story`). Any other tagged body, a malformed one included, is `Unknown`: the apps draw it nowhere (chat, reply previews, search). |
+| `message_trailer(text) -> MessageTrailer` *new free function* | The visible text and the invisible trailer's keys under the registry's limits: `mentions` (shape-checked only; the apps still apply their mention-range rule), `everyone`, `story_ref`. Never fails. |
+| `encode_trailer(visible, trailer: MessageTrailer) -> String` *new free function* | The inverse (the record's own `visible` is ignored). Writes nothing when there is nothing to say; leaves a trailer past 4096 TAG characters off whole. |
+| `queue_channel_message_after(channel_id, text, reply_to_id?, blob_ids, upload_ids, delay_ms) -> String`, `queue_reaction_after(channel_id, message_id, emoji, remove, delay_ms)`, `queue_channel_delete_after(channel_id, message_id, delay_ms)` *new methods* | The same as `queue_channel_message` / `queue_reaction` / `queue_channel_delete`, held back: shown on this device at once, but delivered (and a send's `upload_ids` uploaded) by no flush before `delay_ms` (capped at 120 000) from now. The hold is the entry's `not_before`, written in the same write as the entry and read back. If it can't be stored, nothing is queued and the call fails. Edits, `retry_send` and a released key hold reset the retry time but never `not_before`, and a restart keeps it. Deleting a held send before it is due takes it back. Like any waiting entry it holds later entries of the same conversation. A flush sends at most one deliberately held entry per pass and re-holds the other due ones for a fresh 5 to 60 s. A hold more than 120 s ahead (a clock that went back) counts as due. `resume_uploads` skips uploads owned by a held send. A reaction that undoes a queued, not-yet-attempted one (same message and emoji) takes that one back instead of queueing. The apps stagger the copies of a post sent to several skwods with these (posts, stories, comments, likes and deletes: `SECURITY.md` → "Posting to several skwods"), and flush again when they are due. |
+| `PendingSend.not_before: i64`, `.waiting_behind: String?`, `.reaction: String?`, `.remove: bool` *new fields, with defaults* | `not_before`: an entry held back on purpose, until when (0 otherwise, also once it is due). `waiting_behind`: the message id of the held entry this one queued behind, in the same conversation. `reaction` / `remove`: what a queued reaction will do, so a staggered like can be shown as it will be before it goes out. |
+| `MessageTrailer { visible, mentions: [TrailerMention], everyone, story_ref: StoryRef? }`, `TrailerMention { user_id, start, length }`, `StoryRef { story_id, server_id }` *new records* | `StoryRef` is the `s` key (`{"sid", "srv"}`), ids of 1 to 64 bytes of `[A-Za-z0-9._:-]`. |
+
+### 0.57: custom stickers
+
+`SECURITY.md` → "Stickers (0.57)". Additive. (GIF search, which was never on this surface, was
+dropped from 0.57.)
+
+| Function / type | Purpose |
+|---|---|
+| `sticker_list(server_id) -> [StickerRef]` *new method* | Which custom stickers a skwod has, oldest first (members only). An older host: empty. |
+| `sticker(server_id, sticker_id) -> Sticker?` *new method* | Fetch and open one. `None`: removed, or this device cannot open it (no space key yet, tampered with, not a picture). A sticker is never replaced, so what was opened under an id can be kept. |
+| `add_sticker(server_id, name, image) -> String` *new method* | Seal a PNG, GIF or WebP (by its first bytes) of at most `max_sticker_bytes()` with a name of 1 to 32 characters under the skwod's space key and store it. The host lets only the owner and members with Manage Server do it (`http status 403` otherwise; `409` at 60 stickers). Returns the new id. The core does not decode or clean the picture: the app does, before calling. |
+| `remove_sticker(server_id, sticker_id)` *new method* | Manage Server. Pictures already sent with it stay. |
+| `max_sticker_bytes() -> u32`, `sticker_mime(image) -> String?` *new free functions* | 524 288; and which of `image/png`, `image/gif`, `image/webp` some bytes are (`None`: would be refused). |
+| `StickerRef { id, created_at }`, `Sticker { id, name, mime, added_by, image }` *new records* | `name` is chosen by others: show it as text only. `image` must be decoded bounded. |
+
+Sending a sticker is not on the surface: the app sends the picture as an ordinary attachment.
+
+### Changed behavior, same signature
+
+| Function | What changed |
+|---|---|
+| `message_notifies(text)` | `false` for an `Unknown` kind (it was `true`): a later feature's messages never ring an older app. `message_is_hidden` is unchanged (`false` for them), so their rows stay in the conversation's cache scope for the build that learns the kind. |
+
+## 0.58 — rename and delete channels, pinned messages (`channels.rs`)
+
+`CHANNEL-RENAME-DELETE.md`, `THREADS-PINS-REPLIES.md` ("Pinned messages"), `SECURITY.md` →
+"Channel rename, channel delete and pins (0.58)". Additive: nothing existing changes signature.
+
+| Function / type | What it does |
+|---|---|
+| `rename_channel(channel_id, name, topic: String?) -> String` *new* | Rename (the host lets members with Manage Channels). Seals a **bound** name (AAD `skwod/channel-name-v2\|server\|channel`) and the legacy form older apps read; returns the name as stored (trimmed). `Invalid` on the name rules (1 to 100 characters, no line breaks, control or invisible characters). `topic`: optional, at most 1024 characters. |
+| `delete_channel(channel_id)` *new* | The skwod's **owner** only (refused locally for anyone else, and on a server from before 0.58). Signs a `channel-delete` owner statement and the request (op `delete-channel`); this device's copy goes at once. No undo: confirm first, naming the channel. The host also refuses the feed channel and the skwod's last text channel (409). |
+| `sync_channel_deletions(server_id) -> u32` *new* | Read the skwod's owner statements now and remove every channel a valid one deleted. Call on the realtime `channel_deleted` event (on `server:<id>`) and at launch. Returns how many channels were removed. |
+| `take_wiped_channels() -> [String]` *new* | The channel ids this device removed since the last call (an owner's deletion or "Delete my copy"), once each, persisted until taken. The core has wiped what it holds; the app then drops what IT keeps for them (decrypted attachment files, drafts, search entries, read markers, notifications it can withdraw). Call after `sync_channel_deletions`, `list_channels`, `delete_channel`, `forget_channel_copy` and at launch. |
+| `removed_channels(server_id) -> [RemovedChannel]` *new* | Channels the host no longer lists whose history this device KEEPS (no valid statement covered them). Show under the skwod's info as "Removed channel: #name" with "Delete my copy". |
+| `forget_channel_copy(channel_id)` *new* | "Delete my copy" for one of those: history, aux scope, reactions, markers, queued sends and keys of the channel on this device. The user's decision only. |
+| `pins(channel_id) -> [PinnedMessage]` *new* | The pinned messages, newest pin first (at most 50). Each is shown from what this device itself opened in that channel, never from the host. An older server answers 404: hide "Pin". |
+| `set_pinned(channel_id, message_id, pinned: bool)` *new* | Pin / unpin (the host needs Read and Manage Messages in the channel). A 51st pin is refused with 409: ask the user to unpin one. |
+| `RemovedChannel { channel_id, name: String?, last_message_at: i64 }` *new record* | |
+| `PinnedMessage { message_id, message: Message?, pinned_by: String?, pinned_at: i64, created_at: i64, readable: bool }` *new record* | `pinned_by` / `pinned_at` are the host's record: a secondary line, not a verified fact. `readable = false`: "Pinned message you can't read" (or page history back to `created_at`). |
+| `ChannelInfo` | New `name_bound: bool` (the shown name is a bound one). `name` is `null` for a channel that once had a bound name and is now served only in the legacy form (show "Channel"). |
+| `create_channel` | Same signature; now also writes the bound name (create-then-seal). |
+| `list_channels` | Also reads the skwod's owner statements (at most every 30 seconds) first; a deleted channel never lists again on a device that wiped it. |
+
+Realtime events (server topics): `channels_changed` now also follows a rename; new
+`channel_deleted { server_id, channel_id }` (call `sync_channel_deletions`); new `pins_changed
+{ channel_id }` on the channel's topic (reload `pins`). None of them is trusted beyond "look again".
+
+## 0.57: history transfer — message history for a newly added device (`history.rs`)
+
+`HISTORY-TRANSFER.md` ("As built"), `SECURITY.md` → "Message history for a new device (0.57)".
+Additive: nothing existing changes signature. Older apps neither ask, offer nor answer.
+
+| Function / type | What it does |
+|---|---|
+| `arm_history_transfer(window_days: u32?)` *new* | The approve screen's "Also send my message history" is on (default 90; 30, or `None` = everything). Call right before `approve_device_link` / `approve_pairing`. For 30 minutes, the automatic request of the device that approval is for (bound when `approve_device_link` / `approve_pairing` succeeds, by its identity key) is answered without asking again; no other device's. Sends nothing. `Invalid` for a range over 36,500 days. |
+| `disarm_history_transfer()` *new* | The switch was off, or the approval failed. |
+| `run_history_transfers() -> u32` *new* | Do the history work that is due: send this device's request (after a link), run one approved export (read, seal, upload, offer), continue an accepted import. Returns how many transfers can progress if called again soon (0 while an export waits for the other device or an import waits for a connection). Call after each `process_control_inbox`, at launch, and again every few seconds while it returns > 0. Cheap when idle; one run at a time. |
+| `history_transfers() -> [TransferInfo]` *new* | Every transfer, newest first (finished ones for a week): progress screens on both devices. |
+| `history_waiting() -> bool` *new* | The new device has a request out that nobody answered yet: show "Waiting for your other device…" with Skip. |
+| `request_history(device_id, window_days: u32?)` *new* | Settings → "Get history from <device>": ask one of the account's verified devices. Its user decides. At most three a day (`TooLarge`). |
+| `history_requests() -> [HistoryRequestInfo]` *new* | Requests from the account's other devices waiting for the user here (notice `history_request`). |
+| `offer_history(device_id, window_days: u32?) -> bool` *new* | Yes to that device's request, with this range (the export runs in `run_history_transfers`). False: no request from it. |
+| `decline_history_request(device_id) -> bool` *new* | No (that device is told: notice `history_declined` there). |
+| `cancel_history_transfer(transfer_id) -> bool` *new* | Either way. Uploaded/received chunks are deleted from the host, the other device is told; rows already imported stay. |
+| `retry_history_transfer(transfer_id) -> bool` *new* | "Try again" for a failed or cancelled outgoing transfer (same request, same device; per-day limit). |
+| `estimate_history(window_days: u32?) -> HistoryEstimate` *new* | Rows and bytes the range would send (from the cache), and whether the 200 MB / 20 MB-per-conversation caps cut it. |
+| `TransferInfo { transfer_id, device_id, direction, state, bytes_done, bytes_total, rows_done, window_days: u32?, started_at, error: String? }` *new record* | `bytes_total` is 0 while an outgoing transfer is being prepared. `error`: words for the user (also "Waiting for a connection…" while waiting). |
+| `TransferDirection { Outgoing, Incoming }`, `TransferStage { Waiting, Preparing, Uploading, Sent, Downloading, Done, Failed, Cancelled }` *new enums* | |
+| `HistoryRequestInfo { device_id, window_days: u32?, at_ms }`, `HistoryEstimate { rows, bytes, capped }` *new records* | |
+| `Message` | New `transferred_from: String?` (default `None`): copied from that device by a history transfer. Show "from <device name>"; never decide anything by it. A row received later replaces it. |
+| `take_security_notices` | New kinds (`device_id` = the other device): `history_request` (it asks; show `history_requests`), `history_imported`, `history_failed` (see `history_transfers` for why), `history_declined`. |
+| System rows | New `kind` `history_imported` (`device_id` = where it came from), one per conversation, dated just before the oldest imported row: "Earlier messages were copied from <device>." |
+
+## 0.57 — direct-message calls (docs/CALLS-1TO1-AND-SCREENSHARE.md)
+
+All additive: nothing existing changed its signature or its behavior. `RingInfo` (voice rooms) is
+unchanged; DM rings have their own record so no app's existing code sees a new field.
+
+| Function / type | What it does |
+|---|---|
+| `enable_dm_calls() -> bool` *new* | Opt this session in to DM rings (`PUT /api/auth/capabilities`, kept with the session and carried over when its token rotates). The host replaces the list on every PUT, so the core always sends all it understands: `["bots", "dm_calls"]` here, `["bots"]` before the app opted in. Call it once the app can show a DM ring (at start and after signing in; idempotent). A session that never calls it — an older app, or a build linking this core without a ring screen — is never sent a `dm_ring` event, a DM ring in the list, or a call wake for one. `false` from a host older than 0.57: hide the call button. **Deviation from the design doc**, which had the core declare it by itself: an app that links the new core before it can show the ring would otherwise be rung (a VoIP push that must be reported to CallKit). |
+| `dm_call_ready(conversation_id, peer_user_ids)` *new* | Pre-join check; the app refuses to join on error. `peer_user_ids` is who the app sends the conversation's messages to (never a host list); the conversation is bound to them on first use like a sent message. In a 1:1, a held key change → `IdentityChanged` (show the DM "waiting for you to accept <Name>'s new key" text). |
+| `dm_voice_token(conversation_id) -> VoiceToken` *new* | Like `voice_token`, for room `skwod-dm-<conversation id>`; the URL goes through the same `call_url` check and p2p tunnel. `Voice { code }` errors as for voice rooms. |
+| `dm_voice_sync(conversation_id, peer_user_ids, my_user_id, call_salt, participant_user_ids) -> [VoiceKey]` *new* | `voice_sync` for a DM call: own key last; call on join/leave and every 2 s. Keys go (sealed, `Content::DmVoiceKey`) only to the people the conversation is bound to on this device who are in the room, to the devices a DM would go to; a leaver rotates the key. Errors instead of returning empty. |
+| `ring_dm(conversation_id) -> u32` *new* | Ring the other participants; returns how many the host rang. 3 a minute per conversation, 6 a minute with room rings. |
+| `cancel_dm_ring(conversation_id) -> bool` / `decline_dm_ring(conversation_id) -> bool` *new* | Caller hangs up before an answer / callee declines on this device (the account's other devices stop; the caller gets `dm_ring_declined`). |
+| `pending_dm_rings() -> [DmRingInfo]` *new* | `GET /api/dm-rings`. After a call wake, ask every signed-in server alongside `pending_rings`. |
+| `DmRingInfo { conversation_id, from_user_id, ring_id, expires_at: i64, is_group: bool }` *new record* | |
+| Screen sharing | No core change: the media stack is in the apps. Room tokens now name `canPublishSources` (microphone, camera, screen share and its audio) exactly when the member may speak. |
+
+Realtime events, on the user's own `user:<id>` topic and only to sessions that called
+`enable_dm_calls`: `dm_ring { conversation_id, from, ring_id, is_group, expires_at, replay }`,
+`dm_ring_cancel { conversation_id, ring_id, reason: "answered" | "cancelled" | "declined" }`,
+`dm_ring_declined { conversation_id, ring_id, user_id }` (to the caller) and `dm_voice_state
+{ conversation_id, participants: [{ user_id, muted, video, screen, joined_at }] }` (who is in the
+conversation's call; replayed with the live rings when the socket subscribes to its own topic).
+`ring`, `ring_cancel`, `voice_state` and `GET /api/rings` never carry a DM call.
+
+Sealed: `Content::DmVoiceKey { conversation_id, call_id, index, key }`, appended after
+`SiblingSyncAck` (older builds cannot decode it and drop it).
+
+Calls are shown in the conversation as rows the devices write themselves ("Missed call",
+"Call, 12 min"), as ordinary sealed messages, so older apps show them as text.
+
+## 0.57 — bots (`bots.rs`)
+
+`BOTS.md`, `SECURITY.md` → "Bots (0.57)". **Changes every app** (new exported functions and
+records); additive: nothing existing changes signature. Permission bits are the server's: Read
+128, Send 64, Attach Files 256, Add Reactions 512 (Read is required; nothing else is ever
+accepted).
+
+| Function / type | What it does |
+|---|---|
+| `bots_state(server_id) -> BotsState` *new* | The host's switch, the skwod owner's switch (a signed statement checked here) and whether this account may add a bot. `host_supports = false` on a host from before 0.57: hide everything. |
+| `host_bots_state() -> BotsState` *new* | The host's switch alone, for Hosting settings (skwod fields false). |
+| `set_host_bots_enabled(enabled)` *new* | The host's switch (the instance owner, from this device; op `host-bots`). 409 when the host fixed it with `SKWOD_BOTS` (`host_forced`). |
+| `set_bots_enabled(server_id, enabled)` *new* | The skwod owner's switch: signs a `bots` owner statement and sends it with op `bots-enabled`. Refused locally for anyone but the pinned owner. Off: every member's next send rotates keys away from the skwod's bots. |
+| `create_bot(server_id, name, channel_ids, permissions: u32) -> BotSetup` *new* | Any member, once both switches are on. `name`: `[a-z0-9_]`, 3–32, ending in `_bot`. `channel_ids`: channels this account can read now (text channels; never the feed or voice). Returns the one-time setup code (80 bits, 10 minutes): show it once with the `skwod-bot init` command line. The code stays on this device (the host sees a hash). |
+| `reissue_bot_code(bot_id) -> BotSetup` *new* | A new code for a bot made on this device that has not run `skwod-bot init` yet. |
+| `approve_bot(server_id, bot_id) -> String?` *new* | Poll after showing the code. `None`: not registered yet. Then checks the bot's key against the code, signs the approval, and keys the bot; returns the key's fingerprint to show. Fails if the key does not match the code (the host swapped it): offer "Remove". |
+| `update_bot(server_id, bot_id, channel_ids, permissions)` *new* | The bot's maker only: a newer approval. |
+| `remove_bot(server_id, bot_id)` *new* | Its maker or the skwod's owner. The maker's device first signs an empty approval; the owner removing someone else's bot signs a `bot-removed` owner statement (op `bot-removed`) that every member's device keeps. Either way a host cannot bring the bot back. |
+| `list_bots(server_id) -> [BotInfo]` *new* | The skwod's bots, each approval checked here. |
+| `verified_bot_ids(server_id) -> [String]` *new* | Show the **BOT** label (messages, member list) for these ids only: never from a name or a message's text. |
+| `BotsState { host_supports, host_enabled, host_forced, skwod_enabled, is_owner, can_create }` *new record* | |
+| `BotInfo { bot_id, username, creator_id, created_at, registered, setup_pending, channel_ids, permissions: u32, approved, fingerprint: String?, fingerprint_verified, last_seen_at: i64?, setup_here }` *new record* | `fingerprint_verified = false`: the host's claim before approval: label it unverified and never beside the BOT label. |
+| `BotSetup { bot_id, username, code, expires_at }` *new record* | |
+| System rows | New `kind: "bot_added"` (`user_id` the bot, `by_user_id` its maker), written in a channel before the bot's first key there: "<maker> added the bot <name>". |
+
+Realtime: `bots_changed { server_id }` on `server:<id>` (call `list_bots` / `bots_state`; nothing
+in it is trusted). Every request from this core also tells the host, once per run, that the app
+understands bot accounts (`PUT /api/auth/capabilities`); apps that do not are served member
+lists without them.
+
+Not exported (for `skwod-bot`, Rust only): `bot_register` *free*, `SkwodClient::bot_send_key_proof`,
+`bot_accept_creator`, `bot_scope`, `bot_self`, `bot_own_fingerprint`, `bot_relogin` (sign back in
+with the device key when the session ran out).
+
+## 0.58 — bot cards, buttons and menus (`cards.rs`)
+
+`docs/BOTS.md` → "Cards, buttons and menus". Additive; no server change.
+
+| Function / type | What it does |
+|---|---|
+| `bot_message(text) -> BotMessage?` *new, free* | The cards and controls a message text carries, all limits checked; `None` for anything else. Draw them **only** when the author is in `verified_bot_ids`: anyone can write the trailer, and from anyone else the message is its text. Existing trailer stripping already yields the text to show, quote, search and announce. |
+| `press_bot_button(server_id, channel_id, message_id, action, values) -> String` *new* | Presses a button (`values` empty) or chooses from a menu. Sent now or failed, never queued. Refused locally (`Invalid`, a sentence to show) unless the author is a verified bot and the control is on the message, on, and for this account. Then show it under way until the message's `rev` changes, or a few seconds pass. |
+| `BotMessage { rev, fallback, cards, rows }` *new record* | `fallback`: the message's text only repeats the cards; do not show both. |
+| `BotCard`, `BotCardField`, `BotCardImage`, `BotRow`, `BotButton`, `BotSelect`, `BotOption`, `BotConfirm` *new records* | Documented on their fields. `BotButton.style`: `primary`, `secondary`, `success`, `danger`, `link` (open `url` after showing its address). `allow` non-empty and without this account's id: draw it off. `BotCardImage` is an attachment descriptor (blob, key, digest, size, type): fetch it as a photo, never from the web. |
+| `message_kind` | `press` is now a known kind: `Hidden`, and `message_notifies` is false. |
+
+## Next version — hybrid post-quantum device identity (`engine/pq.rs`, `skwod_crypto::pq`)
+
+`docs/SECURITY.md` → "Post-quantum device identity". Additive: works against an older host
+(the device then shows as classical towards the host) and with older apps (classical, "update
+required"). Nothing to call for enrollment: the key is made, published and announced during key
+maintenance; `pq_enroll` only does it now.
+
+| Function / type | What it does |
+|---|---|
+| `pq_status() -> PqDeviceStatus` *new* | This device: `enrolled`, `pq_id_hex`, `fingerprint` (24 hex digits in six groups), `server_has_key`, `prekeys_signed`, `unreadable` (stored post-quantum state could not be read: records from devices that may have been pinned are refused, and new devices and key changes are refused, until it is repaired; everything else works). |
+| `pq_reset_unreadable()` *new* | Repair for `unreadable`, only on the user's explicit confirmation: drops the pinned post-quantum keys (and makes a new own key if that was unreadable); contacts compare safety numbers again. |
+| `pq_contact_full(user_id)` *new* | True when that contact has more devices than this device can check: messaging their new devices fails with an error until the user resets that contact's keys. Show the reset action then. |
+| `pq_reset_contact(user_id)` *new* | "Reset this contact's security keys", only on the user's explicit confirmation: drops every post-quantum key pinned for that contact (their devices are first-use again; compare the safety number again). No other contact changes. |
+| `pq_enroll()` *new* | Make (if needed), publish and announce this device's post-quantum key now. |
+| `contact_pq_state(user_id) -> PqTrustState` *new* | The weakest state over the person's devices (this account: our other devices). Local state only. |
+| `devices_pq(user_id) -> [DevicePqState]` *new* | Each device: `state`, `source` (`PqKeySource`), `fingerprint`. |
+| `pq_update_required(user_id) -> bool` *new* | Some device of theirs runs an app without post-quantum identity: show "update required". |
+| `safety_number_v3(user_id) -> String?` *new* | The post-quantum safety number (covers every device's post-quantum key); `None` while any device on either side is classical, then show the regular number only. |
+| `safety_qr_v3(user_id) -> String?`, `check_safety_qr_v3(user_id, scanned) -> String?` *new* | The `skwod-safety:3:` QR, directional like v2. Try `check_safety_qr_v3` first on a scan, then `check_safety_qr`. |
+| `verify_contact(user_id, safety_number)` *changed* | Refused (`Engine` error mentioning "post-quantum safety number") while this device holds a post-quantum key, anchor or conflict for the contact: compare the post-quantum number instead. Never fall back to it when `safety_number_v3` fails. |
+| `verify_contact_v3(user_id, displayed)` *new* | Confirms the post-quantum number: every device's key becomes `Verified`, and the contact is verified as with `verify_contact`. |
+| `accept_pq_key_change(user_id) -> u32` *new* | After the user accepts that a device now has another post-quantum key (`Mismatch`). Returns how many devices still show `Mismatch`: a key verified with the post-quantum safety number is replaced only by comparing it again (`safety_number_v3` already shows the new key). |
+| `PqTrustState` *new enum* | `Classical` (update required), `NotVerified`, `Verified` ("post-quantum verified"), `Mismatch` (held). |
+| `PqKeySource` *new enum* | `Directory`, `Session`, `Code`, `Verified`. |
+
+## Next version — post-quantum server identity (`hostpq.rs`, `skwod_crypto::instance`)
+
+`docs/SECURITY.md` → "Post-quantum server identity". Additive: every existing function keeps
+its signature and behavior, and works against an older server.
+
+| Function | Purpose |
+|---|---|
+| `p2p_connect_pinned(node_id, public_fallback, relay_url, routes, pq_key_id)` *free, new* | `p2p_connect_hinted` with the host's pinned post-quantum key id. Every connection must pass the host proof first; with a pin, a missing or wrong proof throws `HostKeyChanged`. The session's pin latches: the first key proven is required on every later connection of the session (re-dials included). Prove a key from an invite or pairing code on a private session made with it (never shared with other dials); store it only once `host_pq()` shows it proven and the flow succeeded (replacing a different stored key only after a fully successful pairing). `p2p_connect_hinted` is this with no pin. |
+| `P2pSession::host_pq() -> HostPqState` *new* | `{status: Unchecked \| PostQuantum \| Classical, key_id}` of the latest connection. `Classical`: show "server not post-quantum". `PostQuantum` with no pin stored: pin `key_id` with source `Tofu`. |
+| `host_pq_pin_offer(stored, key_id, source) -> HostPqPinDecision` *free, new* | Merge a key into the stored pin record: `Keep`, `Store{record}` or `Conflict` (block the host). Save a `Store` record only for a key the host has proven; for an offered key, call it only to check for a `Conflict`. `HostPqSource`: `Tofu < Owner < Pairing < Invite`. |
+| `host_pq_pin_read(stored) -> HostPqPin`, `host_pq_pin_for_dial(stored) -> String?` *free, new* | Read a stored record; an unreadable one is an error (block), never "no pin". |
+| `verify_server_identity_pq(base_url, pinned_server_public_b64, pinned_pq_key_id)` *free, new* | `verify_server_identity` that also requires the post-quantum origin proof when a key id is pinned. |
+| `fetch_address_record_pq(base_url, pinned_server_public_b64, pinned_pq_key_id, last_ts)` *free, new* | `fetch_address_record` that requires the record's `pq_signature` when a key id is pinned. |
+| `set_pinned_pq_instance_key(key_id)`, `pinned_pq_instance_key() -> String?` *new* | Pin the workspace's PQ instance key in the engine: the root binding, owner attestations and the instance-owner record then need its co-signature. |
+| `p2p_format_share_link_pq(node_id, join_code, fallback_url, relay_url, pq_key_id)` *free, new* | Share link with `&q=` (`pq_instance_id` from `GET /api/instance/p2p`). |
+| `pairing_qr_encode_v2(offer, pq_key_id)`, `pairing_qr_decode_scan(text, now) -> PairingScan` *free, new* | Pairing code v2 (`skwod-pair:2:`) and a reader for v1 and v2. Keep showing v1 until the cutover. |
+| `ServerIdentity.pq_instance_id` *new field* | From `fetch_server_identity`; `None` for an older server. |
+| `P2pInvite.pq_key_id` *new field* | An invite's `q=`. A malformed `q=` makes `p2p_parse_invite` fail. |
+| `CoreError::HostKeyChanged { detail }` *new variant* | The host did not prove its pinned post-quantum key. Nothing was sent. |
+| `clear_pinned_pq_instance_key()` *new* | The confirmed "forget this host's key": the open workspace's engine drops the pin at once. Call `set_pinned_pq_instance_key` again whenever the stored pin changes (no need to wait for the next open). |
+| `host_pq_checks() -> HostPqChecks` *new* | `{owner_endorsed, conflict, warning}` (`HostPqReport{user_id, pq_key_id}` each): what other devices said about the pinned key. `conflict` (an own device, or owner-endorsed): block the host until the person keeps the key from the confirmed block screen, forgets it or pairs again. `warning` (another member): show a warning, nothing is blocked. `owner_endorsed`: offer the pin again with source `Owner`. |
+| `dismiss_host_pq_warning(report) -> bool` *new* | The warning's "keep this device's key", for exactly the report shown; false if the current warning differs. The same report is not shown again; never resolves a `conflict`. |
+| `keep_pin_after_host_pq_conflict(report) -> bool` *new* | From the confirmed block screen only, for exactly the `conflict` shown; false if it differs. Keeps the pin; the same report sent again blocks again. |
+| `publish_beacon_address_pq(secret, content_key, address, pq_key_id, relays)` *free, new* | `publish_beacon_address` that also publishes the note with the PQ key id. |
+| `resolve_beacon_verified_pq(pubkey, content_key, pinned_server_public_b64, pinned_pq_key_id, min_created_at, relays)` *free, new* | `resolve_beacon_verified` that reads both notes and, with a PQ pin, refuses a note naming another key and requires the address to prove the pinned PQ key. |
+
+## Next version — post-quantum mailbox layer (`engine/mailbox.rs`, `skwod_crypto::mailbox`)
+
+No function added, removed or changed in signature. The core publishes and rotates this
+device's mailbox key during key maintenance (`process_control_inbox` / `maintain_keys`; never in
+the notification extension) and wraps and unwraps sealed envelopes by itself.
+
+| Function | What changed |
+|---|---|
+| every send (`send_dm`, key hand-offs, sibling sync) | To a device that has shown a post-quantum mailbox key, an envelope is never sent unwrapped. When its recorded key can no longer be confirmed, or the host no longer takes it and has no other, nothing is sent to that device. Each message (what a person sees as one: a chat, reply, resend, or group message; not key hand-offs or other plumbing) that misses a device this way raises the security notice `device_needs_update` (`user_id`, `device_id`), written as a system row into the DM conversation when there is one (`scope`). If no device got the message, the send fails with `CoreError.Engine` ("a device needs the latest Skwod before it can receive messages; nothing was sent to it"), and a queued send fails at once (`Fatal`, "Not sent: their device needs the latest Skwod. The conversation shows which one."), never retried silently. A message that reached other devices stays owed to this one and arrives if its key verifies again; those retries raise no new notice. While this device's own mailbox section is unreadable, sends it may cover fail with "this device's stored post-quantum state could not be read: …" (queued: "Not sent: this device's encryption state needs a repair. Open Profile → Encryption."), and no device is named. Apple shows the row ("This device of Name's (…) needs the latest Skwod. Your message was not sent to it."), and an alert only when there is no conversation to write it in. |
+| `process_control_inbox` | After a new mailbox key is published it also uploads the key backup again (it carries the mailbox keys); a no-op when backup is off. |
+| `enable_key_backup` / `update_key_backup` / `restore_key_backup` | The backup also carries the device's unexpired mailbox keys and its post-quantum mailbox marks. A restore publishes a fresh mailbox key at once. A backup whose mailbox part does not decode is refused, with the same error as a backup whose post-quantum identity part does not. |
+| `pq_status` / `pq_reset_unreadable` | `unreadable` is also true when the stored mailbox section could not be read (sends to devices that may only take wrapped mail fail until then). The repair also clears that section: its marks and this device's mailbox keys are dropped, and mail wrapped to those keys can no longer be opened. |
+| device linking (`begin_link` / `complete_link` / `approve_link`) | Both sides post-quantum: the approval bundle is hybrid (X25519 + ML-KEM). A post-quantum linker's classical bundle stops the link with `CoreError.Engine` ("the other device's keys did not arrive post-quantum sealed; start again"). QR pairing is unchanged. |
+
+
+## Next version — post-quantum session proof (`engine/session_pq.rs`) and device-operation co-signatures
+
+No function removed. Engine-state section `0xB3` (session records and what is held).
+
+| Function | What changed |
+|---|---|
+| `take_security_notices` | Three new kinds about a contact's device (`user_id`, `device_id`), each also written into the DM conversation as a system row when there is one (`scope`): `session_confirming` (what that device sent arrived on a session it has not yet bound to its post-quantum key; held until it does, usually within one sync: "Waiting to confirm Name's device…"; no alert needed when `scope` is set), `session_unconfirmed` (no proof after a day; or a wrong proof, or none within three days, and then what was held is dropped and the session is not used again), `session_hold_full` (more arrived from that account on unproven sessions than is kept; the rest was refused). |
+| `pending_sends` | `PendingSend.state` can be `confirming`, with the new field `confirming_for` (the contact): a direct message waiting for that contact's device to confirm its session. Not a failure; it goes out by itself, in order, once the device does, and fails after three days ("Not sent: their device did not confirm its encryption. The conversation shows which one."). Show "Waiting to confirm Name's device…". |
+| every send to a contact's device | Content goes out only on a session the device has confirmed, or one that needs no confirming (a device with no post-quantum key). A bundle for a device whose post-quantum key is anchored must be co-signed under it, or no session is set up. |
+| `pq_status` / `pq_reset_unreadable` | `unreadable` also covers the session-proof section; the repair clears it (nothing is grandfathered afterwards). |
+| every device operation (device proof) | Also carries the ML-DSA co-signature (`x-skwod-device-pq-proof`); the pair claim carries `pq_signature`. A host holding the device's post-quantum key refuses one without it. |
+| `channel_message_integrity(channel_id, message_id)` | **New.** How a channel message this device read stands against its author's signed checkpoints (`chanchain.rs`, engine-state section `0xB4`): `confirmed`, `unconfirmed` (no checkpoint covers it yet: normal for the newest messages), `mismatch` (not what its author wrote: show it marked), `classical` (author device without a post-quantum key: as before). |
+| `channel_mismatches(channel_id, message_ids)` | **New.** Of those messages, the ones that read `mismatch`: one call for a screenful. |
+| `reset_channel_integrity(channel_id)` | **New.** The user's reset after looking into a `channel_unconfirmed` or `channel_unsure` notice. Each author device's place in its chain in that channel is forgotten (incarnation, sequence number, head), so its next checkpoint is taken afresh, as on joining; what earlier checkpoints listed is forgotten too and the view is unsure, so nothing from that device there reads `confirmed` until its next full verified checkpoint. Every mark already raised stays: messages flagged `mismatch` (altered, inserted, removed, reordered) and a device marked for having more flags than are kept one by one. Apple: a "Reset checks" action on both rows, behind a confirmation. |
+| `take_security_notices` | New kind `channel_unconfirmed`: something in a channel is not what its author wrote (altered, inserted, removed or reordered, or a checkpoint withheld). `user_id` = the author, `device_id` = the channel; written as a system row into that channel (`scope` = `channel:<id>`). Once per author device and channel. |
+| `take_security_notices` | New kind `channel_unsure`: the notification extension opened more of an author device's checkpoints in a channel than it keeps in full for the app (their place in the chain is still followed exactly). `user_id` = the author, `device_id` = the channel; written as a system row into the channel. Until that author's next checkpoint arrives, their messages there read `unconfirmed`. |
+| `attach_cache` / the cache file | Cache schema v3: a new table `chain_rows` holds the channel-chain rows, written only when they change and in the same transaction as the engine state. Additive: a build on v2 opens the file and ignores it. The notification extension never reads or writes it. |
+| channel messages | Each device that posts in a channel also posts a checkpoint now and then (`\u{2}skwod/game|pqc1:…`, a hidden kind every build since 0.56 files apart and never announces). The core never passes it on to the app. |
+| (no call) | Member approvals, owner statements and bot approvals this device signed before it had a post-quantum key are co-signed after the fact when the core next reads them (`POST /api/pq/cosign-record`; an older host ignores it). |

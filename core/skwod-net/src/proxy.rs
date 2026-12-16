@@ -147,7 +147,10 @@ pub(crate) fn livekit_authorization(headers: &mut hyper::HeaderMap, query: Optio
 fn needs_pow(method: &hyper::Method, path: &str) -> bool {
     // Plus the session-less QR pair request (first contact, it stores a row). Its claim is not
     // stamped: it is polled, and the host asks no work for it.
-    method == hyper::Method::POST && matches!(path, "/api/auth/signup" | "/api/auth/login" | "/api/e2ee/pair-requests")
+    method == hyper::Method::POST && matches!(path,
+            "/api/auth/signup" | "/api/auth/login" | "/api/e2ee/pair-requests"
+            // A bot (`skwod-bot`): its setup code, and signing back in with its device's key.
+            | "/api/bots/register" | "/api/bots/login/challenge" | "/api/bots/login")
 }
 
 /// Bodies of stamped requests are buffered (so a clock-skew retry can resend them); they are
@@ -2072,6 +2075,10 @@ mod tests {
         assert!(!needs_pow(&Method::POST, "/api/auth/logout"), "authenticated requests are exempt");
         assert!(!needs_pow(&Method::POST, "/api/channels/x/messages"));
         assert!(needs_pow(&Method::POST, "/api/e2ee/pair-requests"), "the QR pair request is first contact");
+        for path in ["/api/bots/register", "/api/bots/login/challenge", "/api/bots/login"] {
+            assert!(needs_pow(&Method::POST, path), "{path}: the host asks work for it");
+        }
+        assert!(!needs_pow(&Method::POST, "/api/servers/s1/bots"), "a person adding a bot is signed in");
         assert!(!needs_pow(&Method::POST, "/api/e2ee/pair-requests/r1/claim"), "the polled claim asks no work");
     }
 }

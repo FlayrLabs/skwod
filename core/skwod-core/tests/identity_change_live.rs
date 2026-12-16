@@ -11,6 +11,8 @@
 //!
 //! Skips gracefully if the server can't build.
 
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -54,12 +56,25 @@ impl Drop for ServerGuard {
     }
 }
 
+
+/// Verify `user` with the number that applies: the post-quantum one once there is one (the
+/// classical number is refused then).
+async fn verify_current(c: &SkwodClient, me: String, user: String) -> Result<(), skwod_core::CoreError> {
+    match c.safety_number_v3(user.clone()).await? {
+        Some(n) => c.verify_contact_v3(user, n).await,
+        None => {
+            let n = c.safety_number(me, user.clone(), String::new()).await?;
+            c.verify_contact(user, n).await
+        }
+    }
+}
+
 async fn start() -> Option<ServerGuard> {
     if !build_server() {
         eprintln!("SKIP: could not build skwod-server");
         return None;
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
@@ -361,8 +376,7 @@ async fn accept_bob(c: &SkwodClient, bob: &str) {
 async fn run(verified: bool, group: bool) -> Vec<String> {
     let Some(mut w) = world().await else { return Vec::new() };
     if verified {
-        let n = w.phone.safety_number(w.alice.clone(), w.bob.clone(), String::new()).await.unwrap();
-        w.phone.verify_contact(w.bob.clone(), n).await.expect("alice verifies bob on her phone");
+        verify_current(&w.phone, w.alice.clone(), w.bob.clone()).await.expect("alice verifies bob on her phone");
     }
     bob_reinstalls(&mut w, "bob2.sqlite3", 'e').await;
     let mut out = Vec::new();
@@ -446,10 +460,8 @@ async fn keeps_sending(verified: bool, bob_hosts: bool) -> Vec<String> {
     // next deposits to her are answered "gone" and re-fetched during the hold.
     let dave = ApiClient::new(&w.server.base).signup("dave", PASSWORD).await.unwrap().user_id;
     if verified {
-        let n = w.phone.safety_number(w.alice.clone(), w.bob.clone(), String::new()).await.unwrap();
-        w.phone.verify_contact(w.bob.clone(), n).await.unwrap();
-        let n = w.mac.safety_number(w.alice.clone(), w.bob.clone(), String::new()).await.unwrap();
-        w.mac.verify_contact(w.bob.clone(), n).await.unwrap();
+        verify_current(&w.phone, w.alice.clone(), w.bob.clone()).await.unwrap();
+        verify_current(&w.mac, w.alice.clone(), w.bob.clone()).await.unwrap();
     }
     let mut out = Vec::new();
     let mut sent = Vec::new();

@@ -21,3 +21,7 @@ pub(crate) fn join(send: SendStream, recv: RecvStream) -> BiStream {
 /// stamp as ASCII, then the stream ends. Sent by a member as the FIRST stream of every
 /// connection; the host answers nothing. See `host.rs`, "Admission".
 pub(crate) const KIND_PROOF: u8 = 4;
+/// The post-quantum host proof (`hostproof.rs`): the member sends the kind byte and a 32-byte
+/// nonce and finishes; the host answers with its signed proof (or nothing) and finishes. A host
+/// that predates it drops the stream unanswered, which the member reads as "not offered".
+pub(crate) const KIND_PQ_HOST: u8 = 5;

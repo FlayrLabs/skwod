@@ -23,11 +23,40 @@ pub enum CacheError {
     Db(#[from] rusqlite::Error),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    /// 0.58: an id that is not a canonical channel id (a lowercase, hyphenated UUID) was given
+    /// to a call that deletes by it. Nothing was touched.
+    #[error("not a channel id")]
+    BadChannelId,
+}
+
+/// Is `id` a canonical channel id — exactly what the server mints (`Uuid::new_v4().to_string()`:
+/// lowercase, hyphenated)? Anything that deletes local state by a channel id requires this, so a
+/// host-chosen string (empty, `:`, a fragment of other keys) can never select other rows.
+pub fn canonical_channel_id(id: &str) -> bool {
+    skwod_crypto::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)
+}
+
+/// The key-value keys that belong to channel `id` (and nothing else): its reactions, the sync
+/// cursors of its chat and aux scopes, its clear marker, the name this device last saw, and
+/// (0.58) its thread follow flags and thread read markers.
+pub fn channel_kv_keys(id: &str) -> [String; 7] {
+    [
+        format!("reactions:{id}"),
+        format!("sync-cursor:channel:{id}"),
+        format!("sync-cursor:aux:{id}"),
+        format!("cleared-at:{id}"),
+        format!("known-channel:{id}"),
+        format!("thread-follow:{id}"),
+        format!("thread-read:{id}"),
+    ]
 }
 
 /// v1: `messages.message_id` was a global primary key. v2: the key is `(scope, message_id)`, so an
-/// id chosen by one conversation's sender can never address a row of another conversation.
-const SCHEMA_VERSION: i64 = 2;
+/// id chosen by one conversation's sender can never address a row of another conversation. v3:
+/// the `chain_rows` table (channel-chain rows, `engine/chanchain.rs`). Additive: created where
+/// missing on every open, so a v2 build that opens the file (and sets the version back to 2)
+/// ignores it and a v3 build finds it again as it was.
+const SCHEMA_VERSION: i64 = 3;
 
 /// Rebuild a v1 `messages` table under the `(scope, message_id)` key. Every v1 row is kept (ids
 /// were globally unique there, so no two rows can collide under the wider key).
@@ -114,6 +143,10 @@ CREATE TABLE IF NOT EXISTS sent (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sent_created ON sent(created_at);
+CREATE TABLE IF NOT EXISTS chain_rows (
+  key TEXT PRIMARY KEY,           -- engine-defined (chanchain.rs)
+  value BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   session_id TEXT PRIMARY KEY,    -- engine-defined, e.g. 'dr:<user>:<device>' / 'sk:<scope>:<sender>'
   state BLOB NOT NULL,            -- serialized ratchet/sender-key state (engine-owned format)
@@ -177,6 +210,10 @@ pub struct Cache {
     conn: Connection,
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
 impl Cache {
     /// Open (creating if needed) the encrypted cache at `path` under `key`.
     /// A wrong key surfaces as [`CacheError::BadKey`], not garbage reads.
@@ -221,6 +258,24 @@ impl Cache {
                 "UPDATE messages SET kind = ?1 WHERE author_id = ?2 AND substr(content, 1, length(?3)) = ?3",
                 params![KIND_SYSTEM as i64, crate::SYSTEM_AUTHOR, crate::SYSTEM_TAG],
             )?;
+        }
+        // 0.58 retention: when THIS device first stored each row (unix ms). Rows from before the
+        // column existed, and any an older build wrote since, take the time they are first seen
+        // with it, so a policy never deletes more on its first day than it says.
+        let has_first_seen: bool =
+            conn.query_row("SELECT count(*) FROM pragma_table_info('messages') WHERE name = 'first_seen_at'", [], |r| r.get::<_, i64>(0))? > 0;
+        if !has_first_seen {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN first_seen_at INTEGER")?;
+        }
+        conn.execute("UPDATE messages SET first_seen_at = ?1 WHERE first_seen_at IS NULL", params![now_ms()])?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_messages_first_seen ON messages(scope, first_seen_at)")?;
+        let has_transferred: bool =
+            conn.query_row("SELECT count(*) FROM pragma_table_info('messages') WHERE name = 'transferred_from'", [], |r| r.get::<_, i64>(0))? > 0;
+        if !has_transferred {
+            // 0.57: the device a row was copied from by a history transfer (`history.rs`); NULL
+            // for everything this device received itself. Such a row is shown as history and
+            // proves nothing; a row received normally later replaces it.
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN transferred_from TEXT")?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
@@ -275,11 +330,11 @@ impl Cache {
         }
         let me = self_user.unwrap_or(crate::SELF_AUTHOR);
         let changed = self.conn.execute(
-            "INSERT INTO messages (message_id, scope, author_id, content, reply_to_id, is_edited, is_pinned, deleted_at, created_at, updated_at, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)
+            "INSERT INTO messages (message_id, scope, author_id, content, reply_to_id, is_edited, is_pinned, deleted_at, created_at, updated_at, kind, first_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?13)
              ON CONFLICT (scope, message_id) DO UPDATE SET content = excluded.content, is_edited = excluded.is_edited,
                  is_pinned = excluded.is_pinned, deleted_at = excluded.deleted_at, updated_at = excluded.updated_at,
-                 reply_to_id = COALESCE(messages.reply_to_id, excluded.reply_to_id), kind = 0
+                 reply_to_id = COALESCE(messages.reply_to_id, excluded.reply_to_id), kind = 0, transferred_from = NULL
              WHERE messages.author_id IS excluded.author_id
                 OR (messages.author_id IN (?11, ?12) AND excluded.author_id IN (?11, ?12))",
             params![
@@ -294,7 +349,8 @@ impl Cache {
                 m.created_at,
                 m.updated_at,
                 crate::SELF_AUTHOR,
-                me
+                me,
+                now_ms()
             ],
         )?;
         Ok(changed > 0)
@@ -324,9 +380,24 @@ impl Cache {
     }
 
     fn insert_row(&self, m: &CachedMessage, kind: u8, content: Option<&str>) -> Result<bool, CacheError> {
+        if kind == KIND_PLAIN {
+            // A message this device received itself takes the place of a copy a history
+            // transfer brought — only of such a copy, only by the same author (nobody else can
+            // take over a transferred row by reusing its id), and never bringing back a message
+            // the copy says was deleted.
+            let replaced = self.conn.execute(
+                "UPDATE messages SET content = CASE WHEN deleted_at IS NULL THEN ?4 ELSE NULL END, reply_to_id = COALESCE(reply_to_id, ?5), is_edited = ?6,
+                     deleted_at = COALESCE(deleted_at, ?7), updated_at = ?9, transferred_from = NULL
+                 WHERE scope = ?1 AND message_id = ?2 AND kind = 0 AND transferred_from IS NOT NULL AND author_id IS ?3",
+                params![m.scope, m.message_id, m.author_id, content, m.reply_to_id, m.is_edited as i64, m.deleted_at, m.created_at, m.updated_at],
+            )?;
+            if replaced > 0 {
+                return Ok(true);
+            }
+        }
         let changed = self.conn.execute(
-            "INSERT OR IGNORE INTO messages (message_id, scope, author_id, content, reply_to_id, is_edited, is_pinned, deleted_at, created_at, updated_at, kind)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO messages (message_id, scope, author_id, content, reply_to_id, is_edited, is_pinned, deleted_at, created_at, updated_at, kind, first_seen_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 m.message_id,
                 m.scope,
@@ -338,10 +409,112 @@ impl Cache {
                 m.deleted_at,
                 m.created_at,
                 m.updated_at,
-                kind as i64
+                kind as i64,
+                now_ms()
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    // ---- 0.57: message history for a new device (`crate::history`) ----
+
+    /// File a row a history transfer brought from our device `from` — only where nothing is
+    /// filed under `(scope, message_id)` yet: a transferred row never replaces anything. Always a
+    /// plain message (reserved prefixes neutralized, the system author refused). `first_seen_at`
+    /// is when the SENDING device first stored it (retention runs from it, so the copy expires
+    /// when the original does); never later than now. Returns whether it was inserted.
+    pub fn insert_transferred(&self, m: &CachedMessage, sent_at: Option<i64>, first_seen_at: i64, from: &str) -> Result<bool, CacheError> {
+        if m.author_id.as_deref() == Some(crate::SYSTEM_AUTHOR) {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO messages (message_id, scope, author_id, content, reply_to_id, is_edited, is_pinned, deleted_at, created_at, updated_at, kind, sent_at, first_seen_at, transferred_from)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, ?, ?)",
+            params![
+                m.message_id,
+                m.scope,
+                m.author_id,
+                m.content.as_deref().map(neutralize_reserved),
+                m.reply_to_id,
+                m.is_edited as i64,
+                m.deleted_at,
+                m.created_at,
+                m.updated_at,
+                sent_at,
+                first_seen_at.min(now_ms()),
+                from
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Every `channel:` and `dm:` scope with messages, and its newest message time, newest first.
+    pub fn history_scopes(&self) -> Result<Vec<(String, i64)>, CacheError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT scope, MAX(created_at) AS latest FROM messages WHERE kind = 0 AND (scope LIKE 'channel:%' OR scope LIKE 'dm:%')
+             GROUP BY scope ORDER BY latest DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Plain messages of `scope` from `since` on (ms, inclusive), newest first, strictly before
+    /// `before` (`(created_at, message_id)`; `None`: from the newest), with each row's `sent_at`
+    /// and when this device first stored it (`first_seen_at`; `created_at` if it never recorded one).
+    pub fn history_rows(&self, scope: &str, since: i64, before: Option<(i64, &str)>, limit: usize) -> Result<Vec<(CachedMessage, Option<i64>, i64)>, CacheError> {
+        let (bt, bid) = before.unwrap_or((i64::MAX, ""));
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, scope, author_id, content, reply_to_id, is_edited, is_pinned, deleted_at, created_at, updated_at, kind, sent_at, COALESCE(first_seen_at, created_at)
+             FROM messages WHERE scope = ?1 AND kind = 0 AND created_at >= ?2
+               AND (created_at < ?3 OR (created_at = ?3 AND ?4 != '' AND message_id < ?4))
+             ORDER BY created_at DESC, message_id DESC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(params![scope, since, bt, bid, limit as i64], |r| {
+            Ok((
+                CachedMessage {
+                    message_id: r.get(0)?,
+                    scope: r.get(1)?,
+                    author_id: r.get(2)?,
+                    content: r.get(3)?,
+                    reply_to_id: r.get(4)?,
+                    is_edited: r.get::<_, i64>(5)? == 1,
+                    is_pinned: r.get::<_, i64>(6)? == 1,
+                    deleted_at: r.get(7)?,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
+                    kind: r.get::<_, i64>(10)? as u8,
+                },
+                r.get::<_, Option<i64>>(11)?,
+                r.get::<_, i64>(12)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// How many plain messages `scope` holds from `since` on, and roughly their size as records.
+    pub fn history_size(&self, scope: &str, since: i64) -> Result<(u64, u64), CacheError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*), COALESCE(SUM(length(COALESCE(content, '')) + length(message_id) + 96), 0) FROM messages WHERE scope = ? AND kind = 0 AND created_at >= ?",
+            params![scope, since],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        )?)
+    }
+
+    /// The device each transferred row of `scope` among `ids` came from.
+    pub fn transferred_from(&self, scope: &str, ids: &[&str]) -> Result<std::collections::HashMap<String, String>, CacheError> {
+        let mut out = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare("SELECT transferred_from FROM messages WHERE scope = ? AND message_id = ? AND transferred_from IS NOT NULL")?;
+        for id in ids {
+            if let Some(from) = stmt.query_row(params![scope, id], |r| r.get::<_, String>(0)).optional()? {
+                out.insert(id.to_string(), from);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Does `scope` hold any transferred row? (A quick check before looking each one up.)
+    pub fn has_transferred(&self, scope: &str) -> Result<bool, CacheError> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE scope = ? AND transferred_from IS NOT NULL)", params![scope], |r| r.get::<_, i64>(0))? == 1)
     }
 
     /// One message, if cached.
@@ -429,13 +602,14 @@ impl Cache {
     /// Write the engine state and (if there is one) an outgoing message in ONE transaction:
     /// the ratchet that sealed a message is never on disk without the message, nor the message
     /// without the ratchet.
-    pub fn persist_send(&self, session_id: &str, state: &[u8], row: Option<&CachedMessage>) -> Result<(), CacheError> {
+    pub fn persist_send(&self, session_id: &str, state: &[u8], row: Option<&CachedMessage>, chain: &[(String, Option<Vec<u8>>)]) -> Result<(), CacheError> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| {
             self.session_put(session_id, state, 0)?;
             if let Some(m) = row {
                 self.insert_message_if_absent(m)?;
             }
+            self.chain_apply(chain)?;
             Ok::<_, CacheError>(())
         })();
         match result.and_then(|()| Ok(self.conn.execute_batch("COMMIT")?)) {
@@ -447,6 +621,37 @@ impl Cache {
                 Err(e)
             }
         }
+    }
+
+    /// The engine state and the channel-chain rows that changed, in ONE transaction.
+    pub fn store_state(&self, session_id: &str, state: &[u8], chain: &[(String, Option<Vec<u8>>)]) -> Result<(), CacheError> {
+        self.persist_send(session_id, state, None, chain)
+    }
+
+    /// Every channel-chain row.
+    pub fn chain_rows(&self) -> Result<Vec<(String, Vec<u8>)>, CacheError> {
+        let mut stmt = self.conn.prepare("SELECT key, value FROM chain_rows")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Apply chain-row writes (`None` deletes; the key `*` deletes every row). Inside the
+    /// caller's transaction.
+    fn chain_apply(&self, chain: &[(String, Option<Vec<u8>>)]) -> Result<(), CacheError> {
+        for (key, value) in chain {
+            match (key.as_str(), value) {
+                ("*", _) => {
+                    self.conn.execute("DELETE FROM chain_rows", [])?;
+                }
+                (_, Some(v)) => {
+                    self.conn.execute("INSERT INTO chain_rows (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![key, v])?;
+                }
+                (_, None) => {
+                    self.conn.execute("DELETE FROM chain_rows WHERE key = ?", params![key])?;
+                }
+            }
+        }
+        Ok(())
     }
 
     // ---- sent store (what the engine can send again) ----
@@ -602,6 +807,99 @@ impl Cache {
         Ok(())
     }
 
+    /// 0.58: forget everything this cache holds of one channel — its chat and aux scopes,
+    /// queued sends, what was sent there (kept for resends), the channel row, and its key-value entries ([`channel_kv_keys`], exact keys
+    /// only). One transaction: all of it or none. Refused ([`CacheError::BadChannelId`],
+    /// touching nothing) unless `channel_id` is a canonical channel id.
+    pub fn forget_channel(&self, channel_id: &str) -> Result<(), CacheError> {
+        if !canonical_channel_id(channel_id) {
+            return Err(CacheError::BadChannelId);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for scope in [format!("channel:{channel_id}"), format!("aux:{channel_id}")] {
+            tx.execute("DELETE FROM messages WHERE scope = ?", params![scope])?;
+            tx.execute("DELETE FROM outbox WHERE scope = ?", params![scope])?;
+        }
+        tx.execute("DELETE FROM channels WHERE channel_id = ?", params![channel_id])?;
+        // What this device sent there, kept to send again (`ch:<channel>:<message id>`).
+        tx.execute("DELETE FROM sent WHERE substr(key, 1, length(?1)) = ?1", params![format!("ch:{channel_id}:")])?;
+        for key in channel_kv_keys(channel_id) {
+            tx.execute("DELETE FROM kv WHERE key = ?", params![key])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 0.58 threads: the newest `limit` rows of `scope` with only what the thread index needs —
+    /// the text only of rows that carry a trailer (U+2063), so a scan never loads every long
+    /// message of a channel.
+    pub fn thread_rows(&self, scope: &str, limit: usize) -> Result<Vec<CachedMessage>, CacheError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, scope, author_id, CASE WHEN instr(content, char(8291)) > 0 THEN content END, reply_to_id, is_edited, is_pinned, deleted_at, created_at, updated_at, kind
+             FROM messages WHERE scope = ? ORDER BY created_at DESC, message_id DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![scope, limit as i64], |r| {
+            Ok(CachedMessage {
+                message_id: r.get(0)?,
+                scope: r.get(1)?,
+                author_id: r.get(2)?,
+                content: r.get(3)?,
+                reply_to_id: r.get(4)?,
+                is_edited: r.get::<_, i64>(5)? != 0,
+                is_pinned: r.get::<_, i64>(6)? != 0,
+                deleted_at: r.get(7)?,
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
+                kind: r.get::<_, i64>(10)? as u8,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// 0.58 retention: delete every row of `scope` this device first stored before
+    /// `first_seen_before` (unix ms, this device's clock), and what was sent there and kept for
+    /// resends (`sent_prefix`, e.g. `ch:<channel>:`) from before then. Returns the ids removed.
+    /// Never touches a `dm:` scope (refused, nothing done): retention covers channels only.
+    pub fn purge_first_seen_before(&self, scope: &str, sent_prefix: &str, first_seen_before: i64) -> Result<Vec<String>, CacheError> {
+        if !(scope.starts_with("channel:") || scope.starts_with("aux:")) || !sent_prefix.starts_with("ch:") {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT message_id FROM messages WHERE scope = ?1 AND first_seen_at < ?2 AND kind != ?3")?;
+            let rows = stmt.query_map(params![scope, first_seen_before, KIND_SYSTEM as i64], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        // The core's own membership and security notices stay (as with a clear).
+        tx.execute("DELETE FROM messages WHERE scope = ?1 AND first_seen_at < ?2 AND kind != ?3", params![scope, first_seen_before, KIND_SYSTEM as i64])?;
+        tx.execute("DELETE FROM sent WHERE substr(key, 1, length(?1)) = ?1 AND created_at < ?2", params![sent_prefix, first_seen_before])?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// When this device first stored a row (tests and diagnostics).
+    pub fn first_seen_at(&self, scope: &str, message_id: &str) -> Option<i64> {
+        self.conn.query_row("SELECT first_seen_at FROM messages WHERE scope = ? AND message_id = ?", params![scope, message_id], |r| r.get(0)).ok().flatten()
+    }
+
+    /// Tests only: pretend a row was first stored at `at`.
+    #[doc(hidden)]
+    pub fn set_first_seen_for_test(&self, scope: &str, message_id: &str, at: i64) {
+        self.conn.execute("UPDATE messages SET first_seen_at = ? WHERE scope = ? AND message_id = ?", params![at, scope, message_id]).expect("update");
+    }
+
+    /// Key-value entries whose key starts with `prefix` (at most `limit`).
+    pub fn kv_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<(String, String)>, CacheError> {
+        let mut stmt = self.conn.prepare("SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key LIMIT ?2")?;
+        let rows = stmt.query_map(params![prefix, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Whether anything at all is cached under `scope`.
+    pub fn scope_has_rows(&self, scope: &str) -> Result<bool, CacheError> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE scope = ?)", params![scope], |r| r.get::<_, i64>(0))? == 1)
+    }
+
     // ---- structure ----
 
     pub fn upsert_server(&self, server_id: &str, name: &str, owner_id: &str, updated_at: i64) -> Result<(), CacheError> {
@@ -683,10 +981,194 @@ mod tests {
         }
     }
 
+    /// 0.58 retention: a row's first-seen time is set once, when this device stores it (an
+    /// update never moves it), rows from before the column take the time it was added, and the
+    /// purge removes only rows of that scope first seen before the cutoff, plus what was sent
+    /// there before then. It never touches a direct conversation.
+    #[test]
+    fn retention_purges_by_first_seen_only_in_channel_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        let c = Cache::open(&path, &key(1)).unwrap();
+        let before = now_ms();
+        c.upsert_message(&msg("old", "channel:a", 1)).unwrap();
+        c.upsert_message(&msg("new", "channel:a", 2)).unwrap();
+        c.upsert_message(&msg("game", "aux:a", 3)).unwrap();
+        c.insert_message_if_absent(&msg("dm", "dm:x", 4)).unwrap();
+        c.upsert_message(&msg("other", "channel:b", 5)).unwrap();
+        let seen = c.first_seen_at("channel:a", "old").unwrap();
+        assert!(seen >= before && seen <= now_ms());
+        // An edit (same author) keeps the first-seen time.
+        c.set_first_seen_for_test("channel:a", "old", 1000);
+        c.upsert_message(&CachedMessage { content: Some("edited".into()), is_edited: true, ..msg("old", "channel:a", 1) }).unwrap();
+        assert_eq!(c.first_seen_at("channel:a", "old"), Some(1000));
+        c.set_first_seen_for_test("aux:a", "game", 1000);
+        c.set_first_seen_for_test("dm:x", "dm", 1000);
+        c.set_first_seen_for_test("channel:b", "other", 1000);
+        c.sent_put("ch:a:old", b"what was sent", 1000).unwrap();
+        c.sent_put("ch:a:new", b"what was sent", now_ms()).unwrap();
+        c.sent_put("ch:b:other", b"what was sent", 1000).unwrap();
+
+        c.insert_core_row(&CachedMessage { kind: KIND_SYSTEM, author_id: Some(crate::SYSTEM_AUTHOR.into()), ..msg("notice", "channel:a", 1) }).unwrap();
+        c.set_first_seen_for_test("channel:a", "notice", 1000);
+        assert_eq!(c.purge_first_seen_before("channel:a", "ch:a:", 2000).unwrap(), ["old".to_string()]);
+        assert!(c.message("channel:a", "notice").unwrap().is_some(), "the core's notices stay");
+        assert!(c.message("channel:a", "old").unwrap().is_none());
+        assert!(c.message("channel:a", "new").unwrap().is_some());
+        assert!(c.message("channel:b", "other").unwrap().is_some(), "another channel");
+        assert!(c.sent_get("ch:a:old").unwrap().is_none() && c.sent_get("ch:a:new").unwrap().is_some() && c.sent_get("ch:b:other").unwrap().is_some());
+        assert_eq!(c.purge_first_seen_before("aux:a", "ch:a:", 2000).unwrap(), ["game".to_string()]);
+        // Never a direct conversation, whatever is asked.
+        assert!(c.purge_first_seen_before("dm:x", "ch:a:", i64::MAX).unwrap().is_empty());
+        assert!(c.purge_first_seen_before("channel:b", "dm:", i64::MAX).unwrap().is_empty());
+        assert!(c.message("dm:x", "dm").unwrap().is_some());
+
+        // A file from before the column: its rows take the time it is opened with it.
+        drop(c);
+        let c = Cache::open(&path, &key(1)).unwrap();
+        c.conn.execute_batch("UPDATE messages SET first_seen_at = NULL").unwrap();
+        drop(c);
+        let reopened = now_ms();
+        let c = Cache::open(&path, &key(1)).unwrap();
+        assert!(c.first_seen_at("channel:a", "new").unwrap() >= reopened);
+    }
+
+    /// 0.57: a transferred row never replaces anything; a row its author's own message received
+    /// normally replaces it (either path), another author's never does, and a transferred
+    /// tombstone stays deleted; it is never a core row; the history queries skip core rows.
+    #[test]
+    fn transferred_rows_give_way_to_received_ones_and_never_replace_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Cache::open(&dir.path().join("c.db"), &key(2)).unwrap();
+        let scope = "channel:c1";
+        // An existing received row is untouched by a transfer of the same id.
+        c.upsert_message(&msg("m1", scope, 10)).unwrap();
+        let mut copy = msg("m1", scope, 10);
+        copy.content = Some("rewritten".into());
+        assert!(!c.insert_transferred(&copy, None, 10, "a1").unwrap());
+        assert_eq!(c.message(scope, "m1").unwrap().unwrap().content.as_deref(), Some("content-m1"));
+        assert!(c.transferred_from(scope, &["m1"]).unwrap().is_empty());
+        // A new transferred row is filed, marked, neutralized, and never as the system author.
+        let mut dressed = msg("m2", scope, 20);
+        dressed.content = Some(format!("{}{{}}", crate::SYSTEM_TAG));
+        assert!(c.insert_transferred(&dressed, Some(19), 20, "a1").unwrap());
+        let got = c.message(scope, "m2").unwrap().unwrap();
+        assert_eq!(got.kind, KIND_PLAIN);
+        assert!(!got.content.unwrap().starts_with(crate::SYSTEM_TAG));
+        assert_eq!(c.transferred_from(scope, &["m2", "m1"]).unwrap().get("m2").map(String::as_str), Some("a1"));
+        assert!(c.has_transferred(scope).unwrap());
+        // Retention runs from when the SENDING device first had it, never later than now.
+        assert_eq!(c.first_seen_at(scope, "m2"), Some(20));
+        assert!(c.insert_transferred(&msg("f1", "channel:f", 1), None, i64::MAX, "a1").unwrap());
+        assert!(c.first_seen_at("channel:f", "f1").unwrap() <= now_ms());
+        let mut sys = msg("m3", scope, 30);
+        sys.author_id = Some(crate::SYSTEM_AUTHOR.into());
+        assert!(!c.insert_transferred(&sys, None, 30, "a1").unwrap());
+        // Another author reusing the id takes over nothing.
+        let mut hijack = msg("m2", scope, 21);
+        hijack.author_id = Some("mallory".into());
+        hijack.content = Some("rewritten".into());
+        assert!(!c.upsert_message(&hijack).unwrap());
+        assert_ne!(c.message(scope, "m2").unwrap().unwrap().content.as_deref(), Some("rewritten"));
+        // Received later from its author: the received row wins, unmarked.
+        let mut received = msg("m2", scope, 21);
+        received.content = Some("as received".into());
+        assert!(c.upsert_message(&received).unwrap());
+        let got = c.message(scope, "m2").unwrap().unwrap();
+        assert_eq!((got.author_id.as_deref(), got.content.as_deref()), (Some("alice"), Some("as received")));
+        assert!(c.transferred_from(scope, &["m2"]).unwrap().is_empty());
+        // The insert-only path (direct messages) replaces a transferred row too, nothing else.
+        assert!(c.insert_transferred(&msg("d1", "dm:x", 5), None, 5, "a1").unwrap());
+        let mut dm = msg("d1", "dm:x", 6);
+        dm.content = Some("received dm".into());
+        assert!(c.insert_message_if_absent(&dm).unwrap());
+        assert_eq!(c.message("dm:x", "d1").unwrap().unwrap().content.as_deref(), Some("received dm"));
+        assert!(!c.insert_message_if_absent(&msg("d1", "dm:x", 7)).unwrap(), "a received row stays");
+        // On that path too: another author takes over nothing, and a tombstone stays deleted.
+        assert!(c.insert_transferred(&CachedMessage { content: None, deleted_at: Some(4), ..msg("d2", "dm:x", 5) }, None, 5, "a1").unwrap());
+        let mut other = msg("d2", "dm:x", 6);
+        other.author_id = Some("mallory".into());
+        assert!(!c.insert_message_if_absent(&other).unwrap());
+        assert!(c.insert_message_if_absent(&msg("d2", "dm:x", 6)).unwrap());
+        let d2 = c.message("dm:x", "d2").unwrap().unwrap();
+        assert!(d2.deleted_at.is_some() && d2.content.is_none(), "a resend does not bring a deleted message back");
+        // The history queries: plain rows only, by window and cursor, newest first.
+        c.insert_core_row(&CachedMessage { kind: KIND_SYSTEM, ..msg("s1", scope, 25) }).unwrap();
+        c.upsert_message(&msg("aux1", "aux:c1", 40)).unwrap();
+        let scopes = c.history_scopes().unwrap();
+        assert_eq!(scopes.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), vec![scope, "dm:x", "channel:f"]);
+        let rows = c.history_rows(scope, 0, None, 10).unwrap();
+        assert_eq!(rows.iter().map(|(m, _, _)| m.message_id.as_str()).collect::<Vec<_>>(), vec!["m2", "m1"]);
+        assert_eq!(c.history_rows(scope, 15, None, 10).unwrap().len(), 1, "the window");
+        assert_eq!(c.history_rows(scope, 0, Some((20, "m2")), 10).unwrap()[0].0.message_id, "m1", "the cursor");
+        // Same time, ids on both sides of the cursor.
+        c.upsert_message(&msg("a", "dm:y", 5)).unwrap();
+        c.upsert_message(&msg("b", "dm:y", 5)).unwrap();
+        assert_eq!(c.history_rows("dm:y", 0, Some((5, "b")), 10).unwrap().iter().map(|(m, _, _)| m.message_id.clone()).collect::<Vec<_>>(), vec!["a"]);
+    }
+
     /// Engine M1: a clear removes messages from before it and nothing else — not what came
     /// after, and never the rows the core wrote about membership and security. A deletion
     /// tombstones an existing message of the author who asked (or anyone's, for the owner),
     /// never a core row, and never creates a row.
+    #[test]
+    fn forgetting_a_channel_touches_only_its_own_rows_and_refuses_odd_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Cache::open(&dir.path().join("c.db"), &[1; 32]).unwrap();
+        let a = "3f2b8c1e-9a4d-4e6f-8b7a-0c1d2e3f4a5b";
+        // Another channel whose id shares a long prefix with a's, and unrelated keys that
+        // contain a's id as a substring.
+        let b = "3f2b8c1e-9a4d-4e6f-8b7a-0c1d2e3f4a5c";
+        let row = |scope: String, id: &str| CachedMessage {
+            message_id: id.into(),
+            scope,
+            author_id: Some("u".into()),
+            content: Some("hi".into()),
+            reply_to_id: None,
+            is_edited: false,
+            is_pinned: false,
+            deleted_at: None,
+            created_at: 1,
+            updated_at: 1,
+            kind: KIND_PLAIN,
+        };
+        for ch in [a, b] {
+            c.upsert_message(&row(format!("channel:{ch}"), "m1")).unwrap();
+            c.upsert_message(&row(format!("aux:{ch}"), "m2")).unwrap();
+            for k in channel_kv_keys(ch) {
+                c.kv_set(&k, "v").unwrap();
+            }
+        }
+        c.upsert_message(&row("dm:x".into(), "m3")).unwrap();
+        for ch in [a, b] {
+            c.sent_put(&format!("ch:{ch}:m1"), b"sent", 1).unwrap();
+        }
+        c.sent_put("dm:m1", b"sent", 1).unwrap();
+        for k in [format!("note:{a}:x"), format!("{a}suffix"), "engine-state".to_string(), format!("reactions:dm:{a}")] {
+            c.kv_set(&k, "keep").unwrap();
+        }
+        c.forget_channel(a).unwrap();
+        assert!(!c.scope_has_rows(&format!("channel:{a}")).unwrap() && !c.scope_has_rows(&format!("aux:{a}")).unwrap());
+        for k in channel_kv_keys(a) {
+            assert_eq!(c.kv_get(&k).unwrap(), None, "{k}");
+        }
+        assert_eq!(c.sent_get(&format!("ch:{a}:m1")).unwrap(), None);
+        assert!(c.sent_get(&format!("ch:{b}:m1")).unwrap().is_some() && c.sent_get("dm:m1").unwrap().is_some());
+        assert!(c.scope_has_rows(&format!("channel:{b}")).unwrap() && c.scope_has_rows(&format!("aux:{b}")).unwrap() && c.scope_has_rows("dm:x").unwrap());
+        for k in channel_kv_keys(b) {
+            assert_eq!(c.kv_get(&k).unwrap().as_deref(), Some("v"), "{k}");
+        }
+        for k in [format!("note:{a}:x"), format!("{a}suffix"), "engine-state".to_string(), format!("reactions:dm:{a}")] {
+            assert_eq!(c.kv_get(&k).unwrap().as_deref(), Some("keep"), "{k}");
+        }
+        // Non-canonical ids are refused and touch nothing.
+        for bad in ["", ":", "a", "channel", &b.to_uppercase(), &b.replace('-', ""), &format!("{b} "), "../x"] {
+            assert!(matches!(c.forget_channel(bad), Err(CacheError::BadChannelId)), "{bad:?}");
+        }
+        assert!(c.scope_has_rows(&format!("channel:{b}")).unwrap());
+        assert_eq!(c.kv_get("engine-state").unwrap().as_deref(), Some("keep"));
+    }
+
     #[test]
     fn clears_spare_system_rows_and_deletions_need_the_author() {
         let dir = tempfile::tempdir().unwrap();
@@ -739,11 +1221,41 @@ mod tests {
         assert_eq!(c.session_get("dr:bob:dev1").unwrap().as_deref(), Some(&b"opaque-ratchet-state"[..]));
     }
 
+    /// v3's chain rows go with the state in one transaction, and survive a v2 build opening the
+    /// file in between (it sets the version back and leaves the table alone).
+    #[test]
+    fn chain_rows_are_written_with_the_state_and_survive_an_older_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let c = Cache::open(&path, &key(9)).unwrap();
+        c.store_state("engine-state", b"s1", &[("a".into(), Some(b"1".to_vec())), ("b".into(), Some(b"2".to_vec()))]).unwrap();
+        c.store_state("engine-state", b"s2", &[("a".into(), None)]).unwrap();
+        assert_eq!(c.chain_rows().unwrap(), vec![("b".to_string(), b"2".to_vec())]);
+        c.store_state("engine-state", b"s3", &[("*".into(), None), ("c".into(), Some(b"3".to_vec()))]).unwrap();
+        assert_eq!(c.chain_rows().unwrap(), vec![("c".to_string(), b"3".to_vec())]);
+        // A write that fails leaves the state and the rows as they were.
+        c.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let reader = Cache::open(&path, &key(9)).unwrap();
+        reader.conn.execute_batch("BEGIN; SELECT count(*) FROM sessions;").unwrap();
+        assert!(c.store_state("engine-state", b"s4", &[("d".into(), Some(b"4".to_vec()))]).is_err());
+        reader.conn.execute_batch("COMMIT").unwrap();
+        assert_eq!(c.session_get("engine-state").unwrap().as_deref(), Some(&b"s3"[..]));
+        assert_eq!(c.chain_rows().unwrap().len(), 1);
+        drop(c);
+        // A v2 build was here.
+        reader.conn.pragma_update(None, "user_version", 2).unwrap();
+        drop(reader);
+        let c = Cache::open(&path, &key(9)).unwrap();
+        assert_eq!(c.chain_rows().unwrap(), vec![("c".to_string(), b"3".to_vec())]);
+        let v: i64 = c.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+    }
+
     #[test]
     fn a_send_is_persisted_whole_or_not_at_all_and_the_sent_store_prunes() {
         let dir = tempfile::tempdir().unwrap();
         let c = Cache::open(&dir.path().join("cache.db"), &key(8)).unwrap();
-        c.persist_send("engine-state", b"ratchet-1", Some(&msg("m1", "dm:x", 10))).unwrap();
+        c.persist_send("engine-state", b"ratchet-1", Some(&msg("m1", "dm:x", 10)), &[]).unwrap();
         assert_eq!(c.session_get("engine-state").unwrap().as_deref(), Some(&b"ratchet-1"[..]));
         assert_eq!(c.message("dm:x", "m1").unwrap().unwrap().content.as_deref(), Some("content-m1"));
         c.set_sent_at("dm:x", "m1", 7).unwrap();
@@ -764,11 +1276,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache.db");
         let c = Cache::open(&path, &key(8)).unwrap();
-        c.persist_send("engine-state", b"ratchet-1", None).unwrap();
+        c.persist_send("engine-state", b"ratchet-1", None, &[]).unwrap();
         c.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
         let reader = Cache::open(&path, &key(8)).unwrap();
         reader.conn.execute_batch("BEGIN; SELECT count(*) FROM sessions;").unwrap();
-        assert!(c.persist_send("engine-state", b"ratchet-2", Some(&msg("m1", "dm:x", 10))).is_err(), "the reader blocks the commit");
+        assert!(c.persist_send("engine-state", b"ratchet-2", Some(&msg("m1", "dm:x", 10)), &[]).is_err(), "the reader blocks the commit");
         assert!(c.conn.is_autocommit(), "no transaction is left open");
         reader.conn.execute_batch("COMMIT").unwrap();
         // Nothing of it was kept, and another connection can write at once.
@@ -776,7 +1288,7 @@ mod tests {
         assert_eq!(reader.session_get("engine-state").unwrap().as_deref(), Some(&b"ratchet-1"[..]));
         assert!(reader.message("dm:x", "m1").unwrap().is_none());
         reader.kv_set("k", "v").unwrap();
-        c.persist_send("engine-state", b"ratchet-3", None).unwrap();
+        c.persist_send("engine-state", b"ratchet-3", None, &[]).unwrap();
         assert_eq!(c.session_get("engine-state").unwrap().as_deref(), Some(&b"ratchet-3"[..]));
     }
 

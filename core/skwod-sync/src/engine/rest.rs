@@ -152,22 +152,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Rename a channel of a server we hold the space key for (the new name sealed like the
-    /// first). Needs Manage Channels (and Read) in that channel on the host.
-    pub async fn rename_channel(&self, server_id: &str, channel_id: &str, name: &str) -> Result<String, EngineError> {
-        let name = checked_label(name, "A channel name needs 1 to 100 characters, on one line.")?;
-        let sk = self.spaces.get(server_id).ok_or(EngineError::Protocol("no space key for server"))?;
-        self.api.patch(&format!("/api/channels/{}", enc(channel_id)), serde_json::json!({ "name_ciphertext": Self::seal_name(sk, &name) })).await?;
-        Ok(name)
-    }
-
-    /// Delete a channel and every message in it, for everyone. Needs Manage Channels (and Read)
-    /// in that channel on the host.
-    pub async fn delete_channel(&self, channel_id: &str) -> Result<(), EngineError> {
-        self.api.delete(&format!("/api/channels/{}", enc(channel_id))).await?;
-        Ok(())
-    }
-
     /// Delete a role.
     pub async fn delete_role(&self, role_id: &str) -> Result<(), EngineError> {
         self.api.delete(&format!("/api/roles/{}", enc(role_id))).await?;
@@ -682,8 +666,6 @@ pub const MAX_SERVER_NAME_CHARS: usize = 100;
 /// ...and in UTF-8 bytes.
 pub const MAX_SERVER_NAME_BYTES: usize = 400;
 
-/// A server name as it is stored: trimmed, 1 to `MAX_SERVER_NAME_CHARS` characters, no control
-/// characters (a newline or a direction override has no place in a sidebar label).
 /// A role or channel name: trimmed, 1 to 100 characters, one line, nothing invisible.
 pub(crate) fn checked_label(name: &str, problem: &'static str) -> Result<String, EngineError> {
     let name = name.trim();
@@ -708,6 +690,8 @@ pub(crate) fn checked_color(color: &str) -> Result<String, EngineError> {
     }
 }
 
+/// A server name as it is stored: trimmed, 1 to `MAX_SERVER_NAME_CHARS` characters, no control
+/// characters (a newline or a direction override has no place in a sidebar label).
 pub(crate) fn checked_server_name(name: &str) -> Result<String, EngineError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_SERVER_NAME_CHARS || name.len() > MAX_SERVER_NAME_BYTES {

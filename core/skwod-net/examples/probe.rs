@@ -24,19 +24,19 @@ async fn main() {
     use skwod_net::iroh_api::endpoint::presets;
     let ep = match mode.as_str() {
         // The DHT alone decides the lookup; relays allowed so a relay-only record still dials.
-        "dht-relay" => skwod_net::Endpoint::builder(presets::Minimal)
+        "dht-relay" => skwod_net::Endpoint::builder(presets::Minimal).crypto_provider(skwod_tls::provider())
             .relay_mode(skwod_net::iroh_api::endpoint::default_relay_mode())
             .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder().no_publish())
             .bind().await.expect("bind"),
         // n0 lookup, no UDP at all: what a phone on a UDP-hostile network gets.
-        "relay-only" => skwod_net::Endpoint::builder(presets::Minimal)
+        "relay-only" => skwod_net::Endpoint::builder(presets::Minimal).crypto_provider(skwod_tls::provider())
             .relay_mode(skwod_net::iroh_api::endpoint::default_relay_mode())
             .clear_ip_transports()
             .address_lookup(PkarrResolver::n0_dns())
             .bind().await.expect("bind"),
         // What a member's own configuration looks up (not an app's dial: no lease).
         _ => {
-            let mut b = skwod_net::Endpoint::builder(presets::Minimal)
+            let mut b = skwod_net::Endpoint::builder(presets::Minimal).crypto_provider(skwod_tls::provider())
                 .relay_mode(cfg.plan().relay)
                 .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder().no_publish());
             if cfg.plan().n0_dns_lookup { b = b.address_lookup(PkarrResolver::n0_dns()); }

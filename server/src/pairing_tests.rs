@@ -41,9 +41,19 @@ async fn create(app: &Router, body: &Value) -> (StatusCode, Value) {
 
 /// The new device's claim, signed by `signer` (normally its own identity key).
 async fn claim(app: &Router, id: &str, user_id: &str, offer: &str, secret: &[u8; 32], signer: &SignalStore) -> (StatusCode, Value) {
+    claim_pq(app, id, user_id, offer, secret, signer, None).await
+}
+
+/// A claim, co-signed by `pq` (the PQ key the request bound) when given.
+async fn claim_pq(app: &Router, id: &str, user_id: &str, offer: &str, secret: &[u8; 32], signer: &SignalStore, pq: Option<&skwod_crypto::pq::PqSecret>) -> (StatusCode, Value) {
     let ts = now_ms();
-    let sig = signer.sign_device_op(CLAIM_OP, user_id, id, ts as u64, &claim_payload(offer, secret)).unwrap();
-    send(app, "POST", &format!("/api/e2ee/pair-requests/{id}/claim"), None, Some(json!({ "poll_secret": b64(secret), "timestamp": ts, "signature": b64(&sig) }))).await
+    let payload = claim_payload(offer, secret);
+    let sig = signer.sign_device_op(CLAIM_OP, user_id, id, ts as u64, &payload).unwrap();
+    let mut body = json!({ "poll_secret": b64(secret), "timestamp": ts, "signature": b64(&sig) });
+    if let Some(pq) = pq {
+        body["pq_signature"] = json!(b64(&pq.cosign(&skwod_crypto::link::device_op_message(CLAIM_OP, user_id, id, ts as u64, &payload), &signer.identity_key())));
+    }
+    send(app, "POST", &format!("/api/e2ee/pair-requests/{id}/claim"), None, Some(body)).await
 }
 
 /// The existing device releases its nonce for the key it saw.
@@ -767,4 +777,45 @@ async fn a_removal_racing_a_claim_in_progress_ends_the_claims_session() {
     assert_eq!(left, 0, "the claim's session ended with its approver");
     let (denied, tracked): (i64, Option<Vec<u8>>) = sqlx::query_as("SELECT denied, session_hash FROM device_pair_requests WHERE id = $1").bind(&id).fetch_one(&state.db).await.unwrap();
     assert_eq!((denied, tracked), (1, None));
+}
+
+/// Hybrid post-quantum parts of a pair request and its approval are relayed as is.
+#[tokio::test]
+async fn a_pairing_relays_the_pq_parts_both_ways() {
+    let (_state, app) = app().await;
+    let (user_id, token) = signup(&app, "alice").await;
+    let (linker, linker_dev) = first_device(&app, &token).await;
+    let o = offer();
+    assert_eq!(register_offer(&app, &token, &linker, &user_id, "alice", &o).await, StatusCode::OK);
+    let (store, secret, mut body) = request("alice", &o);
+    let new_secret = skwod_crypto::pq::PqSecret::generate();
+    let new_pq = new_secret.public();
+    body["pq_public"] = json!(b64(new_pq.as_bytes()));
+    body["proof_v2"] = json!(b64(&[8u8; 32]));
+    let (status, created) = create(&app, &body).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["request_id"].as_str().unwrap().to_string();
+    let (_, seen) = send(&app, "GET", &format!("/api/e2ee/pair-requests/by-offer/{o}"), Some(&token), None).await;
+    assert_eq!((seen["pq_public"].as_str(), seen["proof_v2"].as_str()), (Some(b64(new_pq.as_bytes()).as_str()), Some(b64(&[8u8; 32]).as_str())));
+    assert_eq!(reveal(&app, &token, &id, &store.identity_key(), &[5u8; 32]).await.0, StatusCode::OK);
+    let linker_pq = skwod_crypto::pq::PqSecret::generate();
+    let message = skwod_crypto::link::link_message(&user_id, &store.identity_key());
+    let co = linker_pq.cosign(&message, &linker.identity_key());
+    let approval = json!({
+        "device_id": linker_dev, "signature": b64(&linker.sign_link(&user_id, &store.identity_key()).unwrap()), "approval_mac": b64(&[0u8; 32]),
+        "identity_key": b64(&store.identity_key()), "pq_signature": b64(&co), "pq_public": b64(linker_pq.public().as_bytes()), "approval_mac_v2": b64(&[9u8; 32]),
+    });
+    let (status, res) = send(&app, "POST", &format!("/api/e2ee/pair-requests/{id}/approve"), Some(&token), Some(approval)).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    // A request that bound a PQ key is claimed only with that key's co-signature too: without
+    // it, or by another key, it looks like "not yet".
+    let (status, got) = claim(&app, &id, &user_id, &o, &secret, &store).await;
+    assert_eq!((status, got["approved"].as_bool()), (StatusCode::OK, Some(false)), "{got}");
+    let (status, got) = claim_pq(&app, &id, &user_id, &o, &secret, &store, Some(&linker_pq)).await;
+    assert_eq!((status, got["approved"].as_bool()), (StatusCode::OK, Some(false)), "{got}");
+    let (status, got) = claim_pq(&app, &id, &user_id, &o, &secret, &store, Some(&new_secret)).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pq_signature"], b64(&co));
+    assert_eq!(got["pq_public"], b64(linker_pq.public().as_bytes()));
+    assert_eq!(got["approval_mac_v2"], b64(&[9u8; 32]));
 }

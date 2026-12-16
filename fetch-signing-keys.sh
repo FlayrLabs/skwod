@@ -11,7 +11,7 @@
 #
 #   SKWOD_SECRETS_URL         base URL of the Infisical instance, e.g. https://secrets.example.com
 #   SKWOD_SECRETS_WORKSPACE   the Infisical project (workspace) id
-#   SKWOD_SECRETS_PATH        the folder that holds the four secrets below
+#   SKWOD_SECRETS_PATH        the folder that holds the secrets below
 #   SKWOD_SECRETS_ENV         environment slug (default: prod)
 #   INFISICAL_TOKEN           an access token, or
 #   INFISICAL_TOKEN_FILE      a file that contains one
@@ -41,11 +41,15 @@ TOKEN="${INFISICAL_TOKEN:-}"
 if [ -z "$TOKEN" ] && [ -n "${INFISICAL_TOKEN_FILE:-}" ]; then TOKEN="$(cat "$INFISICAL_TOKEN_FILE")"; fi
 [ -n "$TOKEN" ] || { echo "✗ no access token (set INFISICAL_TOKEN or INFISICAL_TOKEN_FILE)" >&2; exit 1; }
 
-# secret name -> local path
+# secret name -> local path. A trailing "?" marks a key that may not exist in the store yet: the
+# post-quantum release key (ML-DSA-65) is made once by tools/release/pq-release-key.sh, and until
+# then its absence is reported but is not a failure. package-release.sh insists on it as soon as
+# the apps pin its public half.
 KEYS="ANDROID_RELEASE_KEYSTORE_B64:apps/android/skwod-release.keystore
 ANDROID_KEYSTORE_PROPERTIES_B64:apps/android/keystore.properties
 UPDATE_PUBLISHER_KEY_PEM_B64:apps/android/update_publisher_key.pem
-SPARKLE_PRIVATE_KEY_PEM_B64:apps/apple/sparkle_private_key.pem"
+SPARKLE_PRIVATE_KEY_PEM_B64:apps/apple/sparkle_private_key.pem
+RELEASE_MLDSA65_KEY_PEM_B64:apps/release_mldsa65_key.pem?"
 
 # The access token goes to curl in a 0600 header file, never on its command line (a process's
 # arguments are visible to every user on the machine through `ps`). `printf` is a shell builtin.
@@ -64,8 +68,13 @@ fetch() { # $1 = secret name, $2 = output file (bytes decoded from base64)
 TMP=$(mktemp); chmod 600 "$TMP"; trap 'rm -f "$TMP" "$AUTH"' EXIT
 fail=0
 while IFS=: read -r name rel; do
+  optional=0
+  case "$rel" in *\?) optional=1; rel="${rel%\?}" ;; esac
   dest="$HERE/$rel"
-  fetch "$name" "$TMP" || { echo "✗ $rel: fetch of $name failed"; fail=1; continue; }
+  if ! fetch "$name" "$TMP"; then
+    if [ "$optional" = 1 ]; then echo "– $rel: $name is not in the store yet (made once with tools/release/pq-release-key.sh)"; continue; fi
+    echo "✗ $rel: fetch of $name failed"; fail=1; continue
+  fi
   if [ -f "$dest" ] && cmp -s "$TMP" "$dest"; then
     echo "✓ $rel matches the secret store"
   elif [ "$MODE" = "--check" ]; then

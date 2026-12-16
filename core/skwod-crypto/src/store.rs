@@ -35,6 +35,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::padding;
+use crate::session_slots::Slots;
 
 type SResult<T> = Result<T, SignalProtocolError>;
 
@@ -253,6 +254,17 @@ pub struct SealedMessage {
     /// they lost their side (restored from a backup, reinstalled) and started over. Whatever we
     /// handed them over the old session — sender keys above all — they no longer hold.
     pub session_replaced: bool,
+    /// The base key (`alice_base_key`) of the session that opened this message, which need not
+    /// be the current one (libsignal leaves an archived session archived). What a post-quantum
+    /// session proof is bound to. `None` if it can't be told: treat as no known session.
+    pub base_key: Option<Vec<u8>>,
+    /// For a PreKey message: the public half of OUR Kyber prekey it was set up on (read before
+    /// a one-time key is consumed). The responder's half of a session proof's transcript.
+    pub kyber_prekey: Option<Vec<u8>>,
+    /// This message SET UP the session it opened on: none with that base key was kept here just
+    /// before. Whatever was recorded about a session of the same base key was about another one
+    /// (the base key is the sender's to choose, so it alone does not say "the same session").
+    pub session_new: bool,
 }
 
 /// A peer's identity key changed (their safety number is different now).
@@ -719,6 +731,22 @@ impl SignalStore {
         crate::link::open_bundle_with(code, user_id, linker_identity_key, &self.identity_key(), sealed, |ephemeral| self.identity_agreement(ephemeral))
     }
 
+    /// Open a v3 (hybrid) link bundle ([`crate::link::seal_bundle_v3`]) with this device's
+    /// identity key and its PQ identity `pq`.
+    pub fn open_link_bundle_v3(&self, code: &str, user_id: &str, linker_identity_key: &[u8], linker_pq_id: &[u8; 32], pq: &crate::pq::PqSecret, sealed: &[u8]) -> Option<Vec<u8>> {
+        crate::link::open_bundle_v3_with(
+            code,
+            user_id,
+            linker_identity_key,
+            &self.identity_key(),
+            linker_pq_id,
+            &pq.public().id(),
+            sealed,
+            |ephemeral| self.identity_agreement(ephemeral),
+            |ct| pq.decapsulate(ct),
+        )
+    }
+
     /// Sign `new_identity_key` as a new device of account `user_id` with our identity key (see
     /// [`crate::link`]).
     pub fn sign_link(&self, user_id: &str, new_identity_key: &[u8]) -> Result<Vec<u8>, CryptoError> {
@@ -740,6 +768,24 @@ impl SignalStore {
             .map_err(|e| CryptoError::Invalid(e.to_string()))
     }
 
+    /// Sign an owner statement with our identity key (see [`crate::link::OwnerStatement`]).
+    pub fn sign_owner_statement(&self, statement: &crate::link::OwnerStatement) -> Result<Vec<u8>, CryptoError> {
+        self.identity_key_pair()
+            .private_key()
+            .calculate_signature(&statement.message(), &mut rng())
+            .map(|s| s.to_vec())
+            .map_err(|e| CryptoError::Invalid(e.to_string()))
+    }
+
+    /// Sign a bot approval with our identity key (see [`crate::bot::BotApproval`]).
+    pub fn sign_bot_approval(&self, approval: &crate::bot::BotApproval) -> Result<Vec<u8>, CryptoError> {
+        self.identity_key_pair()
+            .private_key()
+            .calculate_signature(&approval.message(), &mut rng())
+            .map(|s| s.to_vec())
+            .map_err(|e| CryptoError::Invalid(e.to_string()))
+    }
+
     /// Sign an account-level device operation with our identity key (see [`crate::link`]).
     pub fn sign_device_op(&self, op: &str, user_id: &str, target: &str, timestamp_ms: u64, payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
         self.identity_key_pair()
@@ -747,6 +793,47 @@ impl SignalStore {
             .calculate_signature(&crate::link::device_op_message(op, user_id, target, timestamp_ms, payload), &mut rng())
             .map(|s| s.to_vec())
             .map_err(|e| CryptoError::Invalid(e.to_string()))
+    }
+
+    /// Sign one of our mailbox key records ([`crate::mailbox::key_message`]) with our identity
+    /// key. Its ML-DSA twin comes from the PQ identity ([`crate::pq::PqSecret::cosign`]).
+    pub fn sign_mailbox_key(&self, user_id: &str, record: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let m = crate::mailbox::key_message(user_id, &self.identity_key(), record);
+        self.identity_key_pair().private_key().calculate_signature(&m, &mut rng()).map(|s| s.to_vec()).map_err(|e| CryptoError::Invalid(e.to_string()))
+    }
+
+    /// The self-binding of our PQ identity to this identity key and account: both keys sign
+    /// [`crate::pq::bind_message`] (see [`crate::pq`]).
+    pub fn sign_pq_bind(&self, pq: &crate::pq::PqSecret, user_id: &str) -> Result<Vec<u8>, CryptoError> {
+        let ik = self.identity_key();
+        let m = crate::pq::bind_message(user_id, &ik, &pq.public());
+        let ec = self.identity_key_pair().private_key().calculate_signature(&m, &mut rng()).map_err(|e| CryptoError::Invalid(e.to_string()))?;
+        crate::pq::encode_bind(&ec, &pq.sign_bind(user_id, &ik)).ok_or_else(|| CryptoError::Invalid("bind".into()))
+    }
+
+    /// The base key of the CURRENT session with `peer` (libsignal's `alice_base_key`): what
+    /// identifies that exact session, whichever side started it.
+    pub fn session_base_key(&self, peer: &DeviceAddress) -> Option<Vec<u8>> {
+        let record = SessionRecord::deserialize(self.sessions.records.get(&peer.name().ok()?)?).ok()?;
+        record.alice_base_key().ok().map(|k| k.to_vec())
+    }
+
+    /// Is the session with `base` still kept for `peer`, current or archived?
+    pub fn keeps_session(&self, peer: &DeviceAddress, base: &[u8]) -> bool {
+        peer.name().ok().and_then(|n| self.sessions.records.get(&n)).and_then(|r| Slots::read(r)).is_some_and(|s| s.holds(base))
+    }
+
+    /// Every peer we hold a current session with, and that session's base key.
+    pub fn session_base_keys(&self) -> Vec<(DeviceAddress, Vec<u8>)> {
+        self.sessions
+            .records
+            .iter()
+            .filter_map(|(name, bytes)| {
+                let address = DeviceAddress::parse(name)?;
+                let record = SessionRecord::deserialize(bytes).ok()?;
+                Some((address, record.alice_base_key().ok()?.to_vec()))
+            })
+            .collect()
     }
 
     /// Drain queued "safety number changed" notices.
@@ -967,6 +1054,32 @@ impl SignalStore {
         ))?)
     }
 
+    /// [`Self::sealed_encrypt`], on the session with `base` whether it is current or archived,
+    /// leaving which session is current as it was. Only for what is ABOUT that session (a session
+    /// proof's challenge and its answer): everything else goes out on the current one.
+    pub fn sealed_encrypt_on(&mut self, peer: &DeviceAddress, base: &[u8], pinned_identity: &[u8], sender_certificate: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if self.session_base_key(peer).as_deref() == Some(base) {
+            return self.sealed_encrypt(peer, pinned_identity, sender_certificate, plaintext);
+        }
+        let name = peer.name()?;
+        let unreadable = || CryptoError::Invalid("session record".into());
+        let stored = self.sessions.records.get(&name).cloned().ok_or_else(|| CryptoError::NoSession(name.clone()))?;
+        let original = Slots::read(&stored).filter(Slots::named).ok_or_else(unreadable)?;
+        let lent = Slots::read(&stored).and_then(|s| s.with_current(base)).ok_or_else(|| CryptoError::NoSession(name.clone()))?;
+        self.sessions.records.insert(name.clone(), lent);
+        let sealed = self.sealed_encrypt(peer, pinned_identity, sender_certificate, plaintext);
+        let previous = original.current_base();
+        let back = sealed.is_ok().then(|| self.sessions.records.get(&name).and_then(|r| Slots::read(r)).and_then(|s| s.put_back(base, previous.as_deref(), &original))).flatten();
+        // Not sealed, or not put back: the record is as it was, and nothing goes out (the same
+        // message key must never seal two messages).
+        let kept = back.is_some();
+        if let Some(mut old) = self.sessions.records.insert(name, back.unwrap_or(stored)) {
+            old.zeroize();
+        }
+        let sealed = sealed?;
+        kept.then_some(sealed).ok_or_else(unreadable)
+    }
+
     /// Open the outer layer of a sealed-sender envelope addressed to us and validate the sender
     /// certificate against `trust_root`. Read-only: the store is not changed, whatever the
     /// envelope holds. See [`OpenedEnvelope`].
@@ -1121,13 +1234,27 @@ impl SignalStore {
         let local_addr = local.protocol()?;
         let fail = |e: SignalProtocolError| SealedError { sender: pinned_identity.map(|_| sender.clone()), error: e.into() };
         let mut session_replaced = false;
+        let mut kyber_prekey = None;
+        let mut session_new = false;
+        let base_key;
         let padded = if opened.prekey {
             let m = PreKeySignalMessage::try_from(opened.contents.as_slice()).map_err(fail)?;
+            // A PreKey message names its session, and opens on no other.
+            base_key = Some(m.base_key().serialize().to_vec());
             let claimed = m.identity_key().serialize();
             if &*claimed != pinned_identity.unwrap_or(&opened.identity_key) {
                 return Err(SealedError { sender: None, error: CryptoError::UntrustedIdentity(sender.name()?) });
             }
-                let before = self.session_base_key(&sender);
+            let before = self.session_base_key(&sender);
+            // (A record that can't be read: counted as new, so nothing vouches for it.)
+            session_new = !self.keeps_session(&sender, &m.base_key().serialize());
+            // Read before the decrypt: a one-time Kyber key is deleted as it is used.
+            kyber_prekey = m
+                .kyber_pre_key_id()
+                .and_then(|id| self.kyber.records.get(&u32::from(id)))
+                .and_then(|e| KyberPreKeyRecord::deserialize(&e.record).ok())
+                .and_then(|r| r.public_key().ok())
+                .map(|k| k.serialize().to_vec());
             // Only a sender the caller pinned leaves a trace in the last-resort replay memory,
             // and it is counted against that sender alone.
             self.kyber.sender_tag = pinned_identity.map(|_| sender_tag(remote.name()));
@@ -1148,17 +1275,17 @@ impl SignalStore {
             opened_message
         } else {
             let m = SignalMessage::try_from(opened.contents.as_slice()).map_err(fail)?;
-            now(signal::message_decrypt_signal(&m, &remote, &local_addr, &mut self.sessions, &mut self.identity, &mut rng())).map_err(fail)?
+            let name = sender.name()?;
+            let slots = |store: &Self| store.sessions.records.get(&name).and_then(|r| Slots::read(r));
+            let before = slots(self);
+            let plaintext = now(signal::message_decrypt_signal(&m, &remote, &local_addr, &mut self.sessions, &mut self.identity, &mut rng())).map_err(fail)?;
+            base_key = before.zip(slots(self)).and_then(|(b, a)| Slots::opened_on(&b, &a));
+            plaintext
         };
         let plaintext = padding::unpad(&padded)
             .ok_or_else(|| SealedError { sender: pinned_identity.map(|_| sender.clone()), error: CryptoError::Invalid("padding".into()) })?
             .to_vec();
-        Ok(SealedMessage { sender, plaintext, session_replaced })
-    }
-
-    fn session_base_key(&self, peer: &DeviceAddress) -> Option<Vec<u8>> {
-        let record = SessionRecord::deserialize(self.sessions.records.get(&peer.name().ok()?)?).ok()?;
-        record.alice_base_key().ok().map(<[u8]>::to_vec)
+        Ok(SealedMessage { sender, plaintext, session_replaced, base_key, kyber_prekey, session_new })
     }
 
     // ---- sender keys (channels) ----

@@ -33,6 +33,8 @@ pub struct Swept {
     pub prekeys: u64,
     pub invites: u64,
     pub blobs: u64,
+    /// Channel messages past a skwod owner's retention policy (`retention_policy.rs`).
+    pub policy_messages: u64,
 }
 
 async fn run(state: &AppState, sql: &str, cutoff: Option<i64>) -> u64 {
@@ -96,6 +98,7 @@ pub async fn sweep(state: &AppState) -> Swept {
         )
         .await,
         presence: 0,
+        policy_messages: crate::retention_policy::sweep(state).await,
     };
     run(state, "DELETE FROM join_requests WHERE status <> 'pending' AND updated_at < $1", Some(now - RESOLVED_RETENTION_MS)).await;
     run(state, "DELETE FROM abuse_reports WHERE status <> 'open' AND created_at < $1", Some(now - RESOLVED_RETENTION_MS)).await;

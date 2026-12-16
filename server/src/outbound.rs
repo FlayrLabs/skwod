@@ -7,8 +7,16 @@
 //! hand, re-validating where it leads (`music.rs`).
 
 /// A client builder that follows no redirect. The one way this server builds an HTTP client.
+///
+/// Its TLS is `skwod-tls`'s (hybrid post-quantum key exchange preferred, classical kept for
+/// services that do not offer it), handed to reqwest explicitly: left to itself, reqwest uses
+/// ring, which has no post-quantum groups. A config handed over gets no ALPN from reqwest, so it
+/// offers here what reqwest itself would (`h2`, `http/1.1`). Each call has its own TLS session
+/// store.
 pub fn client() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+    reqwest::Client::builder()
+        .use_preconfigured_tls(skwod_tls::client_config(skwod_tls::ALPN_HTTP2_AND_1))
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 #[cfg(test)]
@@ -34,6 +42,45 @@ mod tests {
         let res = http.post(format!("http://{addr}/start")).body("secret body").send().await.unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(hits.load(Ordering::SeqCst), 0, "the redirect's target was never requested");
+    }
+
+    /// Outgoing HTTPS offers the hybrid post-quantum group first, and h2 + http/1.1: a local TLS
+    /// server reads the ClientHello (and then refuses; no certificate is needed).
+    #[tokio::test]
+    async fn https_offers_the_hybrid_group_and_h2() {
+        use rustls::server::{ClientHello, ResolvesServerCert};
+        use rustls::sign::CertifiedKey;
+        type Hello = (Vec<rustls::NamedGroup>, Vec<Vec<u8>>);
+        #[derive(Debug, Default)]
+        struct Recorder(std::sync::Mutex<Option<Hello>>);
+        impl ResolvesServerCert for Recorder {
+            fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+                let groups = hello.named_groups().unwrap_or_default().to_vec();
+                let alpn = hello.alpn().map(|a| a.map(<[u8]>::to_vec).collect()).unwrap_or_default();
+                *self.0.lock().unwrap() = Some((groups, alpn));
+                None
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rec = Arc::new(Recorder::default());
+        let config = rustls::ServerConfig::builder_with_provider(skwod_tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(rec.clone());
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(tcp).await;
+        });
+        let http = super::client().no_proxy().build().unwrap();
+        assert!(http.get(format!("https://localhost:{}/", addr.port())).send().await.is_err(), "refused: no certificate");
+        server.await.unwrap();
+        let (groups, alpn) = rec.0.lock().unwrap().take().expect("a ClientHello arrived");
+        assert_eq!(groups.first(), Some(&skwod_tls::POST_QUANTUM_GROUP));
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "classical fallback offered");
+        assert_eq!(alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     }
 
     /// No other way to make a client is used in the server's code (tests may).

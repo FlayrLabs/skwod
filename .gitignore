@@ -31,6 +31,8 @@ apps/apple/sparkle_private_key.pem
 apps/android/keystore.properties
 apps/android/skwod-release.keystore
 apps/android/update_publisher_key.pem
+apps/release_mldsa65_key.pem
+apps/.mldsa65.*
 releases/
 releases-dmg/
 apps/apple/build-release/

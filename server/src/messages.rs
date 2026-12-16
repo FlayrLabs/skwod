@@ -149,7 +149,7 @@ pub(crate) async fn require_channel_write(state: &AppState, channel_id: &str, us
     }
 }
 
-async fn require_dm_participant(state: &AppState, conversation_id: &str, user_id: &str) -> Result<(), ApiError> {
+pub(crate) async fn require_dm_participant(state: &AppState, conversation_id: &str, user_id: &str) -> Result<(), ApiError> {
     let ok: i64 = sqlx::query_scalar("SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2) THEN 1 ELSE 0 END AS BIGINT)")
         .bind(conversation_id)
         .bind(user_id)
@@ -556,8 +556,12 @@ async fn delete_message(
         .await?;
     sqlx::query("DELETE FROM reactions WHERE message_id = $1").bind(&message_id).execute(&mut *tx).await?;
     let blobs = crate::blobs::unlink_message(&mut tx, &auth.user_id, &message_id).await?;
+    let was_pinned = crate::pins::unpin_deleted(&mut tx, &message_id).await?;
     tx.commit().await?;
     crate::blobs::remove_files(&state, &blobs);
+    if was_pinned {
+        crate::pins::announce_unpinned(&state, &channel_id);
+    }
     state.rt.publish(&channel_topic(&channel_id), "message_delete", json!({ "message_id": message_id, "channel_id": channel_id }));
     Ok(Json(json!({ "success": true })))
 }
@@ -746,6 +750,8 @@ async fn leave_dm(State(state): State<AppState>, auth: AuthUser, Path(conversati
         return Err(ApiError::BadRequest("only a group conversation can be left"));
     }
     sqlx::query("DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2").bind(&conversation_id).bind(&auth.user_id).execute(&state.db).await?;
+    // Whoever left is out of the conversation's call at the reconciler's next look: now.
+    state.voice_states.nudge();
     state.rt.publish(&format!("dm:{conversation_id}"), "dm_participant_left", json!({ "conversation_id": conversation_id, "user_id": auth.user_id }));
     Ok(Json(json!({ "success": true })))
 }
@@ -804,6 +810,12 @@ async fn create_dm(
     // can't reach their blocker by wrapping the DM in a 3-person group.
     for other in participants.iter().filter(|p| **p != auth.user_id) {
         if crate::safety::pair_blocked(&state, &auth.user_id, other).await? {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    // No direct messages with bots in this version (docs/BOTS.md).
+    for other in participants.iter().filter(|p| **p != auth.user_id) {
+        if crate::bots::is_bot(&state, other).await? {
             return Err(ApiError::Forbidden);
         }
     }

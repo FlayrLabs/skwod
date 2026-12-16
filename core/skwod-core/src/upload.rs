@@ -383,9 +383,17 @@ impl SkwodClient {
     /// Continue every unfinished upload (call at launch and on reconnect). Returns how many
     /// are complete afterwards. Uploads that belong to a queued message are also continued by
     /// `flush_outbox`.
+    ///
+    /// 0.57: an upload owned by a queued send that is still held back on purpose
+    /// (`queue_*_after`) is left alone: its ciphertext reaches the host only when that send goes
+    /// (`flush_outbox` uploads it then), never early on a reconnect or a launch.
     pub async fn resume_uploads(&self) -> u32 {
+        let held = self.held_upload_ids();
         let mut done = 0;
         for id in self.upload_index() {
+            if held.contains(&id) {
+                continue;
+            }
             if self.run_upload(&id).await.is_ok() {
                 done += 1;
             }

@@ -312,6 +312,12 @@ impl HostBackend for Backend {
         Box::pin(async move { room_allowed(&state, &bearer, &room, &identity).await })
     }
 
+    /// The post-quantum host proof for one connection (`pq_instance.rs`).
+    fn pq_host_proof(&self, nonce: [u8; 32], exporter: [u8; 32], host_node_id: [u8; 32]) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>> {
+        let state = self.state.clone();
+        Box::pin(async move { crate::pq_instance::host_proof(&state, nonce, exporter, host_node_id).await })
+    }
+
     fn livekit(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<LiveKitTarget>> + Send>> {
         let state = self.state.clone();
         Box::pin(async move { livekit_target(&state).await })
@@ -338,6 +344,10 @@ pub(crate) async fn voice_allowed(state: &AppState, bearer: &str) -> bool {
 pub(crate) async fn room_allowed(state: &AppState, bearer: &str, room: &str, identity: &str) -> bool {
     let user: Option<String> = crate::auth::current_session_user(state, &crate::auth::token_hash(bearer)).await;
     let Some(user) = user.filter(|u| u == identity) else { return false };
+    // A direct-message call (its prefix also starts with the rooms' one: tested first).
+    if let Some(conversation_id) = room.strip_prefix(crate::dm_calls::DM_ROOM_PREFIX) {
+        return matches!(crate::dm_calls::standing(state, conversation_id, &user).await, Ok(true));
+    }
     let Some(channel_id) = room.strip_prefix(crate::voice::ROOM_PREFIX) else { return false };
     let kind: Option<String> = sqlx::query_scalar("SELECT type FROM channels WHERE id = $1")
         .bind(channel_id)
@@ -469,8 +479,11 @@ pub fn routes() -> Router<AppState> {
 
 /// The skwod's p2p address, for building invite links in the apps. Members only.
 async fn p2p_info(State(state): State<AppState>, _auth: AuthUser) -> Result<Json<Value>, ApiError> {
+    // The post-quantum instance key id, for `q=` in share links (`pq_instance.rs`).
+    let pq_instance_id = crate::pq_instance::pq_instance(&state).await?.identity_fields().1;
     Ok(Json(match state.p2p.get() {
         Some(s) => json!({
+            "pq_instance_id": pq_instance_id,
             "enabled": true, "node_id": s.node_id, "public_fallback": s.public_fallback,
             // The home relay right now (allow-listed n0 relays only), for `&r=` in share links.
             "relay_url": home_relay(&state, s.public_fallback),

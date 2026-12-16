@@ -153,10 +153,13 @@ jobs:
           DIGEST: ${{ steps.merge.outputs.digest }}
         run: cosign sign --yes "$IMAGE@$DIGEST"
 
-      - name: Verify the way hosts do (deploy/verify-image.sh, from main)
+      # The cosign half of the hosts' check. The post-quantum statement over this digest cannot
+      # exist yet: the maintainer signs it offline after this run (tools/release/sign-image.sh)
+      # and commits it next to deploy/image.lock; hosts' full check requires it.
+      - name: Verify the cosign signature the way hosts do (deploy/verify-image.sh --cosign-only, from main)
         env:
           DIGEST: ${{ steps.merge.outputs.digest }}
-        run: deploy/verify-image.sh "$IMAGE@$DIGEST"
+        run: deploy/verify-image.sh --cosign-only "$IMAGE@$DIGEST"
 
       - name: Tag the signed image with its build number
         env:

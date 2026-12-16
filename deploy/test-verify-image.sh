@@ -35,6 +35,12 @@ lock_build="$(sed -nE 's/^build=([0-9]+)$/\1/p' "$HERE/image.lock")"
 lock_digest="$(sed -nE 's/^digest=(sha256:[0-9a-f]{64})$/\1/p' "$HERE/image.lock")"
 check "deploy/image.lock names one build and one digest" "[ -n '$lock_build' ] && [ -n '$lock_digest' ] && [ \"\$(grep -c '^build=' '$HERE/image.lock')\" = 1 ] && [ \"\$(grep -c '^digest=' '$HERE/image.lock')\" = 1 ]"
 check "the lock's image passes the digest-pin rule" "'$HERE/verify-image.sh' --format-only 'ghcr.io/flayrlabs/skwod-server@$lock_digest' >/dev/null"
+# Once the publisher's post-quantum key is published (deploy/release-pq.pub), the locked image must
+# carry its ML-DSA-65 statement (deploy/image-signatures/<build>.json, tools/release/sign-image.sh):
+# hosts' verify-image.sh refuses it otherwise. Needs OpenSSL 3.5+ then.
+if grep -v '^[[:space:]]*#' "$HERE/release-pq.pub" 2>/dev/null | grep -q '[A-Za-z0-9]'; then
+  check "the locked image has a post-quantum statement that verifies" "'$HERE/verify-image.sh' --pq-only 'ghcr.io/flayrlabs/skwod-server@$lock_digest' >/dev/null"
+fi
 check "the Unraid template names exactly the locked build" "[ \"\$(grep -c '<Repository>' '$HERE/unraid/skwod.xml')\" = 1 ] && grep -qx '  <Repository>ghcr.io/flayrlabs/skwod-server:$lock_build</Repository>' '$HERE/unraid/skwod.xml'"
 check "the Unraid template does not default to a moving tag" "! grep -Eq '<Repository>[^<]*:(latest|main)<' '$HERE/unraid/skwod.xml'"
 # Tags are build numbers (CURRENT_PROJECT_VERSION), not the app version, and not every build is

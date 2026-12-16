@@ -287,6 +287,8 @@ impl Engine {
             std::mem::take(&mut self.held_inbound).into_iter().partition(|h| h.sender.user_id == user && self.contact_device_trusted(&h.sender));
         self.held_inbound = rest;
         mine.sort_by_key(|h| h.received_at);
+        // (Read before any session was known for them: they arrived on none.)
+        self.spq.arrived_on = None;
         for h in mine {
             self.handle_content(local, h.sender, &h.plaintext, h.received_at).await;
         }

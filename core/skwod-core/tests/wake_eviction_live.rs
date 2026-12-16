@@ -33,6 +33,8 @@
 //!
 //! Skips gracefully if the server can't build.
 
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
@@ -85,8 +87,8 @@ async fn start() -> Option<Server> {
         eprintln!("SKIP: could not build skwod-server");
         return None;
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
+    let udp = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let mut child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--admin-listen", "off", "--data"])

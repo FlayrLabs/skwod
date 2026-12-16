@@ -1,0 +1,21 @@
+[package]
+name = "skwod-tls"
+description = "The one TLS setup every Skwod connection uses: rustls on aws-lc-rs, hybrid post-quantum key exchange (X25519MLKEM768) preferred, classical groups kept as fallback."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.91"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Both already in the core and server trees (iroh, reqwest, arti). Only the aws-lc-rs provider:
+# ring has no post-quantum groups.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+# Test-time Ed25519 server key (raw public key, RFC 7250): no certificate or key is committed.
+# Already in the tree as rustls's aws-lc backend.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc"] }

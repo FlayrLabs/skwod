@@ -318,7 +318,7 @@ impl Engine {
         let outbound = content(None);
         let mut row = Some(&row);
         for devices in all {
-            let delivered = self.send_content_with(&devices, &outbound, row.take()).await?;
+            let delivered = self.send_content_with(&devices, &outbound, row.take(), false).await?;
             self.owe_deliveries(message_id, devices.into_iter().filter(|d| !delivered.contains(d) && d != &local));
         }
         self.unsent = None;

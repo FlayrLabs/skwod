@@ -21,6 +21,7 @@ use crate::CoreError;
 fn net_err(e: skwod_net::NetError) -> CoreError {
     match e {
         skwod_net::NetError::Invite(_) => CoreError::Invalid { detail: e.to_string() },
+        skwod_net::NetError::HostProof => CoreError::HostKeyChanged { detail: e.to_string() },
         _ => CoreError::Engine { detail: e.to_string() },
     }
 }
@@ -48,6 +49,10 @@ pub struct P2pInvite {
     /// The host's home relay when the link was made (`&r=`, allow-listed n0 relays only). Pass it
     /// to [`p2p_connect_hinted`] so the first dial needs no lookup.
     pub relay_url: Option<String>,
+    /// The host's post-quantum instance key id (`&q=`): it pins only the dial this link makes
+    /// ([`p2p_connect_pinned`]) and is stored (`host_pq_pin_offer`, source `Invite`) only once
+    /// [`P2pSession::host_pq`] shows the host proved it.
+    pub pq_key_id: Option<String>,
 }
 
 /// Parse an invite link. Errors with `Invalid` unless it is a well-formed `skwod://join/…` link
@@ -55,7 +60,7 @@ pub struct P2pInvite {
 #[uniffi::export]
 pub fn p2p_parse_invite(link: String) -> Result<P2pInvite, CoreError> {
     let inv = Invite::parse(&link).map_err(net_err)?;
-    Ok(P2pInvite { node_id: inv.node_id.to_z32(), join_code: inv.join_code, fallback_url: inv.fallback_url, relay_url: inv.relay_url })
+    Ok(P2pInvite { node_id: inv.node_id.to_z32(), join_code: inv.join_code, fallback_url: inv.fallback_url, relay_url: inv.relay_url, pq_key_id: inv.pq_key_id })
 }
 
 /// Build an invite link from the host's node id (`GET /api/instance/p2p`) and a join code.
@@ -85,6 +90,29 @@ pub fn p2p_format_share_link(
     invite.relay_url = relay_url.as_deref().and_then(skwod_net::invite::is_allowed_relay);
     let link = invite.share_link();
     // Never hand out a link we would refuse ourselves (e.g. a code outside the charset).
+    Invite::parse(&link).map_err(net_err)?;
+    Ok(link)
+}
+
+/// [`p2p_format_share_link`] with the host's post-quantum instance key id (`pq_instance_id` in
+/// `GET /api/instance/p2p`) as `&q=`. A malformed id is an error (never silently dropped).
+#[uniffi::export]
+pub fn p2p_format_share_link_pq(
+    node_id: String,
+    join_code: Option<String>,
+    fallback_url: Option<String>,
+    relay_url: Option<String>,
+    pq_key_id: Option<String>,
+) -> Result<String, CoreError> {
+    let node = skwod_net::invite::parse_node_id(&node_id).map_err(net_err)?;
+    let mut invite = Invite::new(node, join_code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()));
+    invite.fallback_url = fallback_url.filter(|u| u.starts_with("https://"));
+    invite.relay_url = relay_url.as_deref().and_then(skwod_net::invite::is_allowed_relay);
+    invite.pq_key_id = match pq_key_id {
+        None => None,
+        Some(q) => Some(skwod_crypto::instance::parse_pq_id(q.trim()).map(|id| skwod_crypto::instance::pq_id_b32(&id)).ok_or_else(|| CoreError::Invalid { detail: "malformed post-quantum key id".into() })?),
+    };
+    let link = invite.share_link();
     Invite::parse(&link).map_err(net_err)?;
     Ok(link)
 }
@@ -184,6 +212,8 @@ pub struct P2pSession {
     /// … and the session-less pair request and its claims, which name an account, in a pool of
     /// their own (review L2).
     pairing: Arc<SealedPool>,
+    /// The post-quantum host proof every connection of this session passes (`hostpq.rs`).
+    host_pq: Option<Arc<crate::hostpq::PinnedHostCheck>>,
 }
 
 /// Build 51: the member connection behind a stable front. Every stream the front opens is opened
@@ -732,11 +762,25 @@ pub async fn p2p_connect(node_id: String, public_fallback: bool) -> Result<Arc<P
 /// [`P2P_CONNECT_TIMEOUT_SECS`] and fails with `Engine { "could not reach the host: timed out" }`.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn p2p_connect_hinted(node_id: String, public_fallback: bool, relay_url: Option<String>, routes: Option<String>) -> Result<Arc<P2pSession>, CoreError> {
+    p2p_connect_pinned(node_id, public_fallback, relay_url, routes, None).await
+}
+
+/// [`p2p_connect_hinted`] with the host's pinned post-quantum key id (`hostpq.rs`; base32 as in
+/// an invite's `q=`, or hex). Every connection of the session must pass the host proof first:
+/// with a pin, a connection without a valid proof by that key is closed before anything is
+/// sent, and this fails with `HostKeyChanged`. Without one, an older host (no proof) is allowed
+/// and reported by [`P2pSession::host_pq`] as classical; a proof that does not verify is refused.
+/// The pin latches: the first key the host proves is required on every later connection of the
+/// session, so a re-dial never accepts another key or no proof.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn p2p_connect_pinned(node_id: String, public_fallback: bool, relay_url: Option<String>, routes: Option<String>, pq_key_id: Option<String>) -> Result<Arc<P2pSession>, CoreError> {
     let node = skwod_net::invite::parse_node_id(&node_id).map_err(net_err)?;
+    let check = crate::hostpq::PinnedHostCheck::new(crate::hostpq::parse_pin(pq_key_id.as_deref())?);
     let mut cfg = NetConfig::member();
     cfg.public_fallback = public_fallback;
     cfg.routes = skwod_net::Routes::load(node, routes.as_deref());
-    connect_with(&cfg, skwod_net::invite::dial_addr(node, relay_url.as_deref(), public_fallback)).await
+    cfg.host_proof = Some(skwod_net::HostProof(check.clone()));
+    connect_checked(&cfg, skwod_net::invite::dial_addr(node, relay_url.as_deref(), public_fallback), Some(check)).await
 }
 
 /// Seconds [`p2p_connect`] may take in total before it gives up (the apps add a small margin).
@@ -748,12 +792,18 @@ pub const P2P_CONNECT_TIMEOUT_SECS: u32 = 20;
 
 /// [`p2p_connect`] with an explicit network configuration / dialing info (tests, same-machine dial).
 pub async fn connect_with(cfg: &NetConfig, host: EndpointAddr) -> Result<Arc<P2pSession>, CoreError> {
-    let permit = skwod_net::RelayPermit::new(cfg).map_err(net_err)?;
-    // The whole of it (bind, dial, proxy start, registration) is given up when relays go off.
-    permit.run(connect_permitted(cfg, host, &permit)).await.map_err(net_err)?
+    connect_checked(cfg, host, None).await
 }
 
-async fn connect_permitted(cfg: &NetConfig, host: EndpointAddr, permit: &skwod_net::RelayPermit) -> Result<Arc<P2pSession>, CoreError> {
+/// [`connect_with`], keeping the host-proof check the session reports from (`cfg.host_proof`
+/// holds the same one).
+pub(crate) async fn connect_checked(cfg: &NetConfig, host: EndpointAddr, check: Option<Arc<crate::hostpq::PinnedHostCheck>>) -> Result<Arc<P2pSession>, CoreError> {
+    let permit = skwod_net::RelayPermit::new(cfg).map_err(net_err)?;
+    // The whole of it (bind, dial, proxy start, registration) is given up when relays go off.
+    permit.run(connect_permitted(cfg, host, &permit, check)).await.map_err(net_err)?
+}
+
+async fn connect_permitted(cfg: &NetConfig, host: EndpointAddr, permit: &skwod_net::RelayPermit, check: Option<Arc<crate::hostpq::PinnedHostCheck>>) -> Result<Arc<P2pSession>, CoreError> {
     let budget = std::time::Duration::from_secs(P2P_CONNECT_TIMEOUT_SECS.into());
     let deadline = tokio::time::Instant::now() + budget;
     let member = Member::connect_within(cfg, host.clone(), budget).await.map_err(net_err)?;
@@ -796,6 +846,7 @@ async fn connect_permitted(cfg: &NetConfig, host: EndpointAddr, permit: &skwod_n
         auth: tokio::sync::Mutex::new(()),
         sealed: Arc::default(),
         pairing: Arc::default(),
+        host_pq: check,
     });
     if !permit.is_current() { return Err(relays_changed()); }
     let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
@@ -929,6 +980,17 @@ fn relays_changed() -> CoreError {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl P2pSession {
+    /// What the host's post-quantum proof showed on the latest connection (`Unchecked` for a
+    /// session made without a check). `Classical`: show "server not post-quantum". `PostQuantum`:
+    /// `key_id` is now PROVEN, and the only moment a pin is stored (`host_pq_pin_offer`, source
+    /// `Tofu`, or the source of the offered key the dial was made with).
+    pub fn host_pq(&self) -> crate::hostpq::HostPqState {
+        match &self.host_pq {
+            Some(c) => c.state(),
+            None => crate::hostpq::HostPqState { status: crate::hostpq::HostPqStatus::Unchecked, key_id: None },
+        }
+    }
+
     /// The server URL to use everywhere a `https://…` server URL was used:
     /// `http://127.0.0.1:<port>/<secret>`. Valid until [`P2pSession::close`] / app exit; it
     /// changes every launch, so persist the node id (not this URL) as the skwod's identity.

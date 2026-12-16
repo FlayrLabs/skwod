@@ -166,7 +166,7 @@ mod tests {
         assert!(c.engine.lock().await.checkpoint_for_test().is_ok());
         c.cache_lease().detach();
         assert!(c.engine.lock().await.checkpoint_for_test().is_err(), "nothing leaves");
-        assert!(!c.store_state(b"state"), "nothing is acknowledged");
+        assert!(!c.store_state(b"state", &[]), "nothing is acknowledged");
     }
 
     /// No moment with nowhere to save to: before a cache is attached (and so while one is being
@@ -176,14 +176,14 @@ mod tests {
     async fn before_a_cache_is_attached_nothing_sealed_leaves_and_nothing_read_is_acknowledged() {
         let c = client();
         assert!(c.engine.lock().await.checkpoint_for_test().is_err(), "the state sink is there from the start");
-        assert!(!c.store_state(b"state"), "not stored, so not acknowledged");
+        assert!(!c.store_state(b"state", &[]), "not stored, so not acknowledged");
         let memory = client();
         memory.allow_without_cache();
         assert!(memory.engine.lock().await.checkpoint_for_test().is_ok());
-        assert!(memory.store_state(b"state"));
+        assert!(memory.store_state(b"state", &[]));
         memory.cache_lease().detach();
         assert!(memory.engine.lock().await.checkpoint_for_test().is_err(), "detached: nothing leaves");
-        assert!(!memory.store_state(b"state"));
+        assert!(!memory.store_state(b"state", &[]));
     }
 
     #[tokio::test]

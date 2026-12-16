@@ -15,6 +15,12 @@ useDefault = true
 description = "publisher public key (not a secret)"
 regexes = ['''^4Sh3oT9eIwxDNLwUYUnZbaGm2lt0jEnBT2EYzGx5pY8=$''']
 
+# The SHA-256 of the publisher's post-quantum (ML-DSA-65) PUBLIC key, written in the comment of
+# deploy/release-pq.pub so people can compare it.
+[[allowlists]]
+description = "post-quantum publisher public key fingerprint (not a secret)"
+regexes = ['''^1ba080c2a8b07fbc0733b83c51b82028db999d413fe6535570074233975317e0$''']
+
 # Made-up test fixtures: the local-proof secret (HostReliability.swift, server basics_tests.rs),
 # two blob download tokens (basics_tests.rs) and a recovery-key format sample (Build44AccountTest.kt).
 [[allowlists]]

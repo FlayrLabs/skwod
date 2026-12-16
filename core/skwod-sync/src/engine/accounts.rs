@@ -31,6 +31,8 @@ use crate::client::ClientError;
 
 /// Tag of the accounts section in a persisted engine state / a backup.
 pub(super) const SECTION_ACCOUNTS: u8 = 0xA1;
+/// A link whose bundle is not what a post-quantum linker seals (hybrid, opening under our keys).
+pub(super) const LINK_BUNDLE_REFUSED: &str = "the other device's keys did not arrive post-quantum sealed; start again";
 /// Backup section (build 45, audit M2): the CONTACTS' removed devices
 /// (`AccountsState::contact_tombstones`). A section of its own so that `BackupExt` — postcard,
 /// not self-describing — keeps its shape and every older backup stays readable.
@@ -492,10 +494,11 @@ pub struct OutgoingRow {
 }
 
 /// Called with the engine state right after something was encrypted and BEFORE it is sent,
-/// together with the outgoing message when there is one. The application writes both in ONE
-/// transaction and returns whether that succeeded; on `false` nothing is sent. A ratchet that
-/// has advanced is therefore never ahead of what is on disk.
-pub type StateSink = Box<dyn Fn(&[u8], Option<&OutgoingRow>) -> bool + Send + Sync>;
+/// together with the outgoing message when there is one and the channel-chain rows that
+/// changed ([`super::ChainWrite`]). The application writes all of it in ONE transaction and
+/// returns whether that succeeded; on `false` nothing is sent. A ratchet that has advanced is
+/// therefore never ahead of what is on disk.
+pub type StateSink = Box<dyn Fn(&[u8], Option<&OutgoingRow>, &[super::ChainWrite]) -> bool + Send + Sync>;
 
 /// Where this install stands with the account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1003,7 +1006,12 @@ impl Engine {
     // ---- linking: the approval bundle ----
 
     /// What we hand a device we are approving, sealed for the device showing `code`.
-    pub(super) fn link_bundle_for(&mut self, code: &str, user_id: &str, new_identity: &[u8]) -> Option<String> {
+    ///
+    /// When the new device's PQ key is bound to the code (`new_pq`, checked by `pq_link_offer`)
+    /// the bundle is hybrid (v3: X25519 AND ML-KEM to that key). Without one (an older app, or
+    /// QR pairing, which carries no PQ key in this version) it is classical (v2), counted in
+    /// `classical_link_bundles`.
+    pub(super) fn link_bundle_for(&mut self, code: &str, user_id: &str, new_identity: &[u8], new_pq: Option<&skwod_crypto::pq::PqPublic>) -> Option<String> {
         if self.acct.account_key.is_none() {
             self.acct.account_key = Some(skwod_crypto::random_bytes());
             self.acct.name_uploaded = false;
@@ -1015,17 +1023,49 @@ impl Engine {
             owner_pins: self.owner_pins_to_share(),
         };
         let bytes = postcard::to_stdvec(&bundle).expect("bundle serialization is infallible");
-        // Encrypted TO the new device's identity key; the code only authenticates it.
-        skwod_crypto::link::seal_bundle(code, user_id, &self.store.identity_key(), new_identity, &bytes).map(|sealed| B64.encode(sealed))
+        // Encrypted TO the new device's identity key (and PQ key); the code only authenticates it.
+        // (`pq_link_offer` only hands over a key while our own PQ identity is readable.)
+        let own_pq = new_pq.and_then(|pq| self.pq_public().map(|own| (pq, own.id())));
+        let sealed = match own_pq {
+            Some((pq, own)) => skwod_crypto::link::seal_bundle_v3(code, user_id, &self.store.identity_key(), new_identity, &own, pq, &bytes),
+            None => {
+                self.mailbox.classical_link_bundles += 1;
+                skwod_crypto::link::seal_bundle(code, user_id, &self.store.identity_key(), new_identity, &bytes)
+            }
+        };
+        sealed.map(|sealed| B64.encode(sealed))
     }
 
     /// Take what the approving device handed us. Authenticated by the link code and bound to
     /// both identity keys, so it comes from the device the user typed the code into — the same
     /// trust the approval itself rests on.
-    pub(super) fn apply_link_bundle(&mut self, code: &str, user_id: &str, linker_identity: &[u8], sealed_b64: Option<&str>) {
-        let Some(sealed) = sealed_b64.and_then(|s| B64.decode(s).ok()) else { return };
-        let Some(bytes) = self.store.open_link_bundle(code, user_id, linker_identity, &sealed) else { return };
-        let Ok(bundle) = postcard::from_bytes::<LinkBundle>(&bytes) else { return };
+    ///
+    /// `linker_pq`: the linker's PQ key when its approval verified as post-quantum. A PQ linker
+    /// that saw our PQ key always seals hybrid (v3), so a classical (v2) bundle from it is
+    /// refused: the link stops instead of taking what anyone who broke X25519 could have read
+    /// or written. A v3 bundle is never read as v2, and a classical linker's v2 bundle is taken
+    /// as before.
+    pub(super) fn apply_link_bundle(
+        &mut self,
+        code: &str,
+        user_id: &str,
+        linker_identity: &[u8],
+        linker_pq: Option<&skwod_crypto::pq::PqPublic>,
+        sealed_b64: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let Some(sealed) = sealed_b64.and_then(|s| B64.decode(s).ok()) else { return Ok(()) };
+        let opened = match (linker_pq, skwod_crypto::link::is_bundle_v3(&sealed)) {
+            // A hybrid bundle that does not open, or one without a post-quantum approval
+            // around it, stops the link (never read any other way).
+            (Some(lpq), true) => {
+                let secret = self.pq_secret().ok_or(EngineError::Protocol(LINK_BUNDLE_REFUSED))?;
+                Some(self.store.open_link_bundle_v3(code, user_id, linker_identity, &lpq.id(), &secret, &sealed).ok_or(EngineError::Protocol(LINK_BUNDLE_REFUSED))?)
+            }
+            (Some(_), false) | (None, true) => return Err(EngineError::Protocol(LINK_BUNDLE_REFUSED)),
+            (None, false) => self.store.open_link_bundle(code, user_id, linker_identity, &sealed),
+        };
+        let Some(bytes) = opened else { return Ok(()) };
+        let Ok(bundle) = postcard::from_bytes::<LinkBundle>(&bytes) else { return Ok(()) };
         for (device, identity) in bundle.siblings.into_iter().take(16) {
             if !self.own_tombstoned(&identity) {
                 self.siblings.entry(device).or_insert(identity);
@@ -1040,6 +1080,7 @@ impl Engine {
             }
         }
         self.accept_sibling_pins(bundle.owner_pins);
+        Ok(())
     }
 
     /// Keep sending our sibling set (and the account key) to newly linked siblings until each
@@ -1514,16 +1555,17 @@ impl Engine {
     /// Persist now: something was encrypted and is about to leave. Fails the send if the
     /// application could not write it.
     pub(super) fn checkpoint(&mut self, row: Option<&OutgoingRow>) -> Result<(), EngineError> {
-        match &self.state_sink {
-            Some(sink) if !sink(&self.export_state(), row) => Err(EngineError::Protocol("could not save to this device; nothing was sent")),
-            _ => {
-                if let Some(row) = row {
-                    // On disk, not yet out: if the send now fails the application takes it back.
-                    self.unsent = Some((row.scope.clone(), row.message_id.clone()));
-                }
-                Ok(())
+        if let Some(sink) = &self.state_sink {
+            if !sink(&self.export_state(), row, &self.chain_writes()) {
+                return Err(EngineError::Protocol("could not save to this device; nothing was sent"));
             }
+            self.chain_written();
         }
+        if let Some(row) = row {
+            // On disk, not yet out: if the send now fails the application takes it back.
+            self.unsent = Some((row.scope.clone(), row.message_id.clone()));
+        }
+        Ok(())
     }
 
     /// Tests only: would something sealed now be let out?
@@ -1648,7 +1690,9 @@ impl Engine {
                 continue;
             }
             let chat = super::content::dm_message(&dm.conversation_id, &p.message_id, &dm.text, dm.sent_at, dm.reply_to.as_deref(), own.then_some(dm.peer_user_id));
-            let kind = match self.send_content(std::slice::from_ref(&p.device), &chat).await {
+            // Each message named a device that needs the latest Skwod when it was sent; a retry
+            // delivers it once that device can be confirmed again, and adds no row.
+            let kind = match self.send_content_quietly(std::slice::from_ref(&p.device), &chat).await {
                 Ok(delivered) if delivered.contains(&p.device) => {
                     done.push(i);
                     continue;
@@ -2052,6 +2096,10 @@ impl Engine {
         write_section(&mut out, SECTION_ACCOUNT_KEY, &ring.export());
         // Next version (audit L3): which devices put up bound names, and the old-name window.
         write_section(&mut out, SECTION_NAME_BINDING, &self.acct.names.export());
+        // Hybrid PQ identity and anchors (an older restore skips them: a new PQ key is made).
+        self.pq_backup_sections(&mut out);
+        // Post-quantum mailbox keys and marks (an older restore skips them).
+        self.mailbox_backup_section(&mut out);
         out
     }
 
@@ -2067,6 +2115,8 @@ impl Engine {
             self.acct.contact_tombstones = sets.into_iter().take(MAX_TOMBSTONE_CONTACTS).map(|(u, set)| (u, set.into_iter().take(MAX_CONTACT_TOMBSTONES).collect())).collect();
             self.acct.contact_tombstones_full = full;
         }
+        self.pq_apply_backup(&sections);
+        self.mailbox_apply_backup(&sections, super::now_ms());
         if let Some((_, body)) = sections.iter().find(|(t, _)| *t == super::keyhold::SECTION_KEYHOLD) {
             self.keyhold = super::keyhold::KeyHoldState::import(Some(body));
         }
@@ -2099,11 +2149,15 @@ impl Engine {
     ///   set has changed is held until verified again.
     pub(super) async fn reconfirm_restored(&mut self) {
         let pins: Vec<(String, String)> = self.expected_provisioner.iter().filter(|(s, _)| self.owner_sources.contains_key(*s)).map(|(s, o)| (s.clone(), o.clone())).collect();
+        // Fetched (and matched to the pin) for the checks below; without it they fail closed.
+        let _ = self.pq_instance_key().await;
         for (server_id, pinned_owner) in pins.into_iter().take(MAX_SERVER_ARRAY) {
             let Some(instance_key) = self.pinned_instance_key.clone() else { break };
             let Ok(v) = self.api.get(&format!("/api/servers/{}/owner-attestation", enc(&server_id))).await else { continue };
             let (Some(owner), Some(sig)) = (v["owner_id"].as_str(), v["signature"].as_str().and_then(|s| B64.decode(s).ok())) else { continue };
-            if owner != pinned_owner && skwod_crypto::instance::verify_owner_attestation(&instance_key, &server_id, owner, &sig) {
+            // A pinned post-quantum instance key must have co-signed it too (else it changes nothing).
+            let pq_ok = skwod_crypto::instance::owner_attestation_message(&server_id, owner).is_some_and(|m| self.pq_cosign_ok(&instance_key, &m, &v));
+            if owner != pinned_owner && pq_ok && skwod_crypto::instance::verify_owner_attestation(&instance_key, &server_id, owner, &sig) {
                 self.owner_sources.remove(&server_id);
                 self.notices.push(SecurityNotice { kind: "owner_changed".into(), user_id: owner.to_string(), device_id: server_id, at_ms: now_ms(), was_verified: false });
             }

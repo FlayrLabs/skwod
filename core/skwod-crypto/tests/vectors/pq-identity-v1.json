@@ -1,0 +1,49 @@
+{
+  "_doc": "Hybrid post-quantum device identity (skwod-crypto src/pq.rs). Regenerate with SKWOD_WRITE_VECTORS=1 cargo test -p skwod-crypto pq::tests::shared_vectors. ML-DSA signing is hedged in production; the co-signature here uses fixed signing randomness so it is reproducible.",
+  "bind_message_sha256": "14fdf078947b20f4556f4836cc6f22a82a7ec740dc4d9f3074f303def0489d88",
+  "chain": {
+    "h1_hex": "96f882a641bc9f408f1cfaa9d5a900e3e780a9edd0e736c90548b3ad99cdef4e"
+  },
+  "cosign": {
+    "cosign_message_sha256": "5ee010ddd081ea2b31c972ef5faa7944d345eaea76ff2bde985fc38188d70d22",
+    "message_hex": "736b776f642d6d656d6265722d617070726f76616c2d7631000000087365727665722d31000000086d656d6265722d310000000a617070726f7665722d31000000080000018bcfe56800",
+    "signature_sha256": "ca2ac452f077d1386838b438da515590dcaf8b13a8d4d379f0949f863c77227a",
+    "signing_randomness_hex": "2424242424242424242424242424242424242424242424242424242424242424"
+  },
+  "ec_identity_key_hex": "051111111111111111111111111111111111111111111111111111111111111111",
+  "kyber_batch": {
+    "leaves_hex": [
+      "8db2bd91d5f11b5c60c9409d0984206e0db538fc3cf323edadf82a868347261d",
+      "6017a32f1788daa8b725ff2d53a30555557a83eb0fe21b93042babbdc0ce0ae6",
+      "368946688a48c959ae38637da66708aad0f70b0310af04d51775fd4d98312823",
+      "1861b313533f29ff82994e56402fdad851f9f0d5de236281176dfe71c3481a4c",
+      "0755ca26fdc9357d144201591834da21d7c056d303ba459209283c04cc27a4bd"
+    ],
+    "path_of_3_hex": [
+      "368946688a48c959ae38637da66708aad0f70b0310af04d51775fd4d98312823",
+      "6b30a4af3fa43a5ce0f94815dc216e0d9a0cc079fb82903065556abbaac6414e",
+      "0755ca26fdc9357d144201591834da21d7c056d303ba459209283c04cc27a4bd"
+    ],
+    "root_hex": "fd70a15c1bae5cb9967e507297a2c1e72ffedaa8b0dce25c118f09ce6f2eb5a9"
+  },
+  "link": {
+    "code": "ABCD-EFGH-JKMN-PQRS",
+    "pair_confirm_v3": [
+      34,
+      38,
+      44,
+      24,
+      47
+    ],
+    "request_proof_v2_hex": "bb4c27878c51de2f6ec657b27c578faf29751f9ace54694a5d05a780f282f59f"
+  },
+  "pq_fingerprint": "d545 30f7 1b3f 9ba5 a57e b7d1",
+  "pq_id_hex": "5c1306f8ba237fdbfb9c7f3b1d810717a7435eaa5ce0270152785b4f45647cf1",
+  "pq_public_sha256": "fc7703be4ba1c4fd0972df0fe6bb7891f55c03cc7df76526b4e7b4cff2dc6af3",
+  "safety_number_v3": "097019413554129396100200648311206898851130043572451788978058",
+  "seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+  "session_proof": {
+    "shared_secret_hex": "0303030303030303030303030303030303030303030303030303030303030303",
+    "tag_hex": "1da9b8efca239e30090a017fca8fdbef06c1069c3e1c23341adfa2bd0e1b63b4"
+  }
+}

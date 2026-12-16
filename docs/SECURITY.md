@@ -153,6 +153,40 @@ Each of these uses audited RustCrypto / dalek crates and is small on purpose.
 | Server instance identity | Ed25519 (the key invites pin) | authenticates the *server*, and signs the sealed-sender trust root |
 | Local cache | SQLCipher | holds the libsignal store and decrypted history |
 
+## Key exchange on every connection (next version)
+
+Every TLS connection the core and the server open themselves agree their keys with the hybrid
+post-quantum group **X25519MLKEM768** (X25519 combined with ML-KEM-768) when the other end supports
+it, and fall back to a classical group (X25519, P-256, P-384) when it does not. One setup,
+`core/skwod-tls`, is used for all of them, with rustls on aws-lc-rs passed explicitly:
+
+- the p2p transport: every iroh endpoint (host, member, throwaway), and iroh's own TLS connections
+  from it (relays, the pkarr lookup);
+- the core's HTTPS client and realtime WebSocket to a host reached at an `https` address, and the
+  beacon's Nostr relays, directly or over Tor (`skwod-sync/src/outbound.rs`, which a test keeps the
+  only place that opens such connections);
+- the server's outgoing requests (`server/src/outbound.rs`: push gateway, APNs, FCM, the call
+  server's checks, music previews).
+
+The same provider is installed as the process default, so a library that builds TLS on its own
+(arti's link connections) uses it rather than ring. Tests: `two_skwod_ends_agree_on_the_hybrid_group`
+and `a_hybrid_only_server_accepts_skwod_and_refuses_a_classical_client` (skwod-tls),
+`skwod_endpoints_negotiate_the_hybrid_group` and
+`the_real_host_accepts_new_members_on_the_hybrid_group_and_old_ones_on_x25519` (skwod-net
+`tests/pq.rs`), and the ClientHello checks in both `outbound.rs` files.
+
+What this does and does not change:
+
+- **Only the key agreement.** Who the other end is is proved as before: by the host's iroh node key
+  (Ed25519) on the p2p transport, by a WebPKI certificate over `https`/`wss`. Message encryption is
+  libsignal's and unchanged.
+- **Additive.** Older apps and servers, which offer only classical groups, still connect on X25519,
+  either way round; nothing is refused for being classical.
+- **Not covered:** Tor circuit handshakes (arti's own, classical); requests the apps make
+  themselves (URLSession, OkHttp) and voice/video media; TLS a reverse proxy in front of a server
+  terminates (its own settings decide); the push gateway's connections from Cloudflare to Apple and
+  Google; third-party relays and services that do not offer the hybrid group.
+
 ## Metadata
 
 All **pairwise** traffic — direct messages, sender-key distributions, space keys, provisioning,
@@ -338,7 +372,14 @@ arrived in one paste) and a short pause in typing passes (about 700 ms), and the
 it (that link is then not fetched again for the draft). A link with a query string (`?…`, which
 can carry a one-time sign-in or reset token) is fetched automatically only when a big site's
 provider rebuilds the requests from the post's id, so the query is never sent; any other link with
-a query is fetched only when the sender taps "Add preview". A
+a query is fetched without a tap only (since build 79) when the query cannot be such a token:
+nothing is left of it once the parts that only track a share are removed (`utm_…`, `fbclid`, `si`
+and the like, which are never sent), or every name left is one known to pick a page with a
+number (`id`, `page`…), to say how to show it with a word (`lang`, `sort`…), or to be a search
+whose words don't look like a code, on an address that doesn't speak of signing
+in, confirming, unsubscribing or the like (`LinkPreviewRules.queryIsPlain`). Any other is fetched
+only when the sender taps "Add preview". The rule can't know every site: a site that puts a
+one-time code in a query named like a page number would have it used by the preview. A
 draft the app loads (kept from before, given back after a failed send) is never fetched for until
 the sender edits it; an edit of a sent message fetches nothing; nothing is fetched with the
 setting off or while a proxy is configured. Sending never waits for a fetch. The card travels
@@ -359,8 +400,10 @@ anything else, and the host never sees the link or the card.
   `Accept-Language`, no TLS session resumption or tickets (nothing links one preview to another).
 - Never through or around a proxy: with any proxy configured, Apple fetches nothing; Android
   fetches nothing and its client uses no proxy.
-- Limits: 8 seconds for the whole preview (every request, picture included); at most 512 KB of a
-  page (cut), 128 KB of a provider's JSON answer and 1 MB of picture (refused past that). The
+- Limits: 12 seconds for the whole preview (every request, picture included); a page is read to the
+  end of its head, at most 512 KB (cut), all of it parsed; at most 128 KB of a provider's JSON
+  answer and 5 MB of picture (refused past that). A link that is itself a picture shows that
+  picture under its file name. The
   picture must be JPEG, PNG, WebP or GIF (Apple also HEIC) by its own header, within a pixel cap,
   and is redrawn on the device as a small JPEG with no metadata before it goes into the message.
 
@@ -398,7 +441,7 @@ is ever asked on a provider's behalf; a provider's redirect may lead only to ano
 
 | Link | Asked, in order (stops once it has text and a picture) | Who sees the sender's IP and the post |
 |---|---|---|
-| X (`x.com`, `twitter.com`) status | `x.com/<user>/status/<id>` (the page); only if it gives no text or picture: `api.fxtwitter.com/<user>/status/<id>`; then `publish.x.com/oembed` (text only) | X; **fxtwitter, a third party** (a public, open-source service run independently of X), only when X's page gave nothing usable |
+| X (`x.com`, `twitter.com`) status | `x.com/<user>/status/<id>` (the page; a post it gives only the author's profile picture for has no picture of its own: its text is the card, and nothing more is asked); only if it gives no text or no answer about the picture: `api.fxtwitter.com/<user>/status/<id>`; then `publish.x.com/oembed` (text only) | X; **fxtwitter, a third party** (a public, open-source service run independently of X), only when X's page gave nothing usable |
 | YouTube (`youtube.com`, `youtu.be`, shorts) | `www.youtube.com/oembed?url=https://www.youtube.com/watch?v=<id>` | YouTube (Google) |
 | Reddit post (`reddit.com/r/<sub>/comments/…`; a `redd.it` or `/comments/<id>` link without its subreddit gets no preview, as neither endpoint answers for it) | `www.reddit.com/oembed` (title, author), `embed.reddit.com/…/comments/<id>/` (the picture) | Reddit |
 | Reddit share link (`reddit.com/r/…/s/…`) | one request to it; only its redirect (a post on Reddit) is used, then as above | Reddit |
@@ -594,7 +637,11 @@ that carries the contact book, the core's verifications and the avatar cache.
 - **Names and avatars (apps).** A name the user set here wins; a synced name is at most KNOWN —
   and only UNVERIFIED when it collides with someone the user knows or has unusual characters.
   Avatars: decodable, ≤ 96 KiB each, ≤ 120 KiB per payload, newer than held, clear tombstones
-  honoured. Blocks are never synced.
+  honoured. Blocks are never synced. A skwod's or server's picture also goes over when it is set
+  or learned (Apple, 0.57), because a sibling may hold no pinned owner for that skwod and then
+  rightly drops the channel message: someone else's only after its pointer was checked against
+  the owner pinned on the sending device. The picture of each other server this device is signed
+  in to is kept in the open server's own encrypted cache, for its tile; no host is told.
 - **Limits.** 120 KiB per payload, 64 payloads held, 24 shares per 10 minutes, a request answered
   at most once per 10 minutes per device; the normal sealed mailbox carries it, so the host sees
   what it sees for any sealed message.
@@ -625,7 +672,9 @@ that carries the contact book, the core's verifications and the avatar cache.
   share one AAD under the space key, so a host can swap names between objects of one space. The
   object's id is assigned by the server when it is created, after the name is sealed; binding
   needs a create-then-seal step that both apps and older builds understand, and is the
-  follow-up (renamed server names are already bound: v2 above).
+  follow-up (renamed server names are already bound: v2 above). **0.58:** channels created or
+  renamed by a 0.58 core get a bound name (see "Channel rename, channel delete and pins
+  (0.58)"); channels never renamed since, and role names, are still swappable.
 - **History is not transferred (yet).** See `docs/HISTORY-TRANSFER.md` for the design.
 - **Tracked residuals for build 51** (with history transfer):
   - **M2 — legacy server names are not bound.** A name in the creation-time (legacy) form is
@@ -705,6 +754,60 @@ entries — ids only, never text, never people.
   off there, quietly. A 0.54 client never reads or writes the slot and is unaffected.
 - **Story seen-state and the feed's "new posts" are NOT synced:** they stay in each device's
   encrypted cache (`FeedUnread`), per skwod and account.
+
+### Message history for a new device (0.57)
+
+When the user approves a new device with "Also send my message history" on (the default: the
+last 90 days, at most 200 MB; 30 days or everything as choices), the approving device sends it
+the history it holds, sealed so that only the new device can open it (`HISTORY-TRANSFER.md`,
+"As built"; `engine/history.rs`, `skwod_sync::history`, `skwod-core/src/history.rs`).
+
+- **Sealed end to end.** The approving device writes the rows it may hand over into an archive,
+  seals it in chunks under a fresh random 32-byte key (ChaCha20-Poly1305, AAD
+  `skwod/history-v1|<transfer id>|<chunk index>|<last>|<sha256 of the manifest>`), and uploads
+  the chunks as ordinary blobs. The key, the manifest and every chunk's SHA-256 travel only in a
+  sealed `HistoryOffer` over the libsignal session between the two devices. No new cryptography:
+  the AEAD is the one that seals names and backups.
+- **Bound to the pairing.** Every sealed history message is accepted only from one of our own
+  verified devices, under the identity the link chain verified, and not removed. An offer is
+  accepted only for a request the new device made itself (a newly linked device asks
+  automatically; Settings asks one device), from the device it asked, once per transfer, at the
+  current account-key epoch or later, with a manifest naming that transfer, that request, the
+  sender and this device. The automatic request is answered only by the device whose user
+  switched it on when approving, within 30 minutes, and only for the device that approval was
+  for (by its identity key); a request from Settings is always put to that device's user. At most three
+  transfers a day per sibling, one at a time.
+- **What the host learns.** The number of chunks and each one's padded size (padded to 1 MiB, or
+  64 KiB under a small per-file limit), that this account uploaded them then, and that the same
+  account, from the new device's session, downloaded and deleted them. It already knows a device
+  was added. The request, offer and status are sealed messages like any other between the
+  account's devices (each wakes the recipient like any message: the automatic request is sent at
+  most three times). It does not learn which conversations, how many messages, or anything they
+  say. The chunks carry no download token: only this account can fetch them, and the host
+  removes any it is not asked to delete within 24 hours (unfinished or unreferenced uploads).
+- **What the host can do.** Withhold, delay or delete chunks (the import stops and says so;
+  "Try again" on the approving device). It cannot swap, reorder, drop, add, truncate or replay
+  chunks unnoticed (each is pinned by the sealed digest list and its AAD; the last chunk names the
+  row count), nor make a device accept an offer it did not ask for.
+- **A transfer cannot widen what the new device sees.** Both sides leave out channels the
+  account cannot read now (asked of the host afresh), channels removed by an owner statement and
+  "Removed channel" copies, rows from people this device blocked, undecryptable placeholders,
+  game state, held messages and system rows. Deleted messages travel as tombstones.
+- **A transferred row proves nothing.** It is the approving device's statement of what it
+  decrypted, filed with `transferred_from` and shown as history: it never pins a key, approves a
+  member, confirms a channel's placement, or replaces a row the device received itself. The same
+  author's message received later replaces it (keeping a transferred deletion); nobody else's
+  message can take its place by reusing its id. It raises no notification. Rows are checked for shape (ids,
+  sizes, `MAX_TEXT`, times not in the future) and capped (200 MB sent, 20 MB per conversation,
+  256 MiB / 1024 chunks / 2 million rows accepted).
+- **Limits.** A device the user wrongly approved (the forged-QR residual above) gets the history
+  too: the switch is on the same screen as the approval, so the same decision covers it. A
+  compromised approving device holds the history anyway. While the archive is on the host, a
+  later compromise of the new device's sealed session (not of its stored state) would expose it;
+  it is deleted after the import and swept after 24 hours otherwise.
+- **Retention.** A channel row past the skwod's retention period (by when it was sent, or when the
+  sending device first had it) is neither sent nor taken, and an imported row keeps the sending
+  device's first-seen time, so it expires when the original does, not a period later.
 
 ## Key backup (opt-in)
 
@@ -795,6 +898,53 @@ request, and every filing is announced to every device. The owner completes the 
 approving it on a current device, with the PIN, or with the recovery key; an owner with none of
 the three and an attacker who keeps filing has no way back but changing the password (which ends
 the attacker's sessions).
+
+## Changing the password from the app (0.57)
+
+Profile → Encryption → Password → Change… (iPhone, iPad, Mac). The app sends the current and the
+new password through the core (`change_password`), over its usual connection to that skwod's host,
+with a proof signed by this device over the new password (`POST /api/auth/password`). Nothing
+about it is new on the host or in the core; this is the first app screen for it.
+
+- **What the host learns:** the old and the new password, in the clear inside TLS (or the p2p
+  connection), as at sign-in: the host stores only a salted hash of the new one (a PHC string). It already
+  learns the password at every sign-in.
+- **What it does:** the host checks the old password and the device proof, stores the new hash
+  and ends every OTHER session of the account (their push registrations with them); this session
+  carries on. The app says so twice (on the form and in the confirmation): the person's other
+  devices on that skwod are signed out and must sign in again. A password is per skwod; another
+  skwod's account is untouched.
+- **What it does not change:** identity keys, the recovery key, the key backup passphrase, the
+  account PIN, the messages. The form says so.
+- **Limits:** 8 to 1024 bytes (as the host counts), the new password differs from the current one
+  and is typed twice; the host allows 10 tries an hour. Failures are shown in the app's own words
+  (wrong current password, too many tries, rejected, sign-in ended, connection), never the host's
+  text. Fields are `SecureField`s with the system's password content types.
+- **The Mac that hosts the skwod:** it signs its owner in again with a login saved in the
+  keychain (`HostManager.ownerLogin`). When the instance owner changes the password from that Mac,
+  on that skwod (the local address), the saved login takes the new password; nothing else is
+  written.
+- **Tests:** `PasswordChangeTests` (form rules, byte counting, the warning's content, every
+  failure's sentence and that no host text reaches the screen).
+
+## The ban list and unbanning from the app (0.57)
+
+Skwod settings → Banned (iPhone, iPad, Mac), for people who can open Skwod settings and whom the
+host lets read the list. The core calls existing routes (`list_bans` → `GET
+/api/servers/:id/bans`, `unban_member` → `DELETE /api/servers/:id/bans/:user`); the host refuses
+both without Ban Members. No host or core change.
+
+- **What the host learns:** that this account looked at the list or lifted a ban, as for any
+  moderation call. It already holds the list.
+- **What is shown, and how far it is trusted:** the list is the host's word. Each name goes
+  through the contact book's rules (`ContactTrust`, the kick/ban dialog form, so a name the
+  directory has not confirmed says so); the reason is the moderator's text as the host stored it
+  (plain text, one line, cut at 300 characters). The screen says that the host can read ban reasons.
+- **Unbanning** asks first and says the person needs a new invite to come back; it re-admits
+  nobody and tells them nothing. A refusal (403) hides the card; other failures are shown in the
+  app's words, never the host's text.
+- **Tests:** `BanListTests` (reason shaping, a stable order that does not follow the host's,
+  the confirmation and result copy, refusals and failures).
 
 ## When a session ends, and when it does not (build 51)
 
@@ -1031,6 +1181,60 @@ tunnel, as it already does for p2p calls. It is not implemented yet. The same no
 separate, wider residual. The ICE candidates and TURN servers that the call server sends go
 straight to WebRTC, unchecked, so a malicious owner can make a member's device send STUN/TURN
 requests to addresses it chooses.
+
+### Direct-message calls and screen sharing (0.57)
+
+**Direct-message calls** (a 1:1 or group conversation of up to 10 people) run through the same
+call service as voice rooms (room `skwod-dm-<conversation id>`), with the same frame encryption.
+Each device's random per-call key travels sealed (`Content::DmVoiceKey`, its own variant, so it is
+never taken for a voice room's key) and only to:
+
+- the people this device has the conversation **bound** to (fixed at its first use here, from a
+  sealed message or the user's own send; never the host's participant list), so the host cannot
+  add a listener by adding a participant;
+- who are in the room right now (a leaver rotates the key within the 2 s poll, gap 10);
+- on the devices a direct message to them would go to: a contact whose key change is on hold here
+  gets nothing, and a 1:1 call with a held contact is refused before joining.
+
+A device accepts a DM call key only from someone the conversation is bound to. The host mints a
+token only for a current participant of a 2-to-10-person conversation; in a 1:1 also only without
+a block either way and while the two may still reach each other (the rules a direct message
+obeys). The reconciler removes anyone in a DM room who no longer qualifies (left the group, a
+block, no longer reachable) within one poll, and the p2p tunnel admits a DM room on the same rule.
+
+**What the host learns, new:** **who called whom, when, and for how long**, who joined, and
+whether camera or screen sharing was on — from the token requests, the rings (`POST
+/api/dms/:id/ring`) and the room's participants as the call service lists them. None of it is
+written to the database (memory and LiveKit's room state only), but a malicious host can log it.
+Before, it knew that a conversation exists and saw anonymous sealed deposits. Over https the call
+service also sees each participant's network address; over p2p it does not. Each participant's
+app is told who is in the conversation's call (`dm_voice_state`, on their own `user:` topic only,
+never a `server:` topic). The host still never sees media or media keys.
+
+**Rings reach only apps that can show them.** An app opts in on its session (`PUT
+/api/auth/capabilities`, `dm_calls`; carried across token rotation). DM ring events, the DM ring
+list and the call wake through the push gateway (contentless, as before) go only to sessions that
+opted in; older apps get nothing and see the caller's "Missed call" row later. The host learns
+which of an account's sessions run an app that can take DM calls (a coarse version signal it could
+already infer from the build header).
+
+**Not defended against (DM calls):** a group's member set on a device is fixed when the group
+was accepted, as for its messages, so someone who left a group stays among the people that
+device keys; a host that keeps them in the room keeps them hearing the call. Leaving a group is a
+server-side act the other devices do not authenticate (the same gap as group messages). The
+capability is kept per session, not per app build: installing an older build over the same
+signed-in session leaves `dm_calls` declared, and that build is then woken for DM rings it cannot
+show (the call screen flashes and goes). Tokens for DM rooms carry `canPublishData: false`, so
+nobody in a DM room (a participant the host added included) can send LiveKit data messages.
+
+**Screen sharing** is a track in an existing call, encrypted with the sharer's frame key like the
+camera; no key change. Room tokens name the publishable sources (`canPublishSources`: microphone,
+camera, screen share and its audio) only for a member with Speak; in a DM call everyone may speak.
+**What the host learns, new:** that a participant is sharing (the existing `screen` flag) and the
+track's bitrate; never the picture. Receiving apps draw a remote screen track only when the call
+service lists it as end-to-end encrypted, the same rule as camera video. Residual: that the
+patched Apple LiveKit build encrypts the screen-share source on the wire was checked in the SDK's
+code path (one frame cryptor per published track, whatever its source), not by capturing packets.
 
 ## Key storage
 
@@ -1323,6 +1527,79 @@ What the server can still tell about channel traffic, beyond the routing metadat
 - **Which device of the author** sealed a message or an edit (`author_device_id`; readers need
   it to pick the sender key).
 
+### Message kinds and the trailer (0.57)
+
+Both are decided **on the device, after decrypting**, and the host learns nothing new from them.
+
+- **Unknown kinds show as nothing.** An app body may start with `\u{2}skwod/<kind>|`. Until 0.57 an
+  app drew a kind it did not know as raw text (and announced it). From 0.57 the core says what a
+  body is (`message_kind`): the known kinds are an explicit list, and every other tagged body, a
+  malformed one included, is `Unknown`. The apps draw an unknown kind nowhere (the message list,
+  reply previews, search) and the core keeps it out of notifications and unread counts
+  (`message_notifies` is false for it). It stays in the conversation's cache, so the build that
+  learns the kind shows it. Risk accepted: a kind that should show but is missing from the list is
+  hidden; the list is pinned by tests in `skwod-sync`. A member's text that imitates one of the
+  core's own rows (`sys`, `undecryptable`) still has its control character stripped by the core
+  and shows as the plain text it is.
+- **The trailer.** Metadata a message carries for newer apps rides in the invisible trailer both
+  apps have written since build 44 (U+2063, then TAG characters spelling `M1{json}`), inside the
+  end-to-end encrypted text: the host can neither read nor change it. The core now reads and writes
+  it (`message_trailer`, `encode_trailer`) under one set of limits: at most 4096 TAG characters, at
+  most 50 mentions, ids bounded, every key optional, unknown keys ignored, anything malformed read
+  as absent. Mentions are shape-checked there; whether a range may replace text on screen is still
+  each app's mention-token rule. Keys: `m`, `e` (build 44), `s` (0.57, story replies). An `s` id
+  is 1 to 64 bytes of `[A-Za-z0-9._:-]`, so it can carry no markup, path or direction override.
+- **A tag is compared byte for byte.** Whether a body starts with `\u{2}skwod/` is decided on its
+  bytes, as the core decides it, never on characters: a combining mark right after the `/` or the
+  `|` would otherwise join it into another character, and the body would be drawn raw by one
+  program and treated as an unknown kind by the other (0.57 review).
+- **A conversation rings only for what it draws.** In a direct or group conversation a body the
+  conversation hides (a feed post, a story, an unknown kind) does not notify either, so a banner
+  never points at something the recipient cannot see, read or report (0.57 review).
+
+### Story replies (0.57)
+
+A reply to a story is an **ordinary 1:1 direct message** to the story's author (text, or one emoji
+from the quick reactions), sealed like any other, with the trailer key `s: {"sid", "srv"}` naming
+the story and its skwod.
+
+- **What the host learns:** that a direct message was sent, as for any direct message. Not that it
+  is a story reply, which story, or that the sender looked at the story.
+- **What the recipient trusts:** nothing of the story from the message. The `s` key is the
+  sender's word. A newer app draws "Replied to your story" with the story's picture only when its
+  own cache of that skwod's feed holds a story with that id, posted by the right person (the
+  recipient, for a reply received; the other person, for one sent), not deleted and within its
+  day. The picture is that cached story's own thumbnail, read from the device's cache without any
+  request. Otherwise it says "Replied to a story", with no picture. So a reply cannot quote a story
+  the recipient never had, nor someone else's story.
+- **Older apps** strip the trailer and show the reply's plain text. Blocks, key holds and the
+  host's rules about who may open a direct conversation apply as to any direct message.
+- **Not defended:** a recipient screenshotting or forwarding the reply; the sender learning the
+  recipient's choice of reply.
+
+### Voice notes (0.57)
+
+A voice note is an **ordinary encrypted attachment**: AAC in an MP4 container, mono, 32 kb/s,
+24 kHz, at most 15 minutes, named `Voice message.m4a`, `kind: "audio"`, with a fresh key per file,
+padded to the attachment size buckets, the key and digest inside the end-to-end encrypted message
+(channels link the blob to the message; direct messages carry a download token), as for any file.
+The descriptor gains one optional object, `voice: {"ms", "wave"}`.
+
+- **What the host learns:** that a message carries one attachment of a padded size. Not that it is
+  audio, nor that it is a voice note, nor its length. **Known gap in the first Apple build:** a
+  voice note is downloaded when it is first played, not when the message syncs (only pictures are
+  fetched at sync time so far), so the host can see roughly when each recipient first listened.
+  The design calls for the picture rule; until it is applied, this is what the host can infer.
+- **The `voice` object is hostile input.** It never makes the descriptor unreadable (a wrong shape
+  reads as empty); `ms` is clamped to 0 to 15 minutes and used only until the decoded file gives
+  the real length; `wave` is cut to 64 samples, and anything that is not base64 is no wave.
+- **On the recording device:** recording starts only from a tap, never during a call, and the
+  microphone is released on every way out. The recording is written to the app's private,
+  protected staging folder (no backup), never to the photo library or the clipboard, and is
+  removed once it has been encrypted for upload, or when the note is canceled; a launch sweeps any
+  that a crash left behind.
+- **Not defended:** a recipient recording or forwarding the audio.
+
 ### Channel messages from build 42 (wire v2) and the downgrade rule
 
 A channel message is `version byte || sender-key ciphertext`. Since build 43 (wire v3) the
@@ -1358,10 +1635,12 @@ itself went back to v2. Rows already in the local cache keep what was stored wit
 
 | Data | Kept until |
 |---|---|
-| Channel/DM message ciphertext (and any mention list stored with it), attachments (ciphertext), reactions | deleted by author/moderator, purged by a moderator, or the space/account is deleted |
+| Channel/DM message ciphertext (and any mention list stored with it), attachments (ciphertext), reactions | deleted by author/moderator, purged by a moderator, or the space/account is deleted; channel messages also when the skwod owner's retention period has passed (0.58: swept every 5 minutes, in batches) |
 | Sealed mailbox envelopes | the device acknowledges them (deleted at once from the live database; see the snapshot row below); undelivered: 30 days |
+| Post-quantum mailbox key (public record and its signatures; next version) | replaced by the device's next one (weekly), or the device re-keys or is removed |
 | Sessions (token hash) | logout, or expiry: 30 days after the last use, at most 1 year after sign-in — swept every 5 minutes. A rotated token's predecessor: 5 minutes |
 | Attachment uploads never finished, or finished and never referenced (no channel link, no download token) | 24 hours |
+| History-transfer chunks (0.57: ciphertext, no download token) | the new device deletes them after importing; otherwise 24 hours (the rule above) |
 | Push registrations / tokens (gateway credentials, raw tokens of builds ≤ 44, direct tokens) | logout, session expiry, removal of that device, account deletion, or the gateway reporting the credential or token dead. Direct tokens: at most 8 per account |
 | Presence (`status`, `last_seen_at`) | the last socket closing sets offline at once; a heartbeat older than 3 minutes is cleared by the sweep and the timestamp erased |
 | Typing indicators | never stored (relayed in memory) |
@@ -1415,6 +1694,33 @@ unsigned until they update):
   altered manifest offers no update at all. The iOS link is additionally opened only if it is
   https on `testflight.apple.com` or `apps.apple.com`.
 
+**Post-quantum signatures (ML-DSA-65).** Every signature above is Ed25519, and Apple's and
+Google's code signing and Sigstore's certificates are RSA or elliptic-curve: a quantum computer
+able to break them could forge all of them. Releases therefore carry a second signature, by a
+separate publisher key with ML-DSA-65 (FIPS 204), over the same signed statement, and that
+statement pins every download by its SHA-256. Each build that pins this key's public half
+(`pqPublisherKeyB64`; empty until the key is published, and then from the next build on) requires
+it, and treats a missing or invalid one like a missing signature:
+
+- macOS: the statement and its ML-DSA-65 signature are inside the appcast item, and pin the
+  archive's address, length, SHA-256 and the exact EdDSA signature Sparkle will check. Before
+  Sparkle downloads anything, the app verifies the ML-DSA-65 signature and refuses an item it does
+  not pin exactly. Sparkle then installs only an archive whose Ed25519 signature is that pinned
+  one; another archive with the same signature would need a second preimage of SHA-512, which a
+  quantum computer does not make practical even though it could recover the Ed25519 key.
+- iOS: the update banner and its link are read only from a manifest whose ML-DSA-65 signature
+  verifies, as well as the Ed25519 one; the Mac's "up to date" check reads the same.
+- Android: the manifest carries the same signature over the same statement (which pins the apk's
+  SHA-256); the Android app's check of it is being added by its maintainer.
+- Server images: `deploy/verify-image.sh` requires, besides cosign's signature, an ML-DSA-65
+  statement over the image digest (`deploy/image-signatures/`), once `deploy/release-pq.pub`
+  holds the key. OpenSSL 3.5 or newer checks it.
+
+What stays classical: Apple's Developer ID, notarization and App Store signing, and Android's apk
+signing, belong to Apple and Google, and Skwod cannot replace them; the post-quantum layer is
+checked in addition, by the app. Builds from before the key existed, and anything they install,
+are protected by Ed25519 only.
+
 Whoever controls the repository, GitHub's CDN or the network can therefore withhold an update, but
 cannot get one installed, cannot put text or links into the update prompt, and cannot point an
 iPhone at a look-alike beta. The Android app talks to GitHub over https only, starts every
@@ -1459,6 +1765,12 @@ host and port again on every hop.
 - Mac: `codesign -dv --verbose=2 /Applications/Skwod.app 2>&1 | grep TeamIdentifier` must say
   `NRNU83UJ68`, and `spctl --assess -vv /Applications/Skwod.app` must say "Notarized Developer
   ID". Gatekeeper alone accepts any Developer ID, so the Team ID is the check that matters.
+- Post-quantum, for releases that carry it: download that release's `manifest.json` too, and with
+  this repository's source run `tools/release/verify-manifest.sh --pub <Ed25519 publisher key>
+  --pq-pub "$(grep -v '^#' deploy/release-pq.pub)" manifest.json --check-file Skwod-<n>.dmg`
+  (or the apk). It checks both signatures and that the file's SHA-256 is the one the statement
+  signs. The Ed25519 publisher key is `4Sh3oT9eIwxDNLwUYUnZbaGm2lt0jEnBT2EYzGx5pY8=`. Needs
+  OpenSSL 3.5 or newer.
 
 **What an update check reveals.** A check is one anonymous download of a public file. It sends no
 account, device identifier, Skwod address or anything about what the app is used for — but, like
@@ -1567,6 +1879,702 @@ Each of these was possible in build 44 (the audit's High and Medium findings):
 - **Choose an unsafe instance id.** The id a server reports for itself is used only when it is
   1–64 characters of `[A-Za-z0-9-]`; anything else is replaced by a hash of it.
 
+## Channel rename, channel delete and pins (0.58)
+
+Designs: `CHANNEL-RENAME-DELETE.md`, `THREADS-PINS-REPLIES.md` ("Pinned messages"),
+`RETENTION.md` ("Owner statements"). Code: `server/src/channel_ops.rs`, `server/src/pins.rs`,
+`core/skwod-sync/src/engine/chanops.rs`, `core/skwod-core/src/channels.rs`,
+`core/skwod-crypto/src/link.rs` (`OwnerStatement`).
+
+**Rename (bound names).** Anyone the host lets through Manage Channels (the existing, server-wide
+gate) renames. The core seals `{v, name, topic, by, at}` under the space key with AAD
+`skwod/channel-name-v2|<server_id>|<channel_id>` and also writes the legacy (shared-AAD) form for
+older apps. Readers take a bound name only if it opens for exactly that server and channel, its
+`at` is not older than the newest accepted for the channel (persisted, state section `0xA9`) nor
+more than 10 minutes ahead, and it passes the name rules; once a bound name was seen for a
+channel, its legacy name is never shown again (the app shows a placeholder). New channels are
+bound right after creation (create-then-seal). Older apps read the legacy column and see renames
+as before.
+
+**Delete (owner statements).** Only the skwod's **owner** deletes a channel (the owner's decision
+for 0.58: not Administrator, not Manage Channels). The owner's device signs an owner statement
+(`"skwod-owner-statement-v1"` over `v, kind="channel-delete", server_id, object=<channel id>,
+body={"deleted_at":ms}, seq, at, device_id`, each length-prefixed) and a `delete-channel` device
+proof whose payload is exactly those signed bytes. The host refuses unless: the caller owns the
+skwod; the statement names this server and channel, is well formed, canonical and not dated
+ahead; the proof is fresh, single-use, from the session bound to the signing device; the device
+that proved is the device the statement names; the statement verifies under that device's
+registered identity key; and the channel is neither the feed channel nor the last text channel.
+It then deletes the channel (messages, reactions, attachment links, link previews, pins,
+overrides, read states, canvas and chess state cascade), removes blob files only that channel
+referred to, stores the statement (newest `seq` per server, kind and object), and announces
+`channels_changed` and `channel_deleted` to the skwod's members. A bare `DELETE` from an older
+app is refused (426), by the owner too.
+
+A device acts on the STATEMENT, never on the host's word: it fetches `GET
+/api/servers/:id/statements` (on `channel_deleted`, at launch, and at most every 30 seconds with
+the channel list) and accepts a statement only if it is signed by a device it trusts as the
+**pinned** owner's (the member-approval rule, ADR-012: itself, a verified sibling, or a
+chain-verified live device of the owner contact), has a `seq` above any accepted for it, and is not
+dated more than 10 minutes ahead. It then wipes the channel only if it has the channel
+**confirmed** in that very server (opened from the server's list, created or joined through it:
+the rule owner clears already use). The wipe removes the chat and aux scopes, queued sends, what
+this device sent there (kept for resends), the channel row, its reactions, sync cursors, clear marker and remembered name (exact keys only, in
+one transaction), its sender keys (ours and received ones), placeholders and its placement. Only a
+canonical channel id (a lowercase, hyphenated UUID, what the server mints) is ever acted on: a
+host-chosen id like `:` cannot select other rows. The wipe is queued in the persisted state and
+applied to the cache before the state that no longer lists it is stored; one that fails (no cache
+attached, a database error) stays queued, so a crash or an error repeats it rather than losing
+it. The app is then told the ids (`take_wiped_channels`) to drop what it keeps itself (drafts,
+search entries, decrypted files). Accepted statements and wiped channels persist (section `0xA8`): a channel never
+lists or pages again on that device.
+
+A channel the host stops listing **without** a statement this device accepts (an older host, a
+host that dropped it, a channel only listed and never confirmed here) leaves the channel list but
+keeps its history, offered under `removed_channels` with "Delete my copy". Invariant 8 holds: the
+host alone deletes nothing on a device.
+
+**Pins.** The host stores `(channel_id, message_id, pinned_by, pinned_at)`, at most 50 per
+channel. Every pin route needs Read Messages in that channel (the channel-permissions review
+found moderation routes without it), changing pins also needs Manage Messages there; a message is
+pinned only in its own channel and only while live; deleting a message unpins it; `pins_changed`
+goes to the channel's topic, which only its readers receive. The list carries ids and the host's
+claims, never content: an app shows a pinned message only from what it opened itself in that
+channel, or "Pinned message you can't read".
+
+**What the host learns (new).** Which message ids are pinned in each channel, by whom and when;
+the owner statement of each deleted channel (the channel id, when, which owner device signed);
+when a channel was renamed and by whom (it already saw `PATCH` requests). Not: any name, topic or
+message content. A private channel's id was already in every member's channel list, so its
+statement and `channel_deleted` reveal no more to non-readers.
+
+**What the host can still do.** Withhold a statement (devices keep their copy: delay, not
+deletion); delete a channel on its side, or stop listing it (devices keep their copy); add,
+remove or misattribute pins (integrity of the list, not of content); serve an older bound name to
+a device that never saw the newer one; drop the bound name (the device then shows no name rather
+than the legacy one). It cannot make a device delete history, replay one channel's statement for
+another, or show a name on a channel it was not sealed for.
+
+**Older apps.** They read renames in the legacy column; they cannot read statements, so a deleted
+channel vanishes from their list (the host stops listing it) and they keep their copy until they
+update; they never see pins.
+
+**Limits.** Channels never renamed or created by 0.58 keep swappable legacy names. A device that
+only listed a channel keeps its copy after the owner deletes it (by design). `by` in a bound name
+is not checked against roles. The legacy `PUT /api/messages/:id/pin` route (a separate
+`is_pinned` flag no app reads) is untouched in this change; it gains a Read check on the
+channel-access branch and should be retired or routed through the new pins after that merge.
+
+## Bots (0.57)
+
+Design and protocol: `BOTS.md`. A bot is an account of one skwod whose single libsignal device
+runs on its maker's machine (`skwod-bot`); it is an ordinary end-to-end member of the channels it
+is keyed for, and nothing more.
+
+**What the host learns.** That a bot exists, who made it, its name (always ending in `_bot`), the
+channels and permissions its maker granted (the signed approval is stored in the clear so every
+member can check it), when it last connected and from which address (the maker's machine, unless
+relayed), and when it posts, like any member (gap 1 below). Never what it reads or writes, never
+its commands or answers, and never the setup code (only a hash of it).
+
+**What the host cannot do.** Add a bot to a skwod whose owner did not sign a `bots` statement (every
+member's app checks it against the pinned owner); swap the bot's key (the creator's app checks a
+MAC under the setup code, which the host never sees, and that the directory's key for the bot's
+device is that key); widen its channels or replay an older approval (the creator's signature over
+the sorted channel list, and the highest-`seq` rule, kept even after the bot is gone); keep it
+keyed after the owner turned bots off or its maker lost a channel, left or was removed (members'
+apps re-check every gate before each send and rotate); pose as the bot's creator to the bot (a
+second MAC under the code over the creator's device key). The host's own flag that an account is a
+bot is only a hint: it never takes a member off anyone's roster.
+
+**What a bot (and so its maker) learns.** In its channels: every message, edit, deletion and
+reaction from the moment each member's app keys it (no earlier history). Outside them, from the
+skwod's space key and the member listing, as any member: every channel's and role's name and topic
+(private ones too), the skwod's name and picture, which channels are private, the member list,
+reaction emoji the host serves for its channels. Not: any message outside its channels, clear or
+deletion notices for channels it cannot read (members' apps skip it), presence or typing (the host
+never sends them to a bot), direct messages (refused both ways), voice, the feed or stories. The
+"Add a bot" screen says this before a bot is made, and every channel shows "<maker> added the bot
+<name>" before the bot's first key there.
+
+**What the host enforces on a bot.** One permission function: its approval's permissions in its
+approval's channels ∩ its maker's permissions there now ∩ Read, Send, Attach Files, Add
+Reactions; roles never count. A deny-by-default list of routes, checked for every authenticated
+request and the socket. Rate limits. Removal (by its maker, the owner, a kick or ban, its maker
+leaving or being removed, account or skwod deletion) deletes the account and its sessions.
+
+**On the maker's machine.** The bot's store and session token are encrypted under a key from a
+passphrase (Argon2id) or, opt-in, the OS keychain; files are owner-only. The bot's own program is a
+child process on pipes: no port is opened, and it never receives a key, token or passphrase.
+`skwod-bot` checks every request (scope, permissions, its own messages only, sizes, rate limits)
+before anything reaches the network. **Accepted for v1:** the program runs as the same OS user, so a
+program that goes looking can read the store, a passphrase file or the keychain item; run an
+untrusted one as another user or in a sandbox (a built-in sandbox mode is planned). A bot whose
+session ran out signs back in by answering a single-use host challenge with its device key (op
+`bot-login`), only while its approval names that key and both switches are on; a person's
+account can never use this. The skwod owner's removal of someone else's bot is an owner-signed
+`bot-removed` statement every member's device keeps, so a host cannot bring the bot back.
+
+**Residuals.** A malicious or careless maker sees what the bot sees. A stolen maker machine (with
+its passphrase or an unlocked keychain) is the bot. A dishonest host can withhold a newer, narrower
+approval or a "bots off" statement from a member's device for a while (that device keeps keying the
+bot under the newest valid records it holds), and can list a bot in a brand-new older-app member's
+first-look baseline. Members on apps from before 0.57 never key a bot or see its posts.
+
+## Threads and message retention (0.58)
+
+Designs: `THREADS-PINS-REPLIES.md` ("Threads"), `RETENTION.md`. Code:
+`server/src/retention_policy.rs`, `core/skwod-sync/src/engine/retention.rs`,
+`core/skwod-core/src/retention.rs`, `core/skwod-core/src/threads.rs`,
+`core/skwod-core/src/trailer.rs` (key `t`), `core/skwod-crypto/src/link.rs` (`retention_body`).
+
+**Threads.** A thread reply is an ordinary channel message whose trailer (inside the sender-key
+ciphertext) carries `t: <root id>`; no `ChannelBody`, `Content`, wire-version or server change.
+`t` counts only if the root is a message this device holds in the **same channel** and is not
+itself a thread reply (one level); otherwise the message is an ordinary reply, as in older apps.
+A member can attach a bogus `t`: it is checked against what this device holds and otherwise
+ignored. An edit keeps its `t`. Who is notified is decided on the device: the threads this
+account started, wrote in or chose to follow, minus the ones it unfollowed (`followed_threads`);
+follow flags and thread read markers are local, never sent, and are wiped with the channel.
+
+**Retention (owner statements).** Only the skwod's **owner** sets it (not Administrator, not
+Manage Server). The owner's device signs an owner statement (`kind="retention"`, `object=""`,
+`body={"max_age_ms":N}` in canonical form, N one of 0 (Off), 1, 7, 30, 90 or 365 days) and a
+`retention-policy` device proof over exactly those signed bytes. The host refuses unless the
+caller owns the skwod; the statement is for this skwod, well formed, canonical, one of the allowed
+periods and not dated more than 10 minutes ahead; the proof is fresh, single-use and from the
+session bound to the device the statement names; the statement verifies under that device's
+registered identity key; and its `seq` is above the stored one (409). It then stores it,
+deletes the skwod's channel messages (the feed channel included) older than the period at once
+(one bounded pass), keeps doing so on every 5-minute sweep in batches of 500 (at most 2,000
+per skwod per pass), removes blob files nothing else refers to (no other message in any skwod,
+direct message, story, feed post or download token), and announces `retention_changed` to the
+skwod's members. Direct messages are not covered.
+
+A device acts on the STATEMENT, never on the host's word. It fetches `GET
+/api/servers/:id/retention` (on `retention_changed`, when the skwod's settings open, at launch
+through `apply_retention`, and at most every 30 seconds with the channel list) and accepts it
+only if it is signed by a device it trusts as the **pinned** owner's (the member-approval rule),
+names this skwod with an empty object and a canonical allowed body, has a `seq` above the one
+accepted (persisted in section `0xA8`), and is not dated more than 10 minutes ahead. The host can
+withhold a newer policy (devices keep the older one) or stop serving it (devices keep obeying the
+newest they accepted); it cannot roll back a device past what that device accepted. Two
+consequences the owner should know (review 2026-12-08, open): withholding works in both
+directions, so after the owner turns a short period off or lengthens it, a host that withholds
+the new statement keeps devices that accepted the short one deleting by it; and the accepted
+statements are not yet carried in the key backup or the device-link bundle, so a newly linked or
+restored device has no floor and could be served an older statement the owner signed. Either way
+the period applied is one the owner did sign for that skwod, counted on the device's own clock.
+
+What a device deletes is decided by **its own** clock: each cached row records when this device
+first stored it (`first_seen_at`, a cache column; rows already present take the time the column
+was added), and a row goes once first-seen plus the period has passed, with its reactions and
+what this device sent there and kept for resends (the core's own membership and security notices
+stay). Only channels this device has **confirmed** in that skwod are purged or floored (opened
+from the skwod's list, written in, created or joined through it), never on the host's listing,
+so a host cannot file another skwod's channel under a shorter policy; a direct conversation never
+is. Known gap (review 2026-12-08): a channel a member only reads and never confirms, such as the
+feed for a member who never posts, is not purged on that device until it is confirmed; closing it
+needs an owner-signed placement of the skwod's channels. The host's
+`created_at` is used only to refuse **storing** a row that arrives already past the period
+(history paging, a late catch-up): no more than the host withholding it. Invariant 8 holds: a
+host that backdates rows cannot make a device delete what it holds. When a newly accepted policy
+changes the period, the core writes one system row (`retention_changed`, text from the device)
+into each confirmed channel of the skwod. Decrypted attachment files in the apps' caches already
+expire within 24 hours, so a 1-day policy covers them.
+
+Not defended: members who copy or screenshot before deletion; apps from before 0.58 (they keep
+their copies until they update, and the setting says so); a device can keep a copy up to one
+period longer than the host; a host keeping its own copy of the ciphertext, its snapshots and
+backups until they roll over; notifications already shown. A host can also serve a message it
+deleted again with a fresh `created_at`; the device then stores it once more for one more period
+(it is still only what that member could already read).
+
+**What the host learns (new).** The skwod's retention period, when the owner changed it and which
+owner device signed (it must, to enforce it). Threads: nothing new (it already sees each
+message's `reply_to_id`; it does not see `t`). Not: any message content.
+
+## Post-quantum device identity (next version)
+
+Every device gets a second, post-quantum identity next to its libsignal identity key: an
+ML-DSA-65 signing key (FIPS 204) and an ML-KEM-1024 key (FIPS 203), both derived from one
+32-byte seed that never leaves the device except inside its own encrypted state and key backup
+(`skwod_crypto::pq`, engine `pq.rs`). The primitives are `libcrux-ml-dsa` and `libcrux-ml-kem`,
+always through their portable implementations.
+
+- **Binding.** The device signs `"skwod-pq-bind-v1" ‖ account ‖ identity key ‖ PQ key` with BOTH
+  keys. A binding alone is not trust: it only says the holder of that identity key claims that
+  PQ key.
+- **Co-signatures.** Link signatures, member approvals, owner statements, bot approvals, the
+  signed prekey, the last-resort Kyber prekey and each batch of one-time Kyber prekeys (a Merkle
+  root, so a served one-time key carries a short path) get an ML-DSA twin over the same message
+  plus both public keys (`skwod-cosign-v1`). EC signatures are unchanged, so older apps verify
+  exactly what they did before.
+- **Anchors.** A peer's PQ key is trusted only through an anchor, never through an EC signature:
+  a v3 safety-number comparison (`Verified`), a link code that covered the key's id (`Code`), an
+  announcement inside a session that already existed when this device got its own PQ key, or
+  that this device started on a PQ-verified prekey bundle (`Session`), or first use from the
+  host (`Directory`), taken only once the bundle's co-signatures verify under it. A key first
+  seen in a host response never counts as more than `Directory`. A stronger source upgrades an
+  anchor and may replace a `Directory` one; otherwise a different key offered with a valid
+  binding for an anchored device is a mismatch (a bare id in a listing never is), and that
+  device is not used for new sessions until the user decides. A `Verified` key is replaced only
+  by comparing the v3 number again (it then covers the new key), or by a new key that arrived
+  over an existing session or a link code.
+- **No downgrade.** Once a device's key is anchored at `Session` strength or better (or it is
+  this device's own key), a record from it counts only when BOTH signatures verify. The one
+  exception is a record this device accepted on its EC signature while the signer had only a
+  first-use anchor: its hash is remembered per signer (bounded per signer; a strongly anchored
+  signer's entries are never evicted, and nothing is remembered for a signer with no anchor),
+  so state taken before enrollment is not dropped.
+  Nothing a signer says about itself relaxes this. A prekey bundle for a device that announced
+  post-quantum prekeys must carry valid PQ co-signatures on the signed prekey and on the Kyber
+  prekey served, and these flags only ever grow. A first-use anchor enforces co-signatures
+  whenever one is present. Persisted PQ state carries a magic value and a version. A section
+  that does not decode is kept byte for byte and fails closed: no record counts from a device
+  that may have been anchored (its key appears in the unreadable bytes, or it is a sibling, a
+  contact's device or a session peer), no new PQ identity is made, and new devices, identity
+  changes and key changes are refused with a clear error (`pq_status().unreadable`), until the
+  user repairs it (`pq_reset_unreadable`). It never costs the rest of the device state, and is
+  never replaced by an empty one. A backup whose PQ sections do not decode is refused before
+  anything is replaced. A link
+  approval that carries PQ fields must verify: its co-signature under the key it sends always,
+  and the code binding when present (only then is the linker anchored as `Code`; a QR pairing,
+  where the new device offered no key, anchors nothing from it).
+- **Rollout.** Additive: older apps and older hosts keep working; the apps show classical
+  devices as needing an update. An older host does not relay link co-signatures, so while this
+  device's own host has never taken its PQ key (it answered that it has no such route), an
+  EC-only link signature in a device listing still counts, but only from a linker with at most
+  a first-use anchor: a linker anchored at `Session` or stronger, and this device itself,
+  always need both halves. A host that took the key once stays a PQ host for that device, and
+  a host that refuses the key (409) is an error, never taken for an older host. Anchors are
+  one slot per device (the top of `engine/pq.rs`), and a conflicting offer lives in that slot.
+  A slot is made only for a device of this account or of a contact that is listed (or being
+  linked here), at most 16 per account, so the store is bounded by the people this device knows;
+  nothing is evicted across accounts. A device past its account's limit is not anchored and
+  messaging it fails closed. A device no longer being listed never removes trust it proved:
+  maintenance shrinks a first-use slot of such a device to a tombstone (that it had a PQ key,
+  and its flags) when the device proved something a host cannot fake (vouched for by its
+  account, or anchored from a session, a link code or a compared number; flags alone prove
+  nothing),
+  so listing it again never makes it classical. Those tombstones are never evicted; they are
+  bounded by what the account's owner signed. A host-only entry (a held device nobody vouched
+  for, never confirmed) gets no tombstone, and the oldest host-only entries of the same account
+  make room for its new devices; dropping them weakens nothing the owner signed. A slot or
+  tombstone is otherwise deleted only for a device its owner removed with a signed removal, or
+  by the user's reset (of unreadable state, or of one contact's keys; that reset keeps the
+  session, code and verified keys of devices the contact still vouches for and lists). Making
+  room is planned as a dry run and carried out only after every other check, the classical
+  verification included, has passed: a refusal never leaves a contact verified or drops a key.
+  **Accepted tradeoff:** an account whose proved slots and tombstones reach 64 gets its new
+  devices refused with a clear error. Only that account's own devices and owner can bring it
+  there, it fails closed for that contact alone, and the apps then offer "Reset this contact's
+  security keys" (`pq_reset_contact`, after a confirmation), after which that contact's devices
+  are first-use again and the safety number should be compared again. A downgrade is never the
+  answer to a full budget. Nothing the host says removes or weakens a requirement a device or
+  its owner proved: a session, code or verified slot is never pruned or shrunk, so its
+  device, listed again, still needs both halves. The anchors section moved to layout 2 (the
+  conflict inside the slot); layout 1 is migrated on load. A later build turns on the cutover (`PQ_REQUIRED`) and hosts
+  get `SKWOD_PQ_REQUIRED`, off by default.
+- **Safety numbers v3** cover each device's identity key AND PQ key (`skwod-safety:3:`); they are
+  offered once every device on both sides has a PQ key. Only a v3 comparison makes a key
+  `Verified`. While this device holds a PQ key, anchor or conflict for one of a contact's current
+  devices, the classical number never verifies them (`verify_contact` refuses), and a scanned code that matches only
+  the classical number is reported as "their app shows the older number", never as a match.
+- **Residual.** A key announced in a session that was not end-to-end with the real device when
+  this device got its PQ key still gets `Session` strength, and `Directory` anchors are trust on
+  first use.
+  Comparing the v3 safety number is the check that holds in both cases.
+- **Not yet in this version:** the KEM-based proof for sessions started by the other side, the
+  per-author hash chain and checkpoints for channel messages, and co-signatures on device
+  operations and sibling read markers. Their primitives are in `skwod_crypto::pq`.
+
+## Post-quantum server identity (next version)
+
+Each server holds an ML-DSA-65 instance key next to its Ed25519 instance key: a
+`skwod_crypto::pq::PqSecret` generated on first start and kept with the server's other secrets
+(`instance_secrets`, a versioned record; one that does not decode stops the server instead of
+being replaced). Its id (`SHA-256` of the tagged key, base32 in links) is what apps pin.
+
+- **Co-signatures.** The sealed-sender root binding, the signed address record, owner
+  attestations, the instance-owner record and origin-bound proofs carry a `pq_signature` next to
+  the Ed25519 `signature` (`skwod-cosign-v1` over the same message and the Ed25519 key). Older
+  apps ignore the field.
+- **Host proof on every p2p connection.** Before a connection carries any request, the app sends
+  a fresh nonce; the host signs `"skwod-pq-host-v1" ‖ "tls-exporter" ‖ nonce ‖ exporter ‖ node
+  id` with its ML-DSA key, where `exporter` is the TLS exporter of that QUIC connection (label
+  `EXPORTER-skwod-pq-host-v1`, the nonce as context). Both ends compute it from their own TLS
+  session, so the proof verifies only on the connection it was made on. With a key pinned for
+  the host, a connection without a valid proof by that key is closed before anything (a
+  session token included) is sent on it, re-dials and the anonymous connections alike. Without
+  a pin, a host that offers no proof (an older server) is allowed and shown as "server not
+  post-quantum"; a proof that does not verify is refused either way.
+- **https.** The apps check the post-quantum half wherever they prove an https address (a
+  host's fallback address, a moved address, address records) with the host's stored pin. A
+  classic https skwod has no post-quantum pin (none is made from an https proof alone), so its
+  check stays the Ed25519 one. Over https the post-quantum half of `/api/instance/prove` is
+  bound to the origin only (`"origin"` in the signed message), not to the TLS session: TLS ends at whatever fronts
+  the server. It proves the pinned key holder vouches for that address (a moved address, an
+  address record), not that the connection reaches it. Channel binding for https needs the
+  server to terminate TLS itself; it does not yet.
+- **Pins.** Sources, strongest first: an invite's `q=` or a v2 pairing code
+  (`skwod-pair:2:`), the skwod owner's endorsement, the first proof seen (trust on first use).
+  A pin is stored only for a key the host has proven on a connection: a key from an invite or
+  pairing code is proven on a private session that no other dial shares, joins or adopts, and
+  kept nowhere else, so a bad link cannot block a host for good. Every session the app uses for
+  a host with a stored pin must have proven that pin. A weaker source never changes a pin, and an invite or a first proof never
+  replaces a pinned key with a different one: the app blocks the host and tells the person. The
+  ways out are a confirmed "forget this host's key", or pairing again from another device, which
+  replaces the key only once the host has proven it on that pairing's connection and the pairing
+  fully succeeded (join confirmed, emoji matched, approved). A stored pin that
+  does not read blocks too. Within a session the pin latches: the first key the host proves is
+  required on every later connection of that session (re-dials included), and a different key
+  or no proof is refused. With a pin set on a workspace, the engine also requires the post-quantum
+  co-signature on the root binding, owner attestations and the instance-owner record.
+- **Cross-checks over sessions.** Each device tells the devices it holds sessions with (its
+  own and its contacts') which PQ key it pinned for the server (`HostPqKey`, sent from key
+  maintenance). A device that owns a space adds its ML-DSA co-signature of
+  `"skwod-pq-instance-endorse-v1" ‖ Ed25519 instance key ‖ key id ‖ account` (framed). A report counts only from a
+  device whose own PQ key is anchored here from a session or better, and only for this server.
+  Nothing is ever pinned from a report. The same key, endorsed by a space owner this device
+  pinned itself (not one only the server named) with a valid signature, raises the pin's
+  source to "owner". A different key blocks only when it comes from one of the account's own
+  verified devices, or with a valid endorsement of that key by such an owner: the engine accepts
+  nothing under the pin, and the app closes the host's connections and shows the changed-key
+  screen. From any other member it is a warning, shown once, and nothing is blocked. Either way
+  the person can keep the pinned key, so a report never forces a new first use: the pin and
+  everything accepted under it stay. A warning is dismissed for exactly the report shown (that
+  member, that other key), which is then not shown again; a dismissed warning never hides a
+  blocking report. A blocking report is resolved only from the confirmed block screen, for
+  exactly the report shown there, and is never suppressed: sent again, it blocks again.
+  Forgetting the key or pairing again also clears it. Reports and dismissals, like the pin, are kept with the engine state in
+  versioned sections. As with the PQ identity and anchors, a section that does not read is kept
+  byte for byte without costing the rest of the device state: the host's post-quantum checks
+  then fail closed (`pq_status().unreadable`) until the user repairs it (`pq_reset_unreadable`),
+  after which a pin stays required until the app sets its stored pin again.
+- **Address beacon.** Next to the `skwod-addr` note (unchanged, for older readers), a host can
+  publish a `skwod-addr-pq` note whose sealed content is the address and the PQ key id. Its tag
+  is in the signed event id and its content has its own AEAD label, so neither note passes for
+  the other. A reader follows the newest note, refuses a `skwod-addr-pq` note naming another key
+  than its pin, and then makes the address prove the pinned keys (both, with a PQ pin). The key
+  id in a note is never pinned.
+- **Recovery verifier.** A second recovery proof key, ML-DSA-65, is derived from the backup key
+  (`HKDF(backup_key, "skwod-recovery-auth-v2")` as the seed). Its public half is uploaded with
+  the backup, outside the device proof (older servers recompute that payload without it), and
+  signed by both recovery proof keys, so only the holder of the backup key can attach it. The
+  server keeps it on the same key row as the classical verifier. A restore sends both halves
+  over the same nonce. A PQ half that does not hold is refused. Without one, the classical
+  proof still counts unless the host sets `SKWOD_PQ_REQUIRED`, which also refuses backups
+  without the PQ verifier. An existing backup gets its PQ verifier at its next upload.
+- **Rollout.** Additive. Older apps never ask for the proof and keep working; new apps keep
+  working against older servers and show "server not post-quantum". The pairing code stays v1
+  until the cutover, because older apps refuse v2.
+- **Residual.** A member that pins on first use trusts whatever answered that first connection.
+  The invite's `q=` and the v2 pairing code remove that window for new members.
+- **Not yet in this version:** channel binding for https.
+
+## Post-quantum mailbox layer (next version)
+
+Sealed Sender v1 hides who sent an envelope behind an X25519 key agreement only, and the
+link bundle a new device receives is encrypted to its identity key with X25519 only. Both get a
+post-quantum layer (`skwod_crypto::mailbox`, engine `mailbox.rs`; `link.rs` for the bundle).
+
+- **Mailbox keys.** Every device publishes, next to its delivery key, a fresh ML-KEM-1024 key
+  (FIPS 203), generated at random (never derived from another key). The record (version, key
+  id, creation time, public key) is signed by the device's identity key and co-signed by its
+  ML-DSA identity key (`skwod-mailbox-key-v1`, the co-signature as in "Post-quantum device
+  identity"). The host takes one only from the device itself (device proof), only when it
+  already holds that device's post-quantum key, and only when both signatures verify. The
+  private half is saved before the key is published.
+- **Rotation and deletion.** A new key is published weekly. A replaced key's private half is
+  kept 31 days and then deleted from the device. The host takes a wrapped deposit only under the
+  device's current key (a wrap to a replaced one is answered "gone" and the sender looks the key
+  up again) and keeps undelivered mail for 30 days, so nothing wrapped to a replaced key is
+  still waiting once it is deleted. A device
+  that does not rotate (offline, or on a host without mailbox keys) keeps its current key.
+- **Key backup and restore.** The key backup carries the device's unexpired mailbox keys and
+  the marks below, and is uploaded again after each new key. It is sealed under the recovery
+  key with ChaCha20-Poly1305 (symmetric only, no EC). A restore takes the keys back as replaced
+  keys, so it still opens mail wrapped to them, and publishes a fresh key at once (the host
+  drops the device's key when the device moves). The trade: until the backup is next uploaded,
+  the stored backup still holds keys the device has deleted, so whoever has a copy of that
+  backup and the recovery key can unwrap envelopes recorded under them (the sender; the
+  content stays under its session). Without this, mail waiting for a lost device would be
+  dropped on the restored one with no way to tell its sender.
+- **The wrap (`skwod-pq-seal-v1`).** `magic ‖ version ‖ key id ‖ ML-KEM ciphertext ‖
+  ChaCha20-Poly1305(key = HKDF(shared secret, header, recipient, ciphertext), aad = header ‖
+  recipient device ‖ its identity key, the v1 envelope)`. It adds 1,604 bytes per envelope.
+  The recipient unwraps, then opens the v1 envelope exactly as before: ML-KEM outside, X25519
+  inside. A blob that starts with the wrap's magic is unwrapped or dropped; it is never opened
+  as an unwrapped envelope. Mail wrapped to a key the device no longer has is dropped without a
+  sender to ask again (there is none to see).
+- **When a sender wraps.** Whenever the recipient device has shown a mailbox key whose two
+  signatures verify, the EC one under the identity key this device pinned for it and the ML-DSA
+  one under the post-quantum key this device anchored for it (never under a key served with the
+  record). A device with no anchor yet (it started the session, so this device never fetched its
+  bundle) has its post-quantum key anchored from the host's directory when a record for it
+  arrives, checked against its EC binding. That anchor protects against recording now and
+  decrypting later; against a host that can forge EC signatures in real time it is only as good
+  as EC, until a stronger anchor (link code, verification) replaces it. From then on that device is marked, by identity key, in this device's encrypted state:
+  every envelope to it is wrapped. A host that stops listing the key, serves an older one, one
+  co-signed by another key or an EC-only one changes nothing (the recorded key is used). If the
+  recorded key stops verifying (its device's post-quantum anchor changed), or the lookup fails
+  (an error rather than an answer) while no key is recorded, the send fails; it never falls back
+  to an unwrapped envelope. "No such route" and "not served to you" count as "none".
+  This failure is never silent. When a message skips a device because its recorded key can't
+  be confirmed, or because the host refuses that key and has no newer one (for example, the
+  device was restored onto an older app), the sender sees it in the conversation, with the
+  device named: "This device of Name's needs the latest Skwod. Your message was not sent to it."
+  A message that reached no device fails at once, without silent retries. A message that reached
+  other devices stays owed to this one, like any undelivered device: it arrives if the device
+  shows a key that verifies again. Those retries add no further rows. When this device's own
+  stored section is unreadable, the send fails with a different reason (this device needs its
+  repair) and no other device is blamed.
+  A device that never showed a valid key (an older app, a device whose post-quantum key this
+  device has not anchored, or an older host) gets unwrapped envelopes, as before. Marks are never
+  evicted while their device is one this device sends to; the state section is versioned, and a
+  section that does not decode is kept aside byte for byte (as the post-quantum sections are):
+  until the user's repair, no device that may be marked is sent to and no new key is published.
+- **Host side.** Deposits stay credential-free and the mailbox stores the wrapped blob as it
+  stores any envelope. During the rollout wrapped and unwrapped deposits are both accepted.
+  `SKWOD_PQ_SEAL_REQUIRED=1` (off by default) refuses, with 426, an unwrapped deposit for a device
+  that has published a mailbox key; devices without one still receive unwrapped mail. A device
+  that moves to a new install (restore, re-key) starts without a mailbox key.
+- **Link bundle v3.** The new device's request already binds its post-quantum key (which holds
+  an ML-KEM-1024 key) to the link code. A linker that verified that binding encapsulates to it,
+  and the bundle key is `HKDF(salt = MAC under the code over the account, both identity keys,
+  both post-quantum key ids, the ephemeral key and the ciphertext, X25519 secret ‖ ML-KEM
+  secret)`. The new device accepts only a v3 bundle from a linker whose approval verified as
+  post-quantum, and never reads a v3 bundle as v2. A new device that offers no post-quantum key
+  (an older app), and QR pairing in this version (its request carries no post-quantum key yet),
+  still get the classical v2 bundle. Like the
+  older-app case, this is decided by what the two devices see: a host that strips every
+  post-quantum field from both the link request and the approval makes the link look like one
+  between older apps, and the bundle is v2. Its key still needs the link code, which the host
+  never sees; recording it to break X25519 later also means guessing the code. Requiring v3
+  would lock older apps out of linking and comes with the later cutover.
+- **What this does not change.**
+  - **Network address and timing.** The host still sees where a deposit came from and when,
+    and can correlate it with the depositor's signed-in requests ("Metadata" above, gap 3
+    below). Fetching a device's mailbox key is one more signed-in request before a deposit; it
+    happens at most every 12 hours per device, and it counts like the device lookups already
+    there (it ends the anonymous window).
+  - **Channel posts** are not sealed-sender (gap 1); this layer covers pairwise mail only.
+  - **The social graph** the host keeps (gap 2) is unchanged.
+  - **Tor.** Tor's circuit handshake is classical; lookups made over Tor are protected
+    against a network observer only classically.
+  - **Envelopes already stored** (up to 30 days of mail deposited before both sides
+    updated) keep only their X25519 layer.
+
+## Post-quantum session proof (next version)
+
+A libsignal session is set up with X3DH/PQXDH and is authenticated by the identity keys alone:
+with EC taken as broken, anyone can open a PreKey session as any device whose identity key they
+know, and the Kyber prekey in it only protects confidentiality. Each session with a device whose
+post-quantum key this device has anchored ("Post-quantum device identity") is therefore bound to
+that key before anything on it counts (`skwod_crypto::pq::SessionChallenge`, engine
+`session_pq.rs`, engine-state section `0xB3`).
+
+- **The challenge.** The side that has not confirmed the peer on a session sends `PqChallenge`
+  on it: an ML-KEM-1024 encapsulation to the peer's anchored key, naming the session by the
+  SHA-256 of its base key. The peer answers `PqProof` only for a session it recorded, only when
+  the challenge arrived on that very session, and on that session: an HMAC-SHA-256, under a key
+  derived from the encapsulated secret, over a transcript of the base key, who started the
+  session and who took it (addresses and identity keys), both post-quantum key ids, the
+  ciphertext and the responder's Kyber prekey. The challenger acts on a proof only when it
+  arrives on the session it names; a wrong one fails that session and no other. Either side
+  could have computed the MAC, so it proves nothing to a third party.
+- **Which session.** A peer can have several sessions here at once (both sides started one, or one
+  was retired by a send), and libsignal opens a message on whichever it belongs to. The device
+  works out which one that was from the stored record, before and after (`session_slots.rs`), and
+  a challenge or proof travels on the session it is about, current or not; if there is any doubt,
+  the message counts as arriving on no known session. (Until build 79 every message was taken to
+  be on the current one: a proof on another was ignored and what it would have released was lost,
+  and content on an unproven session could pass as the proven one's.) What is on file about a
+  session ends with it: a new session under a base key used before starts unproven.
+- **Who confirms whom.** The responder of a new session always confirms the initiator. The
+  initiator is confirmed by the bundle itself: a bundle for an anchored device must be
+  co-signed under the anchored key, or no session is set up (the send fails and says so). A
+  session set up while the peer had no anchored key ("classical", an older app) is used as
+  before; once the peer's key is anchored it is challenged, nothing is held, and nothing new is
+  sent on it: the next send sets up a fresh session from the co-signed bundle.
+- **Until a proof.** What arrives on an unconfirmed session is held: kept in the encrypted state,
+  not shown, not acted on (key hand-offs included). The conversation says "Waiting to confirm
+  Name's device…" (`session_confirming`). Nothing but a challenge or a proof is sent on it. A
+  proof releases what was held, in order. No proof after a day: the user is told
+  (`session_unconfirmed`); none within three days, or a wrong one: what was held is dropped, the
+  session is retired and the user is told.
+  Latency: the first message on a session the sender started waits for the sender's device to
+  see the challenge and answer it, one sync each way (the app, or the notification extension,
+  which answers challenges but makes no keys). If the sender's device goes offline right after
+  sending, the message stays held until that device next syncs (at most three days, then it is
+  dropped as above). Older apps (build 76 and before) have no post-quantum key, so their
+  sessions are classical and never wait; every build that publishes a post-quantum key also
+  answers challenges.
+- **Budget.** Each peer account has its own share of what may be held (64 messages, 256 KiB),
+  and each session its own part of that share (16 messages, 64 KiB), so one unproven session
+  cannot use up its account's share; in all at most 4,096 messages and 16 MiB. Past a session's
+  part or its account's share a new message is refused and the user told once
+  (`session_hold_full`); nothing held is evicted, no session is failed for it (its proof may
+  still come and release what it holds), and other peers are not affected. A proven session
+  holds nothing, so a proof never needs room taken from other sessions.
+  Tradeoff: someone who can open sessions as a contact's device (with EC taken as broken, the
+  host or a member could try) can fill that account's share with content that never proves,
+  and the genuine device's newest messages are then refused until the impostor sessions fail
+  (three days) or the genuine one proves. That is a delay, with a notice, never a silent
+  downgrade: nothing unproven is ever shown. Refusing the new message instead of evicting is
+  deliberate, so a flood cannot push out what arrived first.
+- **Sessions from before this version.** A session that existed when this version first ran is
+  "grandfathered": challenged when the peer's key is anchored, with nothing held, for 30 days or
+  until the app is updated again; from then on it is treated like any unproven session. Two
+  sides that hold such a session differently (one recorded it, the other did not) confirm it in
+  a legacy form of the transcript, with the addresses in a fixed order and no prekey. That form
+  is accepted only where it cannot be used to relay a proof: never for a session the peer
+  started while its key was anchored here (with roles and prekey left out, a challenge for one
+  session could otherwise be answered on another the impostor started with the same base key).
+- **Fail closed.** The section is versioned; one that does not decode is kept aside byte for byte,
+  reported as unreadable (`pq_status`) and never replaced by defaults: until the user's repair no
+  session with a peer that may be anchored is treated as proven and no challenge is answered. An
+  older app neither sends nor answers challenges: a session with it stays classical and its
+  messages are not held (it has no anchored key).
+- **What it does not do.** It does not make the session's ratchet post-quantum beyond what
+  PQXDH/SPQR already give, and it does not hide anything from the host. A peer whose key is
+  anchored only from the host's directory (first use) is confirmed against that key: as strong
+  as the anchor.
+
+## Post-quantum device-operation co-signatures (next version)
+
+Every request a device authorizes with its identity key (the `x-skwod-device-proof` header:
+removing a device, renaming, binding a session, rotating and replenishing prekeys, publishing a
+mailbox key, a re-key, owner statements, and the rest) also carries an ML-DSA-65 co-signature of
+the same device-operation message (`x-skwod-device-pq-proof`), and a pair claim carries one in
+its body. The host requires it, and checks it under the post-quantum key it holds for the signing
+device, whenever it holds one; for a device with none (an older app) it is not looked at. A
+device's post-quantum key, once held, is never cleared or replaced by anything an EC signature
+alone authorizes: a re-key without a post-quantum key is refused (409 `pq_identity_required`),
+and replacing the key takes a device proof co-signed under the key on record. The cost: a device
+that has lost its post-quantum seed can no longer authorize device operations; it is removed and
+linked again. Bot sign-in keeps its own EC proof (a bot has no post-quantum identity yet).
+
+Records signed before their device had a post-quantum key (member approvals, owner statements,
+bot approvals stored with no `pq_signature`) are co-signed after the fact by the SAME device,
+once it has one. With EC taken as broken, a record that verifies under the device's EC key
+proves nothing about who made it, so the core co-signs only what its own state says it did,
+dated before its PQ key existed: an approval of someone this device holds as let in by this
+account; the bot approval it verified and holds for that bot; the `bots` owner statement it
+holds as the newest. Other owner-statement kinds are not kept in a form to compare with; they
+are co-signed when next made. It sends `POST /api/pq/cosign-record`. The host
+adds the co-signature only to a record that has none, only from a session bound to the signing
+device, and only after checking the stored EC signature over the rebuilt message under that
+device's identity key and the co-signature under its stored PQ key. Nothing else in the record
+changes, so this cannot alter what it says. A record whose signing device is gone (replaced,
+removed) stays EC-only; readers treat it as before (accepted only where the signer is not yet
+strongly anchored). Bot login keeps its EC proof: the bot device has no PQ identity yet.
+
+## Channel authorship integrity (next version)
+
+A channel message is sealed under its author device's sender key and signed with an EC key.
+Every member holds every sender key of the channel, so with EC taken as broken a member could
+make a message that opens as another author's; and the host decides which rows a reader is served
+and in what order. Channel authorship integrity binds what a reader sees to what the author device
+says it wrote, under its ML-DSA key (`core/skwod-sync/src/engine/chanchain.rs`).
+
+- **Ledger.** Each author device keeps, per channel, a ledger of every body it seals: the
+  message id, SHA-256 of exactly the sealed body (which carries the id, reply target and edit
+  flag), and the sender-key distribution and iteration it was sealed at. An entry is made as the
+  body is sealed (an *attempt*: a retry whose first try was stored, or a crash before the
+  answer, is still listed) and marked a *post* or an *edit* once the server took it. The entries
+  are chained (`skwod_crypto::pq::chain_next`, keyed to the channel, the author device and the
+  ledger's incarnation, a counter that only grows and is signed in every checkpoint). A ledger
+  that starts over after a repair or a restore is a new incarnation: readers take it when it
+  starts from the start (sequence 1, the chain's start value) and otherwise count it as a break;
+  a checkpoint of an older incarnation than one already seen is never taken.
+- **Checkpoints.** After 16 entries, or 10 minutes after the oldest unlisted one (checked at the
+  next send and at every sync), the device posts a checkpoint: the entries since the last one,
+  the previous head, and an ML-DSA-65 signature over channel, account, device, EC identity key,
+  last sequence number and the new head. It travels as an ordinary channel message with the body
+  `\u{2}skwod/game|pqc1:<base64>`: a kind every build since 0.56 files apart from the
+  conversation, never notifies about, and whose game decoders skip non-JSON. This build reads it
+  and never passes it on.
+- **Reading.** A message is recorded under the row it was served as, and the author device,
+  only once its sealed body names that row; another device's read never replaces it.
+  Messages found not as written are kept in sets of their own, never evicted with the reads
+  (which go oldest first): one for content (altered, inserted) and one for place (removed,
+  reordered), 32 per channel each, so one kind cannot push the other out. A flag is never
+  dropped to make room: past the bound the author device's whole view in that channel is marked,
+  and every message read from it there reads `mismatch`. The user's reset of a channel's checks
+  (`reset_channel_integrity`, behind a confirmation in the app) keeps every mark already raised. The reset forgets each author device's place in its chain in that channel and what its checkpoints listed,
+  and makes the view unsure: its next checkpoint is taken afresh, as on joining, and nothing from that device there
+  confirms until a full verified one is taken. That is the way out of a break or an unsure view. Tradeoff: a host
+  that withheld checkpoints can have the reader trust the chain again from the one it serves next, but only after
+  the user has seen the warning and chosen to reset, and without clearing anything already marked. A checkpoint counts only if it verifies under the PQ key the reader
+  anchored for that author device. It must continue the last one taken (sequence and previous head): a gap
+  means one was withheld. Then:
+  - a message read at a listed sender-key position with another id or hash is **altered**;
+  - a message at a sender-key position the checkpoints cover but not listed there is
+    **inserted** (positions below what the reader still keeps are not judged);
+  - a listed post served only as a row another author device wrote is **altered** too;
+  - a listed post the host left out between two it served, in a page of rows as written (a
+    tombstone is served, so a visible deletion is not a removal; a catch-up page of changed rows
+    is not judged) is **removed**;
+  - listed posts served out of their written order are **reordered**.
+
+  In a page the host's author fields decide nothing. A row's author is the device decryption
+  confirmed, on this page or when this device first read that id; every other row (another
+  author's, a tombstone, one without author fields) still counts as a position.
+
+  Any of these raises `channel_unconfirmed` once per author device and channel (a row in the
+  channel) and marks the messages concerned `mismatch` (`channel_message_integrity`). A message no
+  checkpoint covers yet reads `unconfirmed`; one whose author device has no anchored PQ key reads
+  `classical` (as before).
+- **Sending.** A checkpoint that fails to go out is tried again with a growing delay (10 minutes,
+  doubling, at most a day); after eight failures in a row the ledger for that channel is
+  dropped (this device can no longer post there).
+- **State.** The chain data are rows of their own in the encrypted cache (table `chain_rows`,
+  cache schema v3; additive, so a build on v2 opens the file and ignores it): one per own
+  ledger, author view, read, and channel's flags. Keys are length-prefixed parts, and an id
+  holding the in-memory separator is never recorded. Bounded: 64 channels, 256 messages read
+  per channel, 256 author devices, 128 listed entries per author device. Rows are written only
+  when they change, in the same transaction as the engine state; a save writes engine-state
+  section `0xB4` (magic `SKCC`, version 1; 11 bytes in ordinary use) and the rows that changed
+  (a read about 0.3 KB, a checkpoint taken about 14 KB, a post at most about 11 KB). With every
+  row carried in the state instead, 10 busy channels with 5 authors each would cost about
+  1.5 MB per save (8.5 MB at the bounds), measured. On the iOS simulator (debug build, through
+  the encrypted cache, those 10 channels' rows stored) a save with nothing new in the chain
+  took a median 0.2 ms, after a read 1.3–1.6 ms, after a checkpoint taken 1.1–1.3 ms; the same
+  rows carried in the state cost 25–165 ms per save. The section records how many rows the
+  store holds: a different count when they are loaded (rows went missing) or a row that does
+  not decode makes them unreadable. Rows are then kept byte for byte, reported through
+  `pq_status().unreadable`, confirm nothing and record nothing until the user's repair
+  (`pq_reset_unreadable`). A section that does not decode is treated the same way. If an
+  older build rewrote the state without the section, the rows are taken as they are.
+- **Notification extension.** It never loads or writes the rows. It verifies each checkpoint
+  it opens under the author device's anchored PQ key; one that does not verify takes no room.
+  For each verified one it keeps its summary (incarnation, first and last sequence number,
+  previous head, head; about 90 bytes; contiguous summaries are merged, 8 apart per device),
+  and its text while that author device's own share has room (4 texts, 16 KB; 16 devices with
+  texts). No device's checkpoints or reads count against another's share. Reads it opened
+  have a budget of their own (32 per channel, 12 channels); a read not kept is never judged
+  (`unconfirmed`). The section's largest is about 540 KB. The app takes in what was kept when
+  it next loads the rows: checkpoints in order per device, then reads. A full checkpoint is
+  taken as usual. A summary moves the view to its end under the same continuity rule (same
+  incarnation, sequence number and previous head must follow exactly; older incarnations are
+  ignored; a new one must start from the start). It lists nothing, so the view is unsure and
+  the user is told (`channel_unsure`, a row in the channel). Until the next full checkpoint,
+  nothing read from that device there confirms. Any gap is still a break.
+
+Limits (tradeoffs, not bugs):
+- Messages since an author's last checkpoint are `unconfirmed`, not checked. A host can delay a
+  checkpoint; it cannot make a forged message read `confirmed`. An author who stops posting
+  leaves their last messages unconfirmed until their next sync posts the checkpoint.
+- Removal and reordering are judged within one page as served. A host that serves a short page
+  is not caught by that page alone; the next checkpoint still lists what was left out.
+- A reader that joins mid-chain accepts the first checkpoint it sees as the start; the chain is
+  checked from there on.
+- Channel-owner checkpoints (one signature over the whole channel order) are not part of this
+  change: ordering across authors is not covered, only each author's own order.
+- Checkpoints take ordinary channel rows on the server (about one per 16 messages per author).
+
 ## Remaining gaps versus Signal
 
 Stated plainly; none of these is hidden by the design above.
@@ -1605,7 +2613,8 @@ Stated plainly; none of these is hidden by the design above.
 6. **No history sync to a newly linked device**, no disappearing messages, no message
    retry/resend receipts (a failed session is reset, the lost message is not re-requested).
 7. **Sealed Sender v1 only** (one envelope per recipient device). Fine at this group size; it
-   means delivery cost grows with devices.
+   means delivery cost grows with devices. (Next version: each envelope can be wrapped under the recipient's
+   post-quantum mailbox key, "Post-quantum mailbox layer", which adds 1,604 bytes to it.)
 8. **Decrypted attachments are cached as files** while they are being viewed, not re-encrypted at
    rest like Signal's attachment store. On Apple platforms the copies live in a backup-excluded
    cache folder, under `NSFileProtectionComplete` on iOS (owner-only permissions on macOS, where
@@ -1849,6 +2858,120 @@ channel keys follow the readers list as described above.
   (`POST /api/dms/:id/leave`); afterwards nothing in it is listed for, delivered to or taken
   from the one who left (audit 2026-12-03, L14). The shipped apps carry DM content in the
   sealed mailbox, so this governs stored rows and other clients.
+
+## Posting to several skwods, and viewing one or all (0.57)
+
+Every skwod has exactly one feed channel (`purpose = feed`, one per skwod by a unique index on the
+host, never private), keyed like any channel to that skwod's members. The feed of a server the
+user is signed in to shows every skwod's feed channel together, or one skwod's (a filter on the
+device, nothing sent).
+
+**A post or story for several skwods is several independent messages.** The app queues one copy
+per chosen skwod, each sealed under that skwod's feed channel sender key, so only devices keyed in
+that skwod's feed can open it. A photo is stripped, encrypted under a fresh attachment key and
+uploaded separately for each copy, so the copies share no blob id, no ciphertext and no key. The
+live test `a_post_to_two_skwods_is_two_independent_copies_each_only_for_its_own_members` checks
+that the host holds two unrelated ciphertexts, and that a member of one skwod gets one copy and no
+access to the other.
+
+**The cross-post id, inside the encryption.** Every post, story and comment the 0.57 apps write
+carries a random 128-bit id (`xp`, 32 hex digits, fresh each time), even one sent to a single
+skwod, so whether a payload has the field says nothing about cross-posting. All copies of one
+post, story or comment carry the same id, so a member of several of those skwods is shown it
+once. The id is inside each copy's ciphertext and the host never sees it. For a member of only
+one of the skwods it is a random number that says nothing about where else the post went. A
+member of several sees that the copies are one post, which they could already tell from the
+identical content. Copies are merged only when **the same account** is the author of every copy:
+a message opens only under a sender key that its author's device handed out for that channel,
+and the key signs every message. An id
+copied onto someone else's post therefore never joins, replaces or hides the real author's post.
+A group holds at most one copy per feed channel; an author's own second message with the same id
+in the same feed is left out. Apps without this (older builds, and Android until it adds it)
+ignore the field and show each copy on its own.
+
+**Likes and comments stay per skwod.** Each copy has its own likes and comments, in its own feed
+channel. A reader sees the likes and comments of the copies in skwods they belong to, which is
+what they could already read. A like from a reader in several of those skwods is a reaction on
+each copy they can see; the count shown is distinct people across those copies. A comment from
+such a reader is one comment message per copy, each in that copy's feed channel and sharing a
+fresh cross-post id, so each skwod's members read it in their own copy and a reader of several
+sees it once. A comment is only ever shown under a post in the same feed channel.
+
+**Delete.** The author's delete removes every copy, each with an ordinary author delete in its
+own feed channel. The author's app finds the copies by the cross-post id among the feeds it can
+read, which covers copies posted from another of the author's devices. It also keeps a record of
+the (skwod, channel, message id) of copies it posted together, in its own encrypted cache only
+(never synced or sent, at most 300 batches).
+
+**What the host can still infer, and the staggering.** The host cannot read or link the copies by
+content. It does see the same account write to several feed channels of one server, with
+ciphertexts (and, with a photo, uploads) in the same padded size bucket. If those arrive together,
+"these are probably one post" is a good guess for the host (never for another member). To blunt
+that, the first copy goes at once and each other copy is held back in the outbox by its own random
+5 to 60 seconds, in a random skwod order. A later copy's photo is encrypted at once but uploaded
+only when that copy goes. Every other per-copy action is staggered the same way: a comment sent
+to several copies, a like or unlike on several copies, and the author's delete of every copy (the
+copies disappear from the author's own view at once; the remote deletes are spaced out). The hold
+is the queued entry's `not_before`, written in the same write as the entry (`queue_*_after`). If
+it can't be stored, the action is not queued at all rather than sent early. Edits, retries,
+released key holds and restarts never shorten it. A held copy's photo is not uploaded early by the
+reconnect or launch that resumes unfinished uploads; it is uploaded only when its copy goes. A
+like taken back while it is still held cancels both entries, so nothing at all reaches the host.
+
+After the device was asleep or offline, several holds can run out at once. A flush then sends at
+most **one** deliberately held entry per pass (in any conversation), and gives each of the others
+a fresh random 5 to 60 seconds, stored like the first. A hold further ahead than the longest one
+ever set (120 s) means the clock went back; it counts as due, so a wrong clock can't stall a copy
+forever.
+
+**Limits, stated plainly.** Staggering makes the host's guess weaker, not impossible:
+- an account that posts rarely, or a host watching many posts over time, can still correlate the
+  copies;
+- the copies are all written within about a minute, and all in the same padded size bucket;
+- the timing the host sees includes when the app is open at all: copies queued on a phone that
+  goes to sleep go out when it wakes, one per pass;
+- every reader who is in several of those skwods adds linkage samples of their own: their like,
+  unlike or comment on a post goes to each copy they can see (staggered the same way), and each
+  such fan-out is another set of near-simultaneous writes by one account across those feeds.
+
+Cover traffic would be needed to go further, and is not built.
+
+**Blocks, mutes and access.** The core leaves a blocked author's posts, stories, comments and
+likes out of every feed channel, as before. Mutes control notifications only and do not hide
+feed content. A copy is sent only to skwods the author is in, and read only by that skwod's
+keyed members. If one skwod's feed read fails, the app keeps only that skwod's cached items.
+Items of a skwod (or server) that is no longer listed are never carried into the feed on screen.
+Seen-state ("new posts") is kept per feed channel, on the device only (`FeedUnread`), and a
+cross-posted post counts once.
+
+## Stickers (0.57)
+
+GIF search through the host was built for 0.57 and dropped before it shipped (owner decision,
+2026-12-08): no provider, no host key, no search endpoints. Stickers stay.
+
+**A skwod's own stickers** are sealed by the core under the skwod's space key
+(`core/skwod-sync/src/engine/stickers.rs`): AEAD, the AAD `skwod/sticker-v1|<server id>|<sticker
+id>`. The host stores ciphertext and decides who may add or remove one (Manage Server or
+Administrator, checked on the host; at most 60 a skwod, 512 KiB each, the cap held under the
+skwod's row lock). It cannot read a sticker, its name or who added it, alter one, or serve one
+under another skwod or id. It can withhold one or keep serving a removed one. A member with
+Manage Server can seal anything: readers accept only a PNG, GIF or WebP by its first bytes within
+the size cap, clean the name, and decode through the apps' bounded decoder. Sending a sticker
+sends the picture as an ordinary attachment, so no app version needs to know stickers exist to
+show one. The pack that ships in the app is drawn by the app; nothing is fetched for it.
+
+## Taking a photo with the Mac's camera (0.56.2)
+
+Chat, posts and stories on the Mac offer "Take Photo" when a camera is attached (one entry,
+`cameraCapture(isPresented:onCapture:)`, for all three). The camera session is set up and started
+only when the capture sheet opens, which only that tap does, and it stops on every way out: Cancel,
+the shot (while the photo is being looked at), the sheet closing, the app leaving the front (the
+same lifecycle as the 0.56.1 pairing camera; the camera light follows the session). macOS asks for
+camera permission the first time; a refusal shows the way to System Settings, never a black screen.
+Frames are not kept; the one photo taken is decoded and written again as JPEG from its pixels with
+no metadata (no camera model, time or place: `CameraStill`, tested), mirrored as the preview showed
+it (the editor's Mirror flips it back), then opens in the same editor as a picked photo and is sent
+as an ordinary encrypted attachment. Nothing about it reaches the host beyond the attachment itself.
 
 ## The apps' connection to the host: plaintext and redirects
 

@@ -12,7 +12,9 @@ workspace = true
 [dependencies]
 # PINNED (exact). The wire/relay protocol and the pkarr record format are iroh's — bump deliberately,
 # re-run the p2p tests and the headless demo (docs/P2P.md) when you do.
-iroh = { version = "=1.4.1", default-features = false, features = ["portmapper", "tls-ring", "fast-apple-datapath"] }
+iroh = { version = "=1.4.1", default-features = false, features = ["portmapper", "tls-aws-lc-rs", "fast-apple-datapath"] }
+# The TLS provider every endpoint is bound with (hybrid post-quantum key exchange preferred).
+skwod-tls = { path = "../skwod-tls", version = "0.57.0" }
 iroh-mainline-address-lookup = "=0.6.1"
 # LAN discovery (lan.rs) speaks mDNS through this directly, so the announced name can be a
 # rotating keyed tag instead of the node id (which iroh's own mDNS lookup would announce).
@@ -33,6 +35,10 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# tests/pq.rs: which key-exchange group a connection negotiated (iroh hands it out as noq's
+# HandshakeData). Pinned to the exact version iroh uses, so the downcast matches.
+noq = { version = "=1.4.0", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 tempfile = "3"
 base64 = "0.22"

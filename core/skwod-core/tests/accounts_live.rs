@@ -13,6 +13,8 @@
 //!
 //! Skips gracefully if the server can't build.
 
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::Once;
 use std::time::Duration;
@@ -57,12 +59,25 @@ impl Drop for ServerGuard {
     }
 }
 
+
+/// Verify `user` with the number that applies: the post-quantum one once there is one (the
+/// classical number is refused then).
+async fn verify_current(c: &SkwodClient, me: String, user: String) -> Result<(), skwod_core::CoreError> {
+    match c.safety_number_v3(user.clone()).await? {
+        Some(n) => c.verify_contact_v3(user, n).await,
+        None => {
+            let n = c.safety_number(me, user.clone(), String::new()).await?;
+            c.verify_contact(user, n).await
+        }
+    }
+}
+
 async fn start() -> Option<ServerGuard> {
     if !build_server() {
         eprintln!("SKIP: could not build skwod-server");
         return None;
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
@@ -315,7 +330,7 @@ async fn a_restore_stops_the_old_install_and_peers_send_again_what_it_cannot_rea
     p.bobs.send_dm(dm.clone(), p.alice.clone(), p.phone_dev.clone(), "hi alice".into()).await.unwrap();
     settle(&[(&p.phone, &p.alice), (&p.bobs, &p.bob)]).await;
     assert!(texts(&p.phone, &p.channel, &p.alice).await.contains(&"bob two".to_string()));
-    p.phone.verify_contact(p.bob.clone(), p.phone.safety_number(p.alice.clone(), p.bob.clone(), String::new()).await.unwrap()).await.expect("alice verifies bob");
+    verify_current(&p.phone, p.alice.clone(), p.bob.clone()).await.expect("alice verifies bob");
     let recovery_key = skwod_core::generate_recovery_key();
     p.phone.enable_key_backup(recovery_key.clone()).await.expect("backup");
 
@@ -756,7 +771,9 @@ async fn a_contacts_reset_is_held_both_ways_until_this_member_accepts() {
     assert!(p.phone.pending_sends(Some(format!("dm:{dm}"))).await.is_empty(), "the held DM went out");
     let status = p.phone.contact_status(p.bob.clone()).await;
     assert!(!status.sends_held && status.held_incoming == 0, "{status:?}");
-    settle(&[(&new_bob, &p.bob)]).await;
+    // Her session is new to his phone, which holds what came on it until her phone has confirmed
+    // it: both sync. (Never lost, whichever side's session ends up current.)
+    settle(&[(&new_bob, &p.bob), (&p.phone, &p.alice)]).await;
     let _ = new_bob.sync_dms().await;
     let bobs: Vec<String> = new_bob.history(format!("dm:{dm}")).await.into_iter().filter_map(|m| m.content).collect();
     assert!(bobs.contains(&"while held".to_string()), "{bobs:?}");

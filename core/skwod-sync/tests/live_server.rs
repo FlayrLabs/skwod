@@ -4,6 +4,9 @@
 //! sync client's REST and WebSocket paths end to end. Skips gracefully (with a printed notice)
 //! if the server binary can't be built in this environment.
 
+#[path = "../../skwod-core/tests/ports/mod.rs"]
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::Once;
 use std::time::Duration;
@@ -56,14 +59,9 @@ impl Drop for ServerGuard {
     }
 }
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 /// Launch a server on `port` against `data_dir`; wait for /health.
 async fn launch(port: u16, data_dir: &std::path::Path) -> Option<Child> {
-    let child = Command::new(server_bin())
+    let mut child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
         .arg(data_dir)
         // A throwaway test instance with no owner and no gate, which only a debug build of the
@@ -75,12 +73,16 @@ async fn launch(port: u16, data_dir: &std::path::Path) -> Option<Child> {
         .ok()?;
     let http = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
-    for _ in 0..50 {
+    // Up to 20 s: a loaded build machine starts a debug server slowly.
+    for _ in 0..200 {
         if http.get(format!("{base}/health")).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
             return Some(child);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Never leave a server running behind a launch that gave up.
+    let _ = child.kill();
+    let _ = child.wait();
     None
 }
 
@@ -90,7 +92,7 @@ async fn start_server() -> Option<ServerGuard> {
         eprintln!("SKIP: could not build skwod-server in this environment");
         return None;
     }
-    let port = free_port();
+    let port = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let child = launch(port, dir.path()).await?;
     Some(ServerGuard { child, _dir: dir, base: format!("http://127.0.0.1:{port}") })
@@ -163,7 +165,7 @@ async fn realtime_reconnects_resubscribes_and_signals_backfill() {
         return;
     }
     // Fixed port + persistent data dir so we can kill and restart the same instance.
-    let port = free_port();
+    let port = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let base = format!("http://127.0.0.1:{port}");
 
@@ -234,6 +236,18 @@ async fn user(base: &str, name: &str) -> (Session, Engine, PeerId) {
     (session, engine, peer)
 }
 
+/// A few rounds of inbox sync on every side. What arrives on a session the other side started
+/// waits until that side's device proves the session (a challenge one way, the proof back):
+/// one sync each way, as the apps do on their own.
+async fn settle(sides: &mut [&mut Engine]) {
+    for _ in 0..3 {
+        for e in sides.iter_mut() {
+            e.sync_inbox().await.expect("sync");
+            e.ack_inbox().await.expect("ack");
+        }
+    }
+}
+
 /// Put two accounts in one server. Since build 45 that (or a conversation both have written
 /// in) is what lets one account look the other up, open a conversation with it and fetch its
 /// keys: to a stranger the server answers 404.
@@ -286,6 +300,7 @@ async fn two_clients_exchange_e2ee_dms_through_real_server() {
 
     // Alice → Bob: one send reaches BOTH of bob's devices, and alice's other device.
     let id1 = alice.send_dm(&convo, &bob_peer, "hello bob, this is E2EE").await.expect("alice send");
+    settle(&mut [&mut bob, &mut bob_tablet, &mut alice_mac, &mut alice]).await;
     for (who, engine) in [("bob phone", &mut bob), ("bob tablet", &mut bob_tablet)] {
         let got = engine.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.expect("fetch");
         engine.ack_inbox().await.unwrap();
@@ -358,6 +373,7 @@ async fn simultaneous_first_messages_converge() {
 
     alice.send_dm(&convo, &bob_peer, "from alice").await.unwrap();
     bob.send_dm(&convo, &alice_peer, "from bob").await.unwrap();
+    settle(&mut [&mut alice, &mut bob]).await;
     assert_eq!(texts(alice.fetch_inbound_dm(&convo, &bob_peer, &a_session.user_id).await.unwrap()), ["from bob"]);
     assert_eq!(texts(bob.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.unwrap()), ["from alice"]);
     alice.ack_inbox().await.unwrap();
@@ -384,11 +400,22 @@ async fn reinstall_raises_safety_number_change_and_blocks_verified_peers() {
     bob.send_dm(&convo, &alice_peer, "hi back").await.unwrap();
     alice.poll_inbox().await.unwrap();
     let before = alice.safety_number(&a_session.user_id, &bob_peer).await.unwrap();
-    // Verification is bound to the number the user compared: anything else is refused.
+    // Verification is bound to the number the user compared: anything else is refused. Bob's
+    // device has a post-quantum key here, so it is the post-quantum number that verifies, and
+    // the classical one is refused.
+    // (An older host serves no post-quantum keys: there, with none held, the classical number
+    // is the one that verifies.)
     let wrong = "0".repeat(60);
-    assert!(matches!(alice.verify_contact(&b_session.user_id, &wrong).await, Err(skwod_sync::EngineError::IdentityChanged(_))));
-    assert!(!alice.is_verified(&bob_peer));
-    alice.verify_contact(&b_session.user_id, &before).await.unwrap();
+    let before_pq = alice.safety_number_v3(&b_session.user_id).await.unwrap();
+    if let Some(before_pq) = &before_pq {
+        assert!(matches!(alice.verify_contact_v3(&b_session.user_id, &wrong).await, Err(skwod_sync::EngineError::IdentityChanged(_))));
+        assert!(matches!(alice.verify_contact(&b_session.user_id, &before).await, Err(skwod_sync::EngineError::Protocol(_))));
+        assert!(!alice.is_verified(&bob_peer));
+        alice.verify_contact_v3(&b_session.user_id, before_pq).await.unwrap();
+    } else {
+        assert!(alice.verify_contact(&b_session.user_id, &wrong).await.is_err());
+        alice.verify_contact(&b_session.user_id, &before).await.unwrap();
+    }
     assert!(alice.is_verified(&bob_peer));
     // The QR code is directional: bob's code matches on alice's side, her own does not.
     let on_alice = alice.safety_qr(&b_session.user_id).await.unwrap();
@@ -438,12 +465,23 @@ async fn reinstall_raises_safety_number_change_and_blocks_verified_peers() {
     );
     // THE RACE: alice was looking at the OLD number when bob's device set changed. Confirming
     // that number must not mark the new set verified.
-    assert!(matches!(alice.verify_contact(&b_session.user_id, &before).await, Err(skwod_sync::EngineError::IdentityChanged(_))));
-    assert!(!alice.is_verified(&bob2_peer), "a stale number verified the new device set");
+    // (Post-quantum keys are held for bob, so the post-quantum number is the one that counts;
+    // the classical one is refused even for the new set.)
     let after = alice.safety_number(&a_session.user_id, &bob2_peer).await.unwrap();
-    alice.verify_contact(&b_session.user_id, &after).await.unwrap();
+    if let Some(before_pq) = &before_pq {
+        assert!(matches!(alice.verify_contact_v3(&b_session.user_id, before_pq).await, Err(skwod_sync::EngineError::IdentityChanged(_))));
+        assert!(matches!(alice.verify_contact(&b_session.user_id, &after).await, Err(skwod_sync::EngineError::Protocol(_))));
+        assert!(!alice.is_verified(&bob2_peer), "a stale number verified the new device set");
+        let after_pq = alice.safety_number_v3(&b_session.user_id).await.unwrap().expect("the new phone's post-quantum key, from the host");
+        alice.verify_contact_v3(&b_session.user_id, &after_pq).await.unwrap();
+    } else {
+        assert!(alice.verify_contact(&b_session.user_id, &before).await.is_err(), "a stale number verified the new device set");
+        assert!(!alice.is_verified(&bob2_peer), "a stale number verified the new device set");
+        alice.verify_contact(&b_session.user_id, &after).await.unwrap();
+    }
     assert!(alice.is_verified(&bob2_peer));
     alice.send_dm(&convo, &bob2_peer, "to the new phone").await.unwrap();
+    settle(&mut [&mut bob2, &mut alice]).await;
     assert_eq!(texts(bob2.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.unwrap()), ["to the new phone"]);
     bob2.ack_inbox().await.unwrap();
 
@@ -458,6 +496,7 @@ async fn reinstall_raises_safety_number_change_and_blocks_verified_peers() {
     { let shown = alice.accept_fingerprint(&bob2_peer.user_id); alice.accept_identity_change(&bob2_peer, &shown).await.unwrap(); }
     assert!(!alice.is_verified(&bob2_peer), "verification must be redone");
     alice.send_dm(&convo, &bob2_peer, "after accepting").await.unwrap();
+    settle(&mut [&mut bob2, &mut alice]).await;
     assert_eq!(texts(bob2.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.unwrap()), ["after accepting"]);
 }
 
@@ -498,10 +537,12 @@ async fn a_message_to_someone_who_replaced_their_phone_is_never_silently_dropped
     // He continues ("her devices changed — accept"): now it is delivered, to the new phone.
     { let shown = bob.accept_fingerprint(&alice2_peer.user_id); bob.accept_identity_change(&alice2_peer, &shown).await.unwrap(); }
     bob.send_dm(&convo, &alice2_peer, "after the move").await.expect("delivered once accepted");
+    settle(&mut [&mut alice2, &mut bob]).await;
     assert_eq!(texts(alice2.fetch_inbound_dm(&convo, &bob_peer, &a_session.user_id).await.unwrap()), ["after the move"]);
     alice2.ack_inbox().await.unwrap();
     // And the other way round.
     alice2.send_dm(&convo, &bob_peer, "new phone, who dis").await.unwrap();
+    settle(&mut [&mut bob, &mut alice2]).await;
     assert_eq!(texts(bob.fetch_inbound_dm(&convo, &alice2_peer, &b_session.user_id).await.unwrap()), ["new phone, who dis"]);
 }
 
@@ -576,9 +617,12 @@ async fn three_devices_form_one_verified_sibling_set() {
     let (mut mac, mac_peer) = device(&server.base, &session, &mut phone).await;
     // The tablet is linked by the MAC, not by the phone.
     let (mut tablet, tablet_peer) = device(&server.base, &session, &mut mac).await;
-    phone.poll_inbox().await.unwrap();
-    mac.poll_inbox().await.unwrap();
-    tablet.poll_inbox().await.unwrap();
+    // (Sibling sessions are proven first: a challenge one way, the proof back.)
+    for _ in 0..3 {
+        phone.poll_inbox().await.unwrap();
+        mac.poll_inbox().await.unwrap();
+        tablet.poll_inbox().await.unwrap();
+    }
     for (name, engine, others) in [
         ("phone", &phone, [&mac_peer, &tablet_peer]),
         ("mac", &mac, [&phone_peer, &tablet_peer]),
@@ -621,6 +665,7 @@ async fn group_sender_key_exchange() {
     assert!(!alice.sync_channel_membership(&channel, &space.server_id, &a_session.user_id).await.unwrap());
     alice.send_channel_message(&channel, "gm everyone").await.unwrap();
     alice.send_channel_message(&channel, "second").await.unwrap();
+    settle(&mut [&mut bob, &mut bob_mac, &mut alice]).await;
     for (who, engine) in [("bob phone", &mut bob), ("bob mac", &mut bob_mac)] {
         engine.sync_channel_membership(&channel, &space.server_id, &b_session.user_id).await.unwrap();
         let got = texts(engine.fetch_channel_messages(&channel, &b_session.user_id).await.unwrap());
@@ -882,6 +927,7 @@ async fn channel_access_switch_scopes_the_key() {
     assert!(alice.restricted_channels(&space.server_id).await.unwrap().is_empty());
     assert!(alice.channel_overrides(&room).await.unwrap().is_empty(), "opening removes what it added");
     alice.send_channel_message(&room, "open again").await.unwrap();
+    settle(&mut [&mut carol, &mut alice]).await;
     carol.sync_channel_membership(&room, &space.server_id, &c_session.user_id).await.unwrap();
     let got = carol.fetch_channel_messages(&room, &c_session.user_id).await.unwrap();
     let readable: Vec<String> = got.iter().filter(|m| !m.undecryptable).map(|m| m.text.clone()).collect();
@@ -1263,10 +1309,11 @@ async fn a_role_given_through_the_core_takes_effect_on_every_device() {
     assert!(names(alice.list_channels(&sid).await.unwrap()).contains(&(ch.clone(), Some("bobs".into()))));
     bob.sync_channel_membership(&ch, &sid, &b_session.user_id).await.unwrap();
     bob.send_channel_message(&ch, "made by a mod").await.unwrap();
+    settle(&mut [&mut alice, &mut bob]).await;
     alice.sync_channel_membership(&ch, &sid, &a_session.user_id).await.unwrap();
     assert_eq!(texts(alice.fetch_channel_messages(&ch, &a_session.user_id).await.unwrap()), ["made by a mod"]);
     // Rename, seen by the others under the space key; the change is announced.
-    assert_eq!(bob.rename_channel(&sid, &ch, "  renamed ").await.unwrap(), "renamed");
+    assert_eq!(bob.rename_channel(&ch, "  renamed ", None).await.unwrap(), "renamed");
     next_event(&mut bob_events, "channels_changed").await;
     assert!(names(carol.list_channels(&sid).await.unwrap()).contains(&(ch.clone(), Some("renamed".into()))));
 
@@ -1280,8 +1327,8 @@ async fn a_role_given_through_the_core_takes_effect_on_every_device() {
     // A channel override denying Manage Channels on the role: not in that channel, still elsewhere.
     alice.set_channel_override(&space.channel_id, Some(&mods), None, 0, 1).await.unwrap();
     next_event(&mut bob_events, "channels_changed").await;
-    assert_eq!(status_of(bob.rename_channel(&sid, &space.channel_id, "nope").await), 403);
-    assert_eq!(status_of(bob.rename_channel(&sid, &ch, "still mine").await), 200);
+    assert_eq!(status_of(bob.rename_channel(&space.channel_id, "nope", None).await), 403);
+    assert_eq!(status_of(bob.rename_channel(&ch, "still mine", None).await), 200);
 
     // The owner edits the role through the core: new name, color, and Kick taken off.
     alice.update_role(&sid, &mods, Some("Moderators"), Some(1), Some("#FFAA00"), None).await.unwrap();
@@ -1294,11 +1341,246 @@ async fn a_role_given_through_the_core_takes_effect_on_every_device() {
     alice.remove_role(&sid, &b_session.user_id, &mods).await.unwrap();
     next_event(&mut bob_events, "roles_changed").await;
     next_event(&mut bob_events, "channels_changed").await;
-    assert_eq!(status_of(bob.rename_channel(&sid, &ch, "again").await), 403);
-    assert_eq!(status_of(bob.delete_channel(&ch).await), 403);
+    assert_eq!(status_of(bob.rename_channel(&ch, "again", None).await), 403);
+    // 0.58: deleting is the owner's alone, refused before anything is sent.
+    assert!(bob.delete_channel(&ch).await.is_err());
     assert_eq!(status_of(bob.create_channel(&sid, "another").await), 403);
     // The owner deletes bob's channel; it leaves everyone's list.
     alice.delete_channel(&ch).await.unwrap();
     next_event(&mut bob_events, "channels_changed").await;
     assert!(!names(carol.list_channels(&sid).await.unwrap()).iter().any(|(id, _)| id == &ch));
+}
+
+/// Hybrid post-quantum device identity against the real server: devices register with their PQ
+/// key and co-signed prekeys, the key directory serves them, a session is started only on a
+/// bundle whose PQ co-signatures verify, a linked device is anchored through its link code,
+/// and key maintenance (replenish, rotation) keeps working with co-signatures.
+#[tokio::test]
+async fn post_quantum_identity_through_real_server() {
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut alice, alice_peer) = user(&server.base, "alicepq").await;
+    let st = alice.pq_status();
+    assert!(st.enrolled && st.server_has_key && st.prekeys_signed, "{st:?}");
+    let (mut alice_mac, mac_peer) = device(&server.base, &a_session, &mut alice).await;
+    assert!(alice_mac.pq_status().server_has_key);
+    // The linked device's key was bound to the link code on both sides.
+    let mine = alice.pq_devices(&a_session.user_id);
+    assert!(mine.iter().any(|d| d.device_id == mac_peer.device_id && d.state == skwod_sync::engine::PqTrust::NotVerified), "{mine:?}");
+    let (b_session, mut bob, bob_peer) = user(&server.base, "bobpq").await;
+    meet(&mut alice, &mut bob).await;
+    assert_eq!(alice.contact_pq_trust(&b_session.user_id), skwod_sync::engine::PqTrust::Classical, "nothing fetched yet");
+
+    let convo = alice.open_dm(&b_session.user_id).await.unwrap();
+    alice.send_dm(&convo, &bob_peer, "post-quantum hello").await.expect("send on a co-signed bundle");
+    assert_eq!(alice.contact_pq_trust(&b_session.user_id), skwod_sync::engine::PqTrust::NotVerified);
+    assert!(!alice.pq_update_required(&b_session.user_id));
+    let got = bob.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.unwrap();
+    bob.ack_inbox().await.unwrap();
+    assert_eq!(texts(got), ["post-quantum hello"]);
+    // Bob answers (his session with alice's mac is new, on its co-signed bundle). Alice's first
+    // device reached him on a session she started, so he learns its key from her announcement,
+    // sent at her next maintenance.
+    bob.send_dm(&convo, &alice_peer, "and back").await.expect("reply");
+    alice.pq_enroll().await.expect("announce");
+    let _ = bob.poll_inbox().await;
+    assert_eq!(bob.contact_pq_trust(&a_session.user_id), skwod_sync::engine::PqTrust::NotVerified, "{:?}", bob.pq_devices(&a_session.user_id));
+
+    // Key maintenance with co-signatures is accepted by the server.
+    bob.pq_enroll().await.expect("enroll is idempotent");
+    bob.maintain_keys().await.expect("maintenance");
+    let _ = alice_mac.poll_inbox().await;
+}
+
+/// The sealed envelopes waiting for `device` of the account behind `token`, as the host holds them.
+async fn raw_inbox(base: &str, token: &str, device: &str) -> Vec<Vec<u8>> {
+    let v = ApiClient::new(base).with_token(token).get(&format!("/api/e2ee/sealed/inbox?device_id={device}")).await.expect("inbox");
+    v["envelopes"].as_array().unwrap().iter().map(|e| B64.decode(e["envelope"].as_str().unwrap()).unwrap()).collect()
+}
+
+fn wrapped(env: &[u8]) -> bool {
+    env.starts_with(&skwod_crypto::mailbox::SEAL_MAGIC)
+}
+
+/// The post-quantum mailbox layer against the real server, with old and new builds on both ends:
+/// new → new is wrapped, an older sender's unwrapped mail is still read by a new recipient, a new
+/// sender sends unwrapped to an older recipient (which never published a key), and a device
+/// linked between two new devices gets the hybrid link bundle.
+#[tokio::test]
+async fn post_quantum_mailbox_through_real_server() {
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut alice, alice_peer) = user(&server.base, "alicemb").await;
+    let (b_session, mut bob, bob_peer) = user(&server.base, "bobmb").await;
+    meet(&mut alice, &mut bob).await;
+    for e in [&mut alice, &mut bob] {
+        e.maintain_keys().await.expect("maintenance");
+        assert!(e.mailbox_key_published(), "published at the first maintenance");
+    }
+    let convo = alice.open_dm(&b_session.user_id).await.unwrap();
+    assert_eq!(convo, bob.open_dm(&a_session.user_id).await.unwrap());
+
+    // New → new: what the host holds is wrapped; bob reads it.
+    alice.send_dm(&convo, &bob_peer, "wrapped hello").await.expect("send");
+    alice.send_dm(&convo, &bob_peer, "wrapped again").await.expect("send");
+    let held = raw_inbox(&server.base, &b_session.token, &bob_peer.device_id).await;
+    assert_eq!(held.len(), 2);
+    assert!(held.iter().all(|e| wrapped(e)), "every envelope to bob is wrapped");
+    let got = bob.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.unwrap();
+    bob.ack_inbox().await.unwrap();
+    assert_eq!(texts(got), ["wrapped hello", "wrapped again"]);
+
+    // Old sender → new recipient: an older build sends unwrapped; bob still reads it.
+    alice.set_classical_mailbox_for_test(true);
+    alice.send_dm(&convo, &bob_peer, "unwrapped hey").await.expect("old-style send");
+    let plain = raw_inbox(&server.base, &b_session.token, &bob_peer.device_id).await;
+    assert_eq!(plain.len(), 1);
+    assert!(!wrapped(&plain[0]));
+    eprintln!("size: wrapped {} bytes, unwrapped {} bytes (same text length; ratchet payloads vary)", held[1].len(), plain[0].len());
+    let got = bob.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.unwrap();
+    bob.ack_inbox().await.unwrap();
+    assert_eq!(texts(got), ["unwrapped hey"]);
+    alice.set_classical_mailbox_for_test(false);
+
+    // Bob replies: he looked alice up before she had a key; her listing now names one, so his
+    // reply is wrapped.
+    bob.refresh_devices_of(&a_session.user_id).await.unwrap();
+    bob.send_dm(&convo, &alice_peer, "back to you").await.unwrap();
+    let held = raw_inbox(&server.base, &a_session.token, &alice_peer.device_id).await;
+    assert!(!held.is_empty() && held.iter().all(|e| wrapped(e)), "every envelope to alice is wrapped");
+    assert_eq!(texts(alice.fetch_inbound_dm(&convo, &bob_peer, &a_session.user_id).await.unwrap()), ["back to you"]);
+    alice.ack_inbox().await.unwrap();
+
+    // New sender → old recipient: carol's build has no mailbox keys; she gets unwrapped mail.
+    let api = ApiClient::new(&server.base);
+    let c_session = api.signup("carolmb", "password123").await.unwrap();
+    let mut carol = Engine::new(ApiClient::new(&server.base).with_token(&c_session.token));
+    carol.set_classical_mailbox_for_test(true);
+    let carol_device = carol.register().await.unwrap();
+    let carol_peer = PeerId { user_id: c_session.user_id.clone(), device_id: carol_device };
+    carol.maintain_keys().await.unwrap();
+    assert!(!carol.mailbox_key_published());
+    meet(&mut alice, &mut carol).await;
+    let convo_c = alice.open_dm(&c_session.user_id).await.unwrap();
+    assert_eq!(convo_c, carol.open_dm(&a_session.user_id).await.unwrap());
+    alice.send_dm(&convo_c, &carol_peer, "to an older app").await.expect("send");
+    let held = raw_inbox(&server.base, &c_session.token, &carol_peer.device_id).await;
+    assert!(!held.is_empty() && held.iter().all(|e| !wrapped(e)));
+    assert_eq!(texts(carol.fetch_inbound_dm(&convo_c, &alice_peer, &c_session.user_id).await.unwrap()), ["to an older app"]);
+
+    // Linking a new device between two new devices: the hybrid bundle (nothing classical).
+    let (mut bob_tablet, _) = device(&server.base, &b_session, &mut bob).await;
+    assert_eq!(bob.classical_link_bundles(), 0, "the approval bundle was hybrid");
+    bob_tablet.maintain_keys().await.unwrap();
+    assert!(bob_tablet.mailbox_key_published());
+}
+
+
+/// A user whose app predates post-quantum identities (no PQ key, no session proofs, no channel
+/// checkpoints, no mailbox key).
+async fn classical_user(base: &str, name: &str) -> (Session, Engine, PeerId) {
+    let session = ApiClient::new(base).signup(name, "password123").await.unwrap();
+    let mut engine = Engine::new(ApiClient::new(base).with_token(&session.token));
+    engine.set_classical_build_for_test();
+    let device = engine.register().await.expect("register");
+    let peer = PeerId { user_id: session.user_id.clone(), device_id: device };
+    (session, engine, peer)
+}
+
+/// Post-quantum session proof against the real server: both sides start a session at once, so
+/// each receives on a session the other started with a key it has anchored. What arrives is held
+/// until the sender's device proves the session over the wire, then shown, in order. An older
+/// app (no PQ key) is not held at all.
+#[tokio::test]
+async fn post_quantum_session_proof_through_real_server() {
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut alice, alice_peer) = user(&server.base, "alicesp").await;
+    let (b_session, mut bob, bob_peer) = user(&server.base, "bobsp").await;
+    meet(&mut alice, &mut bob).await;
+    let convo = alice.open_dm(&b_session.user_id).await.unwrap();
+    assert_eq!(convo, bob.open_dm(&a_session.user_id).await.unwrap());
+    // Each starts a session on the other's co-signed bundle before reading anything.
+    alice.send_dm(&convo, &bob_peer, "from alice").await.expect("alice send");
+    bob.send_dm(&convo, &alice_peer, "from bob").await.expect("bob send");
+    assert_eq!(alice.session_proven(&bob_peer), Some(true), "a session started on a co-signed bundle is proven");
+
+    let (mut to_alice, mut to_bob, mut held_seen) = (Vec::new(), Vec::new(), false);
+    for _ in 0..6 {
+        to_bob.extend(texts(bob.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.unwrap()));
+        bob.ack_inbox().await.unwrap();
+        held_seen |= bob.held_for_session_proof() > 0 || alice.held_for_session_proof() > 0;
+        to_alice.extend(texts(alice.fetch_inbound_dm(&convo, &bob_peer, &a_session.user_id).await.unwrap()));
+        alice.ack_inbox().await.unwrap();
+        held_seen |= bob.held_for_session_proof() > 0 || alice.held_for_session_proof() > 0;
+        if !to_alice.is_empty() && !to_bob.is_empty() && alice.held_for_session_proof() == 0 && bob.held_for_session_proof() == 0 {
+            break;
+        }
+    }
+    assert_eq!(to_bob, ["from alice"]);
+    assert_eq!(to_alice, ["from bob"]);
+    assert!(held_seen, "what came on a session started by the other side waited for its proof");
+    assert_eq!((alice.held_for_session_proof(), bob.held_for_session_proof()), (0, 0));
+    // The conversation carries on, both ways, on proven sessions.
+    alice.send_dm(&convo, &bob_peer, "again").await.unwrap();
+    assert_eq!(texts(bob.fetch_inbound_dm(&convo, &alice_peer, &b_session.user_id).await.unwrap()), ["again"]);
+    bob.ack_inbox().await.unwrap();
+    bob.send_dm(&convo, &alice_peer, "and again").await.unwrap();
+    assert_eq!(texts(alice.fetch_inbound_dm(&convo, &bob_peer, &a_session.user_id).await.unwrap()), ["and again"]);
+    alice.ack_inbox().await.unwrap();
+    let notices: Vec<String> = alice.take_security_notices().into_iter().chain(bob.take_security_notices()).map(|n| n.kind).collect();
+    assert!(!notices.iter().any(|k| k == "session_unconfirmed" || k == "session_hold_full"), "{notices:?}");
+
+    // An older app on the other end: nothing is held, either way.
+    let (c_session, mut carol, carol_peer) = classical_user(&server.base, "carolsp").await;
+    meet(&mut alice, &mut carol).await;
+    let convo_c = alice.open_dm(&c_session.user_id).await.unwrap();
+    assert_eq!(convo_c, carol.open_dm(&a_session.user_id).await.unwrap());
+    alice.send_dm(&convo_c, &carol_peer, "to an older app").await.expect("send to an older app");
+    carol.send_dm(&convo_c, &alice_peer, "from an older app").await.expect("older app sends");
+    assert_eq!(texts(carol.fetch_inbound_dm(&convo_c, &alice_peer, &c_session.user_id).await.unwrap()), ["to an older app"]);
+    carol.ack_inbox().await.unwrap();
+    assert_eq!(texts(alice.fetch_inbound_dm(&convo_c, &carol_peer, &a_session.user_id).await.unwrap()), ["from an older app"]);
+    alice.ack_inbox().await.unwrap();
+    assert_eq!(alice.held_for_session_proof(), 0);
+}
+
+/// Channel authorship integrity against the real server: an author's checkpoint confirms what a
+/// reader read, the checkpoint itself is never shown, and an older app's messages read as before.
+#[tokio::test]
+async fn channel_checkpoints_through_real_server() {
+    let Some(server) = start_server().await else { return };
+    let (a_session, mut alice, _) = user(&server.base, "alicecc").await;
+    let (b_session, mut bob, _) = user(&server.base, "bobcc").await;
+    let (c_session, mut carol, _) = classical_user(&server.base, "carolcc").await;
+    let space = alice.create_space("space", "general").await.unwrap();
+    let channel = space.channel_id.clone();
+    assert!(!bob.join_space(&space.invite_code, &space.space_key_hex, &channel).await.unwrap().pending);
+    let carol_code = alice.invite_to_space(&space.server_id, "token", None).await.unwrap();
+    assert!(!carol.join_space(&carol_code, &space.space_key_hex, &channel).await.unwrap().pending);
+    alice.approve_member(&space.server_id, &b_session.user_id).await.unwrap();
+    alice.approve_member(&space.server_id, &c_session.user_id).await.unwrap();
+    alice.sync_channel_membership(&channel, &space.server_id, &a_session.user_id).await.unwrap();
+    bob.sync_channel_membership(&channel, &space.server_id, &b_session.user_id).await.unwrap();
+    carol.sync_channel_membership(&channel, &space.server_id, &c_session.user_id).await.unwrap();
+
+    let mut ids = Vec::new();
+    for t in ["one", "two", "three"] {
+        ids.push(alice.send_channel_message(&channel, t).await.unwrap());
+    }
+    let old = carol.send_channel_message(&channel, "from an older app").await.unwrap();
+    alice.flush_channel_checkpoint_for_test(&channel).await;
+    settle(&mut [&mut bob, &mut carol, &mut alice]).await;
+    bob.sync_channel_membership(&channel, &space.server_id, &b_session.user_id).await.unwrap();
+    let got = texts(bob.fetch_channel_messages(&channel, &b_session.user_id).await.unwrap());
+    assert_eq!(got, ["one", "two", "three", "from an older app"], "the checkpoint is never shown");
+    for id in &ids {
+        assert_eq!(bob.channel_message_integrity(&channel, id), skwod_sync::ChannelIntegrity::Confirmed, "{id}");
+    }
+    assert_eq!(bob.channel_message_integrity(&channel, &old), skwod_sync::ChannelIntegrity::Classical);
+    assert!(!bob.take_security_notices().iter().any(|n| n.kind == "channel_unconfirmed"));
+    // The older app reads alice's messages as before. It is handed the checkpoint like any
+    // body, and it is a kind it files apart (hidden) and never announces (quiet).
+    let seen = carol.fetch_channel_messages(&channel, &c_session.user_id).await.unwrap();
+    let (hidden, shown): (Vec<String>, Vec<String>) = seen.into_iter().map(|m| m.text).partition(|t| skwod_sync::Traffic::of(t).hidden);
+    assert_eq!(shown, ["one", "two", "three"]);
+    assert_eq!(hidden.len(), 1);
+    assert!(hidden[0].starts_with(skwod_sync::CHECKPOINT_PREFIX) && !skwod_sync::Traffic::notifies(&hidden[0]));
 }

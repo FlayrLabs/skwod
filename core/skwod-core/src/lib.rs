@@ -24,14 +24,29 @@ uniffi::setup_scaffolding!();
 
 mod cache_lease;
 pub mod call_url;
+mod bots;
+pub use bots::{bot_register, BotInfo, BotSession, BotSetup, BotsState};
+pub mod cards;
+mod channels;
 mod content;
+mod history;
 mod outbox;
+mod retention;
+pub use retention::RetentionPolicy;
+mod threads;
+// 0.57: a skwod's custom stickers.
+mod stickers;
+pub use stickers::{Sticker, StickerRef};
+pub mod trailer;
+pub use history::{HistoryEstimate, HistoryRequestInfo, TransferDirection, TransferInfo, TransferStage};
 mod upload;
 pub use content::{AbuseReport, GroupDm, ReportReceipt};
 pub use outbox::{OutboxReport, PendingSend};
+pub use trailer::{MessageTrailer, StoryRef, TrailerMention};
 pub use upload::{decrypt_attachment_file, PreparedUpload, UploadProgress};
 pub mod p2p;
 pub mod pairing;
+pub mod hostpq;
 pub use p2p::{p2p_connect, p2p_format_invite, p2p_format_share_link, p2p_parse_invite, P2pInvite, P2pPath, P2pSession, P2pVoiceStats};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -63,6 +78,11 @@ pub enum CoreError {
     /// safety-number screen; `SkwodClient::accept_identity_change` unblocks sending.
     #[error("{detail}")]
     IdentityChanged { detail: String },
+    /// A host did not prove the post-quantum key this device pinned for it (or its pin record
+    /// does not read). Nothing was sent to it. Show the "host key changed" screen; the host
+    /// stays blocked.
+    #[error("{detail}")]
+    HostKeyChanged { detail: String },
     // ---- build 44a ----
     /// `reset_devices` on an account with a registration-lock PIN, without the PIN. Show the
     /// PIN screen; if the PIN is forgotten, `reset_devices_forgot_pin` (the 7-day hold).
@@ -227,7 +247,6 @@ pub struct RoleInfo {
 }
 
 /// A cached (decrypted) message crossing the FFI boundary.
-
 #[derive(Debug, uniffi::Record)]
 pub struct Message {
     pub message_id: String,
@@ -256,6 +275,17 @@ pub struct Message {
     /// [`undecryptable_placeholder`]). Likewise a fact about the row, never about its text.
     #[uniffi(default = false)]
     pub is_undecryptable: bool,
+    /// 0.58: the root of the thread this channel message replies in (the trailer's `t`), only
+    /// when it counts: the root is a message of the same channel this device holds and is not
+    /// itself a thread reply. `None` otherwise — then show it as an ordinary reply.
+    #[uniffi(default = None)]
+    pub thread_root: Option<String>,
+    /// 0.57: this row was copied from another of the account's devices by a history transfer
+    /// (that device's id). Show it as history ("from <device name>"); it is that device's
+    /// account of what it decrypted, so nothing is decided by it. `None` for everything this
+    /// device received itself — a row received later replaces the copy.
+    #[uniffi(default = None)]
+    pub transferred_from: Option<String>,
 }
 
 impl From<CachedMessage> for Message {
@@ -273,6 +303,8 @@ impl From<CachedMessage> for Message {
             is_system: m.kind == skwod_sync::cache::KIND_SYSTEM,
             is_undecryptable: m.kind == skwod_sync::cache::KIND_UNDECRYPTABLE,
             sent_at: None,
+            thread_root: None,
+            transferred_from: None,
         }
     }
 }
@@ -400,6 +432,21 @@ pub struct SecurityNotice {
     /// - `"unverified_contact_device"`: the server lists device `device_id` for this contact but
     ///   no device of theirs vouched for it. Nothing is sent to it; what it sends is held until
     ///   the user accepts it (`accept_identity_change`). BLOCKING: needs a decision.
+    /// - `"device_needs_update"`: a message was NOT sent to `user_id`'s device `device_id`: it
+    ///   showed a post-quantum mailbox key that can no longer be confirmed (or the host no longer
+    ///   takes it and has no other), and the core never falls back to sending unwrapped. Raised
+    ///   on every send it affects and written into the DM conversation; for a contact, the row
+    ///   is enough (no alert per message). Usually the device needs the latest Skwod.
+    /// - `"session_confirming"`: what `user_id`'s device `device_id` sent arrived on a session it
+    ///   has not yet proven is bound to its post-quantum key; it is held (not shown) until it does,
+    ///   usually within one sync. Written into the conversation: "Waiting to confirm <name>'s
+    ///   device…".
+    /// - `"session_unconfirmed"`: that device has not proven the session after a day, or gave a
+    ///   wrong answer, or none within three days: in the last two cases what was held from it is
+    ///   dropped and the session is not used again. Written into the conversation. Someone may be impersonating the device, or it may need
+    ///   the latest Skwod.
+    /// - `"session_hold_full"`: more arrived from `user_id` on unproven sessions than is kept;
+    ///   the rest was refused. Written into the conversation.
     /// - `"join_request"`: `user_id` asks to be provisioned in `server_id` but nobody this device
     ///   trusts approved them. Show it to the owner with a "Let in" action.
     /// - `"protocol_upgraded"`, `"device_linked"`, `"unverified_device"`, `"reset_blocked"`:
@@ -427,6 +474,70 @@ pub struct SecurityNotice {
     /// the user can tell it is the restore they started.
     #[uniffi(default = None)]
     pub fingerprint: Option<String>,
+}
+
+/// This device's hybrid post-quantum identity (see `SkwodClient::pq_status`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PqDeviceStatus {
+    /// This device has its post-quantum key (made at the first key maintenance of this build).
+    pub enrolled: bool,
+    /// Hex SHA-256 id of the key (64 characters; empty until enrolled).
+    pub pq_id_hex: String,
+    /// The key's short form to show: 24 hex digits in six groups.
+    pub fingerprint: String,
+    /// The host holds the key (false on a host that has not been updated yet).
+    pub server_has_key: bool,
+    /// This device's published prekeys carry post-quantum co-signatures.
+    pub prekeys_signed: bool,
+    /// Stored post-quantum state could not be read: records from devices that may have been
+    /// pinned, new devices and key changes are refused until `pq_reset_unreadable`. Show it.
+    pub unreadable: bool,
+}
+
+/// How far a device (or, for a contact, the weakest of their devices) is post-quantum here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PqTrustState {
+    /// No post-quantum key known: that device runs an older app. Show "update required".
+    Classical,
+    /// Post-quantum key in place, not confirmed with the safety number.
+    NotVerified,
+    /// Post-quantum key confirmed with the post-quantum safety number.
+    Verified,
+    /// A different post-quantum key was offered for a device whose key is already known: it is
+    /// not used for new sessions until the user decides (`accept_pq_key_change`).
+    Mismatch,
+}
+
+/// Where a device's post-quantum key came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PqKeySource {
+    /// The host's listing (first use).
+    Directory,
+    /// Announced in a session that already existed.
+    Session,
+    /// Bound to a link, pairing or bot-setup code.
+    Code,
+    /// Confirmed with the post-quantum safety number.
+    Verified,
+}
+
+/// One device and its post-quantum state (see `SkwodClient::devices_pq`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DevicePqState {
+    pub device_id: String,
+    pub state: PqTrustState,
+    pub source: Option<PqKeySource>,
+    pub fingerprint: Option<String>,
+}
+
+fn pq_trust(t: skwod_sync::engine::PqTrust) -> PqTrustState {
+    use skwod_sync::engine::PqTrust as T;
+    match t {
+        T::Classical => PqTrustState::Classical,
+        T::NotVerified => PqTrustState::NotVerified,
+        T::Verified => PqTrustState::Verified,
+        T::Mismatch => PqTrustState::Mismatch,
+    }
 }
 
 /// Where a contact account stands on this device (see `SkwodClient::contact_status`).
@@ -545,6 +656,8 @@ pub struct SkwodClient {
     /// Tests and tools only: allow registering with no cache attached (and take state that is
     /// kept in memory only for stored).
     ephemeral_ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 0.57: one `run_history_transfers` at a time (`history.rs`).
+    history_gate: tokio::sync::Mutex<()>,
 }
 
 /// Where this install stands with the account (see `SkwodClient::device_state`).
@@ -655,6 +768,19 @@ pub struct RingInfo {
     pub expires_at: i64,
 }
 
+/// A direct-message call ringing for this account right now (0.57). Its own record, so
+/// `RingInfo` (voice rooms) is unchanged for every app.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DmRingInfo {
+    pub conversation_id: String,
+    pub from_user_id: String,
+    pub ring_id: String,
+    /// Unix ms after which the ring is over; do not show it past this.
+    pub expires_at: i64,
+    /// A group conversation (3 to 10 people).
+    pub is_group: bool,
+}
+
 /// A contact's key fingerprint and whether this device has pinned it.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FingerprintPeek {
@@ -718,6 +844,7 @@ impl SkwodClient {
             cache_path: Mutex::new(None),
             cache_use,
             ephemeral_ok,
+            history_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -797,8 +924,16 @@ impl SkwodClient {
         for d in engine.take_channel_deletes() {
             self.apply_channel_delete(&d);
         }
+        // 0.58: channels an owner statement deleted, and "Delete my copy" (same ordering rule).
+        for channel_id in engine.take_channel_wipes() {
+            if !self.apply_channel_wipe(&channel_id) {
+                engine.requeue_channel_wipe(channel_id);
+            }
+        }
         let bytes = engine.export_state();
-        if self.store_state(&bytes) {
+        let chain = engine.chain_writes();
+        if self.store_state(&bytes, &chain) {
+            engine.chain_written();
             let _ = engine.ack_inbox().await;
         }
     }
@@ -1530,7 +1665,7 @@ impl SkwodClient {
         for n in notices {
             let about_contact = !n.user_id.is_empty()
                 && me.as_deref() != Some(n.user_id.as_str())
-                && matches!(n.kind.as_str(), "identity_changed" | "new_device" | "unverified_contact_device");
+                && written_to_conversation(&n.kind);
             let mut scope = None;
             if about_contact {
                 if let Some(conversation) = self.engine.lock().await.dm_conversation_with(&n.user_id).await {
@@ -1541,6 +1676,17 @@ impl SkwodClient {
                     }
                     scope = Some(s);
                 }
+            }
+            // Something in a channel is not what its author wrote (`channel_unconfirmed`), or
+            // some of an author's checkpoints were missed there (`channel_unsure`): the channel
+            // in the device-id slot; a row in that channel.
+            if (n.kind == "channel_unconfirmed" || n.kind == "channel_unsure") && !n.device_id.is_empty() {
+                let s = format!("channel:{}", n.device_id);
+                let row = system_row(&s, &n.kind, &n.user_id, &n.device_id, None, false, n.at_ms as i64);
+                if let Some(cache) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    let _ = cache.insert_core_row(&row);
+                }
+                scope = Some(s);
             }
             // A join request carries the server it is for in the engine's device-id slot.
             // So does a refused owner change. A refused channel move names the channel in the
@@ -1622,6 +1768,163 @@ impl SkwodClient {
         let result = self.engine.lock().await.check_safety_qr(&user_id, &scanned).await;
         self.persist().await;
         Ok(result?)
+    }
+
+    // ---- hybrid post-quantum device identity (docs/SECURITY.md) ----
+
+    /// How a channel message this device read stands against its author's signed checkpoints:
+    /// `confirmed` (listed, as read, in a checkpoint signed by the author device's post-quantum
+    /// key), `unconfirmed` (no checkpoint covers it yet), `mismatch` (altered, inserted, or part
+    /// of a removal or reordering: not what its author wrote; show it marked), or `classical`
+    /// (its author device has no post-quantum key: as before).
+    pub async fn channel_message_integrity(&self, channel_id: String, message_id: String) -> String {
+        self.engine.lock().await.channel_message_integrity(&channel_id, &message_id).as_str().to_string()
+    }
+
+    /// Of `message_ids` (channel messages this device read), the ones whose integrity is
+    /// `mismatch` ([`Self::channel_message_integrity`]): one call for a screenful.
+    pub async fn channel_mismatches(&self, channel_id: String, message_ids: Vec<String>) -> Vec<String> {
+        let mut engine = self.engine.lock().await;
+        message_ids
+            .into_iter()
+            .take(1000)
+            .filter(|m| engine.channel_message_integrity(&channel_id, m) == skwod_sync::ChannelIntegrity::Mismatch)
+            .collect()
+    }
+
+    /// The user's reset of a channel's chain checks (after a `channel_unconfirmed` or
+    /// `channel_unsure` notice was looked into): each author device's next checkpoint there is
+    /// taken afresh, and until a full verified one is, nothing from it confirms. Every mark
+    /// already raised stays; the notice may be raised again.
+    pub async fn reset_channel_integrity(&self, channel_id: String) {
+        self.engine.lock().await.reset_channel_integrity(&channel_id);
+        self.persist().await;
+    }
+
+    /// This device's post-quantum identity.
+    pub async fn pq_status(&self) -> PqDeviceStatus {
+        let st = {
+            let mut engine = self.engine.lock().await;
+            engine.load_channel_chains();
+            engine.pq_status()
+        };
+        PqDeviceStatus {
+            enrolled: st.enrolled,
+            pq_id_hex: st.pq_id_hex,
+            fingerprint: st.fingerprint,
+            server_has_key: st.server_has_key,
+            prekeys_signed: st.prekeys_signed,
+            unreadable: st.unreadable,
+        }
+    }
+
+    /// Make (if needed), publish and announce this device's post-quantum key now, instead of at
+    /// the next key maintenance.
+    pub async fn pq_enroll(&self) -> Result<(), CoreError> {
+        let result = self.engine.lock().await.pq_enroll().await;
+        self.persist().await;
+        Ok(result?)
+    }
+
+    /// Repair unreadable stored post-quantum state (`pq_status().unreadable`), on the user's
+    /// explicit confirmation: pinned post-quantum keys are dropped and, if this device's own was
+    /// unreadable, a new one is made. Contacts then compare safety numbers again.
+    pub async fn pq_reset_unreadable(&self) {
+        self.engine.lock().await.pq_reset_unreadable();
+        self.persist().await;
+    }
+
+    /// Whether `user_id` has more devices than this device can check (their new devices are
+    /// refused until the user resets that contact's security keys). Local state only.
+    pub async fn pq_contact_full(&self, user_id: String) -> bool {
+        self.engine.lock().await.pq_contact_full(&user_id)
+    }
+
+    /// Reset `user_id`'s security keys, on the user's explicit confirmation: every post-quantum
+    /// key pinned for that contact is dropped (their devices are first-use again, and the safety
+    /// number should be compared again). No other contact is affected.
+    pub async fn pq_reset_contact(&self, user_id: String) {
+        self.engine.lock().await.pq_reset_contact(&user_id);
+        self.persist().await;
+    }
+
+    /// The weakest post-quantum state over `user_id`'s devices (this account: our other
+    /// devices). Local state only.
+    pub async fn contact_pq_state(&self, user_id: String) -> PqTrustState {
+        pq_trust(self.engine.lock().await.contact_pq_trust(&user_id))
+    }
+
+    /// Each device of `user_id` (this account: our other devices) and its post-quantum state.
+    pub async fn devices_pq(&self, user_id: String) -> Vec<DevicePqState> {
+        use skwod_sync::engine::AnchorSource as A;
+        self.engine
+            .lock()
+            .await
+            .pq_devices(&user_id)
+            .into_iter()
+            .map(|d| DevicePqState {
+                device_id: d.device_id,
+                state: pq_trust(d.state),
+                source: d.source.map(|s| match s {
+                    A::Directory => PqKeySource::Directory,
+                    A::Session => PqKeySource::Session,
+                    A::Code => PqKeySource::Code,
+                    A::Verified => PqKeySource::Verified,
+                }),
+                fingerprint: d.fingerprint,
+            })
+            .collect()
+    }
+
+    /// Does any device of `user_id` still run an app without post-quantum identity? Show the
+    /// "update required" notice for them.
+    pub async fn pq_update_required(&self, user_id: String) -> bool {
+        self.engine.lock().await.pq_update_required(&user_id)
+    }
+
+    /// The post-quantum safety number with `user_id` (60 digits, covers every device's
+    /// post-quantum key), or `None` while any device on either side is classical: compare the
+    /// regular safety number then.
+    pub async fn safety_number_v3(&self, user_id: String) -> Result<Option<String>, CoreError> {
+        let result = self.engine.lock().await.safety_number_v3(&user_id).await;
+        self.persist().await;
+        Ok(result?)
+    }
+
+    /// The post-quantum safety-number QR payload (`skwod-safety:3:`), when available.
+    pub async fn safety_qr_v3(&self, user_id: String) -> Result<Option<String>, CoreError> {
+        let result = self.engine.lock().await.safety_qr_v3(&user_id).await;
+        self.persist().await;
+        Ok(result?)
+    }
+
+    /// Check a post-quantum safety code scanned LIVE from `user_id`'s screen: the number on a
+    /// match (pass it to `verify_contact_v3`), `None` when it is not such a code, and
+    /// `IdentityChanged` when it is one that does not match.
+    pub async fn check_safety_qr_v3(&self, user_id: String, scanned: String) -> Result<Option<String>, CoreError> {
+        let result = self.engine.lock().await.check_safety_qr_v3(&user_id, &scanned).await;
+        self.persist().await;
+        Ok(result?)
+    }
+
+    /// The user confirmed the post-quantum safety number with `user_id`: every device's
+    /// post-quantum key becomes verified, and the contact is verified as with
+    /// `verify_contact`.
+    pub async fn verify_contact_v3(&self, user_id: String, displayed: String) -> Result<(), CoreError> {
+        let result = self.engine.lock().await.verify_contact_v3(&user_id, &displayed).await;
+        self.persist().await;
+        Ok(result?)
+    }
+
+    /// The user accepts that `user_id`'s device(s) now have another post-quantum key (after a
+    /// reinstall): the new key replaces the old one. A key that was verified with the
+    /// post-quantum safety number is not replaced this way unless the new key arrived over an
+    /// existing session or a link code; returns how many devices still need the safety number
+    /// compared again (`verify_contact_v3`), which then covers the new key.
+    pub async fn accept_pq_key_change(&self, user_id: String) -> u32 {
+        let left = self.engine.lock().await.pq_forget_conflicts(&user_id);
+        self.persist().await;
+        u32::try_from(left).unwrap_or(u32::MAX)
     }
 
     /// Devices of this account a backup restore brought back that are not confirmed yet (device
@@ -1976,19 +2279,6 @@ impl SkwodClient {
         Ok(())
     }
 
-    /// Rename a channel (0.56.3). Needs Manage Channels and Read Messages in that channel. Returns
-    /// the name as stored (trimmed). Members' apps hear `channels_changed`.
-    pub async fn rename_channel(&self, server_id: String, channel_id: String, name: String) -> Result<String, CoreError> {
-        Ok(self.engine.lock().await.rename_channel(&server_id, &channel_id, &name).await?)
-    }
-
-    /// Delete a channel and all its messages, for everyone (0.56.3). Same permission as
-    /// `rename_channel`. Members' apps hear `channels_changed`.
-    pub async fn delete_channel(&self, channel_id: String) -> Result<(), CoreError> {
-        self.engine.lock().await.delete_channel(&channel_id).await?;
-        Ok(())
-    }
-
     /// Delete a role.
     pub async fn delete_role(&self, role_id: String) -> Result<(), CoreError> {
         self.engine.lock().await.delete_role(&role_id).await?;
@@ -2115,12 +2405,25 @@ impl SkwodClient {
     /// (name is null until the host's provision bundle arrives). This is how a joined member sees the
     /// whole server at once.
     pub async fn list_channels(&self, server_id: String) -> Result<Vec<ChannelInfo>, CoreError> {
-        let rows = self.engine.lock().await.list_channels(&server_id).await?;
+        let (rows, wiped) = {
+            let mut engine = self.engine.lock().await;
+            // 0.58: owner statements first (at most every 30 s), so a deleted channel is gone.
+            let wiped = engine.sync_channel_deletions(&server_id, false).await.unwrap_or(0);
+            // 0.58: the retention policy too (at most every 30 s).
+            let _ = engine.sync_retention(&server_id, false).await;
+            (engine.list_channels(&server_id).await, wiped)
+        };
+        if wiped > 0 {
+            self.persist().await;
+        }
+        self.after_retention_sync(&server_id).await;
+        let rows = rows?;
+        self.note_listed_channels(&server_id, &rows.iter().filter(|c| c.purpose.as_deref() != Some("feed")).map(|c| (c.channel_id.clone(), c.name.clone())).collect::<Vec<_>>());
         // The feed channel is plumbing, not a place to chat: it is never listed (`feed_channel`).
         Ok(rows
             .into_iter()
             .filter(|c| c.purpose.as_deref() != Some("feed"))
-            .map(|c| ChannelInfo { channel_id: c.channel_id, name: c.name, kind: c.kind })
+            .map(|c| ChannelInfo { channel_id: c.channel_id, name: c.name, name_bound: c.name_bound, kind: c.kind })
             .collect())
     }
 
@@ -2214,6 +2517,11 @@ impl SkwodClient {
         let result = self.engine.lock().await.process_control_inbox(&my_user_id).await;
         self.store_inbound_dms().await;
         self.persist().await;
+        // A new post-quantum mailbox key was published: the key backup carries them, so it is
+        // brought up to date (a no-op when backup is off).
+        if self.engine.lock().await.take_mailbox_backup_due() && self.update_key_backup().await.is_err() {
+            self.engine.lock().await.mailbox_backup_still_due();
+        }
         // A sibling's accept may have arrived in this pass.
         self.reread_released_channels().await;
         Ok(result?)
@@ -2432,7 +2740,10 @@ impl SkwodClient {
         // The reply target is re-stated inside the edited ciphertext (it is not the server's to
         // supply), so look up what this message replied to.
         let scope = format!("channel:{channel_id}");
-        let reply_to = self.history_scope(&scope).into_iter().find(|m| m.message_id == message_id).and_then(|m| m.reply_to_id);
+        let original = self.history_scope(&scope).into_iter().find(|m| m.message_id == message_id);
+        let reply_to = original.as_ref().and_then(|m| m.reply_to_id.clone());
+        // 0.58: an edit stays in its thread (the trailer's `t` is kept if the new text has none).
+        let text = threads::keep_thread_root(original.as_ref().and_then(|m| m.content.as_deref()), text);
         self.engine.lock().await.edit_channel_message(&channel_id, &message_id, &text, reply_to.as_deref()).await?;
         self.store_meta(&scope, &message_id, SELF_AUTHOR, Some(&text), now_ms(), None, true, false);
         self.persist().await;
@@ -2566,7 +2877,7 @@ impl SkwodClient {
     /// voice isn't configured on the instance.
     pub async fn voice_token(&self, channel_id: String) -> Result<VoiceToken, CoreError> {
         let got = self.engine.lock().await.voice_token(&channel_id).await.map_err(voice_engine_error);
-        let (token, room, mut url) = match got {
+        let (token, room, url) = match got {
             // A host before build 51 answers 403 when it runs no call server at all: then the
             // call server is off, not this person kept out of the channel.
             Err(CoreError::Voice { code }) if code == "no_access" && self.older_host_without_voice().await => {
@@ -2574,6 +2885,14 @@ impl SkwodClient {
             }
             got => got?,
         };
+        let url = self.checked_call_url(url).await?;
+        Ok(VoiceToken { token, room, url })
+    }
+
+    /// The call-server address the host handed out, as the apps may dial it: through the p2p
+    /// tunnel for the host's own local SFU, and only after `call_url`'s check. Shared by voice
+    /// rooms and direct-message calls.
+    async fn checked_call_url(&self, mut url: Option<String>) -> Result<Option<String>, CoreError> {
         // p2p session + the host's own local SFU (plain ws://, not dialable from here): reach
         // LiveKit through the tunnel instead — signaling via the loopback proxy, media via the
         // loopback forwarder this call starts. An external SFU (wss://) is used as-is.
@@ -2601,7 +2920,85 @@ impl SkwodClient {
                 None => return Err(CoreError::Voice { code: "other".into() }),
             }
         }
+        Ok(url)
+    }
+
+    // ---- direct-message calls (0.57, docs/CALLS-1TO1-AND-SCREENSHARE.md) ----
+
+    /// Opt in to being rung for direct-message calls on this session: an app calls this once it
+    /// can show a DM ring (the system call screen, a banner) — at start, after signing in, and it
+    /// is harmless to call again. The host then sends this session `dm_ring` events, lists its
+    /// DM rings and wakes it for them; a session that never called it (an older app, or one
+    /// linking this core without a ring screen) gets none of the three. `false` from a host older
+    /// than 0.57 (the call button should then stay hidden).
+    pub async fn enable_dm_calls(&self) -> Result<bool, CoreError> {
+        Ok(self.engine.lock().await.enable_dm_calls().await?)
+    }
+
+    /// Pre-join check for a call in `conversation_id` with `peer_user_ids` (who the app addresses
+    /// the conversation's messages to; never a list from the host). Errors — and the app must not
+    /// join — when this device cannot encrypt the call, the conversation is bound to other people,
+    /// or in a 1:1 the other person's new key is waiting for the user (`IdentityChanged`, shown
+    /// as for a direct message).
+    pub async fn dm_call_ready(&self, conversation_id: String, peer_user_ids: Vec<String>) -> Result<(), CoreError> {
+        let r = self.engine.lock().await.dm_call_ready(&conversation_id, &peer_user_ids).await;
+        self.persist().await;
+        Ok(r?)
+    }
+
+    /// A LiveKit room token (+ the checked call-server URL) for `conversation_id`'s call. The host
+    /// gives one only to a current participant of a conversation of 2 to 10 people (and, in a
+    /// 1:1, without a block); `Voice { code: "off" | "starting" }` when it runs no call service.
+    pub async fn dm_voice_token(&self, conversation_id: String) -> Result<VoiceToken, CoreError> {
+        let (token, room, url) = self.engine.lock().await.dm_voice_token(&conversation_id).await.map_err(voice_engine_error)?;
+        let url = self.checked_call_url(url).await?;
         Ok(VoiceToken { token, room, url })
+    }
+
+    /// Media keys for one direct-message call — the same contract as [`Self::voice_sync`] (own
+    /// key last; call again when someone joins or leaves, and every 2 s). Our key goes only to the
+    /// people the conversation is bound to on this device who are in `participant_user_ids`, and
+    /// only to the devices a direct message would go to (a held contact gets nothing).
+    pub async fn dm_voice_sync(
+        &self,
+        conversation_id: String,
+        peer_user_ids: Vec<String>,
+        my_user_id: String,
+        call_salt: String,
+        participant_user_ids: Vec<String>,
+    ) -> Result<Vec<VoiceKey>, CoreError> {
+        let keys = self.engine.lock().await.dm_voice_sync(&conversation_id, &peer_user_ids, &my_user_id, &call_salt, &participant_user_ids).await;
+        self.store_inbound_dms().await;
+        self.persist().await;
+        Ok(keys?.into_iter().map(|(identity, key, key_index)| VoiceKey { identity, key, key_index }).collect())
+    }
+
+    /// Ring the conversation's other participants (their apps that enabled DM calls). Returns how
+    /// many people the host rang. Rate-limited by the host (three a minute per conversation).
+    pub async fn ring_dm(&self, conversation_id: String) -> Result<u32, CoreError> {
+        Ok(self.engine.lock().await.ring_dm(&conversation_id).await?)
+    }
+
+    /// The caller hangs up before anyone answered.
+    pub async fn cancel_dm_ring(&self, conversation_id: String) -> Result<bool, CoreError> {
+        Ok(self.engine.lock().await.cancel_dm_ring(&conversation_id).await?)
+    }
+
+    /// Decline a ring on this device: this account's other devices stop ringing and the caller
+    /// gets a `dm_ring_declined` event.
+    pub async fn decline_dm_ring(&self, conversation_id: String) -> Result<bool, CoreError> {
+        Ok(self.engine.lock().await.decline_dm_ring(&conversation_id).await?)
+    }
+
+    /// Direct-message calls ringing for this account right now. After a call wake, ask every
+    /// signed-in server, alongside [`Self::pending_rings`]. Empty unless [`Self::enable_dm_calls`]
+    /// was called on this session.
+    pub async fn pending_dm_rings(&self) -> Result<Vec<DmRingInfo>, CoreError> {
+        let rows = self.engine.lock().await.pending_dm_rings().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(conversation_id, from_user_id, ring_id, expires_at, is_group)| DmRingInfo { conversation_id, from_user_id, ring_id, expires_at, is_group })
+            .collect())
     }
 
     /// The host is from before build 51 (its voice status has no `status`) and has no call server
@@ -2697,9 +3094,10 @@ impl SkwodClient {
         let result: Result<(), CoreError> = async {
             let mut engine = self.engine.lock().await;
             let _ = engine.sync_inbox().await;
+            let floor = retention_floor(&engine, &channel_id);
             for _ in 0..MAX_OLDER_PAGES {
                 let page = engine.channel_page(&channel_id, &my_user_id, skwod_sync::PageCursor::Before(before)).await?;
-                added += self.store_page(&channel_id, &page);
+                added += self.store_page(&channel_id, &page, floor);
                 if page.rows < skwod_sync::PAGE || added >= OLDER_CHAT_TARGET {
                     break;
                 }
@@ -3163,7 +3561,7 @@ fn install_sinks(
     // Before anything encrypted leaves, the state that sealed it — and the message itself —
     // is written here in one transaction (see `skwod_sync::StateSink`).
     let (state_cache, state_use, state_mem) = (cache.clone(), cache_use.clone(), ephemeral_ok.clone());
-    engine.set_state_sink(Box::new(move |state, row| {
+    engine.set_state_sink(Box::new(move |state, row, chain| {
         let row = row.map(|r| CachedMessage {
             message_id: r.message_id.clone(),
             scope: r.scope.clone(),
@@ -3178,11 +3576,27 @@ fn install_sinks(
             kind: skwod_sync::cache::KIND_PLAIN,
         });
         match state_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(cache) => cache.persist_send(ENGINE_STATE_KEY, state, row.as_ref()).is_ok(),
+            Some(cache) => cache.persist_send(ENGINE_STATE_KEY, state, row.as_ref(), chain).is_ok(),
             // (No cache, or detached: nothing to write it to. Nothing is sent.)
             None => memory_only(&state_use, &state_mem),
         }
     }));
+    // The channel-chain rows (`chanchain.rs`): loaded from the cache when first needed, never
+    // by the notification extension; written with the state.
+    engine.set_chain_store(Box::new(CacheChainStore(cache.clone(), cache_use.clone(), ephemeral_ok.clone())));
+}
+
+struct CacheChainStore(std::sync::Arc<Mutex<Option<Cache>>>, std::sync::Arc<cache_lease::CacheUse>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl skwod_sync::ChainStore for CacheChainStore {
+    fn load(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        match self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(cache) => cache.chain_rows().map_err(|e| e.to_string()),
+            // A client that keeps everything in memory starts with none; else not now.
+            None if memory_only(&self.1, &self.2) => Ok(Vec::new()),
+            None => Err("no cache".into()),
+        }
+    }
 }
 
 struct CacheSentStore(std::sync::Arc<Mutex<Option<Cache>>>);
@@ -3248,9 +3662,9 @@ impl SkwodClient {
         }
     }
 
-    fn store_state(&self, bytes: &[u8]) -> bool {
+    fn store_state(&self, bytes: &[u8], chain: &[skwod_sync::ChainWrite]) -> bool {
         match self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(cache) => cache.session_put(ENGINE_STATE_KEY, bytes, 0).is_ok(),
+            Some(cache) => cache.store_state(ENGINE_STATE_KEY, bytes, chain).is_ok(),
             None => memory_only(&self.cache_use, &self.ephemeral_ok),
         }
     }
@@ -3305,7 +3719,9 @@ impl SkwodClient {
         // With the verifier of the recovery proof key (derived from the backup key): a restore
         // that holds the recovery key can prove it and complete at once.
         let verifier = backup::recovery_verifier(backup_key);
-        engine.put_backup(blob.to_string().as_bytes(), salt, BACKUP_VERSION, KdfParams::DEFAULT, verifier.as_deref()).await?;
+        // And the post-quantum verifier, bound to it (a server that keeps none ignores it).
+        let verifier_pq = backup::recovery_verifier_pq_proof(backup_key);
+        engine.put_backup_pq(blob.to_string().as_bytes(), salt, BACKUP_VERSION, KdfParams::DEFAULT, verifier.as_deref(), verifier_pq).await?;
         Ok(())
     }
 
@@ -3345,12 +3761,24 @@ impl SkwodClient {
     }
 }
 
+/// 0.58 retention: the host time before which a row of `channel_id` is not stored (now minus
+/// the period of the skwod this device confirmed the channel in), if a policy is in force.
+fn retention_floor(engine: &skwod_sync::Engine, channel_id: &str) -> Option<i64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    engine.retention_for_channel(channel_id).map(|age| now.saturating_sub(age))
+}
+
 /// Author-id sentinel marking a message this account sent (rendered as "you").
 pub use skwod_sync::SELF_AUTHOR;
 
 /// A persistent system row for `scope`: a security or membership event shown in the conversation
 /// itself (author [`skwod_sync::SYSTEM_AUTHOR`], content [`skwod_sync::SYSTEM_TAG`] + JSON). Its id
 /// is derived from the event, so writing it twice is a no-op.
+/// The notice kinds about a contact that are also written into their DM conversation as a row.
+fn written_to_conversation(kind: &str) -> bool {
+    matches!(kind, "identity_changed" | "new_device" | "unverified_contact_device" | "device_needs_update" | "session_confirming" | "session_unconfirmed" | "session_hold_full")
+}
+
 fn system_row(scope: &str, kind: &str, user_id: &str, device_id: &str, by_user_id: Option<&str>, was_verified: bool, at_ms: i64) -> CachedMessage {
     let body = serde_json::json!({ "kind": kind, "user_id": user_id, "device_id": device_id, "by_user_id": by_user_id, "was_verified": was_verified });
     CachedMessage {
@@ -3426,13 +3854,24 @@ impl SkwodClient {
     /// here, after decryption, that the server never sees. A tombstone or edit lands in
     /// whichever scope already holds the message. Returns how many chat messages were filed.
     /// Reactions: the page carries the complete set per listed message, so it replaces theirs.
-    fn store_page(&self, channel_id: &str, page: &skwod_sync::ChannelPage) -> u32 {
+    ///
+    /// `floor` (0.58 retention): a row the host dates before it is not stored at all — it is
+    /// already past the skwod's retention period. That is no more than the host withholding it;
+    /// what this device already HOLDS is deleted only by its own first-seen time.
+    fn store_page(&self, channel_id: &str, page: &skwod_sync::ChannelPage, floor: Option<i64>) -> u32 {
         let (chat, aux) = (format!("channel:{channel_id}"), format!("aux:{channel_id}"));
         // `page.cleared_at` is the SERVER saying the channel was cleared. It deletes nothing
         // here: a clear reaches this device as a sealed message from the server's owner (or
         // one of our own devices) and is applied in `persist` (`apply_channel_clear`).
         let mut filed = 0;
         for m in &page.messages {
+            // Past the period by the host's date: not stored — unless this device already holds
+            // it (its own first-seen time decides when that copy goes; an edit still lands).
+            if floor.is_some_and(|f| m.created_at < f)
+                && ![&chat, &aux].iter().any(|scope| self.with_cache(|c| c.message(scope, &m.message_id).ok().flatten()).flatten().is_some())
+            {
+                continue;
+            }
             if m.deleted {
                 // The SERVER says this message was deleted. That is not its author saying so:
                 // a message this device already holds stays (its deletion arrives sealed from
@@ -3512,12 +3951,25 @@ impl SkwodClient {
     }
 
     async fn catch_up(&self, channel_id: &str, my_user_id: &str) -> Result<(), CoreError> {
-        use skwod_sync::PageCursor;
         let scope = format!("channel:{channel_id}");
         let cursor_key = format!("{CURSOR_PREFIX}{scope}");
         let mut engine = self.engine.lock().await;
         // Sender keys that arrived since the last sync.
         let _ = engine.sync_inbox().await;
+        // 0.58 retention: rows past the skwod's period are not stored, and what this device
+        // first stored longer ago than that goes once the sync is through.
+        let floor = retention_floor(&engine, channel_id);
+        let retention = engine.retention_for_channel(channel_id);
+        let result = self.catch_up_locked(&mut engine, channel_id, my_user_id, &scope, &cursor_key, floor).await;
+        if let Some(age) = retention {
+            self.purge_channel_retention(channel_id, age);
+        }
+        result
+    }
+
+    async fn catch_up_locked(&self, engine: &mut skwod_sync::Engine, channel_id: &str, my_user_id: &str, scope: &str, cursor_key: &str, floor: Option<i64>) -> Result<(), CoreError> {
+        use skwod_sync::PageCursor;
+        let (scope, cursor_key) = (scope.to_string(), cursor_key.to_string());
         // Rows written by a device this one did not accept then, and does now (the user accepted
         // a contact's new key): read them again, from the earliest — the cursor is past them.
         // `0`: their time is unknown (an earlier build left placeholders for them): from the
@@ -3539,7 +3991,7 @@ impl SkwodClient {
                             break;
                         }
                     };
-                    self.store_page(channel_id, &page);
+                    self.store_page(channel_id, &page, floor);
                     let next = page.max_updated_at.max(after + 1);
                     if page.rows < skwod_sync::PAGE || next <= after {
                         break;
@@ -3563,7 +4015,7 @@ impl SkwodClient {
             Some(mut cursor) => {
                 for _ in 0..MAX_CATCHUP_PAGES {
                     let page = engine.channel_page(channel_id, my_user_id, PageCursor::After(cursor)).await?;
-                    self.store_page(channel_id, &page);
+                    self.store_page(channel_id, &page, floor);
                     let full = page.rows >= skwod_sync::PAGE;
                     // A full page whose rows all share one timestamp cannot move the cursor by
                     // itself; step past it rather than fetch it forever.
@@ -3603,7 +4055,7 @@ impl SkwodClient {
                 // NOTE: pages were decrypted newest-first (libsignal keeps the skipped message
                 // keys); they are FILED oldest-first so an edit lands after its original.
                 for page in pages.iter().rev() {
-                    self.store_page(channel_id, page);
+                    self.store_page(channel_id, page, floor);
                 }
                 // Never backwards: a rewind re-reads the past, it does not forget how far
                 // this cache had come.
@@ -3651,6 +4103,11 @@ impl SkwodClient {
                 }
             }
         }
+        if scope.starts_with("channel:") {
+            self.resolve_thread_roots(scope, &mut rows);
+        }
+        // 0.57: rows a history transfer brought say which device they came from.
+        self.mark_transferred(scope, &mut rows);
         rows.reverse(); // cache returns newest-first; render oldest-first
         rows
     }
@@ -3892,6 +4349,10 @@ pub struct ReactionInfo {
 pub struct ChannelInfo {
     pub channel_id: String,
     pub name: Option<String>,
+    /// 0.58: `name` is a bound name (sealed to this channel, `skwod/channel-name-v2`), not the
+    /// legacy form a host could swap between channels.
+    #[uniffi(default = false)]
+    pub name_bound: bool,
     pub kind: String,
 }
 
@@ -4020,6 +4481,50 @@ pub fn undecryptable_placeholder(message: Message) -> Option<UndecryptablePlaceh
     Some(UndecryptablePlaceholder { from_user_id: v["from"].as_str().unwrap_or_default().to_string(), is_final: v["final"].as_bool().unwrap_or(false) })
 }
 
+/// What an app does with a decrypted body (0.57). See [`message_kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MessageKind {
+    /// Plain text: shown as a message.
+    Chat,
+    /// A known `U+0002 skwod/<kind>|` body drawn in the conversation (attachment, song, the core's
+    /// own system and placeholder rows).
+    Shown,
+    /// A known kind never drawn as a message (posts, stories, comments, likes, game moves,
+    /// avatar and address pointers).
+    Hidden,
+    /// A kind this build does not know, or a malformed tag: drawn nowhere (chat, previews,
+    /// search), never announced, never counted as unread.
+    Unknown,
+}
+
+/// What kind of body this decrypted text is, by its `U+0002 skwod/<kind>|` tag. The known kinds
+/// are listed explicitly (`skwod_sync::SHOWN_KINDS`, `HIDDEN_KINDS`); everything else that
+/// carries the tag is `Unknown`, so a later feature's messages show as nothing in this build
+/// rather than as raw text.
+#[uniffi::export]
+pub fn message_kind(text: String) -> MessageKind {
+    match skwod_sync::BodyKind::of(&text) {
+        skwod_sync::BodyKind::Chat => MessageKind::Chat,
+        skwod_sync::BodyKind::Shown(_) => MessageKind::Shown,
+        skwod_sync::BodyKind::Hidden(_) => MessageKind::Hidden,
+        skwod_sync::BodyKind::Unknown => MessageKind::Unknown,
+    }
+}
+
+/// Split a message text into its visible part and its invisible trailer (mentions, @everyone, a
+/// story reference), under the registry's limits (`trailer`). Never fails.
+#[uniffi::export]
+pub fn message_trailer(text: String) -> MessageTrailer {
+    trailer::decode(&text)
+}
+
+/// `visible` plus the trailer `trailer` describes (its own `visible` is ignored), written the
+/// same way by every app.
+#[uniffi::export]
+pub fn encode_trailer(visible: String, trailer: MessageTrailer) -> String {
+    trailer::encode(&visible, &trailer)
+}
+
 /// Is this (decrypted) body hidden machine state (game traffic) rather than conversation?
 #[uniffi::export]
 pub fn message_is_hidden(text: String) -> bool {
@@ -4090,6 +4595,9 @@ pub async fn check_invite(base_url: String, join_code: String) -> Result<InviteC
 pub struct ServerIdentity {
     pub instance_id: String,
     pub server_public: String,
+    /// The server's post-quantum instance key id (base32, as an invite's `q=`), when it has one
+    /// and the key it served matches the id. `None` from a server that predates it.
+    pub pq_instance_id: Option<String>,
 }
 
 /// An instance id that is safe to use as a key, a file name or a path component: the server's
@@ -4114,7 +4622,8 @@ pub async fn fetch_server_identity(base_url: String) -> Result<ServerIdentity, C
     let v = ApiClient::new(base_url).get("/api/instance/identity").await?;
     let instance_id = safe_instance_id(v["instance_id"].as_str().ok_or(CoreError::Invalid { detail: "unexpected server response".into() })?);
     let server_public = v["server_public"].as_str().ok_or(CoreError::Invalid { detail: "unexpected server response".into() })?.to_string();
-    Ok(ServerIdentity { instance_id, server_public })
+    let pq_instance_id = hostpq::identity_pq_id(&v)?;
+    Ok(ServerIdentity { instance_id, server_public, pq_instance_id })
 }
 
 /// The origin a proof for `base_url` must be bound to: `skwod-p2p:<node id>` when `base_url` is
@@ -4125,7 +4634,7 @@ pub async fn fetch_server_identity(base_url: String) -> Result<ServerIdentity, C
 /// can listen on a loopback port, and a loopback origin proves nothing about a remote skwod. The
 /// only legitimate case is the host app talking to the server it runs itself
 /// ([`verify_local_server_identity`]).
-fn proof_origin(base_url: &str, allow_local: bool) -> Option<String> {
+pub(crate) fn proof_origin(base_url: &str, allow_local: bool) -> Option<String> {
     if let Some(session) = p2p::session_for(base_url) {
         return Some(skwod_crypto::instance::p2p_origin(&session.node_id()));
     }
@@ -4168,7 +4677,7 @@ pub async fn verify_local_server_identity(base_url: String, pinned_server_public
     prove_identity(base_url, pinned_server_public_b64, true).await
 }
 
-async fn prove_identity(base_url: String, pinned_server_public_b64: String, allow_local: bool) -> Result<bool, CoreError> {
+pub(crate) async fn prove_identity(base_url: String, pinned_server_public_b64: String, allow_local: bool) -> Result<bool, CoreError> {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine;
 
@@ -4197,7 +4706,7 @@ pub struct AddressRecord {
 
 /// Validate a raw address record against the pinned key: signed by it, strictly newer than
 /// `last_ts`, not dated in the future, and naming a public `https://` origin.
-fn check_address_record(pinned: &[u8], v: &serde_json::Value, last_ts: i64, now: i64) -> Option<AddressRecord> {
+pub(crate) fn check_address_record(pinned: &[u8], v: &serde_json::Value, last_ts: i64, now: i64) -> Option<AddressRecord> {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine;
     let address = v["address"].as_str()?;
@@ -4260,7 +4769,7 @@ pub fn generate_beacon_key() -> BeaconKeypair {
     BeaconKeypair { secret_hex: k.secret_hex, pubkey_hex: k.pubkey_hex }
 }
 
-fn beacon_relays(relays: Vec<String>) -> Vec<String> {
+pub(crate) fn beacon_relays(relays: Vec<String>) -> Vec<String> {
     if relays.is_empty() {
         skwod_sync::beacon::DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect()
     } else {
@@ -4331,7 +4840,7 @@ pub async fn resolve_beacon_verified(
 }
 
 /// Wall-clock milliseconds since the Unix epoch, for locally-authored message timestamps.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -4611,6 +5120,8 @@ mod tests {
                 sent_at: None,
                 is_system: false,
                 is_undecryptable: false,
+                thread_root: None,
+                transferred_from: None,
             })
             .unwrap();
         let msgs = cache.messages("channel:c".into(), i64::MAX, 10).unwrap();
@@ -4841,4 +5352,26 @@ pub struct SiblingPayload {
     pub vouched_users: Vec<String>,
     /// Contacts whose devices that sibling sees differently from this device: skip them.
     pub mismatched_users: Vec<String>,
+}
+
+#[cfg(test)]
+mod notice_row_tests {
+    use super::*;
+
+    #[test]
+    fn a_device_that_needs_the_latest_skwod_is_written_into_the_conversation() {
+        assert!(written_to_conversation("device_needs_update"));
+        let row = system_row("dm:c", "device_needs_update", "bob", "b1", None, false, 7);
+        assert_eq!(row.kind, KIND_SYSTEM);
+        let body = row.content.unwrap();
+        assert!(body.contains("\"kind\":\"device_needs_update\"") && body.contains("\"device_id\":\"b1\""), "{body}");
+        // About this account, not a contact: an alert, no row.
+        assert!(!written_to_conversation("device_linked"));
+        for kind in ["session_confirming", "session_unconfirmed", "session_hold_full"] {
+            assert!(written_to_conversation(kind), "{kind}");
+        }
+        // Written into the channel instead (the channel in the device-id slot).
+        assert!(!written_to_conversation("channel_unconfirmed"));
+        assert!(!written_to_conversation("channel_unsure"));
+    }
 }

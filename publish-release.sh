@@ -75,6 +75,18 @@ PINNED_UPDATE_PUB=$(grep -oE 'UPDATE_PUBLIC_KEY_B64 = "[^"]+"' "$HERE/apps/andro
 "$HERE/tools/release/verify-manifest.sh" --pub "$PINNED_UPDATE_PUB" "$DIR/manifest.json" --build "$BUILD" \
   --apk-url "$BASE/download/$TAG/$APK" --apk-sha256 "$(shasum -a 256 "$DIR/$APK" | awk '{print $1}')" >/dev/null \
   || die "manifest.json's signed statement does not verify against the publisher key pinned in the apps"
+# The post-quantum layer (ML-DSA-65), once the apps pin its key: the manifest's second signature,
+# the statement in the appcast item that Mac builds check before downloading, and the files it pins.
+PINNED_PQ_PUB=$(grep -oE 'static let pqPublisherKeyB64 = "[^"]*"' "$HERE/apps/apple/Sources/UpdateManifest.swift" | sed -E 's/.*"([^"]*)"/\1/')
+if [ -n "$PINNED_PQ_PUB" ]; then
+  "$HERE/tools/release/verify-manifest.sh" --pub "$PINNED_UPDATE_PUB" --pq-pub "$PINNED_PQ_PUB" "$DIR/manifest.json" --build "$BUILD" \
+    --check-file "$DIR/$APK" --check-file "$DIR/$MAC_ZIP" --check-file "$DIR/$MAC_DMG" >/dev/null \
+    || die "manifest.json has no valid post-quantum signature, or it does not pin these files (needs OpenSSL 3.5+)"
+  "$HERE/tools/release/appcast-pq.sh" verify --pq-pub "$PINNED_PQ_PUB" "$DIR/appcast.xml" --zip "$DIR/$MAC_ZIP" \
+    --url "$BASE/download/$TAG/$MAC_ZIP" --build "$BUILD" --manifest "$DIR/manifest.json" >/dev/null \
+    || die "appcast.xml's item has no valid post-quantum statement for $MAC_ZIP — Macs that pin the key would refuse this update"
+  echo "  ✓ post-quantum: manifest and appcast item verify against the pinned ML-DSA-65 key"
+fi
 VERSION=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["android"]["version"])' "$DIR/manifest.json")
 NOTES_FILE="$DIR/release-notes.md"
 [ -s "$NOTES_FILE" ] || { NOTES_FILE="$WORK/notes.md"; echo "skwod $VERSION ($BUILD)" > "$NOTES_FILE"; }
@@ -122,6 +134,10 @@ fi
   printf -- '- Android apk certificate SHA-256: `%s`\n' "$("$HERE/tools/release/check-signers.sh" print | sed -n 's/^android_cert_sha256=//p')"
   printf -- '- Mac app and DMG: Developer ID team `%s`\n' "$("$HERE/tools/release/check-signers.sh" print | sed -n 's/^apple_team_id=//p')"
   printf -- '- Check them against https://github.com/FlayrLabs/skwod/blob/main/docs/SECURITY.md ("Checking a first install").\n'
+  if [ -n "$PINNED_PQ_PUB" ]; then
+    printf -- '- Post-quantum (ML-DSA-65) release key SHA-256: `%s`. `manifest.json` signs the SHA-256 of the DMG, the apk and the Mac zip: `tools/release/verify-manifest.sh --pub <Ed25519 key> --pq-pub <deploy/release-pq.pub> manifest.json --check-file <download>`.\n' \
+      "$(printf '%s' "$PINNED_PQ_PUB" | base64 -d | shasum -a 256 | awk '{print $1}')"
+  fi
   # Audit L43: the signed statement names the private build commit; this is the public source.
   # It holds the server and the encryption core the apps link, not the apps themselves.
   printf '\n### Source of the server and the encryption core\n\nhttps://github.com/FlayrLabs/skwod/tree/skwod-v%s\n\nThe apps are distributed as builds only; their own source is not published.\n' "$BUILD"

@@ -92,6 +92,9 @@ pub struct NetConfig {
     pub relay_gate: std::sync::Arc<crate::relay_gate::RelayGate>,
     /// Member: where this host was reached directly (`routes.rs`), dialed only without relays.
     pub routes: crate::routes::Routes,
+    /// Member: checks the host's post-quantum proof on every connection before it is used
+    /// (`hostproof.rs`). `None`: no proof is asked for (tests, older callers).
+    pub host_proof: Option<crate::hostproof::HostProof>,
 }
 
 impl NetConfig {
@@ -109,6 +112,7 @@ impl NetConfig {
             custom_relays: None,
             relay_gate: crate::relay_gate::RelayGate::global(),
             routes: Default::default(),
+            host_proof: None,
         }
     }
 
@@ -126,6 +130,7 @@ impl NetConfig {
             custom_relays: None,
             relay_gate: crate::relay_gate::RelayGate::global(),
             routes: Default::default(),
+            host_proof: None,
         }
     }
 
@@ -285,7 +290,10 @@ pub async fn bind(cfg: &NetConfig) -> Result<Endpoint, NetError> {
 /// Bind an endpoint according to `cfg` (and nothing else — no preset that pulls in n0 defaults).
 pub(crate) async fn bind_endpoint(cfg: &NetConfig) -> Result<Endpoint, NetError> {
     let plan = cfg.plan();
-    let mut b = Endpoint::builder(presets::Minimal).relay_mode(plan.relay.clone()).portmapper_config(
+    // Every endpoint (host, member, throwaway) uses the same provider: hybrid post-quantum key
+    // exchange preferred, classical kept for older peers. iroh reuses it for its relay and
+    // address-lookup TLS connections.
+    let mut b = Endpoint::builder(presets::Minimal).crypto_provider(skwod_tls::provider()).relay_mode(plan.relay.clone()).portmapper_config(
         if plan.portmapper { PortmapperConfig::default() } else { PortmapperConfig::Disabled },
     );
     if let Some(key) = &cfg.secret_key {
@@ -294,13 +302,15 @@ pub(crate) async fn bind_endpoint(cfg: &NetConfig) -> Result<Endpoint, NetError>
     if cfg.role == Role::Host {
         b = b.alpns(vec![crate::ALPN.to_vec()]);
     }
-    if let Some(port) = cfg.bind_port {
+    let v6_routed = ipv6_default_route();
+    if cfg.bind_port.is_some() || !v6_routed {
+        let port = cfg.bind_port.unwrap_or(0);
         b = b
             .clear_ip_transports()
             .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
             .map_err(|e| NetError::Bind(e.to_string()))?
             // (A machine without IPv6 keeps its port all the same.)
-            .bind_addr_with_opts(SocketAddr::from(([0u16; 8], port)), BindOpts::default().set_is_required(false))
+            .bind_addr_with_opts(SocketAddr::from(([0u16; 8], port)), ipv6_bind_opts(v6_routed))
             .map_err(|e| NetError::Bind(e.to_string()))?;
     }
     for addr in &cfg.external_addrs {
@@ -327,6 +337,31 @@ pub(crate) async fn bind_endpoint(cfg: &NetConfig) -> Result<Endpoint, NetError>
         Discovery::None => {}
     }
     b.bind().await.map_err(|e| NetError::Bind(e.to_string()))
+}
+
+/// Whether this device can send to the global IPv6 internet at all. A UDP `connect` only asks
+/// the routing table (nothing is sent). A device with an IPv6 address but no IPv6 default route
+/// (a ULA-only network, a VPN's interface) answers no.
+pub(crate) fn ipv6_default_route() -> bool {
+    use std::net::{Ipv6Addr, UdpSocket};
+    // Any global unicast address will do: only the route to it is looked up.
+    let global = SocketAddr::from((Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 1), 443));
+    UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).and_then(|s| s.connect(global)).is_ok()
+}
+
+/// How the IPv6 socket is bound. With an IPv6 default route: the usual wildcard socket, the
+/// default route for every IPv6 destination. Without one, the same wildcard socket answers what
+/// reaches it and still dials `::/3` (loopback, IPv4-mapped), but it is not a route to the
+/// global IPv6 internet: those sends are dropped inside iroh and never reach the socket.
+///
+/// Why: iroh's relay address discovery would otherwise send to the relays' IPv6 addresses on
+/// this socket, every send failing with "host unreachable", and on macOS the socket then
+/// stopped receiving from local IPv6 peers, so a dial made just after binding could hang until
+/// its deadline (upstream iroh issue, to be filed). Devices with working IPv6 are unaffected:
+/// they keep the default binding and IPv6 address discovery.
+pub(crate) fn ipv6_bind_opts(routed: bool) -> BindOpts {
+    let opts = BindOpts::default().set_is_required(false);
+    if routed { opts } else { opts.set_prefix_len(3).set_is_default_route(false) }
 }
 
 /// Load the host's persistent key from `path`, creating it (owner-only, 0600) on first use.
@@ -500,6 +535,45 @@ mod tests {
         let item = lookup.resolve(key.public()).unwrap().next().await.unwrap().unwrap();
         assert_eq!(item.ip_addrs().map(ToString::to_string).collect::<Vec<_>>(), ["8.8.4.4:4433"]);
         ep.close().await;
+    }
+
+    /// Without an IPv6 default route the IPv6 socket is still bound, still answers and still
+    /// dials loopback; only global IPv6 destinations lose it as their route.
+    #[tokio::test]
+    async fn an_ipv6_socket_without_a_default_route_still_dials_loopback() {
+        let listener = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).alpns(vec![b"t".to_vec()]).bind().await.unwrap();
+        let Some(v6) = listener.bound_sockets().into_iter().find(SocketAddr::is_ipv6) else { return }; // no IPv6 here at all
+        let at = iroh::EndpointAddr::new(listener.id()).with_ip_addr(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())));
+        let accept = tokio::spawn({
+            let l = listener.clone();
+            async move { l.accept().await.unwrap().await.unwrap() }
+        });
+        let dialer = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from(([0, 0, 0, 0], 0)))
+            .unwrap()
+            .bind_addr_with_opts(SocketAddr::from(([0u16; 8], 0)), ipv6_bind_opts(false))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        assert!(dialer.bound_sockets().iter().any(SocketAddr::is_ipv6), "the IPv6 socket is bound all the same");
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(10), dialer.connect(at, b"t")).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), accept).await.unwrap().unwrap();
+        conn.close(0u32.into(), b"");
+        dialer.close().await;
+        listener.close().await;
+    }
+
+    /// The route check only consults the routing table; it answers either way without panicking,
+    /// and a device that has a route keeps the stock binding (and with it IPv6 address discovery).
+    #[test]
+    fn the_route_check_answers_and_a_routed_device_keeps_the_stock_binding() {
+        let _ = ipv6_default_route();
+        let stock = BindOpts::default().set_is_required(false);
+        assert_eq!(ipv6_bind_opts(true), stock);
+        assert_ne!(ipv6_bind_opts(false), stock);
     }
 
     fn ip(s: &str) -> TransportAddr {

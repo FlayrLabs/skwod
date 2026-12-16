@@ -3,6 +3,8 @@
 //! devices exchange channel messages and each sees the other's. This is the exact "signed in on my
 //! phone and my Mac, messages don't cross" scenario. Skips gracefully if the server can't build.
 
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::Once;
 use std::time::Duration;
@@ -56,7 +58,7 @@ async fn fresh_token(base: &str, username: &str, password: &str) -> String {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    ports::free_port()
 }
 /// Pick the port up front so we can build both the listen arg and the base URL.
 async fn start() -> Option<ServerGuard> {
@@ -146,6 +148,10 @@ async fn two_devices_one_account_exchange_channel_messages() {
     // --- Link B: B asks its sibling A to provision it (the solo-owner-second-device path) ---
     b.request_provision(space.server_id.clone(), me.clone(), dev_a.clone()).await.expect("B requests provision");
     // A's inbox: sees B's request (different device → not skipped), provisions B over a self-DM.
+    // (B's session is new to A: A holds the request until B has confirmed the session, which
+    // takes one more sync on each side.)
+    assert_eq!(a.process_control_inbox(me.clone()).await.expect("A inbox"), 0, "held until B confirms its session");
+    b.process_control_inbox(me.clone()).await.expect("B confirms");
     let provisioned = a.process_control_inbox(me.clone()).await.expect("A inbox");
     assert_eq!(provisioned, 1, "A must provision its sibling device B");
     // B's inbox: accepts the space key (from its own account) + A's channel sender key.
@@ -353,7 +359,7 @@ async fn start_p2p() -> Option<P2pServer> {
         return None;
     }
     let port = free_port();
-    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let udp = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])

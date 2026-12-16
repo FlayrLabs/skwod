@@ -4,6 +4,9 @@
 //! sync client's REST and WebSocket paths end to end. Skips gracefully (with a printed notice)
 //! if the server binary can't be built in this environment.
 
+#[path = "../../skwod-core/tests/ports/mod.rs"]
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::Once;
 use std::time::Duration;
@@ -56,11 +59,6 @@ impl Drop for ServerGuard {
     }
 }
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 /// Launch a server on `port` against `data_dir`; wait for /health.
 async fn launch(port: u16, data_dir: &std::path::Path) -> Option<Child> {
     let mut child = Command::new(server_bin())
@@ -94,7 +92,7 @@ async fn start_server() -> Option<ServerGuard> {
         eprintln!("SKIP: could not build skwod-server in this environment");
         return None;
     }
-    let port = free_port();
+    let port = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let child = launch(port, dir.path()).await?;
     Some(ServerGuard { child, _dir: dir, base: format!("http://127.0.0.1:{port}") })
@@ -167,7 +165,7 @@ async fn realtime_reconnects_resubscribes_and_signals_backfill() {
         return;
     }
     // Fixed port + persistent data dir so we can kill and restart the same instance.
-    let port = free_port();
+    let port = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let base = format!("http://127.0.0.1:{port}");
 

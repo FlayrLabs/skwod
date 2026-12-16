@@ -207,11 +207,18 @@ async fn content_goes_out_only_on_a_proven_session() {
     assert_eq!(m1.session_proven(&p), Some(false));
     assert!(matches!(m1.spq_may_send(&p), Err(EngineError::Protocol(spq::SESSION_UNCONFIRMED))), "content on a pending session waits");
     assert!(m1.session_confirming_with("me"), "a queued send keeps waiting for it");
-    m1.spq.sending_control = true;
-    assert!(m1.spq_may_send(&p).is_ok(), "a challenge or a proof may go");
-    m1.spq_before_send(&p);
+    // A challenge or a proof may go, on the session it names; nothing else, even while one is
+    // being sent (or after a send of one was given up half way).
+    let b = base(&m1, &m2);
+    m1.spq.control_on = Some((p.clone(), b.clone()));
+    let names = |b: &[u8]| Content::PqProof { base_key_hash: sha2::Sha256::digest(b).into(), tag: vec![] }.encode().unwrap();
+    assert_eq!(m1.spq_control_for(&p, &names(&b)), Some(b.clone()));
+    assert_eq!(m1.spq_control_for(&p, &names(b"another")), None);
+    assert_eq!(m1.spq_control_for(&m1.local().unwrap(), &names(&b)), None);
+    assert_eq!(m1.spq_control_for(&p, &key_msg(1).encode().unwrap()), None);
+    assert!(m1.spq_may_send(&p).is_err());
     assert!(m1.store.has_session(&p), "kept while a control message is sent");
-    m1.spq.sending_control = false;
+    m1.spq.control_on = None;
     // The peer confirms on it: then content may go.
     let env = seal(&mut m1, &m2, &key_msg(1));
     receive(&mut m2, &env).await;
@@ -480,4 +487,140 @@ async fn each_session_has_its_own_part_of_the_account_share() {
     assert_eq!(e.spq_hold(&a2, b"second", &[1; 8], 0), Admit::Held);
     // By size too.
     assert_eq!(e.spq_hold(&a2, b"second", &vec![0; spq::MAX_HELD_BYTES_PER_SESSION], 0), Admit::Refused);
+}
+
+/// Deliver everything `from` would send about the session `b` as a control message: sealed on
+/// that session, whichever is current.
+fn seal_on(from: &mut Engine, to: &Engine, b: &[u8], content: &Content) -> Vec<u8> {
+    let cert = from.cert.clone().unwrap().0;
+    from.store.sealed_encrypt_on(&to.local().unwrap(), b, &to.store.identity_key(), &cert, &content.encode().unwrap()).unwrap()
+}
+
+/// A challenge and its proof for the session `b`, both travelling on it through the engines.
+async fn confirm_on(challenger: &mut Engine, prover: &mut Engine, b: &[u8]) {
+    let (p, c) = (prover.local().unwrap(), challenger.local().unwrap());
+    let (challenge, out) = challenger.spq_challenge_content(&p, b).expect("a challenge for a kept session");
+    challenger.spq_record_challenge(&p, b, out);
+    let env = seal_on(challenger, prover, b, &challenge);
+    let opened = open(prover, &env);
+    assert_eq!(opened.base_key.as_deref(), Some(b), "the challenge is seen on its own session");
+    let Some(Content::PqChallenge { base_key_hash, ct, challenger_pq_id, legacy }) = Content::decode(&opened.plaintext) else { panic!("not a challenge") };
+    let proof = prover.spq_proof_for(&c, opened.base_key.as_deref(), base_key_hash, &ct, challenger_pq_id, legacy).expect("answered");
+    let env = seal_on(prover, challenger, b, &proof);
+    assert!(receive(challenger, &env).await.is_none());
+}
+
+/// Opened by the store alone (no engine handling).
+fn open(to: &mut Engine, env: &[u8]) -> skwod_crypto::SealedMessage {
+    let local = to.local().unwrap();
+    let root = to.trust_root.clone().unwrap();
+    let opened = to.store.sealed_open(&local, &root, now_ms(), env).unwrap();
+    let pin = to.pinned_identity(&opened.sender).unwrap();
+    to.store.sealed_decrypt_opened(&local, &opened, &pin).unwrap()
+}
+
+/// The message lost for good before build 79: the challenger retired the unproven session (it
+/// had something to send) before the proof came. The proof arrives on the retired session, and
+/// releases what was held.
+#[tokio::test]
+async fn a_proof_on_a_session_retired_since_releases_what_it_held() {
+    let (_ca, mut m1, mut m2) = pair(true);
+    let p = m2.local().unwrap();
+    initiate(&mut m2, &mut m1, true);
+    send(&mut m2, &mut m1, &key_msg(5)).await;
+    let first = base(&m1, &m2);
+    assert_eq!(m1.held_for_session_proof(), 1);
+    // m1 sends something of its own: the unproven session is retired, a fresh one is current.
+    m1.spq_before_send(&p);
+    initiate(&mut m1, &mut m2, true);
+    let second = base(&m1, &m2);
+    assert_ne!(first, second);
+    confirm_on(&mut m1, &mut m2, &first).await;
+    assert_eq!(m1.held_for_session_proof(), 0, "released");
+    assert_eq!(base(&m1, &m2), second, "the current session stays current");
+}
+
+/// Both sides start a session at once: each device keeps one of the two as current and the other
+/// archived. What comes on the unproven one is held wherever it landed (never taken as having
+/// come on the proven current one), and it is confirmed there.
+#[tokio::test]
+async fn both_starting_at_once_holds_and_confirms_the_peers_session_wherever_it_landed() {
+    let (mut archived, mut current) = (0, 0);
+    for _ in 0..24 {
+        let (_ca, mut m1, mut m2) = pair(true);
+        initiate(&mut m1, &mut m2, true);
+        initiate(&mut m2, &mut m1, true);
+        let (own, theirs) = (base(&m1, &m2), base(&m2, &m1));
+        send(&mut m2, &mut m1, &key_msg(5)).await;
+        assert_eq!(m1.held_for_session_proof(), 1, "held: the session it came on is not proven");
+        if base(&m1, &m2) == own { archived += 1 } else { current += 1 }
+        confirm_on(&mut m1, &mut m2, &theirs).await;
+        assert_eq!(m1.held_for_session_proof(), 0, "released");
+    }
+    assert!(archived > 0 && current > 0, "both outcomes of the tie were seen: {archived}/{current}");
+}
+
+/// A key announcement counts by the session it came on, not by the current one.
+#[tokio::test]
+async fn an_announcement_is_graded_by_the_session_it_came_on() {
+    let (_ca, mut m1, mut m2) = pair(true);
+    let p = m2.local().unwrap();
+    initiate(&mut m1, &mut m2, true);
+    m1.pq_note_initiated(&p);
+    let own = base(&m1, &m2);
+    m1.spq.arrived_on = Some(own);
+    assert_eq!(m1.pq_session_grade(&p), pq::AnchorSource::Session);
+    for other in [Some(b"another".to_vec()), None] {
+        m1.spq.arrived_on = other;
+        assert_eq!(m1.pq_session_grade(&p), pq::AnchorSource::Directory);
+    }
+}
+
+/// A record outlives its session only as a name: a NEW session under the same base key (which
+/// the one who starts it chooses) is not the proven one, and is held like any other.
+#[tokio::test]
+async fn a_new_session_under_a_proven_base_key_is_not_proven() {
+    let (_ca, mut m1, mut m2) = pair(true);
+    let p = m2.local().unwrap();
+    initiate(&mut m2, &mut m1, true);
+    let b = base(&m2, &m1);
+    // What m1 would hold had an earlier session by that name been proven, and since dropped.
+    let name = p.name().unwrap();
+    m1.spq.p.sessions.entry(name.clone()).or_default().push(spq::SessionRec::legacy(b.clone(), Standing::Proven));
+    m1.spq.p.held.push(spq::Held { peer: p.clone(), base_key_hash: sha2::Sha256::digest(&b).into(), plaintext: key_msg(9).encode().unwrap(), received_at: now_ms() as i64 });
+    m1.pq.id.pre_pq_sessions.insert(name.clone(), b.clone());
+    m1.pq.id.initiated.insert(name, b.clone());
+    send(&mut m2, &mut m1, &key_msg(5)).await;
+    assert_eq!(m1.acct.account_key, None, "acted on because of another session's proof");
+    assert_eq!(m1.held_for_session_proof(), 1, "what the earlier one held is gone, not released with it");
+    assert_eq!(m1.session_proven(&p), Some(false));
+    m1.spq.arrived_on = Some(b.clone());
+    assert_eq!(m1.pq_session_grade(&p), pq::AnchorSource::Directory);
+    m1.spq.arrived_on = None;
+    // Its own proof counts, and stays counted for what follows on it (still PreKey messages).
+    confirm_on(&mut m1, &mut m2, &b).await;
+    assert_eq!(m1.acct.account_key, Some([5; 32]));
+    m1.acct.account_key = None;
+    send(&mut m2, &mut m1, &key_msg(6)).await;
+    assert_eq!(m1.acct.account_key, Some([6; 32]));
+}
+
+/// A challenge that can't be sent waits before it is tried again, and one for a session of ours
+/// that was retired and holds nothing is not sent at all.
+#[tokio::test]
+async fn challenges_that_cannot_go_wait_their_turn() {
+    let (_ca, mut m1, mut m2) = pair(true);
+    let p = m2.local().unwrap();
+    initiate(&mut m1, &mut m2, false);
+    let b = base(&m1, &m2);
+    m1.spq_maintain().await; // no server here: the send fails
+    assert_eq!(m1.spq.tried.len(), 1);
+    let at = *m1.spq.tried.values().next().unwrap();
+    m1.spq_maintain().await;
+    assert_eq!(m1.spq.tried.values().copied().collect::<Vec<_>>(), [at], "not tried again at once");
+    m1.spq.tried.clear();
+    m1.store.archive_session(&p).unwrap();
+    assert!(m1.store.keeps_session(&p, &b));
+    m1.spq_maintain().await;
+    assert!(m1.spq.tried.is_empty());
 }

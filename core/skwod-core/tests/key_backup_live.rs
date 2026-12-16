@@ -2,6 +2,8 @@
 //! restore on a fresh device B (fresh cache = the post-sign-out state), and verify B got A's
 //! device identity and space keys back. Skips gracefully if the server can't be built here.
 
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::Once;
 use std::time::Duration;
@@ -58,17 +60,12 @@ async fn fresh_token(base: &str, username: &str, password: &str) -> String {
     ApiClient::new(base).login(username, password).await.expect("login").token
 }
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 async fn start_server() -> Option<ServerGuard> {
     if !build_server() {
         eprintln!("SKIP: could not build skwod-server in this environment");
         return None;
     }
-    let port = free_port();
+    let port = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])

@@ -3614,14 +3614,26 @@ impl Engine {
     /// Seal one encoded payload for `peer`: `(envelope, peer's delivery key)`.
     async fn seal_for(&mut self, peer: &DeviceAddress, payload: &[u8]) -> Result<(Vec<u8>, Vec<u8>), EngineError> {
         // Never on a session the peer has not proven (a fresh one is set up from its bundle).
-        self.spq_before_send(peer);
-        self.ensure_session(peer).await?;
-        self.spq_may_send(peer)?;
+        let control_on = self.spq_control_for(peer, payload);
+        if control_on.is_none() {
+            self.spq_before_send(peer);
+        }
+        if control_on.is_none() || !self.peer_delivery.contains_key(&peer.name()?) {
+            // (A session proof's message goes on a session already there: none is set up for it.)
+            self.ensure_session(peer).await?;
+        }
+        if control_on.is_none() {
+            self.spq_may_send(peer)?;
+        }
         let cert = self.ensure_cert().await?;
         // Checked again at the moment of encryption, inside the store: the key on record and
         // the session must both be for the key pinned for this device.
         let pin = self.pinned_identity(peer).ok_or_else(|| EngineError::IdentityChanged(peer.user_id.clone()))?;
-        let envelope = self.store.sealed_encrypt(peer, &pin, &cert, payload)?;
+        let envelope = match control_on {
+            // A session proof's challenge or answer: on the very session it is about.
+            Some(base) => self.store.sealed_encrypt_on(peer, &base, &pin, &cert, payload)?,
+            None => self.store.sealed_encrypt(peer, &pin, &cert, payload)?,
+        };
         let delivery = self.peer_delivery.get(&peer.name()?).cloned().ok_or(EngineError::Protocol("no delivery key"))?;
         Ok((envelope, delivery))
     }
@@ -3998,9 +4010,14 @@ impl Engine {
         // session with it) for this device: retire both, or the real device could never be
         // heard again.
         self.reconcile_identity(&sender, &pin);
+        // (Left over only if handling an earlier message was given up half way.)
+        self.spq.arrived_on = None;
         match self.store.sealed_decrypt_opened(local, &opened, &pin) {
             Ok(m) => {
                 self.note_legacy_peer(&m.sender);
+                if let Some(base) = m.base_key.as_deref().filter(|_| m.session_new) {
+                    self.spq_session_set_up(&m.sender, base);
+                }
                 // Post-quantum session proof: from a peer whose PQ key is anchored, nothing that
                 // arrives on a session not yet bound to that key is acted on (it is held until
                 // the proof, `session_pq.rs`). The identity key alone does not show the session
@@ -4925,8 +4942,12 @@ impl Engine {
         self.remember_channel_message(channel_id, &message_id, reply_to_id, false, text);
         // (Game state is filed apart from the conversation; see `Traffic`.)
         let scope = if Traffic::of(text).hidden { format!("aux:{channel_id}") } else { format!("channel:{channel_id}") };
-        let row = OutgoingRow { scope, message_id: message_id.clone(), text: text.to_string(), created_at: now_ms() as i64, reply_to_id: reply_to_id.map(str::to_string) };
-        self.checkpoint(Some(&row))?;
+        // Our own integrity checkpoint (`chanchain.rs`) is not a message either: the ratchet state
+        // is saved, no row is. Filed, it came back with the whiteboard's and games' messages.
+        let row = chanchain::checkpoint_payload(text)
+            .is_none()
+            .then(|| OutgoingRow { scope, message_id: message_id.clone(), text: text.to_string(), created_at: now_ms() as i64, reply_to_id: reply_to_id.map(str::to_string) });
+        self.checkpoint(row.as_ref())?;
         // Nothing about WHAT this is goes to the server: a chat line, a like and a chess move
         // are the same opaque envelope there (see `Traffic`).
         let mut body = serde_json::json!({

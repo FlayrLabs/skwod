@@ -13,6 +13,8 @@
 //!
 //! Skips gracefully if the server can't build.
 
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::Once;
 use std::time::Duration;
@@ -75,7 +77,7 @@ async fn start() -> Option<ServerGuard> {
         eprintln!("SKIP: could not build skwod-server");
         return None;
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let dir = tempfile::tempdir().unwrap();
     let child = Command::new(server_bin())
         .args(["run", "--listen", &format!("127.0.0.1:{port}"), "--data"])
@@ -769,7 +771,9 @@ async fn a_contacts_reset_is_held_both_ways_until_this_member_accepts() {
     assert!(p.phone.pending_sends(Some(format!("dm:{dm}"))).await.is_empty(), "the held DM went out");
     let status = p.phone.contact_status(p.bob.clone()).await;
     assert!(!status.sends_held && status.held_incoming == 0, "{status:?}");
-    settle(&[(&new_bob, &p.bob)]).await;
+    // Her session is new to his phone, which holds what came on it until her phone has confirmed
+    // it: both sync. (Never lost, whichever side's session ends up current.)
+    settle(&[(&new_bob, &p.bob), (&p.phone, &p.alice)]).await;
     let _ = new_bob.sync_dms().await;
     let bobs: Vec<String> = new_bob.history(format!("dm:{dm}")).await.into_iter().filter_map(|m| m.content).collect();
     assert!(bobs.contains(&"while held".to_string()), "{bobs:?}");

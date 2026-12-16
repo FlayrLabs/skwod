@@ -11,6 +11,8 @@
 //!
 //! Skips gracefully if the server can't build.
 
+mod ports;
+
 use std::process::{Child, Command, Stdio};
 use std::sync::Once;
 use std::time::Duration;
@@ -55,7 +57,7 @@ impl Drop for ServerGuard {
 
 /// A free UDP port on loopback (closed again at once; the server binds it next).
 fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    ports::free_port()
 }
 
 async fn start() -> Option<ServerGuard> {
@@ -63,7 +65,7 @@ async fn start() -> Option<ServerGuard> {
         eprintln!("SKIP: could not build skwod-server");
         return None;
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let udp = free_udp_port();
     let dir = tempfile::tempdir().unwrap();
     let child = Command::new(server_bin())

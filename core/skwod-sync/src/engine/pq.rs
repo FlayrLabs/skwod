@@ -938,12 +938,13 @@ impl Engine {
         self.pq.anchors.anchors.get(ik).and_then(|a| a.conflict.as_ref())
     }
 
-    /// How much an announcement from `sender` over its current session is worth: `Session` only
-    /// for a session that existed when this device got its PQ identity (and is still current) or
-    /// one this device started on a PQ-verified bundle; `Directory` for anything newer.
+    /// How much the announcement being handled from `sender` is worth, by the session it ARRIVED
+    /// on (not the current one, which may be another): `Session` only for one that existed when
+    /// this device got its PQ identity or that this device started on a PQ-verified bundle;
+    /// `Directory` for anything newer, or if the session is not known.
     pub(super) fn pq_session_grade(&self, sender: &DeviceAddress) -> AnchorSource {
-        let (Ok(name), Some(base)) = (sender.name(), self.store.session_base_key(sender)) else { return AnchorSource::Directory };
-        let known = |m: &BTreeMap<String, Vec<u8>>| m.get(&name).is_some_and(|k| *k == base);
+        let (Ok(name), Some(base)) = (sender.name(), self.spq.arrived_on.as_ref()) else { return AnchorSource::Directory };
+        let known = |m: &BTreeMap<String, Vec<u8>>| m.get(&name) == Some(base);
         if known(&self.pq.id.pre_pq_sessions) || known(&self.pq.id.initiated) {
             AnchorSource::Session
         } else {

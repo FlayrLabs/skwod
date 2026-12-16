@@ -38,6 +38,7 @@ pub mod link;
 pub mod mailbox;
 pub mod pq;
 pub mod padding;
+mod session_slots;
 pub mod store;
 
 pub use uuid::Uuid;

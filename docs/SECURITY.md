@@ -372,7 +372,14 @@ arrived in one paste) and a short pause in typing passes (about 700 ms), and the
 it (that link is then not fetched again for the draft). A link with a query string (`?…`, which
 can carry a one-time sign-in or reset token) is fetched automatically only when a big site's
 provider rebuilds the requests from the post's id, so the query is never sent; any other link with
-a query is fetched only when the sender taps "Add preview". A
+a query is fetched without a tap only (since build 79) when the query cannot be such a token:
+nothing is left of it once the parts that only track a share are removed (`utm_…`, `fbclid`, `si`
+and the like, which are never sent), or every name left is one known to pick a page with a
+number (`id`, `page`…), to say how to show it with a word (`lang`, `sort`…), or to be a search
+whose words don't look like a code, on an address that doesn't speak of signing
+in, confirming, unsubscribing or the like (`LinkPreviewRules.queryIsPlain`). Any other is fetched
+only when the sender taps "Add preview". The rule can't know every site: a site that puts a
+one-time code in a query named like a page number would have it used by the preview. A
 draft the app loads (kept from before, given back after a failed send) is never fetched for until
 the sender edits it; an edit of a sent message fetches nothing; nothing is fetched with the
 setting off or while a proxy is configured. Sending never waits for a fetch. The card travels
@@ -393,8 +400,10 @@ anything else, and the host never sees the link or the card.
   `Accept-Language`, no TLS session resumption or tickets (nothing links one preview to another).
 - Never through or around a proxy: with any proxy configured, Apple fetches nothing; Android
   fetches nothing and its client uses no proxy.
-- Limits: 8 seconds for the whole preview (every request, picture included); at most 512 KB of a
-  page (cut), 128 KB of a provider's JSON answer and 1 MB of picture (refused past that). The
+- Limits: 12 seconds for the whole preview (every request, picture included); a page is read to the
+  end of its head, at most 512 KB (cut), all of it parsed; at most 128 KB of a provider's JSON
+  answer and 5 MB of picture (refused past that). A link that is itself a picture shows that
+  picture under its file name. The
   picture must be JPEG, PNG, WebP or GIF (Apple also HEIC) by its own header, within a pixel cap,
   and is redrawn on the device as a small JPEG with no metadata before it goes into the message.
 
@@ -432,7 +441,7 @@ is ever asked on a provider's behalf; a provider's redirect may lead only to ano
 
 | Link | Asked, in order (stops once it has text and a picture) | Who sees the sender's IP and the post |
 |---|---|---|
-| X (`x.com`, `twitter.com`) status | `x.com/<user>/status/<id>` (the page); only if it gives no text or picture: `api.fxtwitter.com/<user>/status/<id>`; then `publish.x.com/oembed` (text only) | X; **fxtwitter, a third party** (a public, open-source service run independently of X), only when X's page gave nothing usable |
+| X (`x.com`, `twitter.com`) status | `x.com/<user>/status/<id>` (the page; a post it gives only the author's profile picture for has no picture of its own: its text is the card, and nothing more is asked); only if it gives no text or no answer about the picture: `api.fxtwitter.com/<user>/status/<id>`; then `publish.x.com/oembed` (text only) | X; **fxtwitter, a third party** (a public, open-source service run independently of X), only when X's page gave nothing usable |
 | YouTube (`youtube.com`, `youtu.be`, shorts) | `www.youtube.com/oembed?url=https://www.youtube.com/watch?v=<id>` | YouTube (Google) |
 | Reddit post (`reddit.com/r/<sub>/comments/…`; a `redd.it` or `/comments/<id>` link without its subreddit gets no preview, as neither endpoint answers for it) | `www.reddit.com/oembed` (title, author), `embed.reddit.com/…/comments/<id>/` (the picture) | Reddit |
 | Reddit share link (`reddit.com/r/…/s/…`) | one request to it; only its redirect (a post on Reddit) is used, then as above | Reddit |
@@ -2375,6 +2384,14 @@ that key before anything on it counts (`skwod_crypto::pq::SessionChallenge`, eng
   ciphertext and the responder's Kyber prekey. The challenger acts on a proof only when it
   arrives on the session it names; a wrong one fails that session and no other. Either side
   could have computed the MAC, so it proves nothing to a third party.
+- **Which session.** A peer can have several sessions here at once (both sides started one, or one
+  was retired by a send), and libsignal opens a message on whichever it belongs to. The device
+  works out which one that was from the stored record, before and after (`session_slots.rs`), and
+  a challenge or proof travels on the session it is about, current or not; if there is any doubt,
+  the message counts as arriving on no known session. (Until build 79 every message was taken to
+  be on the current one: a proof on another was ignored and what it would have released was lost,
+  and content on an unproven session could pass as the proven one's.) What is on file about a
+  session ends with it: a new session under a base key used before starts unproven.
 - **Who confirms whom.** The responder of a new session always confirms the initiator. The
   initiator is confirmed by the bundle itself: a bundle for an anchored device must be
   co-signed under the anchored key, or no session is set up (the send fails and says so). A

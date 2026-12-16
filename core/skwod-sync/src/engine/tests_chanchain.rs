@@ -1076,3 +1076,48 @@ async fn save_cost_through_the_encrypted_cache() {
     }
     eprintln!("with every row in the state instead: {inline_len} B per save, median {:.2} ms", median(old));
 }
+
+/// A channel gone from this device leaves no record of its messages, nor touches another's, and
+/// the rows stay sound; also when the rows could not be read at that moment.
+#[tokio::test]
+async fn a_forgotten_channel_leaves_no_rows_even_if_they_could_not_be_read_then() {
+    struct Busy;
+    impl ChainStore for Busy {
+        fn load(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+            Err("busy".into())
+        }
+    }
+    let (mut alice, mut bob, store) = pair_with_store().await;
+    let w = post(&mut alice, "m0", "0", true);
+    let cp = checkpoint(&mut alice);
+    read(&mut bob, &w);
+    read(&mut bob, &cp);
+    bob.cc.p.flagged.insert("c".into(), vec!["m0|alice:a1".into()]);
+    bob.cc.touch_flags("c");
+    bob.cc.p.own.insert("other".into(), Default::default());
+    bob.cc.touch_own("other");
+    let (state, _) = save(&mut bob, &store);
+    assert_eq!(store.0.lock().unwrap().len(), 4);
+    let only_other = |store: &MemStore| assert_eq!(store.0.lock().unwrap().keys().cloned().collect::<Vec<_>>(), [super::chanchain::row_key('o', &["other"])]);
+
+    // Busy when the channel goes; readable later.
+    let mut late = reopen(&state, &store, false);
+    late.set_chain_store(Box::new(Busy));
+    late.cc_forget_channel("c");
+    assert!(!late.cc.loaded);
+    let copy = MemStore(Arc::new(Mutex::new(store.0.lock().unwrap().clone())));
+    late.set_chain_store(Box::new(copy.clone()));
+    late.load_channel_chains();
+    let (after, _) = save(&mut late, &copy);
+    only_other(&copy);
+    let mut again = reopen(&after, &copy, false);
+    again.load_channel_chains();
+    assert!(!again.pq_status().unreadable, "the rows still add up");
+
+    bob.cc_forget_channel("c");
+    let (after, _) = save(&mut bob, &store);
+    only_other(&store);
+    let mut again = reopen(&after, &store, false);
+    again.load_channel_chains();
+    assert!(!again.pq_status().unreadable);
+}

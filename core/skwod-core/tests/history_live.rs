@@ -1,6 +1,8 @@
 //! 0.57: message history for a new device, against a REAL skwod-server (docs/HISTORY-TRANSFER.md).
 //! Skips gracefully if the server can't build.
 
+mod ports;
+
 use std::process::{Child, Command};
 use std::sync::Once;
 use std::time::Duration;
@@ -54,7 +56,7 @@ async fn fresh_token(base: &str, username: &str, password: &str) -> String {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    ports::free_port()
 }
 /// Pick the port up front so we can build both the listen arg and the base URL.
 async fn start() -> Option<ServerGuard> {
@@ -169,7 +171,7 @@ async fn a_new_device_gets_the_history_sealed_end_to_end() {
 
     // B asks by itself; A answers by itself (armed), seals, uploads and offers.
     b.run_history_transfers().await;
-    a.process_control_inbox(me.clone()).await.unwrap();
+    exchange(&a, &b, &me).await;
     assert_eq!(a.run_history_transfers().await, 0, "A's transfer is sent; nothing to do until B answers");
     let out = a.history_transfers().await;
     assert_eq!(out.len(), 1);
@@ -225,13 +227,22 @@ async fn a_new_device_gets_the_history_sealed_end_to_end() {
     a.disarm_history_transfer().await;
     link(&a, &c, &me).await;
     c.run_history_transfers().await;
-    a.process_control_inbox(me.clone()).await.unwrap();
+    exchange(&a, &c, &me).await;
     a.run_history_transfers().await;
     assert_eq!(a.history_transfers().await.len(), 1, "no export for a device approved with the switch off");
     c.process_control_inbox(me.clone()).await.unwrap();
     c.run_history_transfers().await;
     assert!(c.history_transfers().await.is_empty());
     assert!(c.history(scope.clone()).await.iter().all(|m| m.transferred_from.is_none()));
+}
+
+/// `a` takes in what `b` sent. `b`'s session is new to `a`, which holds what came on it until `b`
+/// has confirmed the session: one more sync on each side.
+async fn exchange(a: &SkwodClient, b: &SkwodClient, me: &str) {
+    for _ in 0..2 {
+        a.process_control_inbox(me.into()).await.unwrap();
+        b.process_control_inbox(me.into()).await.unwrap();
+    }
 }
 
 async fn notices_include(c: &SkwodClient, kind: &str) -> bool {
@@ -256,7 +267,7 @@ async fn a_request_from_settings_waits_for_the_user_and_can_be_declined() {
     let dev_b = link(&a, &b, &me).await;
 
     b.request_history(dev_a.clone(), Some(30)).await.expect("ask");
-    a.process_control_inbox(me.clone()).await.unwrap();
+    exchange(&a, &b, &me).await;
     assert!(notices_include(&a, "history_request").await);
     let waiting = a.history_requests().await;
     assert_eq!((waiting.len(), waiting[0].device_id.as_str(), waiting[0].window_days), (1, dev_b.as_str(), Some(30)));

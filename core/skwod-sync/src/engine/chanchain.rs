@@ -282,6 +282,9 @@ pub(super) struct ChainState {
     /// Rows changed since the last save; `wipe`: all of them go first.
     pub dirty: BTreeSet<String>,
     pub wipe: bool,
+    /// Channels gone from this device before the rows could be loaded: their rows go as soon as
+    /// they are ([`Engine::cc_ready`]).
+    pub forget: BTreeSet<String>,
     /// Keys the store holds (as of the last save).
     pub in_table: BTreeSet<String>,
     /// The body just sealed (`channel_ciphertext`): channel, message id and sender-key position.
@@ -627,6 +630,12 @@ impl Engine {
         self.cc.in_table = keys;
         self.cc.p = p;
         self.cc_take_journal();
+        // Wiped by an owner's deletion (kept on record), or asked for here while the rows were
+        // not readable.
+        let gone: BTreeSet<String> = std::mem::take(&mut self.cc.forget).into_iter().chain(self.chanops.statements.wiped.keys().cloned()).chain(self.chanops.statements.pending_wipes.iter().cloned()).collect();
+        for c in &gone {
+            self.cc_drop_rows(c);
+        }
         true
     }
 
@@ -1206,6 +1215,39 @@ impl Engine {
         for k in touched {
             self.cc.touch_view(&k);
         }
+    }
+
+    /// The channel is gone from this device (deleted by its owner, or "Delete my copy"): so is
+    /// every record of its messages here (ids, hashes, authors), ours and others'. What was
+    /// flagged there goes too: a channel an owner deleted is never shown again, and one whose
+    /// copy the user deleted starts over if it comes back, like any channel just joined.
+    pub(super) fn cc_forget_channel(&mut self, channel_id: &str) {
+        let prefix = format!("{channel_id}|");
+        self.cc.h.checkpoints.retain(|k, _| !k.starts_with(&prefix));
+        self.cc.h.reads.remove(channel_id);
+        if self.cc.last_sealed.as_ref().is_some_and(|(c, ..)| c == channel_id) {
+            self.cc.last_sealed = None;
+        }
+        if self.cc.pending_read.as_ref().is_some_and(|r| r.channel_id == channel_id) {
+            self.cc.pending_read = None;
+        }
+        if !self.cc_ready() {
+            self.cc.forget.insert(channel_id.to_string());
+            return;
+        }
+        self.cc_drop_rows(channel_id);
+    }
+
+    fn cc_drop_rows(&mut self, channel_id: &str) {
+        let prefix = format!("{channel_id}|");
+        let gone: Vec<String> = self.cc.p.keys().into_iter().filter(|k| key_parts(k).is_some_and(|(_, parts)| parts.first() == Some(&channel_id))).collect();
+        self.cc.p.own.remove(channel_id);
+        self.cc.p.views.retain(|k, _| !k.starts_with(&prefix));
+        self.cc.p.seen.remove(channel_id);
+        self.cc.p.flagged.remove(channel_id);
+        self.cc.p.flagged_place.remove(channel_id);
+        // Deleted from the store with the next save (`chain_writes`).
+        self.cc.dirty.extend(gone);
     }
 
     /// Load the chain rows now if they are not yet (so that `pq_status` can say whether they

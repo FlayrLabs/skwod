@@ -80,6 +80,10 @@ pub(super) const MAX_HELD_BYTES_TOTAL: usize = 16 * 1024 * 1024;
 /// Session records kept per peer device, and peers recorded.
 const MAX_RECORDS_PER_PEER: usize = 6;
 const MAX_PEERS: usize = 8192;
+/// A challenge that could not be sent is tried again no sooner than this, and at most this many
+/// go out in one pass, the longest waiting first.
+const RETRY_MS: i64 = 60 * 1000;
+const MAX_CHALLENGES_PER_PASS: usize = 64;
 
 /// This device's part in a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,8 +197,14 @@ pub(super) struct SessionPqState {
     /// user's repair (`pq_reset_unreadable`). While set, every session with an anchored peer is
     /// treated as unproven and no challenge is answered.
     pub raw: Option<Vec<u8>>,
-    /// A control message (challenge, proof) is being sent: it may go on an unproven session.
-    pub sending_control: bool,
+    /// A challenge or a proof is being sent, on the session with this base key: it may be an
+    /// unproven one, and need not be the current one. Only ever read through
+    /// [`Engine::spq_control_for`], which checks it against the message being sealed: a send
+    /// given up half way leaves this set, and it must mean nothing for any other message.
+    pub control_on: Option<(DeviceAddress, Vec<u8>)>,
+    /// When a challenge was last tried (peer and session → time), sent or not: one that can't
+    /// be sent waits, and does not take the place of others at every sync. In memory.
+    pub tried: BTreeMap<(String, [u8; 32]), i64>,
     /// Behave as a build without session proofs (interop tests only).
     pub off: bool,
     /// The base key of the session the message being handled arrived on (in memory).
@@ -334,6 +344,34 @@ impl Engine {
         now_ms() as i64 - since > GRANDFATHER_MS || self.spq.p.grandfathered_by != core_version()
     }
 
+    /// `sender` just set a session up with a base key this device kept no session for: whatever
+    /// is on file under that base key (its standing, what it held, what an announcement on it was
+    /// worth) is about a session that is gone, and says nothing about this one.
+    /// Base keys are public and (with EC broken) anyone's to use again, so a record left in
+    /// place would let a new session pass as the proven one.
+    pub(super) fn spq_session_set_up(&mut self, sender: &DeviceAddress, base_key: &[u8]) {
+        let Ok(name) = sender.name() else { return };
+        let h = hash(base_key);
+        if let Some(recs) = self.spq.p.sessions.get_mut(&name) {
+            recs.retain(|r| r.base_key != base_key);
+        }
+        self.spq.p.held.retain(|x| !(x.peer == *sender && x.base_key_hash == h));
+        for graded in [&mut self.pq.id.pre_pq_sessions, &mut self.pq.id.initiated] {
+            if graded.get(&name).is_some_and(|b| b == base_key) {
+                graded.remove(&name);
+            }
+        }
+        self.spq.tried.remove(&(name, h));
+    }
+
+    /// The session to put `payload` for `peer` on, if it is a challenge or a proof being sent
+    /// (`control_on`) and names that very session. `None`: an ordinary message.
+    pub(super) fn spq_control_for(&self, peer: &DeviceAddress, payload: &[u8]) -> Option<Vec<u8>> {
+        let (to, base) = self.spq.control_on.as_ref()?;
+        let (Some(Content::PqChallenge { base_key_hash, .. }) | Some(Content::PqProof { base_key_hash, .. })) = Content::decode(payload) else { return None };
+        (to == peer && hash(base) == base_key_hash).then(|| base.clone())
+    }
+
     /// After this device set a session up from `peer`'s bundle (`ensure_session`):
     /// `cosigned`: the bundle's co-signatures verified under the key anchored for the peer.
     pub(super) fn spq_note_initiated(&mut self, peer: &DeviceAddress, kyber_public: &[u8], cosigned: bool) {
@@ -466,14 +504,14 @@ impl Engine {
         self.notices.push(SecurityNotice { kind: kind.into(), user_id: peer.user_id.clone(), device_id: peer.device_id.clone(), at_ms: now_ms(), was_verified: false });
     }
 
-    /// The challenge for the CURRENT session with `peer` (whose base key is `base`), and what
+    /// The challenge for the session with `peer` whose base key is `base`, and what
     /// is kept until the answer. One sent before is sent again as it was (a proof for it may be
     /// on its way).
     pub(super) fn spq_challenge_content(&self, peer: &DeviceAddress, base: &[u8]) -> Option<(Content, Outstanding)> {
         let name = peer.name().ok()?;
         let anchor = self.spq_anchor_of(peer)?;
         let own = PqSecret::from_seed(self.pq.id.seed?).public();
-        if self.store.session_base_key(peer).as_deref() != Some(base) {
+        if !self.store.keeps_session(peer, base) {
             return None;
         }
         let now = now_ms() as i64;
@@ -498,12 +536,16 @@ impl Engine {
         }
     }
 
-    /// Send a challenge on the current session with `peer`.
+    /// Send a challenge on the session with `peer` it is about. That may be an archived one: the
+    /// loser when both sides started a session at once, or one retired by a send since.
     async fn spq_challenge(&mut self, peer: &DeviceAddress, base: &[u8]) {
         let Some((content, out)) = self.spq_challenge_content(peer, base) else { return };
-        self.spq.sending_control = true;
+        if let Ok(name) = peer.name() {
+            self.spq.tried.insert((name, hash(base)), now_ms() as i64);
+        }
+        self.spq.control_on = Some((peer.clone(), base.to_vec()));
         let sent = self.send_content(std::slice::from_ref(peer), &content).await;
-        self.spq.sending_control = false;
+        self.spq.control_on = None;
         if sent.is_ok() {
             self.spq_record_challenge(peer, base, out);
         }
@@ -544,9 +586,9 @@ impl Engine {
     /// `Content::PqChallenge` from `sender`, which arrived on the session with `arrived_on`.
     pub(super) async fn on_pq_challenge(&mut self, sender: &DeviceAddress, arrived_on: Option<&[u8]>, base_key_hash: [u8; 32], ct: Vec<u8>, challenger_pq_id: [u8; 32], legacy: bool) {
         let Some(content) = self.spq_proof_for(sender, arrived_on, base_key_hash, &ct, challenger_pq_id, legacy) else { return };
-        self.spq.sending_control = true;
+        self.spq.control_on = arrived_on.map(|b| (sender.clone(), b.to_vec()));
         let _ = self.send_content(std::slice::from_ref(sender), &content).await;
-        self.spq.sending_control = false;
+        self.spq.control_on = None;
     }
 
     /// The answer to a challenge (`on_pq_challenge`), if this device gives one.
@@ -579,9 +621,9 @@ impl Engine {
         let t = Self::spq_transcript(&form, &own_name, &peer_name, &own_ik, &peer_ik, &own_id, &challenger_pq_id, ct, if use_legacy { &[] } else { kyber });
         let tag = SessionChallenge::proof(&ss, &t);
         ss.zeroize();
-        // Sent on the session it is for: decrypting the challenge made that one current. (The
-        // challenger acts on a proof only when it arrives on the session it names.)
-        if self.store.session_base_key(sender).as_deref() != Some(base) {
+        // Sent on the session it is for (`control_on`), current or not: the challenger acts on
+        // a proof only when it arrives on the session it names.
+        if !self.store.keeps_session(sender, base) {
             return None;
         }
         Some(Content::PqProof { base_key_hash, tag })
@@ -679,11 +721,11 @@ impl Engine {
         }
     }
 
-    /// Before sealing anything (but a challenge or a proof) for `peer`: a current session on
+    /// Before sealing anything but a challenge or a proof ([`Self::spq_control_for`]) for `peer`: a current session on
     /// which the peer is unconfirmed is retired, so the send sets up a fresh one from the peer's
     /// bundle, co-signed under its anchored key (and so proven at once).
     pub(super) fn spq_before_send(&mut self, peer: &DeviceAddress) {
-        if self.spq.off || self.spq.sending_control {
+        if self.spq.off {
             return;
         }
         let (Ok(name), Some(base)) = (peer.name(), self.store.session_base_key(peer)) else { return };
@@ -697,7 +739,7 @@ impl Engine {
     /// it waits for a proof (a queued send waits for it, `skwod-core`'s outbox); a session that
     /// failed its proof is never sent on (`SESSION_FAILED`).
     pub(super) fn spq_may_send(&self, peer: &DeviceAddress) -> Result<(), super::EngineError> {
-        if self.spq.off || self.spq.sending_control {
+        if self.spq.off {
             return Ok(());
         }
         let (Ok(name), Some(base)) = (peer.name(), self.store.session_base_key(peer)) else { return Ok(()) };
@@ -733,7 +775,7 @@ impl Engine {
             return;
         }
         let now = now_ms() as i64;
-        let mut resend: Vec<(DeviceAddress, Vec<u8>)> = Vec::new();
+        let mut resend: Vec<(DeviceAddress, Vec<u8>, i64)> = Vec::new();
         let mut fail: Vec<(DeviceAddress, [u8; 32])> = Vec::new();
         let mut tell: Vec<DeviceAddress> = Vec::new();
         for (name, recs) in &mut self.spq.p.sessions {
@@ -755,12 +797,13 @@ impl Engine {
                             now - o.sent_at > RESEND_MS
                         }
                     }
-                    // Set up by us on a bundle that was not co-signed: confirm the responder.
-                    (Standing::Pending, None) => r.role == Role::Initiator,
+                    // Set up by us on a bundle that was not co-signed (confirm the responder), or
+                    // the peer's, whose challenge could not be sent when its message came.
+                    (Standing::Pending, None) => true,
                     _ => false,
                 };
                 if due {
-                    resend.push((peer.clone(), r.base_key.clone()));
+                    resend.push((peer.clone(), r.base_key.clone(), r.challenge.as_ref().map_or(r.at, |o| o.sent_at)));
                 }
             }
         }
@@ -775,11 +818,22 @@ impl Engine {
         for (p, h) in expired {
             self.spq_fail(&p, h);
         }
-        for (peer, base) in resend.into_iter().take(64) {
-            // Only on the current session: an older one is not where the peer answers.
-            if self.store.session_base_key(&peer).as_deref() == Some(base.as_slice()) {
-                self.spq_challenge(&peer, &base).await;
-            }
+        self.spq.tried.retain(|_, t| now - *t < RETRY_MS);
+        resend.retain(|(peer, base, _)| {
+            // Waiting after a failed try; or set up by us, retired since and holding nothing: the
+            // peer may never have seen it, and nothing depends on confirming it.
+            let Ok(name) = peer.name() else { return false };
+            let ours = self.spq_rec(&name, base).is_some_and(|r| r.role == Role::Initiator);
+            let retired = self.store.session_base_key(peer).as_deref() != Some(base.as_slice());
+            let holds = self.spq.p.held.iter().any(|h| h.peer == *peer && h.base_key_hash == hash(base));
+            let waiting = self.spq.tried.contains_key(&(name, hash(base)));
+            let moot = ours && retired && !holds;
+            !waiting && !moot
+        });
+        resend.sort_by_key(|(_, _, waiting_since)| *waiting_since);
+        for (peer, base, _) in resend.into_iter().take(MAX_CHALLENGES_PER_PASS) {
+            // (Nothing is sent for a session no longer kept.)
+            self.spq_challenge(&peer, &base).await;
         }
     }
 

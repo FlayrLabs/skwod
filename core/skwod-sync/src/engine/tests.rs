@@ -4577,7 +4577,9 @@ async fn concurrent_rotations_converge() {
     // A remover one epoch behind ties with a key from before the removal (which the removed
     // device holds): the sibling that made that key rotates above it when it learns of the
     // removal, so nobody ends on it.
-    let exposed = [1u8; 32];
+    // (Smaller than any key `a` makes.)
+    let mut exposed = [0u8; 32];
+    exposed[31] = 1;
     let mut a = key_holder(&mock, "a1", old);
     let mut b = key_holder(&mock, "a2", exposed);
     b.acct.key_ring.epoch = 1;

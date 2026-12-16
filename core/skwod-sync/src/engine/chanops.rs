@@ -236,6 +236,7 @@ impl Engine {
     /// placement, clears and placeholders waiting for a resend. The cache is the application's
     /// (it is told through [`Self::take_channel_wipes`]).
     pub(super) fn forget_channel_here(&mut self, channel_id: &str) {
+        self.cc_forget_channel(channel_id);
         let scope = format!("channel:{channel_id}");
         if let (Some(key), Ok(local)) = (self.send_keys.remove(&scope), self.local()) {
             self.store.delete_sender_key(&local, Uuid::from_bytes(key.distribution_id));

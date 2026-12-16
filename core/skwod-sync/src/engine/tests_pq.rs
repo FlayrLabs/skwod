@@ -9,7 +9,10 @@ fn mock() -> Mock {
 
 async fn deliver(to: &mut Engine, from: &DeviceAddress, content: &Content) {
     let local = to.local().unwrap();
+    // As `receive_envelope` notes it: here, on the current session.
+    to.spq.arrived_on = to.store.session_base_key(from);
     to.handle_content(&local, from.clone(), &content.encode().unwrap(), 0).await;
+    to.spq.arrived_on = None;
 }
 
 /// `to` starts a session with `from` (as `ensure_session` would, without the network).

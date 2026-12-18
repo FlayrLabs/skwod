@@ -28,6 +28,8 @@ use crate::state::{new_id, now_ms, AppState};
 /// The expiry is only rewritten when it has drifted this far from "ttl from now" — so a busy
 /// client costs one extra column write an hour, not one per request.
 const SLIDE_SLACK_MS: i64 = 60 * 60 * 1000;
+/// A session's use is written down at most this often.
+const TOUCH_EVERY_MS: i64 = 60 * 1000;
 /// See [`rotate`].
 pub const ROTATION_KEY_HEADER: &str = "x-skwod-rotation-key";
 /// After a rotation the previous token keeps working this long, for requests already in flight
@@ -75,6 +77,7 @@ async fn list_users(
         "SELECT p.id, p.username, u.created_at,
                 CAST(CASE WHEN EXISTS(SELECT 1 FROM server_members sm WHERE sm.user_id = p.id) THEN 1 ELSE 0 END AS BIGINT)
          FROM profiles p JOIN users u ON u.id = p.id
+         WHERE u.kind = 'user'
          ORDER BY u.created_at",
     )
     .fetch_all(&state.db)
@@ -127,6 +130,16 @@ async fn delete_user(
     if owner.as_deref() == Some(user_id.as_bytes()) {
         return Err(ApiError::BadRequest("the owner's account can't be deleted"));
     }
+    // A skwod goes with its owner's account, for everyone in it. Nobody takes their friends'
+    // messages along by deleting their own account: they shut the skwod down first. (The host
+    // deleting someone else decides about both.)
+    if is_self {
+        let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM servers WHERE owner_id = $1").bind(&user_id).fetch_one(&state.db).await?;
+        if owned > 0 {
+            return Err(ApiError::BadRequest("you own a server here, and deleting your account would delete it for everyone in it; delete that server first"));
+        }
+    }
+    let member_of: Vec<String> = sqlx::query_scalar("SELECT server_id FROM server_members WHERE user_id = $1").bind(&user_id).fetch_all(&state.db).await?;
     // The bots this account made go with it (their accounts, everywhere).
     crate::bots::remove_bots_where(&state, "creator_id", &user_id).await?;
     let ban = q.ban.unwrap_or(0) != 0 && !is_self;
@@ -161,6 +174,12 @@ async fn delete_user(
         return Err(ApiError::NotFound);
     }
     tx.commit().await?;
+    // As when a member is removed: the others' apps drop them and change the keys they held, and
+    // what they still have open stops.
+    for server_id in &member_of {
+        state.rt.publish(&crate::rt::server_topic(server_id), "member_removed", serde_json::json!({ "user_id": user_id }));
+        state.rt.publish(&crate::rt::user_topic(&user_id), "revoke", serde_json::json!({ "server_id": server_id }));
+    }
     // A bot made while this ran lost its bot row with the account (cascade): its account goes too.
     crate::bots::sweep_orphans(&state).await?;
     Ok(Json(serde_json::json!({ "success": true, "banned": ban, "invite_revoked": invite_revoked })))
@@ -208,6 +227,20 @@ pub(crate) async fn authenticate(state: &AppState, token: &str) -> Result<String
 pub(crate) async fn touch_session_device(state: &AppState, hash: &[u8]) -> Result<Option<(String, Option<String>, Option<i64>)>, ApiError> {
     let now = now_ms();
     let ttl = state.session_ttl_ms;
+    // Used a moment ago: nothing to write (on SQLite every write waits its turn behind all others,
+    // and this runs for every request).
+    let recent: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT user_id, device_id, device_generation FROM sessions
+          WHERE token_hash = $1 AND expires_at > $2 AND superseded = 0 AND used = 1 AND last_used_at > $3",
+    )
+    .bind(hash)
+    .bind(now)
+    .bind(now - TOUCH_EVERY_MS.min(ttl / 10))
+    .fetch_optional(&state.db)
+    .await?;
+    if recent.is_some() {
+        return Ok(recent);
+    }
     // new expiry = min(now + ttl, origin + max), and never earlier than the current one (a
     // rotated-away token is left to run out its grace period).
     let live: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(

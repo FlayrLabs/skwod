@@ -166,15 +166,33 @@ pub fn validate_gateway_url(raw: &str, policy: &Policy) -> Result<String, &'stat
     Ok(format!("https://{host}{path}"))
 }
 
-/// Resolve `host` and return an address to connect to — only if EVERY answer is globally
+/// Resolve `host` and return the addresses to connect to — only if EVERY answer is globally
 /// routable. One private/loopback/link-local answer refuses the lot: a name that resolves to
 /// both a public and an internal address is exactly what a rebinding attempt looks like.
-async fn resolve_public(host: &str) -> Option<SocketAddr> {
+/// All of them, not the first: a host with a dead IPv6 route must still reach the gateway's
+/// IPv4 address.
+async fn resolve_public(host: &str) -> Option<Vec<SocketAddr>> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 443)).await.ok()?.collect();
-    if addrs.iter().any(|a| !skwod_net::endpoint::is_global(a.ip())) {
+    if addrs.is_empty() || addrs.iter().any(|a| !skwod_net::endpoint::is_global(a.ip())) {
         return None;
     }
-    addrs.into_iter().next()
+    Some(addrs)
+}
+
+/// The client for one wake, pinned to the addresses that passed the check. `None`: the name
+/// could not be looked up just now, or does not point where it may.
+async fn wake_client(base: &str) -> Option<reqwest::Client> {
+    let mut builder = crate::outbound::client()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5));
+    if let Some(rest) = base.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or_default().to_string();
+        let addrs = resolve_public(&host).await?;
+        builder = builder.https_only(true).resolve_to_addrs(&host, &addrs);
+    }
+    builder.build().ok()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,31 +221,26 @@ fn retry_pause(kind: Kind) -> Duration {
 async fn post_wake(policy: &Policy, gateway: &str, target: &Target, kind: Kind) -> Outcome {
     // Re-validate what the database holds: the policy may be stricter now than at registration.
     let Ok(base) = validate_gateway_url(gateway, policy) else { return Outcome::Failed };
-    let mut builder = crate::outbound::client()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(5));
-    if let Some(rest) = base.strip_prefix("https://") {
-        let host = rest.split('/').next().unwrap_or_default().to_string();
-        let Some(addr) = resolve_public(&host).await else { return Outcome::Failed };
-        // Pin the connection to the address that passed the check.
-        builder = builder.https_only(true).resolve(&host, addr);
-    }
-    let Ok(client) = builder.build() else { return Outcome::Failed };
     let (plain, mut body) = wake_bodies(target, kind);
+    let mut client = None;
     // One retry, after a jittered pause: a wake that failed on a transient error (the gateway
     // restarting, a dropped connection, a 5xx / 429) used to be simply lost, and with it the
     // notification. Never more than one — the next message schedules its own wake anyway.
     let mut retried = false;
     loop {
-        match client.post(format!("{base}/v1/wake")).json(&body).send().await {
-            Ok(res) if res.status().is_success() => return Outcome::Sent,
-            Ok(res) if res.status() == reqwest::StatusCode::GONE => return Outcome::Gone,
+        // Looked up inside the retry: one failed lookup is as passing as a dropped connection.
+        if client.is_none() { client = wake_client(&base).await; }
+        let answer = match &client {
+            Some(c) => c.post(format!("{base}/v1/wake")).json(&body).send().await.ok(),
+            None => None,
+        };
+        match answer {
+            Some(res) if res.status().is_success() => return Outcome::Sent,
+            Some(res) if res.status() == reqwest::StatusCode::GONE => return Outcome::Gone,
             // An older gateway refuses the fourth field: the wake matters more than the tag.
-            Ok(res) if res.status() == reqwest::StatusCode::BAD_REQUEST && body != plain => body = plain.clone(),
+            Some(res) if res.status() == reqwest::StatusCode::BAD_REQUEST && body != plain => body = plain.clone(),
             // A definite refusal (bad request, forbidden…) will not improve on a second try.
-            Ok(res) if res.status().is_client_error() && res.status() != reqwest::StatusCode::TOO_MANY_REQUESTS => return Outcome::Failed,
+            Some(res) if res.status().is_client_error() && res.status() != reqwest::StatusCode::TOO_MANY_REQUESTS => return Outcome::Failed,
             _ if !retried => {
                 retried = true;
                 tokio::time::sleep(retry_pause(kind)).await;
@@ -359,6 +372,15 @@ async fn load(state: &AppState, registration_id: &str) -> Option<Registration> {
     row.map(|(session_hash, gateway, apns_token, voip_token, topic, wake_tag, wake_credential)| Registration { session_hash, gateway, apns_token, voip_token, topic, wake_tag, wake_credential })
 }
 
+/// Is anyone still calling the owner of this registration? (Unknown counts as yes.)
+async fn still_rings(state: &AppState, registration_id: &str) -> bool {
+    let user: Result<Option<String>, sqlx::Error> =
+        sqlx::query_scalar("SELECT user_id FROM push_registrations WHERE id = $1").bind(registration_id).fetch_optional(&state.db).await;
+    let Ok(Some(user)) = user else { return true };
+    let now = crate::state::now_ms();
+    !state.rings.for_user(&user, now).is_empty() || !state.dm_rings.for_user(&user, now).is_empty()
+}
+
 /// One registration's wakes of one kind, from the first request until the quiet period ends.
 #[derive(Default)]
 struct Burst {
@@ -431,6 +453,7 @@ impl Waker {
             loop {
                 // The first wake of a burst waits a fraction of a second at most; the trailing
                 // ones get the longer jitter.
+                let trailing = !first;
                 let pause = if std::mem::take(&mut first) { this.timing.first(kind) } else { this.timing.delay(kind) };
                 if !pause.is_zero() {
                     tokio::time::sleep(pause).await;
@@ -453,7 +476,9 @@ impl Waker {
                 }
                 // Handed everything this burst is about by now → it has the events in-band.
                 let topics: Option<Vec<String>> = this.pending.lock().expect("waker lock").get(&key).and_then(|b| b.topics.as_ref().map(|t| t.iter().cloned().collect()));
-                if !topics.is_some_and(|t| state.session_handed(&reg.session_hash, &t)) {
+                // A second ring may have been cancelled during the quiet period: it rings nobody.
+                let over = trailing && kind == Kind::Call && !still_rings(&state, &key.0).await;
+                if !over && !topics.is_some_and(|t| state.session_handed(&reg.session_hash, &t)) {
                     let (target, sent_kind) = reg.target(kind);
                     if post_wake(&this.policy, &reg.gateway, &target, sent_kind).await == Outcome::Gone {
                         forget_target(&state, &key.0, &target, sent_kind).await;
@@ -463,7 +488,11 @@ impl Waker {
                 let mut pending = this.pending.lock().expect("waker lock");
                 match pending.get_mut(&key) {
                     Some(burst) if burst.again => burst.again = false, // something arrived meanwhile: one more round
-                    _ => break,
+                    // (Under the same lock: a wake asked for now starts a burst of its own.)
+                    _ => {
+                        pending.remove(&key);
+                        return;
+                    }
                 }
             }
             this.pending.lock().expect("waker lock").remove(&key);

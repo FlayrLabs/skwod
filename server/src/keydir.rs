@@ -2322,7 +2322,7 @@ async fn set_device_name(
 /// the account key and padded by the client. Bytes, at most.
 const MAX_SIBLING_READS: usize = 64 * 1024;
 /// Writes per device per hour (the apps write at most every few minutes).
-const SIBLING_READS_WRITES_PER_HOUR: u32 = 20;
+pub(crate) const SIBLING_READS_WRITES_PER_HOUR: u32 = 40;
 
 #[derive(Deserialize)]
 pub struct SiblingReads {
@@ -3629,15 +3629,17 @@ async fn sealed_ack(State(state): State<AppState>, auth: AuthUser, Json(req): Js
     }
     require_device_session(&state, &auth, &req.device_id).await?;
     let mut removed = 0u64;
+    let mut tx = crate::state::begin_write(&state.db).await?;
     for id in &req.ids {
         removed += sqlx::query("DELETE FROM sealed_envelopes WHERE id = $1 AND user_id = $2 AND device_id = $3")
             .bind(id)
             .bind(&auth.user_id)
             .bind(&req.device_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
     }
+    tx.commit().await?;
     Ok(Json(json!({ "removed": removed })))
 }
 
@@ -3913,7 +3915,14 @@ pub struct BackupRequest {
 /// backup, not the key directory, not anything else; and one made without the recovery key
 /// gets, even when someone approves it, a ciphertext it cannot open and a re-key it cannot sign.
 async fn request_backup(State(state): State<AppState>, auth: AuthUser, Json(req): Json<BackupRequest>) -> Result<Json<Value>, ApiError> {
-    state.limiter.check(&format!("e2ee_recovery:{}", auth.user_id), 30, crate::limiter::HOUR)?;
+    // The install that waits asks again every 15 s. On the budget of the decision itself it left
+    // nothing for the other device's Approve (as with re-keys, `rekey_device`). One that brings a
+    // PIN is counted as before.
+    if req.pin.as_deref().is_some_and(|p| !p.is_empty()) {
+        state.limiter.check(&format!("e2ee_recovery:{}", auth.user_id), 30, crate::limiter::HOUR)?;
+    } else {
+        state.limiter.check(&format!("e2ee_recovery_ask:{}", auth.user_id), 600, crate::limiter::HOUR)?;
+    }
     let install_hash = install_hash_of(Some(&req.install_hash))?.ok_or(ApiError::BadRequest("install_hash required"))?;
     // Which device it is about is the server's record, never the caller's word. Unknown (a
     // backup from before that was recorded, on an account with several devices): as before.
@@ -3953,7 +3962,9 @@ async fn request_backup(State(state): State<AppState>, auth: AuthUser, Json(req)
 /// the owner's key opens the owner's backup even after someone put another in its place or
 /// deleted it. (All of it is ciphertext under a recovery key; none of it is new to the server.)
 async fn get_backup(State(state): State<AppState>, auth: AuthUser, headers: axum::http::HeaderMap) -> Result<Json<Value>, ApiError> {
-    state.limiter.check(&format!("e2ee_backup:{}", auth.user_id), 60, crate::limiter::HOUR)?;
+    // (Asked every 15 s by an install that waits for an approval; what is actually handed to one
+    // is limited per day, below.)
+    state.limiter.check(&format!("e2ee_backup_get:{}", auth.user_id), 600, crate::limiter::HOUR)?;
     let now = now_ms();
     let mut current: Option<(Vec<u8>, Vec<u8>, i64, String)> =
         sqlx::query_as("SELECT encrypted_blob, salt, version, kdf_params FROM e2ee_key_backups WHERE user_id = $1").bind(&auth.user_id).fetch_optional(&state.db).await?;

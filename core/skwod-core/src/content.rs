@@ -156,8 +156,12 @@ impl SkwodClient {
             for scope in [format!("channel:{channel_id}"), format!("aux:{channel_id}")] {
                 let _ = cache.clear_scope_before(&scope, cleared_at);
             }
-            // Reactions hang off messages that are gone.
-            let _ = cache.kv_set(&format!("{REACTIONS_PREFIX}{channel_id}"), "{}");
+            // Reactions on messages that are gone go with them; those on newer ones stay.
+            let reactions_key = format!("{REACTIONS_PREFIX}{channel_id}");
+            let mut reactions: BTreeMap<String, serde_json::Value> =
+                cache.kv_get(&reactions_key).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            reactions.retain(|id, _| ["channel", "aux"].iter().any(|s| cache.message(&format!("{s}:{channel_id}"), id).is_ok_and(|m| m.is_some())));
+            let _ = cache.kv_set(&reactions_key, &serde_json::to_string(&reactions).unwrap_or_else(|_| "{}".into()));
             let _ = cache.kv_set(&key, &cleared_at.to_string());
         });
     }
@@ -170,18 +174,22 @@ impl SkwodClient {
 
     /// Record (or take away) `user`'s `emoji` on a DM. One row per (user, emoji).
     fn set_dm_reaction(&self, conversation_id: &str, message_id: &str, user: &str, emoji: &str, remove: bool) {
-        let mut all = self.dm_reactions_map(conversation_id);
-        let rows = all.entry(message_id.to_string()).or_default();
-        rows.retain(|r| !(r.user_id == user && r.emoji.as_deref() == Some(emoji)));
-        if !remove && rows.len() < 200 {
-            rows.push(Reaction { message_id: message_id.to_string(), user_id: user.to_string(), emoji_hash: emoji.to_string(), emoji: Some(emoji.to_string()) });
-        }
-        if rows.is_empty() {
-            all.remove(message_id);
-        }
-        if let Ok(json) = serde_json::to_string(&all) {
-            self.kv_put(&format!("{REACTIONS_PREFIX}dm:{conversation_id}"), &json);
-        }
+        // Read and written under one hold of the cache: a tap and an arriving one both count.
+        self.with_cache(|cache| {
+            let key = format!("{REACTIONS_PREFIX}dm:{conversation_id}");
+            let mut all: BTreeMap<String, Vec<Reaction>> = cache.kv_get(&key).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            let rows = all.entry(message_id.to_string()).or_default();
+            rows.retain(|r| !(r.user_id == user && r.emoji.as_deref() == Some(emoji)));
+            if !remove && rows.len() < 200 {
+                rows.push(Reaction { message_id: message_id.to_string(), user_id: user.to_string(), emoji_hash: emoji.to_string(), emoji: Some(emoji.to_string()) });
+            }
+            if rows.is_empty() {
+                all.remove(message_id);
+            }
+            if let Ok(json) = serde_json::to_string(&all) {
+                let _ = cache.kv_set(&key, &json);
+            }
+        });
     }
 
     /// A deleted message takes its reactions with it.

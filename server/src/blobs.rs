@@ -177,7 +177,11 @@ async fn create_blob(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    std::fs::File::create(blob_path(&state, &id)?).map_err(|_| ApiError::Internal)?;
+    if std::fs::File::create(blob_path(&state, &id)?).is_err() {
+        // Nothing can be uploaded to it, so it must not count against the account's quota.
+        let _ = sqlx::query("DELETE FROM blobs WHERE id = $1").bind(&id).execute(&state.db).await;
+        return Err(ApiError::Internal);
+    }
     Ok(Json(json!({ "blob_id": id, "max_chunk": MAX_CHUNK })))
 }
 
@@ -250,13 +254,21 @@ async fn upload_chunk(
 
     let new_received = received + body_len;
     let complete = (new_received == total) as i64;
-    sqlx::query("UPDATE blobs SET received_bytes = $1, complete = $2, updated_at = $3 WHERE id = $4")
+    // Only from where this chunk began: one the client gave up on and sent again may get here
+    // after its successors, and must not take a finished attachment back.
+    let moved = sqlx::query("UPDATE blobs SET received_bytes = $1, complete = $2, updated_at = $3 WHERE id = $4 AND received_bytes = $5")
         .bind(new_received)
         .bind(complete)
         .bind(now_ms())
         .bind(&blob_id)
+        .bind(offset)
         .execute(&state.db)
-        .await?;
+        .await?
+        .rows_affected();
+    if moved == 0 {
+        let (_, received, _) = owned_blob(&state, &auth.user_id, &blob_id).await?;
+        return Ok((StatusCode::CONFLICT, [("upload-offset", received.to_string())]).into_response());
+    }
     Ok((
         StatusCode::NO_CONTENT,
         [("upload-offset", new_received.to_string()), ("upload-complete", complete.to_string())],
@@ -403,7 +415,7 @@ async fn download(
     // into RAM per request — otherwise concurrent large downloads can push the server into OOM.
     let file = tokio::fs::File::open(&path).await.map_err(|_| ApiError::NotFound)?;
     let len = file.metadata().await.map_err(|_| ApiError::NotFound)?.len();
-    let body = Body::from_stream(ReaderStream::new(file));
+    let body = Body::from_stream(ReaderStream::with_capacity(file, 256 * 1024));
     Ok((
         StatusCode::OK,
         [
@@ -484,6 +496,36 @@ pub(crate) async fn unlink_message(tx: &mut sqlx::Transaction<'_, sqlx::Any>, de
     Ok(candidates)
 }
 
+/// After a bulk delete in the same transaction: delete the rows of those of `candidates` that
+/// nothing refers to any more (the rules of [`unlink_message`]). Returns the ids whose files the
+/// caller removes after the commit ([`remove_files_later`]).
+pub(crate) async fn delete_unreferenced(tx: &mut sqlx::Transaction<'_, sqlx::Any>, candidates: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let mut gone = Vec::new();
+    for id in candidates {
+        let deleted = sqlx::query(
+            "DELETE FROM blobs WHERE id = $1 AND token_hash IS NULL
+               AND NOT EXISTS (SELECT 1 FROM message_attachments a WHERE a.storage_path = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM dm_attachments d WHERE d.storage_path = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM story_media sm WHERE sm.storage_path = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM feed_posts fp WHERE fp.storage_path = blobs.id)",
+        )
+        .bind(&id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if deleted > 0 {
+            gone.push(id);
+        }
+    }
+    Ok(gone)
+}
+
+/// [`remove_files`] for many files, off the threads that serve requests.
+pub(crate) async fn remove_files_later(state: &AppState, blob_ids: Vec<String>) {
+    let state = state.clone();
+    let _ = tokio::task::spawn_blocking(move || remove_files(&state, &blob_ids)).await;
+}
+
 /// Remove the files of blobs whose rows are already gone. Best effort.
 pub(crate) fn remove_files(state: &AppState, blob_ids: &[String]) {
     for blob_id in blob_ids {
@@ -522,15 +564,23 @@ pub async fn sweep(state: &AppState) -> u64 {
     .await
     .unwrap_or_default();
     let mut n = remove_blobs(state, &ids).await;
+    let mut strays: Vec<(String, std::path::PathBuf)> = Vec::new();
     if let Ok(dir) = std::fs::read_dir(&state.blob_dir) {
         for entry in dir.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             let old = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_millis() as i64 > ORPHAN_TTL_MS);
-            if !old || uuid::Uuid::parse_str(&name).is_err() {
-                continue;
+            if old && uuid::Uuid::parse_str(&name).is_ok() {
+                strays.push((name, entry.path()));
             }
-            let known: Option<String> = sqlx::query_scalar("SELECT id FROM blobs WHERE id = $1").bind(&name).fetch_optional(&state.db).await.ok().flatten();
-            if known.is_none() && std::fs::remove_file(entry.path()).is_ok() {
+        }
+    }
+    if !strays.is_empty() {
+        // A failed lookup says nothing about the files: it used to read as "no row", and every
+        // attachment looked up while the database was away was deleted for good.
+        let Ok(known) = sqlx::query_scalar::<_, String>("SELECT id FROM blobs").fetch_all(&state.db).await else { return n };
+        let known: std::collections::HashSet<String> = known.into_iter().collect();
+        for (name, path) in strays {
+            if !known.contains(&name) && std::fs::remove_file(path).is_ok() {
                 n += 1;
             }
         }

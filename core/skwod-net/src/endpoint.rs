@@ -379,6 +379,10 @@ pub fn load_or_create_secret_key(path: &Path) -> std::io::Result<SecretKey> {
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let key = SecretKey::generate();
+            // Written beside it and moved into place whole: a crash or a full disk half way must
+            // not leave a key file nothing can read (every later start would fail on it).
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let part = path.with_file_name(format!("{name}.{}.new", hex::encode(&SecretKey::generate().to_bytes()[..6])));
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -387,9 +391,28 @@ pub fn load_or_create_secret_key(path: &Path) -> std::io::Result<SecretKey> {
                 opts.mode(0o600);
             }
             use std::io::Write;
-            let mut f = opts.open(path)?;
-            f.write_all(hex::encode(key.to_bytes()).as_bytes())?;
-            f.sync_all()?;
+            let write = |to: &Path| -> std::io::Result<()> {
+                let mut f = opts.open(to)?;
+                f.write_all(hex::encode(key.to_bytes()).as_bytes())?;
+                f.sync_all()
+            };
+            // A hard link never replaces a file: a key made meanwhile by another process stays.
+            if let Err(e) = write(&part) {
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
+            let placed = std::fs::hard_link(&part, path);
+            let _ = std::fs::remove_file(&part);
+            match placed {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+                // A file system without hard links: straight into place, as before.
+                Err(_) => write(path)?,
+            }
+            #[cfg(unix)]
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            }
             Ok(key)
         }
         Err(e) => Err(e),

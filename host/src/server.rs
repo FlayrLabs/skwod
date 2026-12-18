@@ -165,6 +165,19 @@ impl Supervisor {
         Some(client)
     }
 
+    /// Is a server alive on this data directory: our own child, or one an earlier run of this
+    /// app started (its launch file names a live process running the bundled program)? It says
+    /// nothing about whether its page answers.
+    pub fn alive(&mut self) -> bool {
+        match &mut self.child {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => {
+                let pid = admin::read_launch(&self.data).and_then(|l| l.pid);
+                pid.zip(server_binary(&self.exe_dir)).is_some_and(|(pid, bin)| (self.pid_check)(pid, &bin))
+            }
+        }
+    }
+
     pub fn data(&self) -> &Path {
         &self.data
     }
@@ -186,16 +199,17 @@ impl Supervisor {
         if let Some(client) = self.try_attach() {
             return Ok(client);
         }
-        if self.child.is_none() {
-            // Whatever the launch file says, it could not be believed: it is stale (or worse).
-            // Remove it and start our own server, which writes a new one.
-            let _ = std::fs::remove_file(self.data.join(admin::LAUNCH_FILE));
-            self.child = Some(self.spawn()?);
-        }
-        // Ours and alive, but its page does not answer yet: wait for it (never start a second
-        // server on the same database).
+        // Alive, but its page does not answer yet (starting up, or busy): wait for it, whether
+        // this run of the app started it or an earlier one did. Never a second server on the
+        // same database.
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
+            if self.child.is_none() && !self.alive() {
+                // Whatever the launch file says, it could not be believed: it is stale (or worse).
+                // Remove it and start our own server, which writes a new one.
+                let _ = std::fs::remove_file(self.data.join(admin::LAUNCH_FILE));
+                self.child = Some(self.spawn()?);
+            }
             if self.child_exited() {
                 self.child = None;
                 return Err(std::io::Error::other(format!("the Skwod server stopped right after starting.\n{}", log_tail(&self.data))));
@@ -267,16 +281,22 @@ impl Supervisor {
 pub struct Controller {
     sup: Supervisor,
     client: Option<AdminClient>,
+    /// What the server last said, and how many questions in a row it left unanswered since.
+    last: Option<Phase>,
+    misses: u32,
 }
+
+/// A live server that leaves this many questions in a row unanswered counts as gone.
+const MAX_MISSES: u32 = 15;
 
 impl Controller {
     pub fn new(sup: Supervisor) -> Self {
-        Self { sup, client: None }
+        Self { sup, client: None, last: None, misses: 0 }
     }
 
     /// For a server that [`Supervisor::try_attach`] already vouched for.
     pub fn attached(sup: Supervisor, client: AdminClient) -> Self {
-        Self { sup, client: Some(client) }
+        Self { sup, client: Some(client), last: None, misses: 0 }
     }
 
     pub fn data(&self) -> &Path {
@@ -297,10 +317,25 @@ impl Controller {
         if self.sup.child_exited() {
             self.client = None;
         }
+        if self.client.is_none() {
+            // It may only have been slow, or somebody started it again.
+            self.client = self.sup.try_attach();
+        }
         match self.client.as_mut()?.phase() {
-            Ok(phase) => Some(phase),
+            Ok(phase) => {
+                self.misses = 0;
+                self.last = Some(phase);
+                Some(phase)
+            }
+            // One slow answer (a backup, a sleeping computer) is not a server that went away:
+            // headless, that stopped the whole app.
+            Err(_) if self.misses < MAX_MISSES && self.sup.alive() => {
+                self.misses += 1;
+                self.last
+            }
             Err(_) => {
                 self.client = None;
+                self.misses = 0;
                 None
             }
         }

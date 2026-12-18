@@ -671,3 +671,114 @@ async fn a_member_with_manage_channels_creates_working_channels_through_the_core
     assert_eq!(texts(&chat(&w.phone, &private, &w.alice).await), ["inner circle"]);
     assert_eq!(texts(&chat(&w.mac, &private, &w.alice).await), ["inner circle"]);
 }
+
+/// Build 83, the report behind it: someone was let in by a member who is not the skwod's owner,
+/// while the owner was away, and sat at "Still waiting for the skwod's keys" for good: a
+/// newcomer took the skwod's key from its owner only, and asked only the owner for it.
+///
+/// Bob (a member with Manage Invites) lets Carol in. The owner's devices do nothing from then
+/// on. The key Bob's device sent when he let her in is lost (the build she was on threw it away),
+/// Bob reopens his app, and Carol, asking as the app does, must get the key from him and read
+/// what he writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_let_in_by_a_member_gets_the_keys_while_the_owner_is_away() {
+    let_in_by_a_member(false).await;
+}
+
+/// The same, where the member let her in on one device (now shut) and has another one open.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_let_in_on_a_members_phone_gets_the_keys_from_their_mac() {
+    let_in_by_a_member(true).await;
+}
+
+async fn let_in_by_a_member(answered_by_his_other_device: bool) {
+    let Some(w) = world().await else { return };
+    let sid = w.server_id.clone();
+    let greeters = w.phone.create_role(sid.clone(), "Greeters".into(), 1024).await.expect("role"); // Manage Invites only
+    w.phone.assign_role(sid.clone(), w.bob.clone(), greeters).await.expect("assign");
+    let named = |rows: Vec<skwod_core::ChannelInfo>| rows.iter().any(|ch| ch.name.as_deref() == Some("general"));
+
+    // Bob's Mac, linked to his phone before any of this.
+    let mac_cache = tempfile::tempdir().unwrap();
+    let bob_mac = SkwodClient::new(w.server.base.clone(), fresh_token(&w.server.base, "bobby", &w.bob_password).await);
+    bob_mac.attach_cache(mac_cache.path().join("bobmac.sqlite3").to_string_lossy().to_string(), key('d')).await.unwrap();
+    let code = bob_mac.begin_device_link().await.expect("begin link");
+    assert!(w.bobs.approve_device_link(code).await.expect("approve link"));
+    bob_mac.complete_device_link().await.expect("complete").expect("approved");
+    for _ in 0..3 {
+        let _ = w.bobs.process_control_inbox(w.bob.clone()).await;
+        let _ = bob_mac.process_control_inbox(w.bob.clone()).await;
+    }
+    assert!(named(bob_mac.list_channels(sid.clone()).await.unwrap()), "bob's Mac holds the space key");
+    // He has had the channel open on it, as the app does: it knows who is in the skwod.
+    bob_mac.sync_channel_membership(w.channel.clone(), sid.clone(), w.bob.clone()).await.expect("bob's Mac opens the channel");
+
+    // From here on the owner is away: neither of Alice's devices does anything again.
+    let carol_password = generated_password();
+    let c = ApiClient::new(&w.server.base).signup("carol", &carol_password).await.expect("signup carol");
+    let carols = SkwodClient::new(w.server.base.clone(), fresh_token(&w.server.base, "carol", &carol_password).await);
+    let cache = tempfile::tempdir().unwrap();
+    carols.attach_cache(cache.path().join("carol.sqlite3").to_string_lossy().to_string(), key('e')).await.unwrap();
+    carols.register_device().await.expect("register carol");
+
+    let invite = w.phone.invite_to_space(sid.clone(), "code".into(), None).await.expect("invite");
+    let joined = carols.join_by_code(invite).await.expect("carol joins");
+    assert!(joined.pending, "the invite needs approval");
+    assert_eq!(joined.host_user_id.as_deref(), Some(w.alice.as_str()), "the join names the owner, and only the owner");
+    w.bobs.approve_join_request(sid.clone(), c.user_id.clone()).await.expect("bob lets her in");
+    w.bobs.approve_member(sid.clone(), c.user_id.clone()).await.expect("bob signs for her");
+
+    // The key Bob's phone sent with that (the first thing it sent her) never reaches her; the
+    // rest of her mail does.
+    let lost = {
+        let db = rusqlite::Connection::open(w.server._dir.path().join("skwod.db")).expect("open the server's database");
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db.execute("DELETE FROM sealed_envelopes WHERE user_id = ?1 AND seq = (SELECT MIN(seq) FROM sealed_envelopes WHERE user_id = ?1)", [&c.user_id]).expect("delete the first letter waiting for her")
+    };
+    assert!(lost > 0, "letting her in sent her the key");
+    let _ = carols.process_control_inbox(c.user_id.clone()).await;
+    assert!(!named(carols.list_channels(sid.clone()).await.expect("she is a member")), "she is in, without the key");
+
+    // Bob quits his phone app. Either he reopens it (the same device, from what it saved), or it
+    // stays shut and his Mac is what is open.
+    let (bob_token, bob_cache) = (w.bob_token.clone(), w._caches.path().join("bob.sqlite3").to_string_lossy().to_string());
+    drop(w.bobs);
+    let bobs = if answered_by_his_other_device {
+        bob_mac
+    } else {
+        drop(bob_mac);
+        let again = SkwodClient::new(w.server.base.clone(), bob_token);
+        again.attach_cache(bob_cache, key('c')).await.expect("bob's app opens again");
+        again
+    };
+
+    let mut got_in = false;
+    for _ in 0..6 {
+        // What her app does while it waits: ask whoever the join named, and read mail.
+        let _ = carols.request_provision(sid.clone(), joined.host_user_id.clone().unwrap(), joined.host_device_id.clone().unwrap_or_default()).await;
+        let _ = bobs.process_control_inbox(w.bob.clone()).await;
+        let _ = carols.process_control_inbox(c.user_id.clone()).await;
+        if named(carols.list_channels(sid.clone()).await.expect("she is a member")) {
+            got_in = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(got_in, "with the owner away she never gets the skwod's key: she would wait at \"Still waiting for the skwod's keys\"");
+
+    // And she reads what the member who let her in writes.
+    bobs.sync_channel_membership(w.channel.clone(), sid.clone(), w.bob.clone()).await.expect("bob shares his channel key");
+    bobs.send_channel_message(w.channel.clone(), "welcome carol".into()).await.expect("bob writes");
+    let mut read = false;
+    for _ in 0..8 {
+        let _ = bobs.process_control_inbox(w.bob.clone()).await;
+        let _ = carols.process_control_inbox(c.user_id.clone()).await;
+        let rows = chat(&carols, &w.channel, &c.user_id).await;
+        if texts(&rows).contains(&"welcome carol".to_string()) {
+            read = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(read, "she reads the member who let her in");
+}

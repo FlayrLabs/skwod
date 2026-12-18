@@ -228,6 +228,12 @@ impl SkwodClient {
         Ok(r?)
     }
 
+    /// Rotate every channel key the bot sends with; the next `sync_channel_membership` of each
+    /// channel hands the new one to all its readers' devices.
+    pub async fn bot_fresh_keys(&self) {
+        self.engine.lock().await.bot_fresh_keys();
+    }
+
     /// The bot's session ran out: a fresh token by proving this device's key (no new code or
     /// approval). The caller stores it and switches to it (`go_online`).
     pub async fn bot_relogin(&self, base_url: &str) -> Result<String, CoreError> {

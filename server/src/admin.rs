@@ -1103,7 +1103,7 @@ async fn status(State(admin): State<Admin>, ConnectInfo(peer): ConnectInfo<Socke
         // this page on the host itself (or through an SSH tunnel) to see it.
         "setup_code_hidden": st.phase == Phase::Running && !owner_claimed && !local && st.setup_code.is_some(),
         // Counts only: the admin page never learns who.
-        "members": count("SELECT count(*) FROM users").await,
+        "members": count("SELECT count(*) FROM users WHERE kind = 'user'").await,
         "online": ctl.state.ws_conns.lock().await.len(),
         "spaces": count("SELECT count(*) FROM servers").await,
         "voice": voice.phase == crate::livekit::VoicePhase::On,

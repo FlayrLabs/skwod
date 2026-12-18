@@ -462,6 +462,7 @@ async fn purge_messages(
     crate::keydir::destructive_authority(&state, &auth, &headers, "purge-messages", &server_id, &req.older_than_ms.to_be_bytes()).await?;
     let cutoff = now_ms() - req.older_than_ms;
 
+    let mut tx = crate::state::begin_write(&state.db).await?;
     // Collect blob files of purged attachments before the rows cascade away.
     let blob_ids: Vec<String> = sqlx::query_scalar(
         "SELECT a.storage_path FROM message_attachments a
@@ -471,7 +472,7 @@ async fn purge_messages(
     )
     .bind(&server_id)
     .bind(cutoff)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
 
     let res = sqlx::query(
@@ -480,15 +481,14 @@ async fn purge_messages(
     )
     .bind(cutoff)
     .bind(&server_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    let gone = crate::blobs::delete_unreferenced(&mut tx, blob_ids).await?;
+    tx.commit().await?;
+    let purged_blobs = gone.len();
+    crate::blobs::remove_files_later(&state, gone).await;
 
-    for blob_id in &blob_ids {
-        sqlx::query("DELETE FROM blobs WHERE id = $1").bind(blob_id).execute(&state.db).await?;
-        let _ = std::fs::remove_file(state.blob_dir.join(blob_id));
-    }
-
-    Ok(Json(json!({ "purged_messages": res.rows_affected(), "purged_blobs": blob_ids.len() })))
+    Ok(Json(json!({ "purged_messages": res.rows_affected(), "purged_blobs": purged_blobs })))
 }
 
 /// Owner/manager action: HARD-delete ALL content across a server — every channel's messages plus the
@@ -506,6 +506,15 @@ async fn clear_server(
     // Irreversible: a device, not just a token (audit M-3).
     crate::keydir::destructive_authority(&state, &auth, &headers, "clear-server", &server_id, b"").await?;
 
+    // One step, the time of the clear included (see `messages::clear_channel`).
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    if !crate::state::is_sqlite(&state.db) {
+        // Every channel first, as each change to a message does (`messages::change_times`): taken
+        // in the other order the two could wait for each other, and a message being sent right
+        // now could be dated before the clear and yet outlive it. (Its own statement: what
+        // follows sees everything that was committed while this waited.)
+        sqlx::query("SELECT id FROM channels WHERE server_id = $1 ORDER BY id FOR NO KEY UPDATE").bind(&server_id).fetch_all(&mut *tx).await?;
+    }
     // Collect every blob file this clear will orphan: message attachments, story media, and feed
     // photos on posts that live ONLY on this server (so a cross-posted photo elsewhere is kept).
     let mut blob_ids: Vec<String> = sqlx::query_scalar(
@@ -515,7 +524,7 @@ async fn clear_server(
          WHERE c.server_id = $1",
     )
     .bind(&server_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
     let story_blobs: Vec<String> = sqlx::query_scalar(
         "SELECT sm.storage_path FROM story_media sm
@@ -523,7 +532,7 @@ async fn clear_server(
          WHERE s.server_id = $1",
     )
     .bind(&server_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
     blob_ids.extend(story_blobs);
     let feed_blobs: Vec<String> = sqlx::query_scalar(
@@ -533,42 +542,46 @@ async fn clear_server(
            AND fp.id NOT IN (SELECT post_id FROM feed_post_servers WHERE server_id <> $1)",
     )
     .bind(&server_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
     blob_ids.extend(feed_blobs);
+    // Not before the newest change in it (a clock set back): later messages are dated after it.
+    let newest: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(MAX(updated_at), 0) AS BIGINT) FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1)")
+        .bind(&server_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let cleared_at = crate::state::now_ms().max(newest);
 
     let res = sqlx::query(
         "DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1)",
     )
     .bind(&server_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     // Stories are server-scoped (story_media/story_views cascade with them).
-    sqlx::query("DELETE FROM stories WHERE server_id = $1").bind(&server_id).execute(&state.db).await?;
+    sqlx::query("DELETE FROM stories WHERE server_id = $1").bind(&server_id).execute(&mut *tx).await?;
     // Feed posts are global, linked to servers via feed_post_servers. Unlink this server, then drop
     // posts no longer shown on any server (comments/likes cascade with the post).
-    sqlx::query("DELETE FROM feed_post_servers WHERE server_id = $1").bind(&server_id).execute(&state.db).await?;
+    sqlx::query("DELETE FROM feed_post_servers WHERE server_id = $1").bind(&server_id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM feed_posts WHERE id NOT IN (SELECT post_id FROM feed_post_servers)")
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-
-    for blob_id in &blob_ids {
-        sqlx::query("DELETE FROM blobs WHERE id = $1").bind(blob_id).execute(&state.db).await?;
-        let _ = std::fs::remove_file(state.blob_dir.join(blob_id));
-    }
-
-    // Nudge every open client on this server to reload the (now empty) channels.
+    let gone = crate::blobs::delete_unreferenced(&mut tx, blob_ids).await?;
+    sqlx::query("UPDATE channels SET cleared_at = $1 WHERE server_id = $2").bind(cleared_at).bind(&server_id).execute(&mut *tx).await?;
     let channels: Vec<String> = sqlx::query_scalar("SELECT id FROM channels WHERE server_id = $1")
         .bind(&server_id)
-        .fetch_all(&state.db)
+        .fetch_all(&mut *tx)
         .await?;
-    let cleared_at = crate::state::now_ms();
-    sqlx::query("UPDATE channels SET cleared_at = $1 WHERE server_id = $2").bind(cleared_at).bind(&server_id).execute(&state.db).await?;
+    tx.commit().await?;
+
+    // Nudge every open client on this server to reload the (now empty) channels.
     for ch in &channels {
         state.rt.publish(&crate::rt::channel_topic(ch), "channel_cleared", json!({ "channel_id": ch, "cleared_at": cleared_at }));
     }
+    let cleared_blobs = gone.len();
+    crate::blobs::remove_files_later(&state, gone).await;
 
-    Ok(Json(json!({ "cleared_messages": res.rows_affected(), "cleared_blobs": blob_ids.len() })))
+    Ok(Json(json!({ "cleared_messages": res.rows_affected(), "cleared_blobs": cleared_blobs })))
 }
 
 // ---- permission resolution ----
@@ -1710,6 +1723,7 @@ async fn open_first_voice_room(state: &AppState, server_id: &str, user_id: &str,
     .bind(now)
     .execute(&state.db)
     .await?;
+    state.rt.publish(&crate::rt::server_topic(server_id), "channels_changed", json!({ "server_id": server_id }));
     Ok(Json(json!({ "channel_id": id })))
 }
 
@@ -2909,7 +2923,8 @@ async fn kick_member(
     state.rt.publish(&crate::rt::server_topic(&server_id), "member_removed", json!({ "user_id": user_id }));
     state.rt.publish(&crate::rt::user_topic(&user_id), "revoke", json!({ "server_id": server_id }));
     // …and out of this server's voice rooms, now (not when their room token expires).
-    crate::voice::evict_from_server_rooms(&state, &server_id, &user_id).await;
+    // (Not waited for: with the call server away it takes 5 s per voice channel.)
+    tokio::spawn(async move { crate::voice::evict_from_server_rooms(&state, &server_id, &user_id).await });
     Ok(Json(json!({ "success": true })))
 }
 
@@ -2998,20 +3013,26 @@ async fn ban_member(
         .execute(&mut *tx)
         .await?;
     // A pending join request must not survive the ban (approve would otherwise re-admit).
-    sqlx::query("UPDATE join_requests SET status = 'denied', updated_at = $1 WHERE server_id = $2 AND user_id = $3 AND status = 'pending'")
+    let was_waiting = sqlx::query("UPDATE join_requests SET status = 'denied', updated_at = $1 WHERE server_id = $2 AND user_id = $3 AND status = 'pending'")
         .bind(now)
         .bind(&server_id)
         .bind(&user_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+        > 0;
     tx.commit().await?;
+    if was_waiting {
+        state.rt.publish(&crate::rt::user_topic(&user_id), "join_denied", json!({ "server_id": server_id }));
+    }
     crate::bots::remove_bots_of_creator(&state, &server_id, &user_id).await?;
     // Same pair of signals as a kick: remaining members rotate sender keys, and the banned user's
     // live sockets lose this server's topics.
     state.rt.publish(&crate::rt::server_topic(&server_id), "member_removed", json!({ "user_id": user_id }));
     state.rt.publish(&crate::rt::user_topic(&user_id), "revoke", json!({ "server_id": server_id }));
     // …and out of this server's voice rooms, now (not when their room token expires).
-    crate::voice::evict_from_server_rooms(&state, &server_id, &user_id).await;
+    // (Not waited for: with the call server away it takes 5 s per voice channel.)
+    tokio::spawn(async move { crate::voice::evict_from_server_rooms(&state, &server_id, &user_id).await });
     Ok(Json(json!({ "success": true })))
 }
 
@@ -3031,7 +3052,6 @@ async fn unban_member(
     if n == 0 {
         return Err(ApiError::NotFound);
     }
-    state.rt.publish(&crate::rt::user_topic(&user_id), "join_denied", json!({ "server_id": server_id }));
     Ok(Json(json!({ "success": true })))
 }
 
@@ -3504,6 +3524,13 @@ async fn accept_invite(
         .execute(&mut *tx)
         .await?;
     reapply_carried_denials(&mut tx, &server_id, &auth.user_id).await?;
+    // Someone who was also waiting on another invite is not waiting any more.
+    sqlx::query("UPDATE join_requests SET status = 'approved', updated_at = $1 WHERE server_id = $2 AND user_id = $3 AND status = 'pending'")
+        .bind(now)
+        .bind(&server_id)
+        .bind(&auth.user_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     state.rt.publish(&crate::rt::server_topic(&server_id), "member_joined", json!({ "server_id": server_id, "user_id": auth.user_id }));
     Ok(Json(json!({ "server_id": server_id,
@@ -3748,5 +3775,6 @@ async fn deny_join_request(
     if n == 0 {
         return Err(ApiError::NotFound);
     }
+    state.rt.publish(&crate::rt::user_topic(&user_id), "join_denied", json!({ "server_id": server_id }));
     Ok(Json(json!({ "success": true })))
 }

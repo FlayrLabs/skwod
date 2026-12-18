@@ -21,9 +21,24 @@ use crate::{CoreError, SkwodClient};
 
 const UPLOAD_PREFIX: &str = "upload:";
 const INDEX_KEY: &str = "uploads-index";
-/// One megabyte per request: small enough to lose little when a connection drops, large
-/// enough not to crawl. (The server accepts up to 16 MiB.)
-const CHUNK: usize = 1024 * 1024;
+/// How much goes up per request. A request that is not answered in 15 seconds is cut off (the
+/// client's read timeout runs while the body is still being sent) and a cut chunk is lost whole,
+/// so the size follows the connection: small to begin with, doubled while chunks go through
+/// quickly, halved when they are slow or cut off. (The server accepts up to 16 MiB.)
+pub(crate) const FIRST_CHUNK: usize = 256 * 1024;
+const MIN_CHUNK: usize = 32 * 1024;
+const MAX_CHUNK: usize = 1024 * 1024;
+const FAST_CHUNK: std::time::Duration = std::time::Duration::from_secs(2);
+const SLOW_CHUNK: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// The next chunk's size after one of `size` took `took` (`None`: it was cut off).
+fn next_chunk(size: usize, took: Option<std::time::Duration>) -> usize {
+    match took {
+        Some(t) if t <= FAST_CHUNK => (size * 2).min(MAX_CHUNK),
+        Some(t) if t <= SLOW_CHUNK => size,
+        _ => (size / 2).max(MIN_CHUNK),
+    }
+}
 const MAX_TRACKED: usize = 200;
 
 /// An attachment encrypted and ready to upload.
@@ -202,6 +217,53 @@ impl SkwodClient {
     /// drops part-way does. `Some(blob id)` once the upload is complete. (Not part of the FFI:
     /// the tests use it to leave an upload half done.)
     pub async fn upload_some(&self, upload_id: &str, max_chunks: u32) -> Result<Option<String>, EngineError> {
+        let _one = self.upload_gate.lock().await;
+        self.upload_chunks(upload_id, max_chunks, &|| false).await
+    }
+
+    /// Upload `uploads` one after another. `Ok(false)`: `stop` said to make room, between two
+    /// chunks; what went up stays there.
+    pub(crate) async fn upload_unless(&self, uploads: &[String], stop: &(dyn Fn() -> bool + Sync)) -> Result<bool, EngineError> {
+        for id in uploads {
+            let _one = loop {
+                if stop() {
+                    return Ok(false);
+                }
+                // (Another one may be going up, for as long as it takes.)
+                if let Ok(gate) = tokio::time::timeout(std::time::Duration::from_millis(250), self.upload_gate.lock()).await {
+                    break gate;
+                }
+            };
+            if self.upload_chunks(id, u32::MAX, stop).await?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Are all of `uploads` on the server already?
+    pub(crate) fn uploads_ready(&self, uploads: &[String]) -> bool {
+        uploads.iter().all(|id| self.uploaded(id).is_some())
+    }
+
+    fn uploaded(&self, upload_id: &str) -> Option<String> {
+        self.upload_state(upload_id).filter(|s| s.done).and_then(|s| s.blob_id).filter(|id| valid_blob_id(id))
+    }
+
+    /// The server has lost these: upload them again, from the ciphertext still here. `false`
+    /// when there is none.
+    pub(crate) fn restart_uploads(&self, uploads: &[String]) -> bool {
+        let states: Vec<(&String, State)> = uploads.iter().filter_map(|id| Some((id, self.upload_state(id)?))).collect();
+        if states.is_empty() || states.len() != uploads.len() || states.iter().any(|(_, s)| !Path::new(&s.path).exists()) {
+            return false;
+        }
+        for (id, state) in states {
+            self.save_upload(id, &State { blob_id: None, sent: 0, done: false, ..state });
+        }
+        true
+    }
+
+    async fn upload_chunks(&self, upload_id: &str, max_chunks: u32, stop: &(dyn Fn() -> bool + Sync)) -> Result<Option<String>, EngineError> {
         let Some(mut state) = self.upload_state(upload_id) else {
             return Err(EngineError::Protocol("that attachment is no longer on this device; attach it again"));
         };
@@ -258,17 +320,25 @@ impl SkwodClient {
         let mut corrections = 0;
         let mut budget = max_chunks;
         while offset < state.total {
-            if budget == 0 {
+            if budget == 0 || stop() {
                 return Ok(None);
             }
             budget -= 1;
-            let len = ((state.total - offset) as usize).min(CHUNK);
+            let size = self.upload_chunk.load(std::sync::atomic::Ordering::Relaxed);
+            let len = usize::try_from(state.total - offset).unwrap_or(usize::MAX).min(size);
             let chunk = {
                 let path = path.clone();
                 tokio::task::spawn_blocking(move || read_chunk(&path, offset, len)).await.map_err(|_| EngineError::Protocol("upload interrupted"))?
             }
             .map_err(|_| EngineError::Protocol("that attachment is no longer on this device; attach it again"))?;
-            match self.api().blob_chunk(&blob_id, offset, chunk).await? {
+            let began = std::time::Instant::now();
+            let answer = self.api().blob_chunk(&blob_id, offset, chunk).await;
+            // (A short last chunk says nothing about the connection.)
+            let cut_off = matches!(&answer, Err(ClientError::Transport(_) | ClientError::NoAnswer(_)));
+            if cut_off || (answer.is_ok() && len == size) {
+                self.upload_chunk.store(next_chunk(size, (!cut_off).then(|| began.elapsed())), std::sync::atomic::Ordering::Relaxed);
+            }
+            match answer? {
                 ChunkOutcome::Accepted { offset: at, complete } => {
                     offset = at.min(state.total);
                     state.sent = offset;
@@ -290,15 +360,12 @@ impl SkwodClient {
         Ok(Some(blob_id))
     }
 
-    /// Upload everything `uploads` names and put the real blob ids into `text`. Returns the
-    /// finished text and the blob ids to link to the message.
-    pub(crate) async fn resolve_uploads(&self, text: &str, uploads: &[String]) -> Result<(String, Vec<String>), EngineError> {
+    /// Put the blob ids of `uploads` (all of them uploaded) into `text`. Returns the finished
+    /// text and the blob ids to link to the message.
+    pub(crate) fn resolve_uploads(&self, text: &str, uploads: &[String]) -> Result<(String, Vec<String>), EngineError> {
         let mut ids = Vec::new();
         for id in uploads {
-            let blob_id = self.run_upload(id).await?;
-            if !valid_blob_id(&blob_id) {
-                return Err(EngineError::Protocol(BAD_BLOB_ID));
-            }
+            let blob_id = self.uploaded(id).ok_or(EngineError::Protocol("upload interrupted"))?;
             ids.push((placeholder(id), blob_id));
         }
         let text = substitute(text, &ids).map_err(EngineError::Protocol)?;
@@ -440,6 +507,22 @@ mod tests {
     use super::*;
 
     const BLOB: &str = "3f2b8c1e-9a4d-4e6f-8b7a-0c1d2e3f4a5b";
+
+    #[test]
+    fn a_chunk_shrinks_until_it_gets_through_and_grows_back() {
+        let secs = std::time::Duration::from_secs;
+        let mut size = MAX_CHUNK;
+        for _ in 0..10 {
+            size = next_chunk(size, None);
+        }
+        assert_eq!(size, MIN_CHUNK);
+        assert_eq!(next_chunk(size, Some(secs(4))), size);
+        assert_eq!(next_chunk(256 * 1024, Some(secs(9))), 128 * 1024);
+        for _ in 0..10 {
+            size = next_chunk(size, Some(secs(1)));
+        }
+        assert_eq!(size, MAX_CHUNK);
+    }
 
     #[test]
     fn only_a_canonical_uuid_is_a_blob_id() {

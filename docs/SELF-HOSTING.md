@@ -1,6 +1,6 @@
 # Self-hosting Skwod
 
-Skwod hosts nothing centrally. Every server is run by someone in the group, on their own machine.
+No central Skwod server holds your chats. Every server is run by someone in the group, on their own machine.
 The server only ever stores **ciphertext, public keys, and routing metadata** — never your
 messages or private keys.
 
@@ -178,8 +178,9 @@ Then, on the box or through the SSH tunnel:
    for a new one.
 2. Press **Start server**. You get an invite with a QR code.
 3. Open the invite on **your own phone first** — the first person in becomes the owner.
-4. Create a skwod in the app, then press **New invite** on the page (or invite from the app) for
-   each friend. Friends ask to join; you approve them in the app.
+4. Create a skwod in the app, then send the **invite link** on the page to every friend (or
+   invite from the app). It is one link for everyone: **Reset link** replaces it, and the old one
+   stops working for anyone who has not joined yet. Friends ask to join; you approve them in the app.
 
 Good to know:
 
@@ -249,7 +250,8 @@ How it is meant to go, once built:
 2. A one-time note explains the firewall question. Press **Start server**. Windows may ask
    whether "skwod" may communicate on your networks: choose **Allow** (Private is enough). With
    **Cancel**, Skwod still works, through a relay.
-3. Open the invite on your own phone first; then **New invite** for each friend.
+3. Open the owner setup link on your own phone first; then send the invite link on the page to
+   your friends (one link for everyone; **Reset link** replaces it).
 
 The server's data (database, keys — your server's address) is in `%LOCALAPPDATA%\skwod-host`;
 back it up. Uninstalling leaves it in place. When the PC is off or asleep, your server is offline.
@@ -293,6 +295,8 @@ skwod-host                                             # or "skwod host" in the 
 You need:
 
 - A Linux VPS with a public IP (any provider — a 1 GB box is plenty to run).
+  The installer sets Docker up by itself on Ubuntu 24.04 or newer; on Debian and others, install
+  Docker Engine with Compose v2 first.
 - A domain (or subdomain) with a **DNS A record pointing at the VPS**, e.g. `chat.example.com`.
 
 Then, on the box:
@@ -451,11 +455,13 @@ mounted path so it lands on the array, not inside the appdata folder being backe
 
 ```sh
 # Unraid: add a path mapping to the container first, e.g. /mnt/user/backups/skwod → /backup
-docker exec -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' skwod \
+# (--user: the user the server runs as. 99:100 is the Unraid template's; use your Run as value.
+#  Without it the command may not look inside /data and says there is no Skwod server there.)
+docker exec --user 99:100 -e SKWOD_BACKUP_PASSPHRASE='a long passphrase you wrote down' skwod \
   skwod backup --data /data --out /backup/skwod-$(date +%F).skwodbackup
 
 # Check it
-docker exec -e SKWOD_BACKUP_PASSPHRASE='…' skwod skwod restore --in /backup/skwod-2026-11-19.skwodbackup --data /data --verify-only
+docker exec --user 99:100 -e SKWOD_BACKUP_PASSPHRASE='…' skwod skwod restore --in /backup/skwod-2026-11-19.skwodbackup --data /data --verify-only
 
 # Restore onto a new box: with the container STOPPED, into an EMPTY appdata folder
 docker run --rm -e SKWOD_BACKUP_PASSPHRASE='…' \

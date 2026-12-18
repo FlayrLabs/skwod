@@ -905,6 +905,18 @@ impl SignalStore {
         rec.timestamp().ok().map(|t| t.epoch_millis())
     }
 
+    /// A rotation the server may or may not have taken: go back to naming `before`'s keys as the
+    /// current ones (so it is tried again), and keep the new private halves — somebody may be
+    /// served the new public ones already. `false` (nothing done) when several such keys are kept.
+    pub fn keep_unconfirmed_rotation(&mut self, before: &Self) -> bool {
+        if self.kyber.records.values().filter(|e| e.last_resort).count() > 8 {
+            return false;
+        }
+        self.signed.current = before.signed.current;
+        self.kyber.current_last_resort = before.kyber.current_last_resort;
+        true
+    }
+
     /// Drop superseded signed prekeys and last-resort Kyber keys older than the grace period.
     pub fn prune_rotated_keys(&mut self) {
         let cutoff = now_ms().saturating_sub(SIGNED_PREKEY_GRACE.as_millis() as u64);

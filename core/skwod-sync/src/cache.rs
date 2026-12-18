@@ -37,13 +37,14 @@ pub fn canonical_channel_id(id: &str) -> bool {
 }
 
 /// The key-value keys that belong to channel `id` (and nothing else): its reactions, the sync
-/// cursors of its chat and aux scopes, its clear marker, the name this device last saw, and
+/// cursors of its chat and aux scopes, an unfinished first read, its clear marker, the name this device last saw, and
 /// (0.58) its thread follow flags and thread read markers.
-pub fn channel_kv_keys(id: &str) -> [String; 7] {
+pub fn channel_kv_keys(id: &str) -> [String; 8] {
     [
         format!("reactions:{id}"),
         format!("sync-cursor:channel:{id}"),
         format!("sync-cursor:aux:{id}"),
+        format!("sync-walk:channel:{id}"),
         format!("cleared-at:{id}"),
         format!("known-channel:{id}"),
         format!("thread-follow:{id}"),
@@ -267,6 +268,8 @@ impl Cache {
         if !has_first_seen {
             conn.execute_batch("ALTER TABLE messages ADD COLUMN first_seen_at INTEGER")?;
         }
+        // (The partial index is empty once this has run: opening a big cache does not read it all.)
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_messages_not_seen ON messages(scope) WHERE first_seen_at IS NULL")?;
         conn.execute("UPDATE messages SET first_seen_at = ?1 WHERE first_seen_at IS NULL", params![now_ms()])?;
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_messages_first_seen ON messages(scope, first_seen_at)")?;
         let has_transferred: bool =
@@ -677,10 +680,15 @@ impl Cache {
     pub fn messages(&self, scope: &str, before: i64, limit: usize) -> Result<Vec<CachedMessage>, CacheError> {
         let mut stmt = self.conn.prepare(
             "SELECT message_id, scope, author_id, content, reply_to_id, is_edited, is_pinned, deleted_at, created_at, updated_at, kind
-             FROM messages WHERE scope = ? AND created_at < ?
-             ORDER BY created_at DESC, message_id DESC LIMIT ?",
+             FROM messages WHERE scope = ?1 AND created_at < ?2
+               AND created_at >= COALESCE((SELECT created_at FROM messages WHERE scope = ?1 AND created_at < ?2
+                                           ORDER BY created_at DESC, message_id DESC LIMIT 1 OFFSET ?3), -9223372036854775808)
+             ORDER BY created_at DESC, message_id DESC",
         )?;
-        let rows = stmt.query_map(params![scope, before, limit as i64], |r| {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = stmt.query_map(params![scope, before, (limit - 1) as i64], |r| {
             Ok(CachedMessage {
                 message_id: r.get(0)?,
                 scope: r.get(1)?,
@@ -696,6 +704,11 @@ impl Cache {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Oldest message timestamp in a scope; `None` when empty.
+    pub fn oldest_message_ts(&self, scope: &str) -> Result<Option<i64>, CacheError> {
+        Ok(self.conn.query_row("SELECT MIN(created_at) FROM messages WHERE scope = ?", params![scope], |r| r.get(0))?)
     }
 
     /// Newest message timestamp in a scope (backfill cursor); 0 when empty.
@@ -793,6 +806,16 @@ impl Cache {
     }
 
     /// Ack: the server accepted the send — drop it from the outbox.
+    /// One queued item, as it is on disk now.
+    pub fn outbox_item(&self, local_id: &str) -> Result<Option<OutboxItem>, CacheError> {
+        Ok(self
+            .conn
+            .query_row("SELECT local_id, scope, content, reply_to_id, created_at FROM outbox WHERE local_id = ?", params![local_id], |r| {
+                Ok(OutboxItem { local_id: r.get(0)?, scope: r.get(1)?, content: r.get(2)?, reply_to_id: r.get(3)?, created_at: r.get(4)? })
+            })
+            .optional()?)
+    }
+
     pub fn outbox_remove(&self, local_id: &str) -> Result<(), CacheError> {
         self.conn.execute("DELETE FROM outbox WHERE local_id = ?", params![local_id])?;
         Ok(())

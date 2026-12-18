@@ -132,7 +132,11 @@ fn keychain_set(account: &str, value: &str) -> Result<(), String> {
     }
     .map_err(|e| format!("keychain: {e}"))?;
     if status.success() {
-        Ok(())
+        // Read back: a store sealed under a key the keychain did not keep could never be opened.
+        match keychain_get(account)? {
+            Some(kept) if kept.trim() == value => Ok(()),
+            _ => Err("the keychain did not keep the key; use a passphrase instead".into()),
+        }
     } else {
         Err("the keychain refused to store the key".into())
     }

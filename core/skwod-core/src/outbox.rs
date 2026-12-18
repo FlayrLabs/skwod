@@ -18,6 +18,14 @@
 //! that FAILED for good (refused by the server, too large, …) steps aside — it is shown as
 //! failed with the reason and the user retries or discards it — and does not hold the rest up.
 //!
+//! **Attachments** do not hold up the rest: a flush delivers everything that is ready first and
+//! then uploads; only the conversation of the message that carries the attachment waits for it. A
+//! flush that is uploading returns, between two chunks, as soon as something else is queued.
+//!
+//! **Changed on its way.** An entry is marked (`tried`) in the moment its request is about to
+//! leave, and what is sent is the entry as it is THEN. Until that mark an edit changes what will
+//! be sent and a delete takes it back; after it, both are operations of their own behind it.
+//!
 //! **States.** `sending` (queued or being retried), `held` and `failed` (needs the user). A
 //! delivered operation simply leaves the queue.
 //!
@@ -130,6 +138,8 @@ pub(crate) struct Entry {
     /// Waiting for this contact's device to confirm its session (post-quantum session proof),
     /// since this time (ms): not a failure, no attempt counted, until [`CONFIRM_DEADLINE_MS`].
     pub confirming: Option<(String, i64)>,
+    /// A request for it left this device (or was about to), and nothing says it did not arrive.
+    pub tried: bool,
 }
 
 fn strings(v: &serde_json::Value) -> Vec<String> {
@@ -143,6 +153,14 @@ impl Entry {
             Op::ChannelEdit { .. } | Op::DmEdit { .. } => "edit",
             Op::ChannelDelete | Op::DmDelete { .. } => "delete",
             Op::ChannelReaction { .. } | Op::DmReaction { .. } => "reaction",
+        }
+    }
+
+    /// The attachments it carries that this device uploads.
+    fn uploads(&self) -> &[String] {
+        match &self.op {
+            Op::ChannelSend { uploads, .. } | Op::DmSend { uploads, .. } => uploads,
+            _ => &[],
         }
     }
 
@@ -169,6 +187,7 @@ impl Entry {
         body["attempts"] = self.attempts.into();
         body["error"] = self.error.clone().into();
         body["next_at"] = self.next_at.into();
+        body["tried"] = self.tried.into();
         if self.not_before > 0 {
             body["not_before"] = self.not_before.into();
         }
@@ -213,6 +232,8 @@ impl Entry {
             held: s("held_for"),
             not_before: v["not_before"].as_i64().unwrap_or(0),
             confirming: s("confirming_for").map(|u| (u, v["confirming_since"].as_i64().unwrap_or(0))),
+            // An entry of an older build that was attempted may have arrived.
+            tried: v["tried"].as_bool().unwrap_or(v["attempts"].as_u64().unwrap_or(0) > 0),
         })
     }
 }
@@ -347,6 +368,28 @@ fn is_dm(op: &Op) -> bool {
     matches!(op, Op::DmSend { .. } | Op::DmEdit { .. } | Op::DmDelete { .. } | Op::DmReaction { .. })
 }
 
+/// Can this operation have arrived although it ended in `e`? `false` only for what left nothing
+/// anywhere: never sent, refused before anything was sealed, or refused by the host.
+fn may_have_arrived(op: &Op, e: &EngineError) -> bool {
+    match e {
+        EngineError::TooLarge(_) => false,
+        // A group is sent to one member after another: some may have it already, whatever it
+        // was that stopped it at the next one.
+        _ if dm_peers(op).len() > 1 => true,
+        EngineError::UpdateRequired(_) | EngineError::IdentityChanged(_) => false,
+        EngineError::Client(ClientError::NotSent { .. } | ClientError::StaleCredential) => false,
+        EngineError::Client(ClientError::Status { status, .. }) => !(400..500).contains(status) || *status == 408,
+        EngineError::Protocol(m) => !(is_dm(op) && [skwod_sync::SESSION_UNCONFIRMED, skwod_sync::MAILBOX_UNAVAILABLE, skwod_sync::MAILBOX_UNREADABLE].contains(m)),
+        _ => true,
+    }
+}
+
+/// The host no longer has an attachment this device had uploaded (it sweeps those no message
+/// claimed in time).
+fn attachment_gone(e: &EngineError) -> bool {
+    matches!(e, EngineError::Client(ClientError::Status { status: 400, body, .. }) if body.contains("unknown attachment"))
+}
+
 /// The wait a refusal asked for (`Retry-After`), in ms; 0 when it asked for none.
 fn retry_after_ms(e: Option<&EngineError>) -> i64 {
     match e {
@@ -416,6 +459,89 @@ impl SkwodClient {
         self.with_cache(|c| c.outbox_update(&item.local_id, &item.content));
     }
 
+    /// Save where a flush stands with `e`. What it carries is left as it is on disk: the user may
+    /// have edited it meanwhile. One withdrawn meanwhile stays gone.
+    fn outbox_save_progress(&self, e: &Entry) {
+        let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(now) = self.outbox_entry(&e.local_id) {
+            self.outbox_save(&Entry { op: now.op, ..e.clone() });
+        }
+    }
+
+    fn outbox_entry(&self, local_id: &str) -> Option<Entry> {
+        self.with_cache(|c| c.outbox_item(local_id).ok().flatten()).flatten().as_ref().and_then(Entry::from_item)
+    }
+
+    /// The entry as it is now, marked as tried: from here on it may have arrived. `None`: it was
+    /// withdrawn.
+    fn outbox_begin(&self, local_id: &str) -> Option<Entry> {
+        let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+        let mut e = self.outbox_entry(local_id)?;
+        if !e.tried {
+            e.tried = true;
+            self.outbox_save(&e);
+        }
+        Some(e)
+    }
+
+    /// The user queued or changed something: an upload in progress lets it go first.
+    fn outbox_changed(&self) {
+        self.outbox_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The send of `message_id` that is still queued, if any.
+    fn queued_send(&self, scope: &str, message_id: &str) -> Option<Entry> {
+        self.outbox_all().into_iter().find(|e| e.scope == scope && e.message_id == message_id && e.kind() == "send")
+    }
+
+    /// Change what a queued send will say, if it has not left yet. One that may have arrived
+    /// stays as it was sent (who has it files that id once) and the edit is queued behind it: if
+    /// it had failed, it goes again first.
+    fn edit_queued(&self, scope: &str, message_id: &str, new_text: &str) -> bool {
+        let Some(mut e) = self.queued_send(scope, message_id) else { return false };
+        if e.tried {
+            if e.failed {
+                e.failed = false;
+                e.attempts = 0;
+                e.error = None;
+                e.next_at = 0;
+                self.outbox_save(&e);
+            }
+            return false;
+        }
+        if let Op::ChannelSend { text, .. } | Op::DmSend { text, .. } = &mut e.op {
+            *text = new_text.to_string();
+        }
+        // An earlier edit may be queued behind it (made while an attempt was under way that then
+        // turned out never to have left): it would put its older words back.
+        for old in self.outbox_all().iter().filter(|q| q.scope == scope && q.message_id == message_id && matches!(q.op, Op::ChannelEdit { .. } | Op::DmEdit { .. })) {
+            self.outbox_drop(&old.local_id);
+        }
+        e.failed = false;
+        e.next_at = 0;
+        self.outbox_save(&e);
+        self.with_cache(|c| c.replace_message_text(scope, message_id, new_text));
+        self.outbox_changed();
+        true
+    }
+
+    /// Take a queued send of `message_id` back, with whatever was queued for it. `true`: it never
+    /// left, so there is nothing to delete anywhere.
+    fn withdraw_queued(&self, scope: &str, message_id: &str) -> bool {
+        let Some(send) = self.queued_send(scope, message_id) else { return false };
+        for e in self.outbox_all().iter().filter(|e| e.scope == scope && e.message_id == message_id) {
+            self.outbox_drop(&e.local_id);
+        }
+        if send.tried {
+            if let Op::ChannelSend { uploads, .. } | Op::DmSend { uploads, .. } = &send.op {
+                self.abandon_uploads(uploads);
+            }
+            return false;
+        }
+        self.undo_optimistic(&send);
+        true
+    }
+
     fn outbox_drop(&self, local_id: &str) {
         self.with_cache(|c| c.outbox_remove(local_id));
     }
@@ -441,7 +567,9 @@ impl SkwodClient {
             held: None,
             not_before,
             confirming: None,
+            tried: false,
         };
+        self.outbox_changed();
         let stored = self.with_cache(|c| {
             if c.outbox_pending().map(|p| p.len()).unwrap_or(0) >= MAX_QUEUED {
                 return Err(CoreError::Invalid { detail: "Too many messages are waiting to be sent. Connect to the internet and try again.".into() });
@@ -472,13 +600,12 @@ impl SkwodClient {
         }
     }
 
-    /// Run one entry. `Ok(())` = delivered.
+    /// Run one entry, whose attachments are all up. `Ok(())` = delivered.
     async fn deliver(&self, e: &Entry) -> Result<(), EngineError> {
         let target = e.target().to_string();
         match &e.op {
             Op::ChannelSend { text, reply_to_id, blob_ids, uploads } => {
-                // Attachments first: each resumes from wherever its upload stopped.
-                let (text, mut blobs) = self.resolve_uploads(text, uploads).await?;
+                let (text, mut blobs) = self.resolve_uploads(text, uploads)?;
                 blobs.extend(blob_ids.iter().cloned());
                 // (The row is the outbox's own, written when the send was queued: it stays whether
                 // or not this attempt succeeds, so the engine's "unsent" marker is just cleared.)
@@ -515,7 +642,7 @@ impl SkwodClient {
                 }
             }
             Op::DmSend { peers, text, reply_to_id, uploads } => {
-                let (text, _) = self.resolve_uploads(text, uploads).await?;
+                let (text, _) = self.resolve_uploads(text, uploads)?;
                 let sent = {
                     let mut engine = self.engine.lock().await;
                     let sent = engine.send_dm_as(&target, peers, &e.message_id, &text, reply_to_id.as_deref()).await;
@@ -533,6 +660,193 @@ impl SkwodClient {
             Op::DmDelete { peers } => self.engine.lock().await.delete_dm(&target, peers, &e.message_id).await,
             Op::DmReaction { peers, emoji, remove } => self.engine.lock().await.react_dm(&target, peers, &e.message_id, emoji, *remove).await,
         }
+    }
+
+    /// One pass over the queue, oldest first: everything that can go, goes. Returns the first
+    /// entry that waits only for its attachment to be uploaded.
+    async fn flush_pass(&self, released: &mut Option<String>, stalled: &std::collections::HashSet<String>) -> (OutboxReport, Option<Entry>) {
+        let _gate = self.outbox_gate.lock().await;
+        let mut report = OutboxReport::default();
+        // (with when its upload was last cut off; 0: it was not)
+        let mut next: Option<(i64, Entry)> = None;
+        // Conversations with something still waiting: everything behind it waits too.
+        let mut held: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut offline = false;
+        // At most ONE deliberately held entry goes out per pass, whatever conversation it is
+        // in: after a suspend or a time offline, the copies whose holds all ran out meanwhile
+        // must not go out together (that is what the holds were for). The others are spaced out
+        // again with fresh random holds.
+        for mut e in self.outbox_all() {
+            if e.failed {
+                report.failed += 1;
+                continue;
+            }
+            // On hold for a contact's new key: stays so (and keeps its place) until the user
+            // accepts or verifies them, or blocks the key.
+            if let Some(user) = e.held.clone() {
+                if self.engine.lock().await.contact_held(&user) {
+                    held.insert(e.scope.clone());
+                    report.held += 1;
+                    continue;
+                }
+                e.held = None;
+                e.next_at = 0;
+                self.outbox_save_progress(&e);
+            }
+            // Waiting for a contact's device to confirm its session: stays so (and keeps its place)
+            // while that device is still unconfirmed, and fails after the deadline. Retried as
+            // soon as the session is proven (or a fresh one is set up from a co-signed bundle).
+            if let Some((user, _)) = e.confirming.clone() {
+                let still = self.engine.lock().await.session_confirming_with(&user);
+                match confirm_step(e.confirming.as_ref(), now_ms(), still) {
+                    ConfirmStep::Fail => {
+                        e.failed = true;
+                        e.error = Some(CONFIRM_FAILURE.into());
+                        e.confirming = None;
+                        self.outbox_save_progress(&e);
+                        report.failed += 1;
+                        continue;
+                    }
+                    ConfirmStep::Wait => {
+                        held.insert(e.scope.clone());
+                        report.pending += 1;
+                        continue;
+                    }
+                    ConfirmStep::Go => {}
+                }
+            }
+            // `not_before`: held back on purpose; nothing that resets `next_at` releases it.
+            let now = now_ms();
+            if offline || held.contains(&e.scope) || e.next_at > now || hold_active(e.not_before, now) {
+                held.insert(e.scope.clone());
+                report.pending += 1;
+                continue;
+            }
+            if e.not_before > 0 {
+                if released.as_ref().is_some_and(|id| *id != e.local_id) {
+                    e.not_before = now + respace_ms();
+                    self.outbox_save_progress(&e);
+                    held.insert(e.scope.clone());
+                    report.pending += 1;
+                    continue;
+                }
+                *released = Some(e.local_id.clone());
+            }
+            if !self.uploads_ready(e.uploads()) {
+                // Its attachment goes up once everything that is ready has gone (`flush_outbox`).
+                held.insert(e.scope.clone());
+                report.pending += 1;
+                if !stalled.contains(&e.local_id) {
+                    // One that was just cut off lets the others go first, but never waits when
+                    // there is nothing else: the connection may be back already.
+                    let cut_off = self.uploads_cut_off.lock().unwrap_or_else(|p| p.into_inner()).get(&e.local_id).copied().unwrap_or(0);
+                    if next.as_ref().is_none_or(|(at, _)| cut_off < *at) {
+                        next = Some((cut_off, e));
+                    }
+                }
+                continue;
+            }
+            // As it is now: it may have been edited, or withdrawn, since this pass began.
+            let before = e.tried;
+            let Some(current) = self.outbox_begin(&e.local_id) else { continue };
+            e = current;
+            let result = self.deliver(&e).await;
+            if let Err(err) = &result {
+                e.tried = before || may_have_arrived(&e.op, err);
+            }
+            // A direct message refused on the contact's keys: on hold while the contact is held
+            // here (no attempt counted), "Not sent" when the user blocked the new key.
+            if let (true, Err(EngineError::IdentityChanged(user))) = (is_dm(&e.op), result.as_ref()) {
+                let (on_hold, blocked) = {
+                    let engine = self.engine.lock().await;
+                    (engine.contact_held(user), engine.contact_key_blocked(user))
+                };
+                if on_hold {
+                    e.held = Some(user.clone());
+                    self.outbox_save_progress(&e);
+                    held.insert(e.scope.clone());
+                    report.held += 1;
+                    continue;
+                }
+                if blocked {
+                    e.failed = true;
+                    e.attempts += 1;
+                    e.error = Some(KEY_BLOCKED_FAILURE.into());
+                    self.outbox_save_progress(&e);
+                    report.failed += 1;
+                    continue;
+                }
+            }
+            // Refused only because a contact's device has not confirmed its session yet: waiting,
+            // not failed, and no attempt counted. (A wrong proof, or a session that failed, is
+            // another error, and fails at once below.)
+            if let (true, Err(EngineError::Protocol(m))) = (is_dm(&e.op), result.as_ref()) {
+                if *m == skwod_sync::SESSION_UNCONFIRMED {
+                    let user = {
+                        let engine = self.engine.lock().await;
+                        dm_peers(&e.op).iter().find(|u| engine.session_confirming_with(u)).or(dm_peers(&e.op).first()).cloned().unwrap_or_default()
+                    };
+                    e.confirming = Some(still_confirming(e.confirming.as_ref(), user, now_ms()));
+                    self.outbox_save_progress(&e);
+                    held.insert(e.scope.clone());
+                    report.pending += 1;
+                    continue;
+                }
+            }
+            match result.as_ref().map_err(|err| judge(e.kind(), err)) {
+                Ok(()) | Err(Verdict::Done) => {
+                    self.outbox_drop(&e.local_id);
+                    report.sent += 1;
+                }
+                Err(verdict) => {
+                    let err = result.as_ref().expect_err("an error was judged");
+                    // Swept by the host before its message was accepted: it goes up again.
+                    let verdict = match verdict {
+                        Verdict::Fatal(_) if attachment_gone(err) && self.restart_uploads(e.uploads()) => Verdict::Soft("The attachment has to be uploaded again.".into()),
+                        v => v,
+                    };
+                    // No point knocking again for every other entry right now.
+                    offline |= matches!(verdict, Verdict::Wait);
+                    if self.note_failure(&mut e, err, verdict, offline) {
+                        report.failed += 1;
+                    } else {
+                        held.insert(e.scope.clone());
+                        report.pending += 1;
+                    }
+                }
+            }
+        }
+        self.persist().await;
+        (report, next.map(|(_, e)| e).filter(|_| !offline))
+    }
+
+    /// An attempt at `e` failed: file what that means for it. `true`: it needs the user now.
+    fn note_failure(&self, e: &mut Entry, err: &EngineError, verdict: Verdict, offline: bool) -> bool {
+        e.attempts += 1;
+        let fatal = match verdict {
+            Verdict::Fatal(s) => Some(s),
+            Verdict::Soft(s) if e.attempts >= SOFT_TRIES => Some(s),
+            Verdict::Soft(s) => {
+                e.error = Some(s);
+                None
+            }
+            // Wait: everything does. WaitScope: only this conversation; the rest goes on.
+            Verdict::Wait | Verdict::WaitScope | Verdict::Done => None,
+        };
+        let failed = fatal.is_some();
+        match fatal {
+            Some(sentence) => {
+                e.failed = true;
+                e.error = Some(sentence);
+            }
+            // The network being away is not the entry's fault: retry soon. A target that is
+            // rate-limited is knocked on again only after a backoff — every refused try counts
+            // against the limit too — or after what the answer asked for, if that is longer (the
+            // engine answers a contact's bundle hold itself, with the time it has left).
+            None => e.next_at = if offline { 0 } else { now_ms() + backoff_ms(e.attempts).max(retry_after_ms(Some(err))) },
+        }
+        self.outbox_save_progress(e);
+        failed
     }
 
     /// Undo what queueing showed optimistically (the user discarded the operation).
@@ -604,9 +918,10 @@ impl SkwodClient {
     /// takes that one back instead: neither goes out, and the host sees nothing at all.
     fn queue_channel_reaction(&self, channel_id: String, message_id: String, emoji: String, remove: bool, not_before: i64) -> Result<(), CoreError> {
         let _whole = self.cache_use.critical();
+        let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
         let scope = format!("channel:{channel_id}");
         let undone = self.outbox_all().into_iter().find(|e| {
-            e.scope == scope && e.message_id == message_id && !e.failed && e.attempts == 0
+            e.scope == scope && e.message_id == message_id && !e.failed && !e.tried
                 && matches!(&e.op, Op::ChannelReaction { emoji: queued, remove: r } if *queued == emoji && *r != remove)
         });
         if let Some(e) = undone {
@@ -655,15 +970,12 @@ impl SkwodClient {
             return Err(CoreError::Invalid { detail: "That message is too big to send.".into() });
         }
         let scope = format!("channel:{channel_id}");
-        // Still waiting to go out itself: change what will be sent instead of queueing an edit.
-        if let Some(mut pending) = self.outbox_all().into_iter().find(|e| e.message_id == message_id && matches!(e.op, Op::ChannelSend { .. })) {
-            if let Op::ChannelSend { text: queued, .. } = &mut pending.op {
-                *queued = text.clone();
-            }
-            pending.failed = false;
-            pending.next_at = 0;
-            self.outbox_save(&pending);
-            self.with_cache(|c| c.replace_message_text(&scope, &message_id, &text));
+        let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+        // 0.58: an edit stays in its thread (as in `edit_channel_message`).
+        let original = self.with_cache(|c| c.message(&scope, &message_id).ok().flatten()).flatten().and_then(|m| m.content);
+        let text = crate::threads::keep_thread_root(original.as_deref(), text);
+        // Not gone out itself yet: change what will be sent instead of queueing an edit.
+        if self.edit_queued(&scope, &message_id, &text) {
             return Ok(());
         }
         self.enqueue(scope.clone(), message_id.clone(), Op::ChannelEdit { text: text.clone() })?;
@@ -680,13 +992,9 @@ impl SkwodClient {
     fn queue_channel_delete_at(&self, channel_id: String, message_id: String, not_before: i64) -> Result<(), CoreError> {
         let _whole = self.cache_use.critical();   // the entry and the row, or neither
         let scope = format!("channel:{channel_id}");
-        // Never sent: just take it back.
-        let queued: Vec<Entry> = self.outbox_all().into_iter().filter(|e| e.message_id == message_id && e.scope == scope).collect();
-        if let Some(send) = queued.iter().find(|e| matches!(e.op, Op::ChannelSend { .. }) && e.attempts == 0) {
-            for e in &queued {
-                self.outbox_drop(&e.local_id);
-            }
-            self.undo_optimistic(send);
+        let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+        // Never sent: just take it back. (One that may have arrived is deleted there as well.)
+        if self.withdraw_queued(&scope, &message_id) {
             return Ok(());
         }
         self.enqueue_at(scope.clone(), message_id.clone(), Op::ChannelDelete, not_before)?;
@@ -732,6 +1040,10 @@ impl SkwodClient {
         if !self.own_dm(&conversation_id, &message_id) {
             return Err(CoreError::Invalid { detail: "You can only edit your own messages.".into() });
         }
+        let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+        if self.edit_queued(&format!("dm:{conversation_id}"), &message_id, &text) {
+            return Ok(());
+        }
         self.enqueue(format!("dm:{conversation_id}"), message_id.clone(), Op::DmEdit { peers: peer_user_ids, text: text.clone() })?;
         self.apply_own_dm_edit(&conversation_id, &message_id, Some(&text));
         Ok(())
@@ -742,6 +1054,11 @@ impl SkwodClient {
         let _whole = self.cache_use.critical();   // the entry and the row, or neither
         if !self.own_dm(&conversation_id, &message_id) {
             return Err(CoreError::Invalid { detail: "You can only delete your own messages.".into() });
+        }
+        let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+        // Never sent: just take it back, as in a channel.
+        if self.withdraw_queued(&format!("dm:{conversation_id}"), &message_id) {
+            return Ok(());
         }
         self.enqueue(format!("dm:{conversation_id}"), message_id.clone(), Op::DmDelete { peers: peer_user_ids })?;
         self.apply_own_dm_edit(&conversation_id, &message_id, None);
@@ -758,159 +1075,48 @@ impl SkwodClient {
     /// Deliver what is queued, oldest first, as far as the network allows. Safe to call often
     /// and from several places at once (one flush runs at a time; a second call waits for it
     /// and then finds little to do).
+    ///
+    /// It also uploads the attachments of what is queued, after everything that is ready has
+    /// gone. While it does it returns early (with that message `pending`) when something new is
+    /// queued: flush again after queueing, as always.
     pub async fn flush_outbox(&self) -> OutboxReport {
-        let _gate = self.outbox_gate.lock().await;
-        let mut report = OutboxReport::default();
-        // Conversations with something still waiting: everything behind it waits too.
-        let mut held: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut offline = false;
-        // At most ONE deliberately held entry goes out per pass, whatever conversation it is
-        // in: after a suspend or a time offline, the copies whose holds all ran out meanwhile
-        // must not go out together (that is what the holds were for). The others are spaced out
-        // again with fresh random holds.
-        let mut released_hold = false;
-        for mut e in self.outbox_all() {
-            if e.failed {
-                report.failed += 1;
-                continue;
-            }
-            // On hold for a contact's new key: stays so (and keeps its place) until the user
-            // accepts or verifies them, or blocks the key.
-            if let Some(user) = e.held.clone() {
-                if self.engine.lock().await.contact_held(&user) {
-                    held.insert(e.scope.clone());
-                    report.held += 1;
-                    continue;
-                }
-                e.held = None;
-                e.next_at = 0;
-                self.outbox_save(&e);
-            }
-            // Waiting for a contact's device to confirm its session: stays so (and keeps its place)
-            // while that device is still unconfirmed, and fails after the deadline. Retried as
-            // soon as the session is proven (or a fresh one is set up from a co-signed bundle).
-            if let Some((user, _)) = e.confirming.clone() {
-                let still = self.engine.lock().await.session_confirming_with(&user);
-                match confirm_step(e.confirming.as_ref(), now_ms(), still) {
-                    ConfirmStep::Fail => {
-                        e.failed = true;
-                        e.error = Some(CONFIRM_FAILURE.into());
-                        e.confirming = None;
-                        self.outbox_save(&e);
-                        report.failed += 1;
-                        continue;
+        let mut sent = 0;
+        // The held-back entry this flush released: it keeps its turn while its attachment goes up.
+        let mut released = None;
+        // Entries whose upload did not work out this time.
+        let mut stalled = std::collections::HashSet::new();
+        loop {
+            let seen = self.outbox_changes.load(std::sync::atomic::Ordering::SeqCst);
+            let (mut report, next) = self.flush_pass(&mut released, &stalled).await;
+            sent += report.sent;
+            report.sent = sent;
+            let Some(mut e) = next else { return report };
+            let changed = || self.outbox_changes.load(std::sync::atomic::Ordering::SeqCst) != seen;
+            match self.upload_unless(e.uploads(), &changed).await {
+                Ok(true) => {
+                    // Up, but that could not be written down (a full disk): not again and again.
+                    if !self.uploads_ready(e.uploads()) {
+                        stalled.insert(e.local_id.clone());
                     }
-                    ConfirmStep::Wait => {
-                        held.insert(e.scope.clone());
-                        report.pending += 1;
-                        continue;
+                }
+                Ok(false) => return report,
+                Err(err) => {
+                    stalled.insert(e.local_id.clone());
+                    let verdict = judge(e.kind(), &err);
+                    // Not its fault, and nobody else's: the next flush goes on from where it
+                    // stopped, after what else there is to upload.
+                    if matches!(verdict, Verdict::Wait) {
+                        let mut cut_off = self.uploads_cut_off.lock().unwrap_or_else(|p| p.into_inner());
+                        cut_off.retain(|id, _| *id != e.local_id);
+                        if cut_off.len() < 200 {
+                            cut_off.insert(e.local_id.clone(), now_ms());
+                        }
+                        return report;
                     }
-                    ConfirmStep::Go => {}
-                }
-            }
-            // `not_before`: held back on purpose; nothing that resets `next_at` releases it.
-            let now = now_ms();
-            if offline || held.contains(&e.scope) || e.next_at > now || hold_active(e.not_before, now) {
-                held.insert(e.scope.clone());
-                report.pending += 1;
-                continue;
-            }
-            if e.not_before > 0 {
-                if released_hold {
-                    e.not_before = now + respace_ms();
-                    self.outbox_save(&e);
-                    held.insert(e.scope.clone());
-                    report.pending += 1;
-                    continue;
-                }
-                released_hold = true;
-            }
-            let result = self.deliver(&e).await;
-            // A direct message refused on the contact's keys: on hold while the contact is held
-            // here (no attempt counted), "Not sent" when the user blocked the new key.
-            if let (true, Err(EngineError::IdentityChanged(user))) = (is_dm(&e.op), result.as_ref()) {
-                let (on_hold, blocked) = {
-                    let engine = self.engine.lock().await;
-                    (engine.contact_held(user), engine.contact_key_blocked(user))
-                };
-                if on_hold {
-                    e.held = Some(user.clone());
-                    self.outbox_save(&e);
-                    held.insert(e.scope.clone());
-                    report.held += 1;
-                    continue;
-                }
-                if blocked {
-                    e.failed = true;
-                    e.attempts += 1;
-                    e.error = Some(KEY_BLOCKED_FAILURE.into());
-                    self.outbox_save(&e);
-                    report.failed += 1;
-                    continue;
-                }
-            }
-            // Refused only because a contact's device has not confirmed its session yet: waiting,
-            // not failed, and no attempt counted. (A wrong proof, or a session that failed, is
-            // another error, and fails at once below.)
-            if let (true, Err(EngineError::Protocol(m))) = (is_dm(&e.op), result.as_ref()) {
-                if *m == skwod_sync::SESSION_UNCONFIRMED {
-                    let user = {
-                        let engine = self.engine.lock().await;
-                        dm_peers(&e.op).iter().find(|u| engine.session_confirming_with(u)).or(dm_peers(&e.op).first()).cloned().unwrap_or_default()
-                    };
-                    e.confirming = Some(still_confirming(e.confirming.as_ref(), user, now_ms()));
-                    self.outbox_save(&e);
-                    held.insert(e.scope.clone());
-                    report.pending += 1;
-                    continue;
-                }
-            }
-            match result.as_ref().map_err(|err| judge(e.kind(), err)) {
-                Ok(()) | Err(Verdict::Done) => {
-                    self.outbox_drop(&e.local_id);
-                    report.sent += 1;
-                }
-                Err(verdict) => {
-                    e.attempts += 1;
-                    let fatal = match verdict {
-                        Verdict::Fatal(s) => Some(s),
-                        Verdict::Soft(s) if e.attempts >= SOFT_TRIES => Some(s),
-                        Verdict::Soft(s) => {
-                            e.error = Some(s);
-                            None
-                        }
-                        Verdict::Wait => {
-                            // No point knocking again for every other entry right now.
-                            offline = true;
-                            None
-                        }
-                        // Only this conversation waits (below): the rest of the queue goes on.
-                        Verdict::WaitScope => None,
-                        Verdict::Done => None,
-                    };
-                    match fatal {
-                        Some(sentence) => {
-                            e.failed = true;
-                            e.error = Some(sentence);
-                            report.failed += 1;
-                        }
-                        None => {
-                            // The network being away is not the entry's fault: retry soon. A
-                            // target that is rate-limited is knocked on again only after a
-                            // backoff — every refused try counts against the limit too — or after
-                            // what the answer asked for, if that is longer (the engine answers a
-                            // contact's bundle hold itself, with the time it has left).
-                            e.next_at = if offline { 0 } else { now_ms() + backoff_ms(e.attempts).max(retry_after_ms(result.as_ref().err())) };
-                            held.insert(e.scope.clone());
-                            report.pending += 1;
-                        }
-                    }
-                    self.outbox_save(&e);
+                    self.note_failure(&mut e, &err, verdict, false);
                 }
             }
         }
-        self.persist().await;
-        report
     }
 
     /// What is queued — for one scope (`channel:<id>` / `dm:<id>`) or, with `None`, everything.
@@ -922,19 +1128,46 @@ impl SkwodClient {
 
     /// Put a failed operation back in line (then `flush_outbox`).
     pub async fn retry_send(&self, local_id: String) {
-        if let Some(mut e) = self.outbox_all().into_iter().find(|e| e.local_id == local_id) {
+        let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut e) = self.outbox_entry(&local_id) {
             e.failed = false;
             e.attempts = 0;
             e.error = None;
             e.next_at = 0;
             e.held = None;
             self.outbox_save(&e);
+            self.outbox_changed();
         }
     }
 
-    /// Give up on a queued operation. A message that was never sent disappears from history.
+    /// Give up on a queued operation. A message that was never sent disappears from history; one
+    /// that may have reached somebody (a lost answer, part of a group) is deleted there too.
     pub async fn discard_send(&self, local_id: String) {
-        if let Some(e) = self.outbox_all().into_iter().find(|e| e.local_id == local_id) {
+        let e = {
+            // Read and decided under the lock: a flush marks an entry as tried under it too.
+            let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(e) = self.outbox_entry(&local_id) else { return };
+            if !(e.tried && e.kind() == "send") {
+                if e.kind() == "send" {
+                    // With what was queued for it: there is nothing to edit or react to.
+                    for q in self.outbox_all().iter().filter(|q| q.scope == e.scope && q.message_id == e.message_id) {
+                        self.outbox_drop(&q.local_id);
+                    }
+                }
+                self.outbox_drop(&e.local_id);
+                self.undo_optimistic(&e);
+                return;
+            }
+            e
+        };
+        let target = e.target().to_string();
+        let deleted = match &e.op {
+            Op::DmSend { peers, .. } => self.queue_dm_delete(target, peers.clone(), e.message_id.clone()).await,
+            _ => self.queue_channel_delete_at(target, e.message_id.clone(), 0),
+        };
+        // (No row of it here to delete by: at least it is not sent again.)
+        if deleted.is_err() {
+            let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
             self.outbox_drop(&e.local_id);
             self.undo_optimistic(&e);
         }
@@ -1068,6 +1301,7 @@ mod tests {
                 held: (i % 4 == 1).then(|| "bob".to_string()),
                 not_before: if i % 2 == 1 { 1_000 + i as i64 } else { 0 },
                 confirming: (i % 3 == 2).then(|| ("carol".to_string(), 77)),
+                tried: i % 2 == 1,
             };
             assert_eq!(Entry::from_item(&e.to_item()), Some(e));
         }
@@ -1082,6 +1316,93 @@ mod tests {
         assert_eq!(Entry::from_item(&old).map(|e| e.not_before), Some(0));
         let junk = OutboxItem { local_id: "x".into(), scope: "channel:c".into(), content: "plain text from an older build".into(), reply_to_id: None, created_at: 1 };
         assert_eq!(Entry::from_item(&junk), None, "an entry this build cannot read is skipped, not sent as garbage");
+    }
+
+    async fn offline(dir: &tempfile::TempDir) -> std::sync::Arc<SkwodClient> {
+        let c = SkwodClient::new("http://127.0.0.1:9".into(), String::new());
+        c.attach_cache(dir.path().join("c.sqlite3").to_string_lossy().to_string(), "ab".repeat(32)).await.unwrap();
+        c
+    }
+
+    fn queued(local_id: &str, op: Op) -> Entry {
+        Entry {
+            local_id: local_id.into(),
+            scope: "channel:c".into(),
+            message_id: "m".into(),
+            op,
+            failed: false,
+            attempts: 0,
+            error: None,
+            next_at: 0,
+            created_at: 1,
+            held: None,
+            not_before: 0,
+            confirming: None,
+            tried: false,
+        }
+    }
+
+    fn say(text: &str) -> Op {
+        Op::ChannelSend { text: text.into(), reply_to_id: None, blob_ids: vec![], uploads: vec![] }
+    }
+
+    /// An edit queued while an attempt was under way, and the attempt never left: the next edit
+    /// goes into the message itself, and the older one must not follow it out.
+    #[tokio::test]
+    async fn the_last_edit_of_an_unsent_message_is_the_one_that_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = offline(&dir).await;
+        assert!(c.with_cache(|k| k.outbox_enqueue(&queued("1", say("first")).to_item()).is_ok()).unwrap());
+        assert!(c.with_cache(|k| k.outbox_enqueue(&queued("2", Op::ChannelEdit { text: "second".into() }).to_item()).is_ok()).unwrap());
+        assert!(c.edit_queued("channel:c", "m", "third"));
+        let left = c.outbox_all();
+        assert_eq!(left.iter().map(|e| e.op.clone()).collect::<Vec<_>>(), [say("third")]);
+
+        // Given up: nothing queued for it stays behind.
+        assert!(c.with_cache(|k| k.outbox_enqueue(&queued("2", Op::ChannelEdit { text: "second".into() }).to_item()).is_ok()).unwrap());
+        c.discard_send("1".into()).await;
+        assert!(c.outbox_all().is_empty());
+    }
+
+    /// A clear takes the reactions of what it removed, keeps those on newer messages, and is
+    /// remembered as done.
+    #[tokio::test]
+    async fn a_clear_keeps_the_reactions_on_newer_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = offline(&dir).await;
+        for (id, at) in [("old", 1_000), ("new", 3_000)] {
+            c.with_cache(|k| {
+                k.upsert_message(&skwod_sync::cache::CachedMessage {
+                    message_id: id.into(),
+                    scope: "channel:c".into(),
+                    author_id: Some("bob".into()),
+                    content: Some("hi".into()),
+                    reply_to_id: None,
+                    is_edited: false,
+                    is_pinned: false,
+                    deleted_at: None,
+                    created_at: at,
+                    updated_at: at,
+                    kind: skwod_sync::cache::KIND_PLAIN,
+                })
+            });
+        }
+        c.with_cache(|k| k.kv_set("reactions:c", r#"{"old":[],"new":[]}"#));
+        c.apply_channel_clear("c", 2_000);
+        let kept: serde_json::Value = serde_json::from_str(&c.kv("reactions:c").unwrap()).unwrap();
+        assert_eq!(kept, serde_json::json!({ "new": [] }));
+        assert_eq!(c.kv("cleared-at:c").as_deref(), Some("2000"));
+    }
+
+    #[test]
+    fn a_group_send_stopped_half_way_may_have_arrived() {
+        let op = |peers: &[&str]| Op::DmSend { peers: peers.iter().map(|p| p.to_string()).collect(), text: "x".into(), reply_to_id: None, uploads: vec![] };
+        let held = EngineError::IdentityChanged("carol".into());
+        assert!(!may_have_arrived(&op(&["carol"]), &held));
+        assert!(may_have_arrived(&op(&["bob", "carol"]), &held), "bob may have it");
+        assert!(!may_have_arrived(&op(&["bob", "carol"]), &EngineError::TooLarge("")));
+        assert!(!may_have_arrived(&op(&["bob"]), &status(403, "{}")));
+        assert!(may_have_arrived(&op(&["bob"]), &status(502, "{}")));
     }
 
     /// 0.57: a hold is in force until it is due; one further ahead than any hold ever set (the
@@ -1136,6 +1457,7 @@ mod tests {
             held: held.map(str::to_string),
             not_before: 0,
             confirming: None,
+            tried: false,
         }
     }
 

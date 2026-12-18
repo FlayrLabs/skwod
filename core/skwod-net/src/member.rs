@@ -316,7 +316,11 @@ impl Member {
                 }
                 Err(e) => {
                     last = Some(e.to_string());
-                    *self.conn.lock().await = None;
+                    // Only the one that failed: another caller may have dialed a fresh one.
+                    let mut cached = self.conn.lock().await;
+                    if cached.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id()) {
+                        *cached = None;
+                    }
                 }
             }
         }

@@ -649,6 +649,17 @@ pub struct SkwodClient {
     rotation_key: Mutex<Option<String>>,
     /// One outbox flush at a time (`outbox.rs`).
     outbox_gate: tokio::sync::Mutex<()>,
+    /// Held while one entry of the outbox is read and changed (a flush marking it tried, an edit,
+    /// a delete): none of them works from an entry another one has changed since.
+    outbox_write: Mutex<()>,
+    /// Bumped whenever the user queues or changes something: an attachment on its way makes room
+    /// for it between two chunks.
+    outbox_changes: std::sync::atomic::AtomicU64,
+    /// Queued sends whose upload the network cut off, and when: the others' go first.
+    uploads_cut_off: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    /// One attachment goes up at a time (`upload.rs`), and how much of it per request.
+    upload_gate: tokio::sync::Mutex<()>,
+    upload_chunk: std::sync::atomic::AtomicUsize,
     /// Where the attached cache lives (for "erase this device").
     cache_path: Mutex<Option<String>>,
     /// Whether the cache may still be used, and what must not be cut short (`cache_lease.rs`).
@@ -815,6 +826,29 @@ const FIRST_SYNC_CHAT_TARGET: u32 = 100;
 /// …and "load older" until it has added this many, within this many pages.
 const OLDER_CHAT_TARGET: u32 = 50;
 const MAX_OLDER_PAGES: usize = 20;
+/// Full pages in a row without one row this device can read, after which a walk back ends: what is
+/// older was written before this device was let in.
+const MAX_UNREADABLE_PAGES: usize = 4;
+/// How far a first read of a channel got (`CatchUpWalk`), while it is not finished.
+const WALK_PREFIX: &str = "sync-walk:";
+/// Mailbox pages read before a channel is, at most (× 200 envelopes); the rest on the next pass.
+const DRAIN_INBOX_PAGES: usize = 10;
+
+/// A first read of a channel that has not reached its end: it goes on from here.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
+struct CatchUpWalk {
+    before: i64,
+    /// The newest change seen: the cursor, once the walk is through.
+    newest: i64,
+    chat: u32,
+    /// The restore this walk is for (`sync-restored`), if it is for one.
+    restored: Option<i64>,
+}
+
+/// Nothing on a full page could be read here, for want of keys this device never had.
+fn unreadable_page(page: &skwod_sync::ChannelPage) -> bool {
+    page.rows >= skwod_sync::PAGE && page.messages.is_empty() && page.unreadable * 2 >= page.rows
+}
 
 const ENGINE_STATE_KEY: &str = "engine-state";
 
@@ -841,6 +875,11 @@ impl SkwodClient {
             pending_restore: Mutex::new(None),
             rotation_key: Mutex::new(None),
             outbox_gate: tokio::sync::Mutex::new(()),
+            outbox_write: Mutex::new(()),
+            outbox_changes: Default::default(),
+            uploads_cut_off: Default::default(),
+            upload_gate: tokio::sync::Mutex::new(()),
+            upload_chunk: std::sync::atomic::AtomicUsize::new(upload::FIRST_CHUNK),
             cache_path: Mutex::new(None),
             cache_use,
             ephemeral_ok,
@@ -1655,6 +1694,10 @@ impl SkwodClient {
             let mut engine = self.engine.lock().await;
             (engine.take_security_notices(), engine.user_id().map(str::to_string))
         };
+        // Asked for all the time, and nearly always nothing: then there is nothing to save.
+        if notices.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(notices.len());
         // Build 55: a key change is ONE notice. When a hold starts (`identity_changed` naming no
         // device), the per-device "unverified device" notices of the same contact in the same
@@ -1723,11 +1766,7 @@ impl SkwodClient {
     /// again or the change is accepted (`accept_identity_change`).
     pub async fn verify_contact(&self, user_id: String, safety_number: String) -> Result<(), CoreError> {
         let result = self.engine.lock().await.verify_contact(&user_id, &safety_number).await;
-        self.persist().await;
-        result?;
-        // Verifying a held new key accepts it: channel rows held from it are read now.
-        self.reread_released_channels().await;
-        Ok(())
+        self.after_accepting(result.map_err(CoreError::from)).await
     }
 
     /// Remove the verified mark from a contact.
@@ -1912,8 +1951,7 @@ impl SkwodClient {
     /// `verify_contact`.
     pub async fn verify_contact_v3(&self, user_id: String, displayed: String) -> Result<(), CoreError> {
         let result = self.engine.lock().await.verify_contact_v3(&user_id, &displayed).await;
-        self.persist().await;
-        Ok(result?)
+        self.after_accepting(result.map_err(CoreError::from)).await
     }
 
     /// The user accepts that `user_id`'s device(s) now have another post-quantum key (after a
@@ -2008,16 +2046,7 @@ impl SkwodClient {
     /// delivered. The verified mark stays cleared until they verify again.
     pub async fn accept_identity_change(&self, user_id: String, device_id: String, shown: String) -> Result<(), CoreError> {
         let result = self.engine.lock().await.accept_identity_change(&PeerId { user_id, device_id }, &shown).await;
-        self.store_inbound_dms().await;
-        self.persist().await;
-        result?;
-        // Channel rows held from the accepted key are read now (its sender key was just
-        // released with the rest of what it sent). Siblings do the same when the decision
-        // reaches them (`reread_released_channels` after each inbox pass).
-        self.reread_released_channels().await;
-        // What waited on hold for them goes out now, in the order it was written.
-        self.flush_outbox().await;
-        Ok(())
+        self.after_accepting(result.map_err(CoreError::from)).await
     }
 
     /// "Let in": approve a user the app shows as HELD in a server (the server lists them, but no
@@ -2174,7 +2203,7 @@ impl SkwodClient {
     }
 
     pub async fn sync_dms(&self) -> Result<Vec<DmEvent>, CoreError> {
-        let result = self.engine.lock().await.sync_inbox().await;
+        let result = self.drain_inbox().await;
         self.store_inbound_dms().await;
         self.persist().await;
         // A sibling's accept may have arrived in this pass.
@@ -2225,7 +2254,7 @@ impl SkwodClient {
     /// conversation's full history (own + peer, chronological). Idempotent.
     pub async fn fetch_dm(&self, conversation_id: String, user_id: String, device_id: String, my_user_id: String) -> Result<Vec<Message>, CoreError> {
         let _ = (user_id, device_id, my_user_id);
-        let result = self.engine.lock().await.sync_inbox().await;
+        let result = self.drain_inbox().await;
         self.store_inbound_dms().await;
         self.persist().await;
         self.reread_released_channels().await;
@@ -2740,7 +2769,7 @@ impl SkwodClient {
         // The reply target is re-stated inside the edited ciphertext (it is not the server's to
         // supply), so look up what this message replied to.
         let scope = format!("channel:{channel_id}");
-        let original = self.history_scope(&scope).into_iter().find(|m| m.message_id == message_id);
+        let original = self.with_cache(|c| c.message(&scope, &message_id).ok().flatten()).flatten();
         let reply_to = original.as_ref().and_then(|m| m.reply_to_id.clone());
         // 0.58: an edit stays in its thread (the trailer's `t` is kept if the new text has none).
         let text = threads::keep_thread_root(original.as_ref().and_then(|m| m.content.as_deref()), text);
@@ -2754,6 +2783,9 @@ impl SkwodClient {
     pub async fn delete_channel_message(&self, channel_id: String, message_id: String) -> Result<(), CoreError> {
         self.engine.lock().await.delete_channel_message(&channel_id, &message_id).await?;
         self.store_meta(&format!("channel:{channel_id}"), &message_id, SELF_AUTHOR, None, now_ms(), None, false, true);
+        // Somebody else's (an owner or moderator taking it down): the server allowed it, so it
+        // goes from this device as well, whoever wrote it.
+        self.apply_channel_delete(&skwod_sync::ChannelDelete { channel_id, message_id, by_user_id: SELF_AUTHOR.into(), by_owner: true });
         self.persist().await;
         Ok(())
     }
@@ -3088,17 +3120,24 @@ impl SkwodClient {
     /// channel). Then read them with `history_page`.
     pub async fn load_older_channel_messages(&self, channel_id: String, my_user_id: String) -> Result<u32, CoreError> {
         let scope = format!("channel:{channel_id}");
-        let oldest = |s: &Self, sc: &str| s.history_limit(sc, i64::MAX, 100_000).first().map(|m| m.created_at).unwrap_or(i64::MAX);
+        let oldest = |s: &Self, sc: &str| s.with_cache(|c| c.oldest_message_ts(sc).ok().flatten()).flatten().unwrap_or(i64::MAX);
         let mut before = oldest(self, &scope).min(oldest(self, &format!("aux:{channel_id}")));
         let mut added = 0u32;
+        let mut unreadable = 0;
+        let _ = self.drain_inbox().await;
         let result: Result<(), CoreError> = async {
             let mut engine = self.engine.lock().await;
-            let _ = engine.sync_inbox().await;
             let floor = retention_floor(&engine, &channel_id);
-            for _ in 0..MAX_OLDER_PAGES {
+            for n in 1.. {
                 let page = engine.channel_page(&channel_id, &my_user_id, skwod_sync::PageCursor::Before(before)).await?;
                 added += self.store_page(&channel_id, &page, floor);
-                if page.rows < skwod_sync::PAGE || added >= OLDER_CHAT_TARGET {
+                unreadable = if unreadable_page(&page) { unreadable + 1 } else { 0 };
+                if unreadable >= MAX_UNREADABLE_PAGES {
+                    break;
+                }
+                // (Nothing added yet says "this is the beginning" to the app: gone on with for
+                // longer, past a long stretch of game moves, before that is said.)
+                if page.rows < skwod_sync::PAGE || added >= OLDER_CHAT_TARGET || n >= MAX_OLDER_PAGES * if added == 0 { 8 } else { 1 } || page.min_created_at >= before {
                     break;
                 }
                 before = page.min_created_at;
@@ -3662,6 +3701,22 @@ impl SkwodClient {
         }
     }
 
+    /// The user took on a contact's key — by accepting it, or by comparing the safety number
+    /// (which accepts a held one too): what was held from it is filed and read, and what waited
+    /// for it goes out.
+    async fn after_accepting(&self, result: Result<(), CoreError>) -> Result<(), CoreError> {
+        self.store_inbound_dms().await;
+        self.persist().await;
+        result?;
+        // Channel rows held from the accepted key are read now (its sender key was just
+        // released with the rest of what it sent). Siblings do the same when the decision
+        // reaches them (`reread_released_channels` after each inbox pass).
+        self.reread_released_channels().await;
+        // What waited on hold for them goes out now, in the order it was written.
+        self.flush_outbox().await;
+        Ok(())
+    }
+
     fn store_state(&self, bytes: &[u8], chain: &[skwod_sync::ChainWrite]) -> bool {
         match self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(cache) => cache.store_state(ENGINE_STATE_KEY, bytes, chain).is_ok(),
@@ -3943,19 +3998,57 @@ impl SkwodClient {
         if channels.is_empty() {
             return;
         }
-        for channel_id in channels.into_iter().take(MAX_REREAD_CHANNELS) {
-            let _ = self.catch_up(&channel_id, &me).await;
+        let mut reread = 0;
+        for channel_id in channels {
+            let mut engine = self.engine.lock().await;
+            // Not read here yet, or not as far as that: its next read brings those rows anyway.
+            if engine.channel_rewind(&channel_id).is_some_and(|at| !self.read_past(&channel_id, at)) {
+                engine.channel_reread(&channel_id);
+                continue;
+            }
+            drop(engine);
+            if reread < MAX_REREAD_CHANNELS {
+                reread += 1;
+                let _ = self.catch_up(&channel_id, &me).await;
+            }
         }
         self.store_inbound_dms().await;
         self.persist().await;
     }
 
+    /// Read the sealed mailbox to its end (a page at a time, oldest first): each page is filed,
+    /// saved and only then acknowledged, and the engine is free for others in between. After
+    /// time away the keys a channel needs may be pages behind the first.
+    async fn drain_inbox(&self) -> Result<(), CoreError> {
+        for _ in 0..DRAIN_INBOX_PAGES {
+            let result = self.engine.lock().await.sync_inbox().await;
+            if matches!(&result, Ok(o) if o.processed == 0) {
+                return Ok(()); // nothing to save
+            }
+            self.store_inbound_dms().await;
+            self.persist().await;
+            if !result?.more {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Has this device read `channel_id` past `at` (`0`: an unknown time) already?
+    fn read_past(&self, channel_id: &str, at: i64) -> bool {
+        let scope = format!("channel:{channel_id}");
+        match self.kv(&format!("{CURSOR_PREFIX}{scope}")).and_then(|c| c.parse::<i64>().ok()) {
+            Some(cursor) => cursor >= at,
+            None => self.kv(&format!("{WALK_PREFIX}{scope}")).is_some_and(|w| !w.is_empty()),
+        }
+    }
+
     async fn catch_up(&self, channel_id: &str, my_user_id: &str) -> Result<(), CoreError> {
         let scope = format!("channel:{channel_id}");
         let cursor_key = format!("{CURSOR_PREFIX}{scope}");
-        let mut engine = self.engine.lock().await;
         // Sender keys that arrived since the last sync.
-        let _ = engine.sync_inbox().await;
+        let _ = self.drain_inbox().await;
+        let mut engine = self.engine.lock().await;
         // 0.58 retention: rows past the skwod's period are not stored, and what this device
         // first stored longer ago than that goes once the sync is through.
         let floor = retention_floor(&engine, channel_id);
@@ -3978,7 +4071,7 @@ impl SkwodClient {
             let oldest_placeholder = || self.history_limit(&scope, i64::MAX, 100_000).into_iter().filter(|m| m.is_undecryptable).map(|m| m.created_at).min();
             let from = if at > 0 { Some(at) } else { oldest_placeholder() };
             let mut filed = true;
-            if let Some(mut after) = from.map(|t| t.saturating_sub(1)) {
+            if let Some(mut after) = from.filter(|_| self.read_past(channel_id, at)).map(|t| t.saturating_sub(1)) {
                 for _ in 0..MAX_CATCHUP_PAGES {
                     let page = match engine.channel_page(channel_id, my_user_id, PageCursor::After(after)).await {
                         Ok(page) => page,
@@ -4011,58 +4104,66 @@ impl SkwodClient {
         let restored_key = format!("sync-restored:{scope}");
         let restored = engine.restored_at().map(|at| at.to_string());
         let rewind = restored.is_some() && self.kv(&restored_key) != restored;
-        match self.kv(&cursor_key).and_then(|c| c.parse::<i64>().ok()).filter(|_| !rewind) {
-            Some(mut cursor) => {
-                for _ in 0..MAX_CATCHUP_PAGES {
-                    let page = engine.channel_page(channel_id, my_user_id, PageCursor::After(cursor)).await?;
-                    self.store_page(channel_id, &page, floor);
-                    let full = page.rows >= skwod_sync::PAGE;
-                    // A full page whose rows all share one timestamp cannot move the cursor by
-                    // itself; step past it rather than fetch it forever.
-                    let next = if full && page.max_updated_at <= cursor { cursor + 1 } else { page.max_updated_at.max(cursor) };
-                    if next != cursor {
-                        cursor = next;
-                        self.kv_put(&cursor_key, &cursor.to_string());
-                    }
-                    if !full {
-                        break;
-                    }
+        let mut cursor = self.kv(&cursor_key).and_then(|c| c.parse::<i64>().ok());
+        if cursor.is_none() || rewind {
+            // First sync on this device (or the first since upgrading): walk backwards from
+            // now until a message we already hold or the start of the channel — and, since
+            // the server cannot leave game traffic out for us, until the pages hold enough
+            // CHAT to fill the window (or the page limit).
+            //
+            // A message opens once, so each page is filed as it comes: whatever ends the walk
+            // early (the connection, the app), what was read is kept. How far it got is kept
+            // with it, and the next call goes on from there: the pages filed so far must not
+            // be taken for "already held", which would leave a hole behind them for good.
+            let walk_key = format!("{WALK_PREFIX}{scope}");
+            let began: Option<CatchUpWalk> = self.kv(&walk_key).and_then(|j| serde_json::from_str(&j).ok()).filter(|w: &CatchUpWalk| w.restored == engine.restored_at());
+            let resumed = began.is_some();
+            let mut walk = began.unwrap_or(CatchUpWalk { before: i64::MAX, newest: 0, chat: 0, restored: engine.restored_at() });
+            // (Only what is older than where the walk stands: the rest it filed itself.)
+            let mut known: std::collections::HashSet<String> = self.history_limit(&scope, walk.before, 100_000).into_iter().map(|m| m.message_id).collect();
+            known.extend(self.history_limit(&format!("aux:{channel_id}"), walk.before, 100_000).into_iter().map(|m| m.message_id));
+            let mut unreadable = 0;
+            for _ in 0..MAX_CATCHUP_PAGES {
+                // NOTE: pages are decrypted newest-first (libsignal keeps the skipped message keys).
+                let page = engine.channel_page(channel_id, my_user_id, PageCursor::Before(walk.before)).await?;
+                self.store_page(channel_id, &page, floor);
+                walk.newest = walk.newest.max(page.max_updated_at);
+                walk.chat += page.messages.iter().filter(|m| !m.deleted && !skwod_sync::Traffic::of(&m.text).hidden).count() as u32;
+                unreadable = if unreadable_page(&page) { unreadable + 1 } else { 0 };
+                let met_known = page.ids.iter().any(|id| known.contains(id));
+                if page.rows < skwod_sync::PAGE || met_known || walk.chat >= FIRST_SYNC_CHAT_TARGET || unreadable >= MAX_UNREADABLE_PAGES || page.min_created_at >= walk.before {
+                    break;
+                }
+                walk.before = page.min_created_at;
+                if let Ok(json) = serde_json::to_string(&walk) {
+                    self.kv_put(&walk_key, &json);
                 }
             }
-            None => {
-                // First sync on this device (or the first since upgrading): walk backwards from
-                // now until a message we already hold or the start of the channel — and, since
-                // the server cannot leave game traffic out for us, until the pages hold enough
-                // CHAT to fill the window (or the page limit). Then decrypt oldest-first.
-                let mut known: std::collections::HashSet<String> = self.history_limit(&scope, i64::MAX, 100_000).into_iter().map(|m| m.message_id).collect();
-                known.extend(self.history_limit(&format!("aux:{channel_id}"), i64::MAX, 100_000).into_iter().map(|m| m.message_id));
-                let mut pages = Vec::new();
-                let mut before = i64::MAX;
-                let mut newest = 0;
-                let mut chat = 0u32;
-                for _ in 0..MAX_CATCHUP_PAGES {
-                    let page = engine.channel_page(channel_id, my_user_id, PageCursor::Before(before)).await?;
-                    newest = newest.max(page.max_updated_at);
-                    chat += page.messages.iter().filter(|m| !m.deleted && !skwod_sync::Traffic::of(&m.text).hidden).count() as u32;
-                    let met_known = page.ids.iter().any(|id| known.contains(id));
-                    let done = page.rows < skwod_sync::PAGE || met_known || chat >= FIRST_SYNC_CHAT_TARGET;
-                    before = page.min_created_at;
-                    pages.push(page);
-                    if done {
-                        break;
-                    }
+            // Never backwards: a rewind re-reads the past, it does not forget how far
+            // this cache had come.
+            let newest = walk.newest.max(cursor.unwrap_or(0));
+            self.kv_put(&cursor_key, &newest.to_string());
+            if let Some(at) = &restored {
+                self.kv_put(&restored_key, at);
+            }
+            self.kv_put(&walk_key, "");
+            // One that went on from earlier has yet to see what was written since it began.
+            cursor = resumed.then_some(newest);
+        }
+        if let Some(mut cursor) = cursor {
+            for _ in 0..MAX_CATCHUP_PAGES {
+                let page = engine.channel_page(channel_id, my_user_id, PageCursor::After(cursor)).await?;
+                self.store_page(channel_id, &page, floor);
+                let full = page.rows >= skwod_sync::PAGE;
+                // A full page whose rows all share one timestamp cannot move the cursor by
+                // itself; step past it rather than fetch it forever.
+                let next = if full && page.max_updated_at <= cursor { cursor + 1 } else { page.max_updated_at.max(cursor) };
+                if next != cursor {
+                    cursor = next;
+                    self.kv_put(&cursor_key, &cursor.to_string());
                 }
-                // NOTE: pages were decrypted newest-first (libsignal keeps the skipped message
-                // keys); they are FILED oldest-first so an edit lands after its original.
-                for page in pages.iter().rev() {
-                    self.store_page(channel_id, page, floor);
-                }
-                // Never backwards: a rewind re-reads the past, it does not forget how far
-                // this cache had come.
-                let newest = newest.max(self.kv(&cursor_key).and_then(|c| c.parse::<i64>().ok()).unwrap_or(0));
-                self.kv_put(&cursor_key, &newest.to_string());
-                if let Some(at) = &restored {
-                    self.kv_put(&restored_key, at);
+                if !full {
+                    break;
                 }
             }
         }

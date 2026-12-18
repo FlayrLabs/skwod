@@ -718,8 +718,8 @@ entries — ids only, never text, never people.
   the next write or the device's removal. No sealed-sender path is involved, so nothing on the
   anonymous path is linked to the account. Writes are rare (`ReadsSyncRule`: only when something was read; on the Mac on a
   jittered timer, never at the moment focus changes; on iOS when the app goes inactive; at most
-  every 5 minutes, 20 while in front), capped at 64 KiB and rate-limited (20 writes per device
-  per hour); the core has its own budget of 6 per 10 minutes. The user can turn it off (Privacy →
+  every 2 minutes), capped at 64 KiB and rate-limited (40 writes per device
+  per hour; 20 on hosts before this change, where a long stretch of reading catches up later); the core has its own budget of 6 per 10 minutes. The user can turn it off (Privacy →
   "Sync what I've read").
 - **What it can do.** Only a current sibling's own key can produce a slot that is taken, and an
   older slot cannot be served again, so a removed device that kept the account key — even with

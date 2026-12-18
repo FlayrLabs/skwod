@@ -513,7 +513,9 @@ impl ChainView {
     /// Record message `seq` claiming previous value `prev`. False if it does not extend what
     /// this view holds (`prev` must be the head at `seq - 1`, or the start for `seq == 1`).
     pub fn push(&mut self, channel_id: &str, distribution_id: &[u8], seq: u64, prev: &[u8; 32], plaintext: &[u8]) -> bool {
-        if seq == 0 {
+        // Nothing at or below a confirmed checkpoint is taken again: its links were dropped, so a
+        // forged message 1 would otherwise be accepted and read as confirmed.
+        if seq == 0 || seq <= self.confirmed {
             return false;
         }
         let expected = if seq == 1 { Some(CHAIN_START) } else { self.heads.get(&(seq - 1)).copied() };

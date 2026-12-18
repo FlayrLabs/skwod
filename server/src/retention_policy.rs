@@ -241,6 +241,7 @@ async fn sweep_batch(state: &AppState, server_id: &str, cutoff: i64) -> Result<u
         sqlx::query("DELETE FROM blobs WHERE id = $1").bind(blob).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    crate::blobs::remove_files(state, &orphaned);
+    // Off the async runtime: these are blocking file deletes.
+    crate::blobs::remove_files_later(state, orphaned).await;
     Ok(removed)
 }

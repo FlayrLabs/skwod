@@ -131,6 +131,15 @@ impl GoneBots {
 pub const BOTS_ENABLED_OP: &str = "bots-enabled";
 /// Op name of the host's switch.
 pub const HOST_BOTS_OP: &str = "host-bots";
+/// A look at a skwod's bots that failed is made again after this long.
+const BOTS_RETRY_MS: i64 = 5_000;
+const BOTS_UNREAD: &str = "the skwod's bots could not be read just now";
+
+/// Did a look at the bots fail without an answer (as opposed to "there are none")?
+fn bots_unread(e: &EngineError) -> bool {
+    matches!(e, EngineError::Protocol(BOTS_UNREAD)) || super::refused_or_unknown(e).is_none()
+}
+
 /// A skwod's bots are fetched at most this often unless asked explicitly.
 const BOTS_SYNC_GAP_MS: i64 = 30_000;
 /// A signed record dated further ahead than this is refused.
@@ -191,6 +200,9 @@ pub(super) struct BotsState {
     /// server id → last sync (memory only).
     #[serde(skip)]
     pub(super) synced_at: BTreeMap<String, i64>,
+    /// Skwods whose last look failed, and when: asked again after [`BOTS_RETRY_MS`].
+    #[serde(skip)]
+    pub(super) failed_at: BTreeMap<String, i64>,
     /// This session told the host this app understands bots (memory only).
     #[serde(skip)]
     pub(super) caps_sent: bool,
@@ -617,27 +629,44 @@ impl Engine {
 
     /// A sender key from `sender` in `channel_id`, from someone off the roster: a bot allowed to
     /// write there?
-    pub(super) async fn bot_speaker(&mut self, channel_id: &str, sender: &DeviceAddress) -> bool {
-        let Ok(server_id) = self.channel_server(channel_id).await else { return false };
+    pub(super) async fn bot_speaker(&mut self, channel_id: &str, sender: &DeviceAddress) -> Option<bool> {
+        let server_id = match self.channel_server(channel_id).await {
+            Ok(s) => s,
+            Err(e) => return super::refused_or_unknown(&e),
+        };
+        let mut unknown = false;
         if !self.is_known_bot(&server_id, &sender.user_id) {
-            let _ = self.sync_bots(&server_id, false).await;
-        }
-        if !self.is_known_bot(&server_id, &sender.user_id) {
-            return false;
+            unknown = self.sync_bots(&server_id, false).await.is_err_and(|e| bots_unread(&e));
         }
         // Its approval may be newer than what was read: look again (at most every 5 seconds).
-        if !self.bot_may_speak(&server_id, channel_id, sender) {
-            self.sync_bots_soon(&server_id).await;
+        if self.is_known_bot(&server_id, &sender.user_id) && !self.bot_may_speak(&server_id, channel_id, sender) {
+            unknown = self.sync_bots_soon(&server_id).await.is_err_and(|e| bots_unread(&e));
         }
-        self.bot_may_speak(&server_id, channel_id, sender)
+        match self.bot_may_speak(&server_id, channel_id, sender) {
+            true => Some(true),
+            false => (!unknown).then_some(false),
+        }
     }
 
     // ---- reading what the host serves ----
 
     /// Fetch `server_id`'s `bots` statement and bots, and verify every approval. `force`: now;
     /// else at most every 30 seconds. An older host (404) has no bots: nothing is admitted.
+    /// After a failed look the next unforced ones fail too, for a few seconds.
     pub async fn sync_bots(&mut self, server_id: &str, force: bool) -> Result<Vec<BotView>, EngineError> {
         let now = now_ms() as i64;
+        if !force && self.bots.failed_at.get(server_id).is_some_and(|t| (0..BOTS_RETRY_MS).contains(&(now - t))) {
+            return Err(EngineError::Protocol(BOTS_UNREAD));
+        }
+        let r = self.read_bots(server_id, force || self.bots.failed_at.contains_key(server_id), now).await;
+        match &r {
+            Err(EngineError::Client(e)) if super::worth_asking_again(e) => self.bots.failed_at.insert(server_id.to_string(), now),
+            _ => self.bots.failed_at.remove(server_id),
+        };
+        r
+    }
+
+    async fn read_bots(&mut self, server_id: &str, force: bool, now: i64) -> Result<Vec<BotView>, EngineError> {
         if !force && self.bots.synced_at.get(server_id).is_some_and(|t| now - t < BOTS_SYNC_GAP_MS) {
             return Ok(Vec::new());
         }
@@ -741,9 +770,13 @@ impl Engine {
 
     /// Read the skwod's bots again unless that was done in the last 5 seconds: for a bot the
     /// host lists that this device has no verified approval for yet (just approved, say).
-    pub(super) async fn sync_bots_soon(&mut self, server_id: &str) {
+    pub(super) async fn sync_bots_soon(&mut self, server_id: &str) -> Result<(), EngineError> {
         if self.bots.synced_at.get(server_id).is_none_or(|t| now_ms() as i64 - t >= 5_000) {
-            let _ = self.sync_bots(server_id, true).await;
+            return self.sync_bots(server_id, true).await.map(|_| ());
+        }
+        match self.bots.failed_at.contains_key(server_id) {
+            true => Err(EngineError::Protocol(BOTS_UNREAD)),
+            false => Ok(()),
         }
     }
 
@@ -1078,11 +1111,13 @@ impl Engine {
         }
         let code = pending.code.clone();
         self.sign_approval(server_id, bot_id, &ik, pending.channels.clone(), pending.permissions, Some(&code)).await?;
-        self.bots.pending.remove(bot_id);
-        // The space key goes to the bot's one device (only there), then its channels' keys.
+        // The space key goes to the bot's one device (only there), then its channels' keys. It is
+        // sent this once: while it has not arrived the setup is not over, and approving again
+        // sends it again (a bot without it can read and name nothing, for good).
         if let Some(key) = self.spaces.get(server_id).copied() {
-            let _ = self.send_content(std::slice::from_ref(&addr), &Content::SpaceKey { server_id: server_id.to_string(), key }).await;
+            self.send_content(std::slice::from_ref(&addr), &Content::SpaceKey { server_id: server_id.to_string(), key }).await?;
         }
+        self.bots.pending.remove(bot_id);
         for ch in pending.channels {
             let _ = self.sync_channel_key(&ch, server_id).await;
         }
@@ -1322,6 +1357,17 @@ impl Engine {
         }
         self.bots.note_seq(&me.server_id, &me.bot_id, appr.seq);
         Ok((appr.channel_ids, appr.permissions))
+    }
+
+    /// On a bot device: every channel key it sends with rotates, so the next
+    /// `sync_channel_membership` hands a fresh one to every reader's device. An app that got a
+    /// key before it had accepted this bot dropped it, while the bot counts that device as a
+    /// holder and never sends it again: without this its messages stay unreadable there for good.
+    pub fn bot_fresh_keys(&mut self) {
+        if self.bots.me.is_some() {
+            let channels: Vec<String> = self.send_keys.keys().filter(|s| s.starts_with("channel:")).cloned().collect();
+            self.stale_scopes.extend(channels);
+        }
     }
 
     /// On a bot device: may `sender` hand us `server_id`'s space key (our pinned creator's device,

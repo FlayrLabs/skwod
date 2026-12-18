@@ -40,7 +40,12 @@ fi
 if ! docker info >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
     say "Installing Docker from the distribution's packages (docker.io, docker-compose-v2)…"
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose-v2; } \
+    apt-get update -qq || true
+    # Ubuntu carries Compose v2 as docker-compose-v2; Debian does not, and installing by that name
+    # failed there with nothing said about why.
+    apt-cache show docker-compose-v2 >/dev/null 2>&1 \
+      || die "This system's packages have no Compose v2 (Debian does not carry it). Install Docker Engine with Compose v2 (https://docs.docker.com/engine/install/), then run this again."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose-v2 \
       || die "Docker install failed. Install Docker Engine with Compose v2 (https://docs.docker.com/engine/install/), then run this again."
   elif command -v dnf >/dev/null 2>&1; then
     say "Installing Docker from the distribution's packages (moby-engine, docker-compose)…"
@@ -73,9 +78,13 @@ COMPOSE=(docker compose -f docker-compose.vps.yml -p skwod)
 
 # --- First-run bootstrap: generate the one-time owner setup code ------------------------------
 STATE="$SCRIPT_DIR/.skwod-vps-initialized"
+# A prebuilt image is fetched; without one the server is built from this source.
+get_image() {
+  if [ -n "${SKWOD_IMAGE:-}" ]; then "${COMPOSE[@]}" pull skwod; else "${COMPOSE[@]}" build skwod; fi
+}
 if [ ! -f "$STATE" ]; then
-  say "Building the server image (first run — this can take a few minutes)…"
-  "${COMPOSE[@]}" build skwod
+  say "Getting the server image (first run — this can take a few minutes)…"
+  get_image
   say "Bootstrapping your instance…"
   # One-shot: migrate + set the one-time owner setup code; prints the code once.
   INIT_OUT="$("${COMPOSE[@]}" run --rm --no-deps skwod \
@@ -85,12 +94,14 @@ if [ ! -f "$STATE" ]; then
   touch "$STATE"
 else
   say "Existing instance detected — updating in place (owner setup code unchanged)."
-  "${COMPOSE[@]}" build skwod
+  get_image
 fi
 
 # --- Start (or restart) the server + proxy ----------------------------------------------------
 say "Starting skwod + Caddy…"
 "${COMPOSE[@]}" up -d
+# The Caddyfile was written again above; a Caddy that was already running reads it only at its start.
+"${COMPOSE[@]}" restart caddy
 
 cat <<EOF
 

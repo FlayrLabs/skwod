@@ -24,10 +24,15 @@ const CHILD_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "T
 const POLL: Duration = Duration::from_secs(2);
 /// How often it re-reads its scope and hands its key to its channels' readers.
 const RESCOPE: Duration = Duration::from_secs(30);
+/// How often it gives its readers a fresh key (also at every start): a device that could not take
+/// the last one, because it had not accepted the bot yet, can read the bot from then on.
+const FRESH_KEYS: Duration = Duration::from_secs(24 * 3600);
 /// Restart backoff for a program that exits, and the most restarts in a row.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Flood pauses before the bot stops for good.
 const MAX_FLOOD_STOPS: u32 = 3;
+/// How an error names a request that got no answer (`ClientError`).
+pub(crate) const UNREACHED: &str = "transport error";
 
 /// What was last seen of one message.
 #[derive(Clone, PartialEq)]
@@ -49,6 +54,7 @@ struct State {
     limits: Limits,
     commands: Vec<Command>,
     rescoped: Option<Instant>,
+    fresh_keys: Option<Instant>,
     /// The bot's directory (its keys; `uploads` in it holds files being sent, encrypted).
     dir: PathBuf,
     /// The maker opted in (`--attachment-keys`): raw bodies, file keys included, reach the
@@ -69,6 +75,7 @@ pub async fn run(client: Arc<SkwodClient>, cfg: Config, program: Vec<String>, ke
         limits: Limits::default(),
         commands: Vec::new(),
         rescoped: None,
+        fresh_keys: None,
         dir: dir.to_path_buf(),
         attachment_keys,
     };
@@ -81,7 +88,12 @@ pub async fn run(client: Arc<SkwodClient>, cfg: Config, program: Vec<String>, ke
     let mut flood_stops = 0u32;
     loop {
         let started = Instant::now();
-        match st.run_child(&program, &keys).await {
+        let ended = st.run_child(&program, &keys).await;
+        // "Kept flooding" means soon after the last pause, not once a month.
+        if started.elapsed() > Duration::from_secs(600) {
+            flood_stops = 0;
+        }
+        match ended {
             Exit::Flood => {
                 flood_stops += 1;
                 eprintln!("skwod-bot: the program sent too many refused requests; paused");
@@ -174,7 +186,9 @@ impl State {
                         Err(()) => protocol::error(&Value::Null, "line too long"),
                     };
                     trace("<-", &reply);
-                    if reply["type"] == "error" && self.limits.refused(Instant::now()) {
+                    // (What failed because the server could not be reached is not the program's doing.)
+                    let blamed = reply["type"] == "error" && !reply.to_string().contains(UNREACHED) && !reply.to_string().contains("http status 5");
+                    if blamed && self.limits.refused(Instant::now()) {
                         let _ = child.kill().await;
                         return Exit::Flood;
                     }
@@ -229,6 +243,10 @@ impl State {
             // Its history is not the bot's: only what arrives from now on.
             self.poll_channel(&ch, &mut Vec::new(), true).await;
             out.push(json!({ "type": "channel_added", "channel": ch, "name": self.names.get(&ch) }));
+        }
+        if !self.scope.channels.is_empty() && self.fresh_keys.is_none_or(|t| t.elapsed() >= FRESH_KEYS) {
+            self.fresh_keys = Some(Instant::now());
+            self.client.bot_fresh_keys().await;
         }
         for ch in self.scope.channels.clone() {
             let _ = self.client.sync_channel_membership(ch, self.cfg.server_id.clone(), self.cfg.bot_id.clone()).await;

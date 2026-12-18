@@ -48,6 +48,8 @@ const MAX_RETRY_ASKS: usize = 5_000;
 const RETRY_REASK_MS: i64 = 10 * 60 * 1000;
 /// `retry_asked` keys of channel rows held for a re-read (`Engine::hold_channel_row`).
 const HELD_ROW: &str = "held:";
+/// A device that never gave us its key for a channel is asked for it at most this often.
+const KEY_ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(3_600);
 /// `retry_asked` marker: `Engine::sweep_refused_asks` has run on this state.
 const SWEPT: &str = "swept:held-rows";
 /// Per-device DM deliveries still owed, at most.
@@ -138,6 +140,22 @@ pub(super) struct PendingDelivery {
     pub attempts: u32,
     pub next_at_ms: i64,
     pub created_ms: i64,
+}
+
+/// An owed delivery whose message id starts with this is an edit or a deletion of the DM named
+/// after it (its record is under the same key in the sent store). An earlier build finds no
+/// message under it and drops the entry.
+const OP_ID: &str = "op:";
+
+/// The same for a notice that reads the same for everyone ([`Engine::owe_notice`]).
+const NOTICE_ID: &str = "notice:";
+
+/// What [`Engine::owe_dm_op`] sends again: the new text, or `None` for a deletion.
+#[derive(Serialize, Deserialize)]
+struct SentOp {
+    conversation_id: String,
+    peer_user_id: String,
+    text: Option<String>,
 }
 
 /// "We asked `device` to send this again."
@@ -1623,9 +1641,87 @@ impl Engine {
         let now = now_ms() as i64;
         for device in missed {
             if self.acct.pending_dm.len() >= MAX_PENDING_DELIVERIES {
-                self.acct.pending_dm.remove(0);
+                // The oldest goes; a notice (asked about again anyway) before anybody's message.
+                let at = self.acct.pending_dm.iter().position(|p| p.message_id.starts_with(NOTICE_ID)).unwrap_or(0);
+                self.acct.pending_dm.remove(at);
             }
             self.acct.pending_dm.push(PendingDelivery { message_id: message_id.to_string(), device, attempts: 0, next_at_ms: now + backoff_ms(0), created_ms: now });
+        }
+    }
+
+    /// The entry owed to `device` for `message_id`, if it still is.
+    fn owed(&mut self, message_id: &str, device: &DeviceAddress) -> Option<&mut PendingDelivery> {
+        self.acct.pending_dm.iter_mut().find(|p| p.message_id == message_id && &p.device == device)
+    }
+
+    fn not_owed(&mut self, message_id: &str, device: &DeviceAddress) {
+        self.acct.pending_dm.retain(|p| !(p.message_id == message_id && &p.device == device));
+    }
+
+    /// What is owed under `message_id`: the message as it reads now, or (under [`op_id`]) the
+    /// last thing its author did to it. `own`: for one of our own devices.
+    pub(super) fn owed_content(&self, message_id: &str, own: bool) -> Option<Content> {
+        if let Some(target) = message_id.strip_prefix(OP_ID) {
+            let op: SentOp = self.sent.get(message_id).and_then(|b| postcard::from_bytes(&b).ok())?;
+            let sync_peer = own.then_some(op.peer_user_id);
+            let (conversation_id, message_id) = (op.conversation_id, target.to_string());
+            let content = match op.text {
+                Some(text) => Content::DmEdit { conversation_id, message_id, text, sync_peer },
+                None => Content::DmDelete { conversation_id, message_id, sync_peer },
+            };
+            return Some(content);
+        }
+        if message_id.starts_with(NOTICE_ID) {
+            return self.sent.get(message_id).and_then(|b| Content::decode(&b));
+        }
+        let dm: SentDm = self.sent.get(&format!("dm:{message_id}")).and_then(|b| postcard::from_bytes(&b).ok())?;
+        Some(super::content::dm_message(&dm.conversation_id, message_id, &dm.text, dm.sent_at, dm.reply_to.as_deref(), own.then_some(dm.peer_user_id)))
+    }
+
+    /// A DM of ours is being deleted: nobody is sent it any more. A device still owed it gets
+    /// nothing, and one that asks for it again is told it is gone.
+    pub(super) fn forget_sent_dm(&mut self, message_id: &str) {
+        let op = format!("{OP_ID}{message_id}");
+        self.acct.pending_dm.retain(|p| p.message_id != message_id && p.message_id != op);
+        self.sent.put(&format!("dm:{message_id}"), &[], now_ms() as i64);
+    }
+
+    /// A DM of ours now reads `text`: what is sent again from here on says so.
+    pub(super) fn reword_sent_dm(&mut self, message_id: &str, text: &str) {
+        let key = format!("dm:{message_id}");
+        let Some(mut dm) = self.sent.get(&key).and_then(|b| postcard::from_bytes::<SentDm>(&b).ok()) else { return };
+        dm.text = text.to_string();
+        if let Ok(bytes) = postcard::to_stdvec(&dm) {
+            self.sent.put(&key, &bytes, now_ms() as i64);
+        }
+    }
+
+    /// An edit (`text`) or a deletion (`None`) of a DM went out; `missed` did not take it. Each
+    /// is owed it like a message — only the latest one per message, and not a device that is
+    /// still owed the message itself (it gets that as it reads now).
+    pub(super) fn owe_dm_op(&mut self, conversation_id: &str, peer_user_id: &str, message_id: &str, text: Option<&str>, missed: Vec<DeviceAddress>) {
+        let op = format!("{OP_ID}{message_id}");
+        self.acct.pending_dm.retain(|p| p.message_id != op);
+        let missed: Vec<DeviceAddress> = missed.into_iter().filter(|d| self.owed(message_id, d).is_none()).collect();
+        if missed.is_empty() {
+            return;
+        }
+        let record = SentOp { conversation_id: conversation_id.to_string(), peer_user_id: peer_user_id.to_string(), text: text.map(str::to_string) };
+        if let Ok(bytes) = postcard::to_stdvec(&record) {
+            self.sent.put(&op, &bytes, now_ms() as i64);
+            self.owe_deliveries(&op, missed);
+        }
+    }
+
+    /// `content` (the same for every device) is owed to `missed`, under a name of its own.
+    pub(super) fn owe_notice(&mut self, name: &str, content: &Content, missed: Vec<DeviceAddress>) {
+        if missed.is_empty() {
+            return;
+        }
+        let id = format!("{NOTICE_ID}{name}");
+        if let Ok(bytes) = content.encode() {
+            self.sent.put(&id, &bytes, now_ms() as i64);
+            self.owe_deliveries(&id, missed);
         }
     }
 
@@ -1657,66 +1753,60 @@ impl Engine {
         let Ok(local) = self.local() else { return };
         let now = now_ms() as i64;
         self.acct.pending_dm.retain(|p| now - p.created_ms < SENT_RETENTION_MS);
-        let due: Vec<usize> =
-            self.acct.pending_dm.iter().enumerate().filter(|(_, p)| self.delivery_due(p, force, now)).map(|(i, _)| i).take(DELIVERIES_PER_PASS).collect();
-        let mut done = Vec::new();
+        // Named by message and device, never by place: the list changes while this runs (a device
+        // found gone, a message deleted), and a place would then be somebody else's entry.
+        let due: Vec<(String, DeviceAddress)> =
+            self.acct.pending_dm.iter().filter(|p| self.delivery_due(p, force, now)).map(|p| (p.message_id.clone(), p.device.clone())).take(DELIVERIES_PER_PASS).collect();
         let mut refreshed: BTreeSet<String> = BTreeSet::new();
         // A device that failed in this pass is not tried again for its other messages now: they
         // take the same failure and wait as long (they would not have gone either).
         let mut failed: BTreeMap<DeviceAddress, (super::pacing::FailKind, i64)> = BTreeMap::new();
-        for i in due {
-            let p = self.acct.pending_dm[i].clone();
-            if let Some((kind, next_at)) = failed.get(&p.device).copied() {
-                if let Some(entry) = self.acct.pending_dm.get_mut(i) {
+        for (message_id, device) in due {
+            let Some(attempts) = self.owed(&message_id, &device).map(|e| e.attempts) else { continue };
+            if let Some((kind, next_at)) = failed.get(&device).copied() {
+                if let Some(entry) = self.owed(&message_id, &device) {
                     entry.attempts += 1;
                     entry.next_at_ms = entry.next_at_ms.max(next_at);
-                    self.pacing.delivery_fail.insert(super::pacing::delivery_key(&p.message_id, &p.device), kind);
                 }
+                self.pacing.delivery_fail.insert(super::pacing::delivery_key(&message_id, &device), kind);
                 continue;
             }
-            let Some(dm) = self.sent.get(&format!("dm:{}", p.message_id)).and_then(|b| postcard::from_bytes::<SentDm>(&b).ok()) else {
-                done.push(i); // nothing left to send it from
+            let own = device.user_id == local.user_id;
+            let Some(content) = self.owed_content(&message_id, own) else {
+                self.not_owed(&message_id, &device); // nothing left to send it from
                 continue;
             };
             // Is the device still theirs? (Once per user per pass.)
-            if p.device.user_id != local.user_id && refreshed.insert(p.device.user_id.clone()) {
-                let _ = self.fetch_devices(&p.device.user_id).await;
+            if !own && refreshed.insert(device.user_id.clone()) {
+                let _ = self.fetch_devices(&device.user_id).await;
             }
-            let own = p.device.user_id == local.user_id;
-            if (own && !self.siblings.contains_key(&p.device.device_id)) || (!own && !self.contact_device_trusted(&p.device)) {
+            if (own && !self.siblings.contains_key(&device.device_id)) || (!own && !self.contact_device_trusted(&device)) {
                 // Removed, or not (or no longer) vouched for. `device_gone` clears removed ones;
                 // an unvouched one is dropped here: nothing is ever sent to it.
-                done.push(i);
+                self.not_owed(&message_id, &device);
                 continue;
             }
-            let chat = super::content::dm_message(&dm.conversation_id, &p.message_id, &dm.text, dm.sent_at, dm.reply_to.as_deref(), own.then_some(dm.peer_user_id));
             // Each message named a device that needs the latest Skwod when it was sent; a retry
             // delivers it once that device can be confirmed again, and adds no row.
-            let kind = match self.send_content_quietly(std::slice::from_ref(&p.device), &chat).await {
-                Ok(delivered) if delivered.contains(&p.device) => {
-                    done.push(i);
+            let kind = match self.send_content_quietly(std::slice::from_ref(&device), &content).await {
+                Ok(delivered) if delivered.contains(&device) => {
+                    self.not_owed(&message_id, &device);
                     continue;
                 }
                 Ok(_) => super::pacing::FailKind::Other,
                 Err(e) => super::pacing::FailKind::of(&e),
             };
             // Not before the hold on their bundles ends, if there is one.
-            let hold = self.pacing.bundle_hold(&p.device.user_id, now).map_or(0, |h| h.until_ms);
-            let mut next_at = (now + backoff_ms(p.attempts + 1)).max(hold);
+            let hold = self.pacing.bundle_hold(&device.user_id, now).map_or(0, |h| h.until_ms);
+            let next_at = (now + backoff_ms(attempts + 1)).max(hold);
             // `device_gone` may have emptied the list meanwhile.
-            if let Some(entry) = self.acct.pending_dm.get_mut(i).filter(|e| e.message_id == p.message_id && e.device == p.device) {
+            if let Some(entry) = self.owed(&message_id, &device) {
                 entry.attempts += 1;
-                entry.next_at_ms = (now + backoff_ms(entry.attempts)).max(hold);
-                next_at = entry.next_at_ms;
-                self.pacing.delivery_fail.insert(super::pacing::delivery_key(&p.message_id, &p.device), kind);
+                entry.next_at_ms = next_at;
+                self.pacing.delivery_fail.insert(super::pacing::delivery_key(&message_id, &device), kind);
             }
-            failed.insert(p.device.clone(), (kind, next_at));
+            failed.insert(device, (kind, next_at));
         }
-        let mut i = 0;
-        self.acct.pending_dm.retain(|_| {
-            i += 1;
-            !done.contains(&(i - 1))
-        });
         // What is no longer owed has no last failure to remember.
         let owed: BTreeSet<String> = self.acct.pending_dm.iter().map(|p| super::pacing::delivery_key(&p.message_id, &p.device)).collect();
         self.pacing.delivery_fail.retain(|k, _| owed.contains(k));
@@ -1759,7 +1849,12 @@ impl Engine {
     pub(super) async fn ask_envelope_again(&mut self, sender: &DeviceAddress, envelope: &[u8], received_at: i64, send: bool) -> bool {
         let id = envelope_id(envelope);
         let own = self.user_id.as_deref() == Some(sender.user_id.as_str());
-        let scope = if own { None } else { self.dm_conversation_with(&sender.user_id).await.map(|c| format!("dm:{c}")) };
+        // (Someone we have no conversation with is looked up once a pass, not for each envelope.)
+        let memo = format!("no-dm:{}", sender.user_id);
+        let scope = if own || self.lookup_failed.contains(&memo) { None } else { self.dm_conversation_with(&sender.user_id).await.map(|c| format!("dm:{c}")) };
+        if !own && scope.is_none() {
+            self.lookup_failed.insert(memo);
+        }
         if !self.note_ask(format!("env:{id}"), sender, scope.clone()) {
             return true;
         }
@@ -1829,6 +1924,15 @@ impl Engine {
             }
         }
         self.acct.retry_asked.insert(key, RetryAsk { device: device.clone(), at_ms: created_at.max(1), scope: Some(format!("channel:{channel_id}")) });
+    }
+
+    /// `sender`'s first key for `channel_id` is here, sent at `at`: the channel is read again
+    /// from then (`channel_rewind`), for the case that it was read past what they wrote with it.
+    /// One entry a channel, from the earliest: a new member gets a key from everyone, everywhere.
+    pub(super) fn reread_from_first_key(&mut self, channel_id: &str, sender: &DeviceAddress, at: i64) {
+        const KEY: &str = "first-key";
+        let at = self.acct.retry_asked.remove(&format!("{HELD_ROW}{channel_id}:{KEY}")).map_or(at, |a| a.at_ms.min(at));
+        self.hold_channel_row(channel_id, KEY, sender, at);
     }
 
     /// Where to read channel `channel_id` again from, if rows held there (`hold_channel_row`)
@@ -1949,6 +2053,23 @@ impl Engine {
                 let request = Content::RetryRequest { channel_id: Some(channel_id.to_string()), ids: chunk.to_vec() };
                 let _ = self.send_content(std::slice::from_ref(&device), &request).await;
             }
+        }
+    }
+
+    /// Ask devices we accept, but hold no key of for `channel_id`, for theirs, naming one row we
+    /// could not read. They answer only if we may have it (`on_retry_request`), so this gives
+    /// nothing away and gets nothing that was not ours; without it, a device whose key was sent
+    /// before we knew it would never be heard here until its next rotation.
+    pub(super) async fn ask_for_key(&mut self, channel_id: &str, devices: BTreeMap<DeviceAddress, String>) {
+        let scope = format!("channel:{channel_id}");
+        self.key_asked.retain(|_, t| t.elapsed() < KEY_ASK_EVERY);
+        for (device, mid) in devices {
+            let key = (scope.clone(), device.clone());
+            if self.key_asked.contains_key(&key) || self.recv_keys.values().any(|k| k.scope == scope && k.sender == device) {
+                continue;
+            }
+            self.key_asked.insert(key, std::time::Instant::now());
+            let _ = self.send_content(std::slice::from_ref(&device), &Content::RetryRequest { channel_id: Some(channel_id.to_string()), ids: vec![mid] }).await;
         }
     }
 
@@ -2175,6 +2296,12 @@ impl Engine {
     pub(super) async fn announce_restore(&mut self) {
         let Ok(local) = self.local() else { return };
         self.acct.announce_pending = true;
+        // One device nobody can reach must not have all of this repeated at every sync.
+        if self.announce_after.is_some_and(|t| std::time::Instant::now() < t) {
+            return;
+        }
+        self.announce_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(30u64 << self.announce_tries.min(7)));
+        self.announce_tries += 1;
         let _ = self.refresh_siblings(true).await;
         let mut targets: BTreeSet<DeviceAddress> = self.siblings.keys().map(|d| DeviceAddress::new(local.user_id.clone(), d.clone())).collect();
         let Ok(servers) = self.api.get("/api/servers").await else { return };
@@ -2194,13 +2321,21 @@ impl Engine {
         targets.remove(&local);
         // (The restored siblings nobody has confirmed get nothing, not even this: audit M2. One
         // the user confirms is sent its reset then — `confirm_restored_sibling`.)
-        let targets: Vec<DeviceAddress> = targets.into_iter().collect();
+        let targets: Vec<DeviceAddress> = targets.into_iter().filter(|d| !self.announced.contains(d)).collect();
         let mut reached_all = true;
         for chunk in targets.chunks(100) {
-            reached_all &= self.send_content(chunk, &Content::SessionReset).await.is_ok() || chunk.is_empty();
+            match self.send_content(chunk, &Content::SessionReset).await {
+                // As before, a chunk somebody took is done: the rest find out from the next
+                // message that does not open.
+                Ok(_) => self.announced.extend(chunk.iter().cloned()),
+                Err(_) => reached_all = false,
+            }
         }
-        if reached_all {
+        if reached_all || self.announce_tries >= 12 {
             self.acct.announce_pending = false;
+            self.announce_tries = 0;
+            self.announce_after = None;
+            self.announced.clear();
         }
     }
 }

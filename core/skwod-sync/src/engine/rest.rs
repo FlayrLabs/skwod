@@ -260,7 +260,15 @@ impl Engine {
     /// the approval so every other member can verify that a person admitted them.
     pub async fn approve_join_request(&mut self, server_id: &str, user_id: &str) -> Result<(), EngineError> {
         self.api.post(&format!("/api/servers/{}/join-requests/{}/approve", enc(server_id), enc(user_id)), serde_json::json!({})).await?;
-        self.approve_member(server_id, user_id).await
+        let approved = self.approve_member(server_id, user_id).await;
+        if approved.is_err() {
+            // A member now, as far as the server goes, but let in by nobody: still shown as
+            // waiting, so it can be pressed again (their request itself is gone).
+            if let Some(roster) = self.rosters.get_mut(server_id).filter(|r| !r.members.contains(user_id)) {
+                roster.held.insert(user_id.to_string());
+            }
+        }
+        approved
     }
 
     /// Deny a pending join request (host).

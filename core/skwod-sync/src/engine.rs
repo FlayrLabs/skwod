@@ -170,6 +170,9 @@ const SECTION_UNCONFIRMED: u8 = 0xB6;
 const MAX_V3_SEEN: usize = 8192;
 /// Most provision requests held over from a notification-extension pass.
 const MAX_DEFERRED_PROVISIONS: usize = 256;
+/// A device handed a server's keys is not handed them again for this long (it asks every few
+/// seconds while it waits); after it, a request is answered again.
+const PROVISION_AGAIN: Duration = Duration::from_secs(60);
 
 /// One sender device in one channel has been seen writing wire v3 (M2). Recorded at the first
 /// v3 message that decrypts, and persisted.
@@ -347,6 +350,43 @@ enum KeyAudience {
 /// One channel of a whole-server key sync: a channel this account may not read (the host
 /// answers 403 for its audience — say its access was taken away since the channel list was
 /// read) has no key of ours to keep current, and does not stop the others.
+/// Did this fail in a way that says nothing about the request (no connection, no answer, a busy
+/// or broken server)? Then the same thing asked later may well work.
+pub(super) fn worth_asking_again(e: &ClientError) -> bool {
+    match e {
+        ClientError::Status { status, .. } => *status == 429 || *status >= 500,
+        ClientError::Transport(_) | ClientError::NotSent { .. } | ClientError::NoAnswer(_) | ClientError::StaleCredential => true,
+        ClientError::Shape => false,
+    }
+}
+
+/// A lookup failed: `Some(false)` when the server answered (there is nothing to accept), `None`
+/// when asking again may answer it.
+fn refused_or_unknown(e: &EngineError) -> Option<bool> {
+    match e {
+        EngineError::Client(e) if worth_asking_again(e) => None,
+        _ => Some(false),
+    }
+}
+
+/// Did this fail in a way that leaves open whether the server did what was asked?
+fn maybe_taken(e: &ClientError) -> bool {
+    match e {
+        ClientError::Status { status, .. } => *status >= 500,
+        ClientError::Transport(_) | ClientError::NoAnswer(_) | ClientError::Shape => true,
+        ClientError::NotSent { .. } | ClientError::StaleCredential => false,
+    }
+}
+
+/// Sender keys kept while who may speak cannot be looked up (`handle_content`), at most: half of
+/// the queue they share.
+const MAX_KEPT_KEYS: usize = trust::MAX_HELD_INBOUND / 2;
+/// How often an envelope whose sender could not be looked up is left in the mailbox.
+const MAX_POSTPONED: u8 = 20;
+
+/// How long a delivery does not wait again for a mailbox that stayed full.
+const FULL_MAILBOX_PAUSE: Duration = Duration::from_secs(120);
+
 fn skip_unreadable(r: Result<bool, EngineError>) -> Result<bool, EngineError> {
     match r {
         Err(EngineError::Client(ClientError::Status { status: 403, .. })) => Ok(false),
@@ -762,6 +802,8 @@ pub struct ChannelPage {
     pub max_updated_at: i64,
     /// Lowest `created_at` among the rows (the next `before` cursor).
     pub min_created_at: i64,
+    /// Rows this device has no key for and never had (from before it was let in, mostly).
+    pub unreadable: usize,
     /// Ids of every row on the page.
     pub ids: Vec<String>,
     /// The reactions of every message on the page (complete per message).
@@ -1054,9 +1096,28 @@ pub struct Engine {
     known_devices: HashMap<String, BTreeSet<String>>,
 
     // ---- in-memory only ----
-    /// Members we've already provisioned this session ("<server_id>|<user>"), so repeated
+    /// Set while one mailbox page is read: an envelope whose sender could not be looked up for
+    /// want of a connection (not opened, so it is left in the mailbox); whose look-up already
+    /// failed in this pass; and how often each envelope left there was tried.
+    postpone: bool,
+    lookup_failed: HashSet<String>,
+    postponed: HashMap<String, u8>,
+    /// The last look at a conversation's participants failed: what was decided from it is not
+    /// an answer (`handle_content`).
+    participants_unknown: bool,
+    /// Who may speak in the channel of the sender key just read could not be looked up (`may_speak`).
+    speaker_unknown: bool,
+    /// When a device was last asked for its key for a channel it never gave us one for (`ask_for_key`).
+    key_asked: HashMap<(String, DeviceAddress), Instant>,
+    /// Devices whose mailbox stayed full through every try of one delivery, and when.
+    full_mailboxes: HashMap<DeviceAddress, Instant>,
+    /// [`Engine::announce_restore`]: the devices already told, and when to go on with the rest.
+    announced: HashSet<DeviceAddress>,
+    announce_tries: u32,
+    announce_after: Option<Instant>,
+    /// Devices handed the keys a moment ago ("<server_id>|<user>|<device>" → when), so repeated
     /// provision requests don't re-send the bundle every poll.
-    provisioned: HashSet<String>,
+    provisioned: HashMap<String, Instant>,
     /// Provision requests decrypted from the inbox but not yet fulfilled: (requester, server).
     prov_queue: Vec<(DeviceAddress, String)>,
     /// channel_id → server_id for every channel this engine has placed: the confirmed ones
@@ -1259,7 +1320,17 @@ impl Engine {
             siblings: BTreeMap::new(),
             pending_link: None,
             known_devices: HashMap::new(),
-            provisioned: HashSet::new(),
+            postpone: false,
+            lookup_failed: HashSet::new(),
+            postponed: HashMap::new(),
+            participants_unknown: false,
+            speaker_unknown: false,
+            key_asked: HashMap::new(),
+            full_mailboxes: HashMap::new(),
+            announced: HashSet::new(),
+            announce_tries: 0,
+            announce_after: None,
+            provisioned: HashMap::new(),
             prov_queue: Vec::new(),
             channel_servers: HashMap::new(),
             listed_channels: VecDeque::new(),
@@ -2194,6 +2265,13 @@ impl Engine {
         Ok(device_id)
     }
 
+    /// Key upkeep got no answer: again in a few minutes, not at the next sync (each try makes new
+    /// keys, and all of them are kept).
+    fn maintain_again_soon(&mut self) {
+        let now = Instant::now();
+        self.last_maintenance = now.checked_sub(MAINTENANCE_INTERVAL.saturating_sub(Duration::from_secs(300))).or(Some(now));
+    }
+
     /// Keep the server stocked: refill one-time prekeys when they run low and rotate the signed
     /// prekey + last-resort Kyber key weekly. Cheap; throttled to once per half hour.
     pub async fn maintain_keys(&mut self) -> Result<(), EngineError> {
@@ -2243,7 +2321,12 @@ impl Engine {
             self.pq_sign_prekeys(&mut body);
             let uploaded = self.api.signed(reqwest::Method::POST, "/api/e2ee/prekeys/replenish", Some(body), &proof).await;
             if let Err(e) = uploaded {
-                if let Ok(store) = SignalStore::from_bytes(&snapshot) {
+                // (With no answer the server may well have taken them, and hand them out: the
+                // private halves are kept, or the first message to each would never open.)
+                if maybe_taken(&e) {
+                    self.store.prune_one_time_prekeys(accounts::ONE_TIME_PREKEYS_KEPT);
+                    self.maintain_again_soon();
+                } else if let Ok(store) = SignalStore::from_bytes(&snapshot) {
                     self.store = store;
                 }
                 return Err(e.into());
@@ -2283,7 +2366,13 @@ impl Engine {
             let rotated = self.api.signed(reqwest::Method::POST, "/api/e2ee/spk/rotate", Some(body), &proof).await;
             if let Err(e) = rotated {
                 if let Ok(store) = SignalStore::from_bytes(&snapshot) {
-                    self.store = store;
+                    // An answer that got lost: the server may be serving the new keys already, and
+                    // without their private halves every new conversation would be unreadable.
+                    if maybe_taken(&e) && self.store.keep_unconfirmed_rotation(&store) {
+                        self.maintain_again_soon();
+                    } else {
+                        self.store = store;
+                    }
                 }
                 return Err(e.into());
             }
@@ -3853,6 +3942,15 @@ impl Engine {
                 break;
             }
             todo = busy;
+            // One that stayed full through all of this a moment ago (a device nobody has opened
+            // for weeks) is not waited for again: everything else on this device waits meanwhile.
+            self.full_mailboxes.retain(|_, at| at.elapsed() < FULL_MAILBOX_PAUSE);
+            if todo.iter().all(|(peer, _)| self.full_mailboxes.contains_key(peer)) {
+                break;
+            }
+            if wait == Some(3000) {
+                self.full_mailboxes.extend(todo.iter().map(|(peer, _)| (peer.clone(), Instant::now())));
+            }
         }
         if delivered.is_empty() {
             return Err(first_err.unwrap_or(EngineError::Protocol(NO_RECIPIENT)));
@@ -3879,6 +3977,8 @@ impl Engine {
         let mut repairs: Vec<DeviceAddress> = Vec::new();
         let mut undecryptable: Vec<(DeviceAddress, Vec<u8>, i64)> = Vec::new();
         let now = now_ms();
+        self.lookup_failed.clear();
+        let mut postponed: HashMap<String, u8> = HashMap::new();
         for e in resp["envelopes"].as_array().into_iter().flatten().take(MAX_SERVER_ARRAY) {
             let Some(id) = e["id"].as_str() else { continue };
             if self.pending_acks.iter().any(|p| p == id) {
@@ -3895,7 +3995,20 @@ impl Engine {
             // envelope that does not open is dropped; it is never opened any other way.
             let Some(bytes) = self.mailbox_open(&local, &bytes) else { continue };
             let received_at = e["created_at"].as_i64().unwrap_or(now as i64);
-            if let Some(sender) = self.receive_envelope(&local, &root, now, &bytes, received_at).await {
+            self.postpone = false;
+            let unreadable = self.receive_envelope(&local, &root, now, &bytes, received_at).await;
+            if std::mem::take(&mut self.postpone) {
+                // Not opened: who sent it could not be looked up just now. Left in the mailbox
+                // and asked for again, a few times (one that never can be does not stay there).
+                let tries = self.postponed.get(id).copied().unwrap_or(0) + 1;
+                if tries <= MAX_POSTPONED {
+                    postponed.insert(id.to_string(), tries);
+                    self.pending_acks.pop();
+                    outcome.processed -= 1;
+                }
+                continue;
+            }
+            if let Some(sender) = unreadable {
                 if undecryptable.len() < 200 {
                     undecryptable.push((sender.clone(), bytes, received_at));
                 }
@@ -3904,9 +4017,14 @@ impl Engine {
                 }
             }
         }
+        // (The same page again at once would only fail the same way.)
+        outcome.more &= postponed.is_empty();
+        self.postponed = postponed;
         self.collect_identity_changes();
         // Contacts whose new key a sibling accepted: what they sent is delivered now, in order.
         self.release_sibling_accepts().await;
+        // Messages read earlier whose conversation could not be looked up then.
+        self.file_waiting(&local).await;
         for peer in repairs {
             self.repair_session(&peer).await;
         }
@@ -3977,8 +4095,29 @@ impl Engine {
         if pin.as_ref() != Some(&opened.identity_key) && self.dir_refreshed.get(&sender.user_id).is_none_or(|t| t.elapsed() >= DIRECTORY_RECHECK) {
             // Not a device we hold this key for. Our picture may just be old (a newly linked
             // device, a contact never seen before): look once, then decide.
-            self.dir_refreshed.insert(sender.user_id.clone(), Instant::now());
-            let _ = if own { self.refresh_siblings(true).await } else { self.fetch_devices(&sender.user_id).await.map(|_| ()) };
+            // (Counted as looked up only if it was: one lost connection must not have what they
+            // send dropped for the next minutes.)
+            let looked = if self.lookup_failed.contains(&sender.user_id) {
+                None
+            } else if own {
+                Some(self.refresh_siblings(true).await)
+            } else {
+                Some(self.fetch_devices(&sender.user_id).await.map(|_| ()))
+            };
+            match looked {
+                None => {
+                    self.postpone = true;
+                    return None;
+                }
+                Some(Err(EngineError::Client(e))) if worth_asking_again(&e) => {
+                    self.lookup_failed.insert(sender.user_id.clone());
+                    self.postpone = true;
+                    return None;
+                }
+                Some(_) => {
+                    self.dir_refreshed.insert(sender.user_id.clone(), Instant::now());
+                }
+            }
             pin = self.pinned_identity(&sender);
         }
         let Some(pin) = pin else {
@@ -4184,20 +4323,56 @@ impl Engine {
     /// channel belongs to. Someone not on the roster yet may have been approved since we last
     /// looked: the signed approvals are read once more before refusing. Fails closed — an
     /// unknown channel, or a roster that cannot be established, accepts nobody.
-    async fn accepted_speaker(&mut self, channel_id: &str, user_id: &str) -> bool {
-        let Ok(server_id) = self.channel_server(channel_id).await else { return false };
-        if self.ensure_roster(&server_id).await.is_err() {
-            return false;
+    ///
+    /// `None`: it could not be looked up just now (the connection, a busy server). Nobody is
+    /// accepted on that either, but it is no refusal: the caller may keep the key and ask again.
+    async fn accepted_speaker(&mut self, channel_id: &str, user_id: &str) -> Option<bool> {
+        let server_id = match self.channel_server(channel_id).await {
+            Ok(s) => s,
+            Err(e) => return refused_or_unknown(&e),
+        };
+        if let Err(e) = self.ensure_roster(&server_id).await {
+            return refused_or_unknown(&e);
         }
         if self.accepted_member(&server_id, user_id) {
-            return true;
+            return Some(true);
         }
         self.reconfirm_owner(&server_id).await;
-        if let Ok(v) = self.api.get(&format!("/api/servers/{}/member-approvals", enc(&server_id))).await {
-            self.apply_approvals(&server_id, &v["approvals"]);
-            self.pq_cosign_own_approvals(&server_id, &v["approvals"]).await;
+        let mut unread = false;
+        match self.api.get(&format!("/api/servers/{}/member-approvals", enc(&server_id))).await {
+            Ok(v) => {
+                self.apply_approvals(&server_id, &v["approvals"]);
+                self.pq_cosign_own_approvals(&server_id, &v["approvals"]).await;
+            }
+            Err(e) => unread = worth_asking_again(&e),
         }
-        self.accepted_member(&server_id, user_id)
+        match self.accepted_member(&server_id, user_id) {
+            true => Some(true),
+            false => (!unread).then_some(false),
+        }
+    }
+
+    /// May `sender` speak in `channel_id`, as a member or as a bot? `None`: not known just now.
+    /// A channel whose lookup failed is not looked up again for the other keys of the same pass.
+    async fn may_speak(&mut self, channel_id: &str, sender: &DeviceAddress) -> Option<bool> {
+        // Someone already known to be in needs no lookup, so nobody else's failed one holds them up.
+        if self.channel_servers.get(channel_id).is_some_and(|s| self.accepted_member(s, &sender.user_id)) {
+            return Some(true);
+        }
+        let memo = format!("speak:{channel_id}");
+        if self.lookup_failed.contains(&memo) {
+            return None;
+        }
+        let member = self.accepted_speaker(channel_id, &sender.user_id).await;
+        if member == Some(true) {
+            return member;
+        }
+        let bot = self.bot_speaker(channel_id, sender).await;
+        let verdict = if bot == Some(true) { bot } else { member.and(bot) };
+        if verdict.is_none() {
+            self.lookup_failed.insert(memo);
+        }
+        verdict
     }
 
     fn forget_holder(&mut self, peer: &DeviceAddress) {
@@ -4212,7 +4387,9 @@ impl Engine {
     /// Participants of a DM conversation per the server's listing (cached).
     async fn conversation_participants(&mut self, conversation_id: &str) -> Vec<String> {
         if !self.dm_participants.contains_key(conversation_id) {
-            if let Ok(list) = self.api.get("/api/dms").await {
+            let listed = self.api.get("/api/dms").await;
+            self.participants_unknown = listed.is_err();
+            if let Ok(list) = listed {
                 for c in list["conversations"].as_array().into_iter().flatten().take(MAX_SERVER_ARRAY) {
                     if let Some(id) = c["conversation_id"].as_str() {
                         let users = c["participants"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(str::to_string)).collect();
@@ -4225,7 +4402,22 @@ impl Engine {
     }
 
     /// Act on one decrypted sealed payload. `sender` is authenticated (certificate + session).
+    ///
+    /// It can be opened only once, so a message whose conversation could not be looked up (the
+    /// connection went away in between) is kept, and filed by a later pass (`file_waiting`).
     async fn handle_content(&mut self, local: &DeviceAddress, sender: DeviceAddress, plaintext: &[u8], received_at: i64) {
+        self.participants_unknown = false;
+        self.speaker_unknown = false;
+        self.handle_content_now(local, sender.clone(), plaintext, received_at).await;
+        // (A sender key comes once, so it waits too. Fewer of those: a server that keeps failing
+        // the lookup must not fill the queue that messages from a contact's new key wait in.)
+        let key = std::mem::take(&mut self.speaker_unknown) && self.held_inbound.iter().filter(|h| self.accepts_device(&h.sender)).count() < MAX_KEPT_KEYS;
+        if std::mem::take(&mut self.participants_unknown) || key {
+            self.keep_to_file(sender, plaintext, received_at);
+        }
+    }
+
+    async fn handle_content_now(&mut self, local: &DeviceAddress, sender: DeviceAddress, plaintext: &[u8], received_at: i64) {
         let Some(content) = Content::decode(plaintext) else { return };
         // The group marker: a wrapped direct-message payload is a group message of the members
         // it names; a bare one is a 1:1 message. `in_conversation` holds each to that.
@@ -4283,6 +4475,16 @@ impl Engine {
             Content::ChatResend { retry_id, conversation_id, message_id, text, sent_at, sync_peer, reply_to } => {
                 // Only what we asked this very device for. It takes the placeholder's place.
                 let Some(ask) = self.answered(&format!("env:{retry_id}"), &sender) else { return };
+                // Can it be filed? If that could not be looked up, the ask stands: this answer
+                // is kept and read again (`keep_to_file`).
+                let counterpart = if from_own_device { sync_peer.clone() } else { Some(sender.user_id.clone()) };
+                if let Some(counterpart) = counterpart {
+                    let _ = self.in_conversation(local, &conversation_id, &counterpart).await;
+                    if self.participants_unknown {
+                        self.acct.retry_asked.insert(format!("env:{retry_id}"), ask);
+                        return;
+                    }
+                }
                 if let Some(scope) = ask.scope {
                     self.acct.retry_events.push(RetryEvent::Resolved { scope, id: format!("retry:{retry_id}") });
                 }
@@ -4364,8 +4566,16 @@ impl Engine {
                 if channel_id.is_empty() || channel_id.len() > 128 {
                     return;
                 }
-                if !from_own_device && !self.accepted_speaker(&channel_id, &sender.user_id).await && !self.bot_speaker(&channel_id, &sender).await {
-                    return;
+                if !from_own_device {
+                    match self.may_speak(&channel_id, &sender).await {
+                        Some(true) => {}
+                        Some(false) => return,
+                        // Not bound and not processed: the payload waits for an answer.
+                        None => {
+                            self.speaker_unknown = true;
+                            return;
+                        }
+                    }
                 }
                 // A distribution id is bound once (to one sender and one channel) and can
                 // never be re-pointed — looked at before anything is stored under it.
@@ -4377,7 +4587,11 @@ impl Engine {
                 let id = id.to_string();
                 self.make_room_for_recv_key(&sender.user_id);
                 // From here on, what this user writes in this channel is ours to read.
-                self.acct.first_key_at.entry(format!("channel:{channel_id}|{}", sender.user_id)).or_insert(received_at);
+                if let std::collections::btree_map::Entry::Vacant(first) = self.acct.first_key_at.entry(format!("channel:{channel_id}|{}", sender.user_id)) {
+                    first.insert(received_at);
+                    // The channel may have been read past what they wrote with it already.
+                    self.reread_from_first_key(&channel_id, &sender, received_at);
+                }
                 self.recv_keys.insert(id.clone(), RecvKey { scope: format!("channel:{channel_id}"), sender });
                 self.recv_order.push_back(id);
             }
@@ -4391,12 +4605,24 @@ impl Engine {
                 let from_expected_host = self.trusted_owner(&server_id) == Some(&sender.user_id);
                 // A bot device: from the creator device it pinned at setup, for its own skwod.
                 let from_bot_creator = self.space_key_from_creator(&server_id, &sender);
-                if (from_expected_host || from_own_device || from_bot_creator) && !self.spaces.contains_key(&server_id) {
+                // Build 83: or from a member who let us in (their signed approval, checked now, at
+                // receipt: see `let_in_by`), so joining does not wait for the owner to be online.
+                // Such a key is provisional: the pinned owner's, when it comes, replaces it.
+                let wanted = !self.spaces.contains_key(&server_id);
+                let trusted_source = from_expected_host || from_own_device || from_bot_creator;
+                if from_expected_host && !wanted && self.key_taken_from_member(&server_id) {
+                    self.key_is_the_owners(&server_id);
+                    self.spaces.insert(server_id, key);
+                } else if !trusted_source && wanted && self.let_in_by(&server_id).await.contains(&sender.user_id) {
+                    self.note_key_from_member(&server_id, &sender.user_id);
+                    self.spaces.insert(server_id, key);
+                } else if trusted_source && wanted {
                     self.spaces.insert(server_id, key);
                 }
             }
             Content::ProvisionRequest { server_id } => {
-                if !self.provisioned.contains(&format!("{server_id}|{}", sender.user_id)) {
+                let just_had_it = self.provisioned.get(&format!("{server_id}|{}|{}", sender.user_id, sender.device_id)).is_some_and(|t| t.elapsed() < PROVISION_AGAIN);
+                if !just_had_it && self.prov_queue.len() < MAX_DEFERRED_PROVISIONS && !self.prov_queue.iter().any(|(d, s)| d == &sender && s == &server_id) {
                     self.prov_queue.push((sender, server_id));
                 }
             }
@@ -4819,13 +5045,18 @@ impl Engine {
         let resp = self.api.get("/api/servers").await?;
         let servers: Vec<String> =
             resp["servers"].as_array().into_iter().flatten().take(MAX_SERVER_ARRAY).filter_map(|s| s["server_id"].as_str().map(str::to_string)).collect();
+        let mut failed = None;
         for server_id in servers {
-            let _ = self.list_channels(&server_id).await;
+            if let Err(EngineError::Client(e)) = self.list_channels(&server_id).await {
+                if worth_asking_again(&e) {
+                    failed = Some(e);
+                }
+            }
             if let Some(s) = self.channel_servers.get(channel_id) {
                 return Ok(s.clone());
             }
         }
-        Err(EngineError::Protocol("unknown channel"))
+        Err(failed.map_or(EngineError::Protocol("unknown channel"), EngineError::Client))
     }
 
     /// [`Self::sync_channel_key`] for whichever server the channel belongs to.
@@ -5160,6 +5391,10 @@ impl Engine {
         let mut page = ChannelPage { rows: msgs.len(), min_created_at: i64::MAX, cleared_at: None, ..Default::default() };
         // What we could not decrypt, per author device: asked for again after the loop.
         let mut missing: BTreeMap<DeviceAddress, Vec<String>> = BTreeMap::new();
+        // Devices we accept that never gave us a key here, with the newest row of each.
+        let mut keyless: BTreeMap<DeviceAddress, String> = BTreeMap::new();
+        // This device was let in here by the time the first key from anyone reached it.
+        let let_in = self.acct.first_key_at.range(format!("{scope}|")..).take_while(|(k, _)| k.starts_with(&format!("{scope}|"))).map(|(_, at)| *at).min();
         // Rows opened on this page: the author device decryption confirmed for each.
         let mut opened_by: BTreeMap<String, DeviceAddress> = BTreeMap::new();
         let reaction_key = self.channel_servers.get(channel_id).and_then(|sid| self.spaces.get(sid)).copied();
@@ -5238,6 +5473,17 @@ impl Engine {
                     if self.should_ask_again(&scope, &peer, created_at) {
                         page.messages.push(Self::channel_placeholder(&mid, author, created_at));
                         missing.entry(peer).or_default().push(mid);
+                        continue;
+                    }
+                    page.unreadable += 1;
+                    if self.accepts_device(&peer) {
+                        // No key of theirs ever reached us here: written before we were let in,
+                        // or the key was sent while this device did not know them. No placeholder
+                        // (it may never have been ours to read). If it is from after we were let
+                        // in, the device is asked once, and hands its key over if we may have it.
+                        if let_in.is_some_and(|at| created_at >= at) {
+                            keyless.insert(peer, mid);
+                        }
                     } else if self.holds_channel_row_from(&peer) {
                         // Written by a device this one does not accept (yet): a contact's new key
                         // nobody accepted here, a device nobody vouched for. Not "couldn't
@@ -5276,6 +5522,7 @@ impl Engine {
         if !missing.is_empty() {
             self.ask_channel_again(channel_id, missing).await;
         }
+        self.ask_for_key(channel_id, keyless).await;
         // Removed or reordered against the authors' checkpoints: only on a page of rows as
         // written (oldest first, as sorted above), never on a catch-up page of changed rows.
         if matches!(cursor, PageCursor::Before(_)) {
@@ -5601,9 +5848,30 @@ impl Engine {
             self.owner_rechecked.remove(server_id);
             self.reconfirm_owner(server_id).await;
         }
-        let devices: Vec<DeviceAddress> = self.fetch_devices(&host.user_id).await?.into_iter().map(|(d, _)| d).collect();
-        self.send_content(&devices, &Content::ProvisionRequest { server_id: server_id.to_string() }).await?;
-        Ok(())
+        let request = Content::ProvisionRequest { server_id: server_id.to_string() };
+        let asked_host = match self.fetch_devices(&host.user_id).await {
+            Ok(found) => {
+                let devices: Vec<DeviceAddress> = found.into_iter().map(|(d, _)| d).collect();
+                self.send_content(&devices, &request).await
+            }
+            Err(e) => Err(e),
+        };
+        // Build 83: the members who let us in are asked too (the owner may be away for days).
+        let mut asked_someone = false;
+        if !self.spaces.contains_key(server_id) {
+            for approver in self.let_in_by(server_id).await {
+                if approver == host.user_id {
+                    continue;
+                }
+                let Ok(found) = self.fetch_devices(&approver).await else { continue };
+                let devices: Vec<DeviceAddress> = found.into_iter().map(|(d, _)| d).collect();
+                asked_someone |= self.send_content(&devices, &request).await.is_ok();
+            }
+        }
+        if asked_someone {
+            return Ok(());
+        }
+        asked_host.map(|_| ())
     }
 
     /// Inbox sync entry point for the app's timer: process the sealed mailbox (installing relayed
@@ -5678,22 +5946,44 @@ impl Engine {
         let mut queued = std::mem::take(&mut self.b45.deferred_provisions);
         queued.append(&mut self.prov_queue);
         let mut count = 0;
+        // Everyone handed the keys a moment ago needs nothing again — but only for a moment: a
+        // device that asks later (a second phone, a reinstall) does not have them.
+        self.provisioned.retain(|_, at| at.elapsed() < PROVISION_AGAIN);
         for (peer, server_id) in queued {
-            let key = format!("{server_id}|{}", peer.user_id);
-            if self.provisioned.contains(&key) || !self.spaces.contains_key(&server_id) {
+            let key = format!("{server_id}|{}|{}", peer.user_id, peer.device_id);
+            if self.provisioned.contains_key(&key) || !self.spaces.contains_key(&server_id) {
                 continue;
             }
-            let accepted = self.rosters.get(&server_id).is_some_and(|r| r.members.contains(&peer.user_id));
+            let mut accepted = self.rosters.get(&server_id).is_some_and(|r| r.members.contains(&peer.user_id));
+            // Build 83: someone let in on ANOTHER of our devices (or by another member) is not
+            // in this device's roster until it next reads the signed approvals. Read them now
+            // (the same verified path as `admit`) instead of raising a join request for someone
+            // who was already let in. Only with a roster: a first look must not baseline them in.
+            if !accepted && self.rosters.contains_key(&server_id) {
+                self.reconfirm_owner(&server_id).await;
+                if let Ok(v) = self.api.get(&format!("/api/servers/{}/member-approvals", enc(&server_id))).await {
+                    self.apply_approvals(&server_id, &v["approvals"]);
+                }
+                accepted = self.rosters.get(&server_id).is_some_and(|r| r.members.contains(&peer.user_id));
+            }
             if !accepted {
                 self.note_join_request(&server_id, &peer.user_id);
                 continue;
             }
-            if !self.is_member(&server_id, &peer.user_id).await.unwrap_or(false) {
-                continue; // not (or no longer) a member per the server — don't hand over keys.
-            }
-            if self.provision_accepted(&server_id, &peer).await.is_ok() {
-                self.provisioned.insert(key);
-                count += 1;
+            // Asked for once, and the envelope that asked is gone: one this pass could not answer
+            // for want of a connection is kept for the next.
+            let outcome = match self.is_member(&server_id, &peer.user_id).await {
+                Ok(true) => self.provision_accepted(&server_id, &peer).await,
+                Ok(false) => continue, // not (or no longer) a member per the server — don't hand over keys.
+                Err(e) => Err(e),
+            };
+            match outcome {
+                Ok(()) => {
+                    self.provisioned.insert(key, Instant::now());
+                    count += 1;
+                }
+                Err(EngineError::Client(e)) if worth_asking_again(&e) && self.prov_queue.len() < MAX_DEFERRED_PROVISIONS => self.prov_queue.push((peer, server_id)),
+                Err(_) => {}
             }
         }
         count

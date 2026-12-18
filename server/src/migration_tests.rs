@@ -693,7 +693,7 @@ async fn assert_upgraded(db: &crate::state::Db, ours: &sqlx::migrate::Migrator) 
     let applied: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version").fetch_all(db).await.unwrap();
     let wanted: Vec<(i64, Vec<u8>)> = ours.iter().map(|m| (m.version, m.checksum.to_vec())).collect();
     assert_eq!(applied, wanted, "every migration applied, 25 recorded as the new one");
-    assert_eq!(wanted.last().unwrap().0, 53);
+    assert_eq!(wanted.last().unwrap().0, 54);
     let overrides: Vec<String> = sqlx::query_scalar("SELECT id FROM channel_permission_overrides ORDER BY id").fetch_all(db).await.unwrap();
     assert_eq!(overrides, ["o1", "o5"], "members' and roles' stay; those of people who left go");
     let carried: Vec<(String, String, String, i64, i64)> = sqlx::query_as("SELECT server_id, user_id, channel_id, deny, created_at FROM carried_denials").fetch_all(db).await.unwrap();

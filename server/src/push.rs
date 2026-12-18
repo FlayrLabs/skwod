@@ -473,13 +473,33 @@ pub async fn build_wakeups(
 /// A member without access to a private channel is not woken for it — the wake would tell
 /// them (and the gateway) when it is active. A member whose permissions cannot be worked out
 /// is left out. Mutes are the device's business: the server is not told about them.
+#[cfg(test)]
 pub async fn channel_recipients(state: &AppState, channel_id: &str) -> Result<Vec<String>, ApiError> {
-    let members: Vec<(String, String)> = sqlx::query_as(
+    readers_among(
+        state,
+        channel_id,
         "SELECT m.user_id, c.server_id FROM server_members m JOIN channels c ON c.server_id = m.server_id WHERE c.id = $1",
     )
-    .bind(channel_id)
-    .fetch_all(&state.db)
-    .await?;
+    .await
+}
+
+/// [`channel_recipients`], of the members who have anything to wake: a push registration (the
+/// gateway) or a push token (the host's own APNs / FCM key). Those two tables are all a wake
+/// reads, so the permission check, several queries a member, is spent only on them: it ran for
+/// every member of the server on every message.
+pub async fn channel_wake_recipients(state: &AppState, channel_id: &str) -> Result<Vec<String>, ApiError> {
+    readers_among(
+        state,
+        channel_id,
+        "SELECT m.user_id, c.server_id FROM server_members m JOIN channels c ON c.server_id = m.server_id WHERE c.id = $1 \
+         AND (EXISTS (SELECT 1 FROM push_registrations r WHERE r.user_id = m.user_id) \
+           OR EXISTS (SELECT 1 FROM push_tokens t WHERE t.user_id = m.user_id))",
+    )
+    .await
+}
+
+async fn readers_among(state: &AppState, channel_id: &str, members_sql: &'static str) -> Result<Vec<String>, ApiError> {
+    let members: Vec<(String, String)> = sqlx::query_as(members_sql).bind(channel_id).fetch_all(&state.db).await?;
     let mut readers = Vec::with_capacity(members.len());
     for (user_id, server_id) in members {
         let p = crate::structure::effective_permissions(state, &server_id, &user_id, Some(channel_id)).await;

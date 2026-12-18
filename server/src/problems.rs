@@ -38,6 +38,8 @@ pub fn database_failure(data: &std::path::Path, detail: &str) -> String {
         format!("Skwod cannot read or write its data in {folder}. Check that the folder exists, that this user owns it, and that the disk is not read-only.")
     } else if d.contains("disk i/o error") || d.contains("input/output error") {
         format!("The disk holding {folder} reported an error while Skwod was opening its data. Check the disk (and its cable, if it is external) and start again.")
+    } else if d.contains("while executing migration") {
+        format!("Skwod could not bring its data in {folder} up to this version ({detail}). Nothing was lost: a copy from before is in its snapshots folder. Start again; if it fails again, go back to the version you had.")
     } else if d.contains("migration") || d.contains("was previously applied") {
         format!("Skwod's data in {folder} was written by a NEWER version of Skwod than this one. Update Skwod and start again.")
     } else {

@@ -33,8 +33,8 @@ use skwod_crypto::DeviceAddress;
 use super::{enc, now_ms, Engine, EngineError, SecurityNotice, MAX_SERVER_ARRAY};
 
 /// Inbound payloads from not-yet-verified contact devices kept until the user decides.
-const MAX_HELD_INBOUND: usize = 200;
-const MAX_HELD_PER_USER: usize = 50;
+pub(super) const MAX_HELD_INBOUND: usize = 200;
+pub(super) const MAX_HELD_PER_USER: usize = 50;
 /// …and by size (review 0.54 M3): all of it lives in the engine state, which is written on
 /// every save, so a held contact (or the host, replaying for one) must not be able to grow it
 /// without limit. The oldest goes first.
@@ -42,6 +42,8 @@ pub(super) const MAX_HELD_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_HELD_BYTES_PER_USER: usize = 512 * 1024;
 /// How far in the future an approval may be dated (clock skew).
 const APPROVAL_SKEW_MS: i64 = 10 * 60 * 1000;
+/// Build 83: how many of the members who let us in are asked for (and may give) the skwod's key.
+const MAX_APPROVERS_ASKED: usize = 4;
 
 /// What this device knows about one other account's devices.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -216,7 +218,20 @@ impl Engine {
 
     /// Fold one directory listing of `user`'s devices into what we trust about them.
     pub(super) fn update_contact(&mut self, user: &str, rows: &[DirRow]) {
-        let first = !self.contacts.contains_key(user);
+        // Nothing was ever pinned for them: never seen, or seen only while the directory listed no
+        // device at all (an account made a moment before its first device registered). `vouched`
+        // only ever grows, so this is never true again once one key was accepted; and a user with
+        // a key blocked here, or a device that said it was removed, is never new.
+        let first = match self.contacts.get(user) {
+            None => true,
+            Some(c) => {
+                c.vouched.is_empty()
+                    && c.unvouched.is_empty()
+                    && c.verified.is_none()
+                    && !self.keyhold.rejected.contains_key(user)
+                    && !self.acct.contact_tombstones.contains_key(user)
+            }
+        };
         let was_held = self.contact_held(user);
         let held_before = self.held_devices(user);
         let mut c = self.contacts.remove(user).unwrap_or_default();
@@ -545,8 +560,11 @@ impl Engine {
             return Err(EngineError::Protocol("no safety number with yourself"));
         }
         let _ = self.refresh_siblings(false).await;
+        // The devices they have NOW (as their own screen counts them): an old list makes two
+        // honest people's numbers differ. Offline, what is pinned is shown.
+        let fresh = self.fetch_devices(user_id).await;
         if !self.contacts.contains_key(user_id) {
-            self.fetch_devices(user_id).await?;
+            fresh?;
         }
         // Their live devices and the keys held for a decision (build 55): the devices they have
         // now, as their own screen counts them. A key the user blocked is not part of it.
@@ -897,7 +915,7 @@ impl Engine {
         let unknown = users.iter().any(|u| !self.rosters[server_id].members.contains(u));
         // A bot listed that this device has not verified yet (just approved): look now.
         if users.iter().any(|u| !self.rosters[server_id].members.contains(u) && self.is_known_bot(server_id, u) && !self.is_proven_bot(server_id, u)) {
-            self.sync_bots_soon(server_id).await;
+            let _ = self.sync_bots_soon(server_id).await;
         }
         if unknown {
             self.reconfirm_owner(server_id).await;
@@ -983,14 +1001,108 @@ impl Engine {
         if let Some(pq) = self.pq_cosign_b64(&skwod_crypto::link::member_approval_message(server_id, user_id, &local.user_id, ts)) {
             body["pq_signature"] = serde_json::Value::String(pq);
         }
-        // Best-effort: a server that drops the record only keeps the newcomer held for others.
-        let _ = self.api.post(&format!("/api/servers/{}/member-approvals", enc(server_id)), body).await;
+        // The record is what every other member's device waits for. One that never left (no
+        // connection, a busy server) is an error, so it is asked for again: taken as done here,
+        // the newcomer stayed held for everyone else. What the server answered for good (an old
+        // one without the route, a refusal) changes nothing here: the approval stands on this
+        // device, and a server that drops the record only keeps the newcomer held for others.
+        if let Err(e) = self.api.post(&format!("/api/servers/{}/member-approvals", enc(server_id)), body).await {
+            if super::worth_asking_again(&e) {
+                return Err(e.into());
+            }
+        }
         if let Some(roster) = self.rosters.get_mut(server_id) {
             roster.members.insert(user_id.to_string());
             roster.held.remove(user_id);
             roster.approved_by.insert(user_id.to_string(), local.user_id);
         }
         Ok(())
+    }
+
+    /// Build 83: the members who let US into `server_id`, by the approvals the server holds that
+    /// name this account, each checked against the key this device holds for the approver's
+    /// device (`approver_identity`: a device of theirs we accept, never a key the server hands
+    /// us here). A newcomer could finish joining only while the skwod's owner was online, even
+    /// when another member had let them in; these are who they may ask, and take the skwod's key
+    /// from, instead.
+    ///
+    /// What this trusts: that the member really let us in is proven by their signature; that
+    /// they are a member at all is the server's word (a newcomer has nothing else to go on). So a
+    /// dishonest host could have a newcomer take a space key of its choosing, which decides the
+    /// channel and skwod NAMES they see. It gives no access to messages: those are under each
+    /// member's own sender keys. The owner's pin is untouched, and such a key is provisional: it
+    /// is remembered as taken from a member (`key_taken_from_member`), and the pinned owner's
+    /// key, when it comes, replaces it.
+    pub(super) async fn let_in_by(&mut self, server_id: &str) -> Vec<String> {
+        let Some(me) = self.user_id.clone() else { return Vec::new() };
+        // Only someone this device already counts as a member (its roster), as for any approval.
+        if self.ensure_roster(server_id).await.is_err() {
+            return Vec::new();
+        }
+        let Ok(v) = self.api.get(&format!("/api/servers/{}/member-approvals", enc(server_id))).await else { return Vec::new() };
+        self.who_let_us_in(server_id, &me, &v["approvals"])
+    }
+
+    /// The check behind [`Engine::let_in_by`], on the approvals the server listed.
+    pub(super) fn who_let_us_in(&self, server_id: &str, me: &str, approvals: &serde_json::Value) -> Vec<String> {
+        let now = now_ms() as i64;
+        let mut out: Vec<String> = Vec::new();
+        for a in approvals.as_array().into_iter().flatten().take(MAX_SERVER_ARRAY) {
+            let (Some(user), Some(approver), Some(device), Some(ts), Some(sig)) = (
+                a["user_id"].as_str(),
+                a["approver_user_id"].as_str(),
+                a["approver_device_id"].as_str(),
+                a["ts"].as_i64(),
+                a["signature"].as_str().and_then(|s| B64.decode(s).ok()),
+            ) else {
+                continue;
+            };
+            if user != me || approver == me || approver.len() > 128 || ts > now + APPROVAL_SKEW_MS || out.iter().any(|o| o == approver) {
+                continue;
+            }
+            if self.is_proven_bot(server_id, approver) || self.is_known_bot(server_id, approver) {
+                continue;
+            }
+            if !self.rosters.get(server_id).is_some_and(|r| r.members.contains(approver)) {
+                continue;
+            }
+            let Some(identity) = self.approver_identity(approver, device) else { continue };
+            let ec_ok = skwod_crypto::link::verify_member_approval(&identity, server_id, user, approver, ts, &sig);
+            let pq_sig = a["pq_signature"].as_str().and_then(|s| B64.decode(s).ok());
+            let message = skwod_crypto::link::member_approval_message(server_id, user, approver, ts);
+            if !self.pq_accepts(ec_ok, &identity, &message, pq_sig.as_deref()) {
+                continue;
+            }
+            out.push(approver.to_string());
+            if out.len() >= MAX_APPROVERS_ASKED {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Build 83: remember that the key we hold for `server_id` came from `approver`, a member who
+    /// let us in, not from its owner. Kept in the roster (it is saved with it) under our own
+    /// user id, which nothing else writes: an approval for someone already in a roster is skipped.
+    pub(super) fn note_key_from_member(&mut self, server_id: &str, approver: &str) {
+        let Some(me) = self.user_id.clone() else { return };
+        if let Some(roster) = self.rosters.get_mut(server_id) {
+            roster.approved_by.insert(me, approver.to_string());
+        }
+    }
+
+    /// Whether the key held for `server_id` was taken from a member who let us in.
+    pub(super) fn key_taken_from_member(&self, server_id: &str) -> bool {
+        let Some(me) = self.user_id.as_ref() else { return false };
+        self.rosters.get(server_id).is_some_and(|r| r.approved_by.contains_key(me))
+    }
+
+    /// The owner's key is held now: the note above is dropped.
+    pub(super) fn key_is_the_owners(&mut self, server_id: &str) {
+        let Some(me) = self.user_id.clone() else { return };
+        if let Some(roster) = self.rosters.get_mut(server_id) {
+            roster.approved_by.remove(&me);
+        }
     }
 
     /// Users the server lists in `server_id` that this device is holding (no trusted approval).

@@ -8,6 +8,9 @@ use super::*;
 #[path = "tests_keyhold.rs"]
 mod keyhold_tests;
 
+#[path = "tests_kept.rs"]
+mod kept;
+
 /// 0.54: bundle fetches and session repairs are paced (in a file of their own; uses the helpers below).
 #[path = "tests_pacing.rs"]
 mod pacing_tests;
@@ -527,13 +530,24 @@ async fn control_messages_are_policy_checked() {
     assert_eq!(e.inbox_dms.len(), 1);
     assert_eq!(e.inbox_dms[0].author_id, SELF_AUTHOR);
 
-    // Provision requests queue once per (server, user) and are dropped once provisioned.
+    // Provision requests queue once per (server, device) and are dropped for a moment once
+    // provisioned, not for the rest of the session.
     let prov = Content::ProvisionRequest { server_id: "s1".into() }.encode().unwrap();
     e.handle_content(&me, addr("newbie", "n1"), &prov, 0).await;
     assert_eq!(e.prov_queue.len(), 1);
-    e.provisioned.insert("s1|newbie".into());
-    e.handle_content(&me, addr("newbie", "n2"), &prov, 0).await;
+    e.handle_content(&me, addr("newbie", "n1"), &prov, 0).await;
     assert_eq!(e.prov_queue.len(), 1);
+    e.prov_queue.clear();
+    e.provisioned.insert("s1|newbie|n1".into(), Instant::now());
+    e.handle_content(&me, addr("newbie", "n1"), &prov, 0).await;
+    assert!(e.prov_queue.is_empty(), "it has them");
+    e.handle_content(&me, addr("newbie", "n2"), &prov, 0).await;
+    assert_eq!(e.prov_queue.len(), 1, "another device of theirs does not");
+    // The hand-over was lost (or the device set up again): asked again later, it is answered.
+    e.prov_queue.clear();
+    e.provisioned.insert("s1|newbie|n1".into(), Instant::now() - PROVISION_AGAIN - Duration::from_secs(1));
+    e.handle_content(&me, addr("newbie", "n1"), &prov, 0).await;
+    assert_eq!(e.prov_queue.len(), 1, "a device that still asks after a while is answered again");
 
     // Voice keys: wrong length / out-of-range index ignored; a good one for a call we are in is
     // stored per sender user.
@@ -4984,4 +4998,157 @@ async fn a_channel_name_is_checked_before_a_create_is_sent() {
     }
     // A good name gets as far as the space key (none here), never the name check.
     assert!(matches!(e.create_channel("srv", "general").await, Err(EngineError::Protocol("no space key for server"))));
+}
+
+/// Build 83: who a newcomer may take the skwod's key from besides its owner. Only a member who
+/// signed an approval naming THEM, under the key this device holds for that member's device.
+#[tokio::test]
+async fn only_a_member_who_let_us_in_counts_and_the_owners_key_replaces_theirs() {
+    let mut e = engine("me", "m1");
+    let me = e.local().unwrap();
+    e.pin_owner("s", "host", trust::OwnerSource::Invite);
+    let (bob, mallory, eve) = (SignalStore::generate(), SignalStore::generate(), SignalStore::generate());
+    pin(&mut e, &addr("bob", "b1"), &bob.identity_key());
+    pin(&mut e, &addr("mallory", "x"), &mallory.identity_key());
+    pin(&mut e, &addr("eve", "e1"), &eve.identity_key());
+    pin_fresh(&mut e, "host", "h1");
+    let roster = e.rosters.entry("s".into()).or_default();
+    roster.members.extend(["me".to_string(), "bob".to_string(), "mallory".to_string(), "host".to_string()]);
+    let now = now_ms() as i64;
+
+    let listed = serde_json::json!([
+        approval(&bob, "s", "me", "bob", "b1", now),          // bob let us in
+        approval(&mallory, "s", "carol", "mallory", "x", now), // mallory let someone ELSE in
+        approval(&mallory, "s", "me", "bob", "b1", now),       // signed by the wrong key
+        approval(&bob, "other", "me", "bob", "b1", now),       // (bob's, for another skwod: wrong message)
+        approval(&eve, "s", "me", "eve", "e1", now),           // eve is not in our roster
+        approval(&bob, "s", "me", "bob", "b1", now + 3_600_000), // from the future
+    ]);
+    assert_eq!(e.who_let_us_in("s", "me", &listed), vec!["bob".to_string()]);
+    assert!(e.who_let_us_in("s", "me", &serde_json::json!([listed[1], listed[2], listed[4], listed[5]])).is_empty());
+    // A device of bob's this device does not hold a key for signs nothing we accept.
+    assert!(e.who_let_us_in("s", "me", &serde_json::json!([approval(&bob, "s", "me", "bob", "b9", now)])).is_empty());
+
+    // A key noted as taken from a member gives way to the pinned owner's; nobody else's.
+    let space = |key: u8| Content::SpaceKey { server_id: "s".into(), key: [key; 32] }.encode().unwrap();
+    e.spaces.insert("s".into(), [1; 32]);
+    e.note_key_from_member("s", "bob");
+    assert!(e.key_taken_from_member("s"));
+    e.handle_content(&me, addr("mallory", "x"), &space(2), 0).await;
+    e.handle_content(&me, addr("bob", "b1"), &space(3), 0).await;
+    assert_eq!(e.spaces["s"], [1; 32], "a member cannot replace a key that is held");
+    e.handle_content(&me, addr("host", "h1"), &space(4), 0).await;
+    assert_eq!(e.spaces["s"], [4; 32], "the owner's key replaces the one a member gave");
+    assert!(!e.key_taken_from_member("s"));
+    e.handle_content(&me, addr("host", "h1"), &space(5), 0).await;
+    assert_eq!(e.spaces["s"], [4; 32], "and is then never replaced");
+}
+
+/// December 2026: a sender key comes once. When the roster that decides who may speak could not
+/// be read just then, it is kept and looked at again; a clear "no" still leaves nothing.
+#[tokio::test]
+async fn a_sender_key_is_kept_while_who_may_speak_cannot_be_looked_up() {
+    let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answer = up.clone();
+    let mock = Mock::start(move |_, path| match path {
+        _ if !answer.load(std::sync::atomic::Ordering::SeqCst) => (503, serde_json::json!({})),
+        p if p.ends_with("/member-approvals") => (200, serde_json::json!({ "approvals": [] })),
+        _ => (404, serde_json::json!({})),
+    });
+    let mut bob = engine("bob", "b1");
+    let mut alice = mock.engine("alice", "a1");
+    alice.last_sibling_check = Some(Instant::now());
+    pin(&mut alice, &addr("bob", "b1"), &bob.store.identity_key());
+    alice.channel_servers.insert("c1".into(), "srv".into());
+    alice.rosters.entry("srv".into()).or_default().members.insert("alice".into());
+    let id = bob.ensure_send_key("channel:c1").unwrap();
+    let skdm = bob.store.create_distribution(&bob.local().unwrap(), id).unwrap();
+    let payload = Content::SenderKey { channel_id: "c1".into(), skdm }.encode().unwrap();
+    let local = alice.local().unwrap();
+
+    // The approvals could not be read: not taken, not lost.
+    alice.handle_content(&local, addr("bob", "b1"), &payload, now_ms() as i64).await;
+    assert!(alice.recv_keys.is_empty());
+    assert_eq!(alice.held_inbound.len(), 1, "kept until it can be decided");
+    // Read, and Bob is in.
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    alice.rosters.get_mut("srv").unwrap().members.insert("bob".into());
+    alice.lookup_failed.clear(); // (as the next mailbox pass begins)
+    alice.file_waiting(&local).await;
+    assert!(alice.recv_keys.values().any(|k| k.sender == addr("bob", "b1")) && alice.held_inbound.is_empty());
+    // Read, and Mallory is not: nothing of hers stays.
+    alice.lookup_failed.clear();
+    alice.bots.failed_at.clear(); // (the failed look is seconds old)
+    let mut mallory = engine("mallory", "m1");
+    pin(&mut alice, &addr("mallory", "m1"), &mallory.store.identity_key());
+    let id = mallory.ensure_send_key("channel:c1").unwrap();
+    let skdm = mallory.store.create_distribution(&mallory.local().unwrap(), id).unwrap();
+    let payload = Content::SenderKey { channel_id: "c1".into(), skdm }.encode().unwrap();
+    alice.handle_content(&local, addr("mallory", "m1"), &payload, 5).await;
+    assert!(!alice.recv_keys.values().any(|k| k.sender.user_id == "mallory") && alice.held_inbound.is_empty());
+}
+
+/// December 2026: someone's first key for a channel can arrive after the channel was read past
+/// what they wrote with it: the channel is read once more from when the key was sent.
+#[tokio::test]
+async fn a_first_key_that_comes_late_lists_its_channel_for_one_reread() {
+    let mut alice = engine("alice", "a1");
+    let (mut bob, mut carol) = (engine("bob", "b1"), engine("carol", "c1"));
+    hand_key(&mut bob, &mut alice, "x").await;
+    hand_key(&mut carol, &mut alice, "x").await;
+    assert_eq!(alice.channels_to_reread(), ["x"]);
+    assert!(alice.channel_rewind("x").is_some_and(|at| at > 0), "from a known time");
+    assert_eq!(alice.acct.retry_asked.keys().filter(|k| k.starts_with("held:")).count(), 1, "one entry a channel, however many members");
+    alice.channel_reread("x");
+    assert!(alice.channels_to_reread().is_empty());
+    // A later key of theirs is no first one.
+    bob.send_keys.clear();
+    hand_key(&mut bob, &mut alice, "x").await;
+    assert!(alice.channels_to_reread().is_empty());
+}
+
+/// December 2026: a failed look at the skwod's bots is made again after seconds, not taken for
+/// "no such bot" for half a minute.
+#[tokio::test]
+async fn a_failed_look_at_the_bots_is_not_taken_for_an_answer() {
+    let mock = Mock::start(|_, _| (503, serde_json::json!({})));
+    let mut alice = mock.engine("alice", "a1");
+    assert!(alice.sync_bots("srv", false).await.is_err());
+    assert!(alice.sync_bots("srv", false).await.is_err(), "still not known");
+    let asked = mock.take().len();
+    assert_eq!(asked, 1, "and not asked again at once");
+}
+
+/// December 2026: a key sent while this device did not know its sender was refused, and the
+/// sender counts us as holding it. A row of theirs from after we were let in asks them for it,
+/// once; one from before we were let in asks nobody.
+#[tokio::test]
+async fn a_member_whose_key_never_reached_us_is_asked_for_it_once() {
+    let mut carol = engine("carol", "c1");
+    let row = B64.encode(wire(&mut carol, "c1", "hello"));
+    let at = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(50));
+    let written = at.clone();
+    let mock = Mock::start(move |_, path| match path {
+        p if p.contains("/messages?") => {
+            let t = written.load(std::sync::atomic::Ordering::SeqCst);
+            (200, serde_json::json!({ "messages": [{ "message_id": "m1", "author_id": "carol", "author_device_id": "c1", "ciphertext": row, "created_at": t, "updated_at": t }] }))
+        }
+        _ => (404, serde_json::json!({})),
+    });
+    let mut alice = mock.engine("alice", "a1");
+    alice.last_sibling_check = Some(Instant::now());
+    let mut bob = engine("bob", "b1");
+    hand_key(&mut bob, &mut alice, "c1").await;
+    alice.acct.first_key_at.insert("channel:c1|bob".into(), 100);
+    pin(&mut alice, &addr("carol", "c1"), &carol.store.identity_key());
+    alice.rosters.get_mut("srv").unwrap().members.insert("carol".into());
+
+    let page = alice.channel_page("c1", "alice", PageCursor::Before(i64::MAX)).await.unwrap();
+    assert_eq!((page.messages.len(), page.unreadable), (0, 1), "no placeholder");
+    assert!(alice.key_asked.is_empty(), "from before we were let in");
+    at.store(200, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        alice.channel_page("c1", "alice", PageCursor::Before(i64::MAX)).await.unwrap();
+        assert_eq!(alice.key_asked.keys().collect::<Vec<_>>(), [&("channel:c1".to_string(), addr("carol", "c1"))]);
+    }
 }

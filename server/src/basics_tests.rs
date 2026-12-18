@@ -34,7 +34,7 @@ pub(crate) async fn raw(app: &Router, method: &str, path: &str, token: Option<&s
 }
 
 /// Owner + space + text channel; `members` join through a single-use invite each.
-async fn space(app: &Router, owner: &str, members: &[&str]) -> (String, String) {
+pub(crate) async fn space(app: &Router, owner: &str, members: &[&str]) -> (String, String) {
     let (st, body) = send(app, "POST", "/api/servers", Some(owner), Some(json!({ "name_ciphertext": b64(b"s") }))).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let server_id = body["server_id"].as_str().unwrap().to_string();
@@ -62,7 +62,7 @@ pub(crate) async fn upload(app: &Router, token: &str, bytes: &[u8], download_tok
     id
 }
 
-async fn post(app: &Router, token: &str, channel: &str, extra: Value) -> String {
+pub(crate) async fn post(app: &Router, token: &str, channel: &str, extra: Value) -> String {
     let mut body = json!({ "ciphertext": b64(b"ct") });
     for (k, v) in extra.as_object().unwrap() {
         body[k] = v.clone();
@@ -781,6 +781,13 @@ async fn the_server_cannot_be_told_what_kind_of_message_it_is_carrying() {
         assert_eq!(ev["event"], "message");
         let keys: std::collections::BTreeSet<&str> = ev["payload"].as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, ["author_device_id", "author_id", "channel_id", "ciphertext", "created_at", "message_id", "reply_to_id"].into_iter().collect(), "no field describes the content");
+    }
+    // (The sender's answer does not wait for it.)
+    for _ in 0..200 {
+        if state.waker.pending_len() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(state.waker.pending_len(), 1, "one coalesced wake for the device, whatever was sent");
     let (_, body) = send(&app, "GET", &format!("/api/channels/{channel}/messages"), Some(&bob), None).await;

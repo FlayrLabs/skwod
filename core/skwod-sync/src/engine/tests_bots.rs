@@ -123,6 +123,25 @@ fn a_holder_that_stops_passing_forces_a_rotation() {
 }
 
 #[test]
+fn only_a_bot_gives_out_fresh_keys_and_every_channel_rotates() {
+    let mut s = setup();
+    let scope = format!("channel:{CH}");
+    s.alice.ensure_send_key(&scope).unwrap();
+    // A person's device: nothing changes.
+    s.alice.bot_fresh_keys();
+    assert!(!s.alice.group_key_stale(&scope));
+    s.alice.bots.me = Some(crate::engine::BotSelf { server_id: SRV.into(), bot_id: "alice".into(), creator_id: "bob".into(), creator_device: "b1".into(), creator_identity_key: s.bob.identity_key() });
+    // A device that dropped the key still counts as a holder; the rotation asks no holder list.
+    let devices: BTreeSet<DeviceAddress> = [addr("bob", "b1")].into();
+    s.alice.send_keys.get_mut(&scope).unwrap().holders.extend(devices.clone());
+    assert!(!s.alice.membership_rotation_needed(&scope, &devices));
+    s.alice.bot_fresh_keys();
+    assert!(s.alice.membership_rotation_needed(&scope, &devices));
+    s.alice.create_group_session(&scope).unwrap();
+    assert!(s.alice.send_keys[&scope].holders.is_empty() && !s.alice.group_key_stale(&scope));
+}
+
+#[test]
 fn a_bots_rows_need_send_and_its_key_and_its_reactions_need_react() {
     let s = setup();
     // Send granted, from the approved device: shown.

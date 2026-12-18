@@ -623,6 +623,75 @@ async fn messages_queued_offline_are_delivered_once_each_when_the_network_return
     assert!(phone.cached_message(scope, big).await.is_none(), "a discarded send leaves no ghost row");
 }
 
+/// December 2026: what is queued can be changed and taken back for as long as it has not left,
+/// also after a flush without a network; and an attachment holds up only its own conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_message_can_be_changed_and_taken_back_and_an_attachment_holds_up_only_its_own_conversation() {
+    let Some(mut w) = world().await else { return };
+    let convo = w.phone.open_dm(w.bob.clone()).await.unwrap();
+    let to_bob = vec![w.bob.clone()];
+    let second = w.phone.create_channel(w.server_id.clone(), "second".into()).await.unwrap();
+    w.key_channel(&second).await;
+
+    w.server.stop();
+    let dm = w.phone.queue_dm(convo.clone(), to_bob.clone(), "typo".into(), None, vec![]).await.unwrap();
+    let regretted = w.phone.queue_dm(convo.clone(), to_bob.clone(), "regretted".into(), None, vec![]).await.unwrap();
+    let said = w.phone.queue_channel_message(w.channel.clone(), "said".into(), None, vec![], vec![]).await.unwrap();
+    let unsaid = w.phone.queue_channel_message(w.channel.clone(), "unsaid".into(), None, vec![], vec![]).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(w.phone.flush_outbox().await.sent, 0);
+    }
+    // None of it left this device, however often it was tried: no edit, no deletion to send.
+    w.phone.queue_dm_edit(convo.clone(), to_bob.clone(), dm.clone(), "fixed".into()).await.unwrap();
+    w.phone.queue_dm_delete(convo.clone(), to_bob.clone(), regretted.clone()).await.unwrap();
+    w.phone.queue_channel_edit(w.channel.clone(), said.clone(), "said well".into()).await.unwrap();
+    w.phone.queue_channel_delete(w.channel.clone(), unsaid.clone()).await.unwrap();
+    let left: Vec<String> = w.phone.pending_sends(None).await.into_iter().map(|p| p.kind).collect();
+    assert_eq!(left, ["send", "send"], "the two that are left, as they are now");
+    assert!(w.phone.cached_message(format!("dm:{convo}"), regretted.clone()).await.is_none());
+
+    // A photo queued FIRST, then a word in another channel: the word does not wait for it.
+    w.server.start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("photo.bin");
+    std::fs::write(&source, vec![7u8; 3_000_000]).unwrap();
+    let up = w.phone.prepare_upload(source.to_string_lossy().into(), dir.path().join("work").to_string_lossy().into(), false).await.unwrap();
+    let body = format!("\u{2}skwod/attach|{{\"blobId\":\"{}\"}}", up.placeholder_blob_id);
+    let photo = w.phone.queue_channel_message(second.clone(), body, None, vec![], vec![up.upload_id.clone()]).await.unwrap();
+    let behind = w.phone.queue_channel_message(second.clone(), "behind the photo".into(), None, vec![], vec![]).await.unwrap();
+    let word = w.phone.queue_channel_message(w.channel.clone(), "a word".into(), None, vec![], vec![]).await.unwrap();
+    let r = w.phone.flush_outbox().await;
+    assert_eq!((r.sent, r.pending, r.failed), (5, 0, 0), "{r:?}");
+    let here = chat(&w.bobs, &w.channel, &w.bob).await;
+    let there = chat(&w.bobs, &second, &w.bob).await;
+    let at = |rows: &[Message], id: &str| rows.iter().find(|m| m.message_id == id).unwrap_or_else(|| panic!("{id} arrived")).created_at;
+    assert!(at(&here, &word) < at(&there, &photo), "the word went first");
+    assert!(at(&there, &photo) < at(&there, &behind), "its own conversation keeps its order");
+    assert_eq!(here.iter().find(|m| m.message_id == said).map(|m| (m.content.clone(), m.is_edited)), Some((Some("said well".into()), false)));
+    assert!(here.iter().all(|m| m.message_id != unsaid));
+    w.bobs.sync_dms().await.unwrap();
+    assert_eq!(dm_texts(&w.bobs, &convo).await, ["fixed"]);
+
+    // Uploaded, then swept by the host before its message got there: it goes up again.
+    let source = dir.path().join("second.bin");
+    std::fs::write(&source, vec![3u8; 90_000]).unwrap();
+    let up = w.phone.prepare_upload(source.to_string_lossy().into(), dir.path().join("work").to_string_lossy().into(), false).await.unwrap();
+    w.phone.resume_uploads().await;
+    let blob = w.phone.pending_uploads().await.into_iter().find(|p| p.upload_id == up.upload_id).and_then(|p| p.blob_id).expect("uploaded");
+    let swept = reqwest::Client::new().delete(format!("{}/api/blobs/{blob}", w.server.base)).bearer_auth(&w.alice_token).send().await.unwrap();
+    assert!(swept.status().is_success());
+    let body = format!("\u{2}skwod/attach|{{\"blobId\":\"{}\"}}", up.placeholder_blob_id);
+    let again = w.phone.queue_channel_message(second.clone(), body, None, vec![], vec![up.upload_id.clone()]).await.unwrap();
+    for _ in 0..60 {
+        if w.phone.flush_outbox().await.pending == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let row = chat(&w.bobs, &second, &w.bob).await.into_iter().find(|m| m.message_id == again).expect("sent in the end");
+    assert!(!row.content.unwrap().contains(&blob), "with the attachment's new id");
+}
+
 // ---- 3. DM parity ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1163,18 +1232,20 @@ async fn a_large_attachment_is_streamed_and_its_upload_resumes_after_a_restart()
     w.server.start().await;
     assert_eq!(w.phone.upload_some(&up.upload_id, 2).await.unwrap(), None, "interrupted part-way");
     let progress = w.phone.pending_uploads().await;
-    assert_eq!((progress[0].sent, progress[0].done), (2 * 1024 * 1024, false));
+    // (How big a chunk is follows the connection.)
+    let at = progress[0].sent;
+    assert!(at > 0 && at <= 2 * 1024 * 1024 && !progress[0].done, "{at}");
     let blob_id = progress[0].blob_id.clone().expect("the blob exists on the server");
     let http = reqwest::Client::new();
     let offset = |r: &reqwest::Response| r.headers()["upload-offset"].to_str().unwrap().parse::<u64>().unwrap();
     let r = http.get(format!("{}/api/blobs/{blob_id}/offset", w.server.base)).bearer_auth(&w.alice_token).send().await.unwrap();
-    assert_eq!(offset(&r), 2 * 1024 * 1024);
+    assert_eq!(offset(&r), at);
 
     // A chunk whose answer was lost: the server is AHEAD of what the device recorded. (Sent
     // here behind the client's back.)
-    let third = sealed[2 * 1024 * 1024..3 * 1024 * 1024].to_vec();
-    let r = http.patch(format!("{}/api/blobs/{blob_id}", w.server.base)).bearer_auth(&w.alice_token).header("upload-offset", 2 * 1024 * 1024).body(third).send().await.unwrap();
-    assert_eq!(offset(&r), 3 * 1024 * 1024);
+    let third = sealed[at as usize..at as usize + 1024 * 1024].to_vec();
+    let r = http.patch(format!("{}/api/blobs/{blob_id}", w.server.base)).bearer_auth(&w.alice_token).header("upload-offset", at).body(third).send().await.unwrap();
+    assert_eq!(offset(&r), at + 1024 * 1024);
 
     // Restart: a new client on the same cache knows the upload and the queued message.
     let phone = SkwodClient::new(w.server.base.clone(), w.alice_token.clone());
@@ -1475,4 +1546,77 @@ async fn a_server_that_returns_a_hostile_blob_id_fails_the_send_and_cannot_alter
         client.release_upload(up.upload_id.clone(), true).await;
         assert!(seen.lock().unwrap().iter().all(|l| !l.starts_with("DELETE")), "{hostile:?}");
     }
+}
+
+/// In front of the host: passes everything on, but answers 503 to the channel page numbered
+/// `fail` (1 = the first one asked for "before" a time) once.
+fn flaky_front(to: u16, fail: usize) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (Ok(mut stream), pages) = (stream, pages.clone()) else { continue };
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).to_string();
+                let length = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = stream.read_exact(&mut body);
+                if text.lines().next().is_some_and(|l| l.contains("/messages?") && l.contains("before=")) && pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == fail {
+                    let _ = stream.write_all(b"HTTP/1.1 503 X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+                    return;
+                }
+                let Ok(mut host) = std::net::TcpStream::connect(("127.0.0.1", to)) else { return };
+                let head: String = text.trim_end().lines().filter(|l| !l.to_ascii_lowercase().starts_with("connection:")).map(|l| format!("{l}\r\n")).collect();
+                let _ = host.write_all(format!("{head}connection: close\r\n\r\n").as_bytes());
+                let _ = host.write_all(&body);
+                let _ = std::io::copy(&mut host, &mut stream);
+            });
+        }
+    });
+    base
+}
+
+/// December 2026: the first read of a channel stops half way (the connection goes). What was
+/// read stays, and the next read goes on from there: nothing in between is missing for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_read_cut_short_loses_nothing_and_goes_on_where_it_stopped() {
+    let Some(w) = world().await else { return };
+    // Mostly moves of a game, so that one page does not hold enough to show.
+    let mut said = Vec::new();
+    for n in 0..230 {
+        let text = if n % 4 == 0 { format!("word {n}") } else { format!("\u{2}skwod/game|{n}") };
+        if n % 4 == 0 {
+            said.push(text.clone());
+        }
+        w.bobs.queue_channel_message(w.channel.clone(), text, None, vec![], vec![]).await.unwrap();
+    }
+    for _ in 0..600 {
+        w.bobs.flush_outbox().await;
+        if w.bobs.pending_sends(None).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(w.bobs.pending_sends(None).await.is_empty(), "all of it is on the host");
+
+    // Carol's phone reads it for the first time, over a connection that drops one answer.
+    let carol_token = ApiClient::new(&w.server.base).login("carol", "password123").await.unwrap().token;
+    let pinned = skwod_core::fetch_server_identity(w.server.base.clone()).await.unwrap().server_public;
+    let carols = SkwodClient::new(flaky_front(w.server.port, 2), carol_token);
+    let file = w.caches.path().join("carol.sqlite3").to_string_lossy().to_string();
+    w.carols.cache_lease().detach();
+    carols.attach_cache(file, key('e')).await.unwrap();
+    carols.set_pinned_server_key(pinned).await.unwrap();
+    let scope = format!("channel:{}", w.channel);
+    assert!(carols.fetch_channel_messages(w.channel.clone(), w.carol.clone()).await.is_err(), "cut short");
+    let first = texts(&carols.history(scope.clone()).await);
+    assert!(!first.is_empty() && first.len() < said.len(), "what was read is there: {}", first.len());
+    assert_eq!(texts(&chat(&carols, &w.channel, &w.carol).await), said, "and the rest follows, in order");
 }

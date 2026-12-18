@@ -393,8 +393,9 @@ skwod** (Android: **Create**).
    **Waiting to join**) and approve them (**✓** or **Let in**). Their app sets itself up on its
    own.
 
-Invites last 7 days, and you can **Revoke** any of them from **Active invites**. The admin page's
-**New invite** button also makes a friend invite (needs approval), once you have created a skwod.
+Invites last 7 days, and you can **Revoke** any of them from **Active invites**. The admin
+page also shows one friend invite link (needs approval) once you have created a skwod: send that
+same link to everyone. Its **Reset link** button replaces it, and the old link stops working.
 
 The admin page isn't needed day to day. Everything else happens in the app.
 
@@ -952,7 +953,7 @@ What the log holds about getting in: every start writes a new one-time admin tok
 owns the server, a start that serves (after you pressed **Start server** once) also writes the
 server's link, as `Invite:` and `App link:` lines. Once the server has an owner, builds newer than 55
 write no link at all, only *"This server has an owner, so no invite link is printed here"*: invites
-are made in the app, or with **New invite** on the admin page. **Build 55 and older** still write
+are made in the app, or you send the invite link shown on the admin page. **Build 55 and older** still write
 `Invite:` and `App link:` lines on every start: delete those lines too before you share a log.
 They don't let anyone make an account, but they are your server's address, and with **Find on
 local network** on they also carry a key meant only for members.

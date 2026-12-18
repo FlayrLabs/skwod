@@ -116,6 +116,29 @@ pub(super) struct Ledger {
     /// Checkpoint sends that failed in a row, and when to try again.
     pub fails: u8,
     pub retry_at: i64,
+    /// How many of `pending` (its first ones) a checkpoint already went out with, unanswered:
+    /// the server may have stored it, and readers then hold it. The next try names exactly the
+    /// same entries — one more under the same sequence number would read as a broken chain,
+    /// i.e. as tampering, on every reader's screen. Stored after the ledger's own bytes
+    /// ([`ledger_bytes`]), where an earlier build ignores it.
+    #[serde(skip)]
+    pub sent: u8,
+}
+
+/// A ledger's row: the ledger, then one byte more when a checkpoint of it is unanswered.
+fn ledger_bytes(l: &Ledger) -> Vec<u8> {
+    let mut out = row_bytes(l);
+    if l.sent > 0 {
+        out.push(l.sent);
+    }
+    out
+}
+
+fn ledger_value(bytes: &[u8]) -> Option<Ledger> {
+    let body = bytes.strip_prefix(ROW_MAGIC.as_slice())?.strip_prefix(&[ROW_V1])?;
+    let (mut l, rest) = postcard::take_from_bytes::<Ledger>(body).ok()?;
+    l.sent = rest.first().copied().unwrap_or(0);
+    Some(l)
 }
 
 /// The checkpoint as it travels (postcard, after the version byte).
@@ -366,7 +389,7 @@ impl ChainPersist {
             return false;
         }
         match (kind, parts.as_slice()) {
-            ('o', [c]) => row_value(bytes).map(|l| self.own.insert(c.to_string(), l)).is_some(),
+            ('o', [c]) => ledger_value(bytes).map(|l| self.own.insert(c.to_string(), l)).is_some(),
             ('v', [c, a]) => row_value(bytes).map(|v| self.views.insert(format!("{c}|{a}"), v)).is_some(),
             ('s', [c, r, a]) => row_value::<Seen>(bytes).map(|x| self.seen.entry(c.to_string()).or_default().insert(format!("{r}|{a}"), x)).is_some(),
             ('f', [c]) => row_value::<(Vec<String>, Vec<String>)>(bytes)
@@ -387,7 +410,7 @@ impl ChainPersist {
     pub(super) fn row(&self, key: &str) -> Option<Vec<u8>> {
         let (kind, parts) = key_parts(key)?;
         match (kind, parts.as_slice()) {
-            ('o', [c]) => self.own.get(*c).map(row_bytes),
+            ('o', [c]) => self.own.get(*c).map(ledger_bytes),
             ('v', [c, a]) => self.views.get(&format!("{c}|{a}")).map(row_bytes),
             ('s', [c, r, a]) => self.seen.get(*c)?.get(&format!("{r}|{a}")).map(row_bytes),
             ('f', [c]) => {
@@ -811,7 +834,8 @@ impl Engine {
             ledger.pending_since = now_ms() as i64;
         }
         if ledger.pending.len() >= MAX_PENDING {
-            ledger.pending.remove(0);
+            // (Never one a checkpoint already went out with: see `Ledger::sent`.)
+            ledger.pending.remove(ledger.sent as usize);
         }
         let dist = *dist.as_bytes();
         ledger.pending.push(Entry { op: Op::Attempt, message_id: message_id.to_string(), body_hash: Sha256::digest(plaintext).into(), dist, iteration });
@@ -845,7 +869,7 @@ impl Engine {
         }
         let local = self.local().ok()?;
         let secret = PqSecret::from_seed(self.pq.id.seed?);
-        let entries: Vec<Entry> = ledger.pending.iter().take(MAX_ENTRIES).cloned().collect();
+        let entries: Vec<Entry> = ledger.pending.iter().take(if ledger.sent > 0 { ledger.sent as usize } else { MAX_ENTRIES }).cloned().collect();
         let seq_from = ledger.seq + 1;
         let chain = chain_id(&local.device_id, ledger.incarnation);
         let head = fold(channel_id, &chain, seq_from, ledger.head, &entries);
@@ -855,7 +879,7 @@ impl Engine {
         let mut bytes = vec![WIRE_V1];
         bytes.extend(postcard::to_stdvec(&wire).ok()?);
         let rest = ledger.pending[entries.len()..].to_vec();
-        let next = Ledger { incarnation: ledger.incarnation, seq: seq_to, head, pending_since: if rest.is_empty() { 0 } else { ledger.pending_since }, pending: rest, fails: 0, retry_at: 0 };
+        let next = Ledger { incarnation: ledger.incarnation, seq: seq_to, head, pending_since: if rest.is_empty() { 0 } else { ledger.pending_since }, pending: rest, fails: 0, retry_at: 0, sent: 0 };
         Some((format!("{CHECKPOINT_PREFIX}{}", B64.encode(bytes)), next))
     }
 
@@ -863,6 +887,12 @@ impl Engine {
     /// [`MAX_SEND_FAILS`] in a row the ledger is dropped.
     pub(super) async fn cc_send_due(&mut self, channel_id: &str, force: bool) {
         let Some((text, next)) = self.cc_checkpoint_due(channel_id, force) else { return };
+        // On record before it leaves (it is saved with the ratchets, ahead of the request): a
+        // crash or a lost answer must not have the next one name other entries.
+        if let Some(l) = self.cc.p.own.get_mut(channel_id) {
+            l.sent = (l.pending.len() - next.pending.len()) as u8;
+            self.cc.touch_own(channel_id);
+        }
         let id = skwod_crypto::new_distribution_id().to_string();
         let sent = Box::pin(self.send_channel_message_as(channel_id, &id, &text, None, &[])).await.is_ok();
         // Entries sealed while it was on the wire (none: the engine is held) stay pending.

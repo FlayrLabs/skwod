@@ -112,6 +112,8 @@ mod channel_access_tests;
 mod dm_calls_tests;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(test)]
+mod everyday_tests;
 
 use clap::{Parser, Subcommand};
 use sqlx::any::AnyPoolOptions;
@@ -483,7 +485,7 @@ fn startup_lines(fresh_code: Option<&str>, owner_claimed: bool, invite: Option<&
         lines.push("(stored only as a hash — save it now)".to_string());
     }
     if owner_claimed {
-        lines.push("[skwod] Running. This server has an owner, so no invite link is printed here: make invites in the Skwod app, or with New invite on the admin page.".to_string());
+        lines.push("[skwod] Running. This server has an owner, so no invite link is printed here: make invites in the Skwod app, or send the invite link shown on the admin page.".to_string());
         return lines;
     }
     if let Some(link) = invite {

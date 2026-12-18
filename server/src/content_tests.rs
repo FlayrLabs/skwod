@@ -164,6 +164,54 @@ async fn a_cleared_channel_says_so_on_every_later_page() {
     assert!(rows(&app, &bob, &channel).await["cleared_at"].as_i64().unwrap() > cleared_at);
 }
 
+/// "Clear everything" while people write and edit: nobody gets a server error (on PostgreSQL the
+/// two took their rows in opposite orders and could wait for each other), and no message that
+/// outlives the clear is dated before it — members' devices drop what is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clearing_a_server_while_people_write_fails_nobody_and_leaves_nothing_older() {
+    let state = crate::tests::test_state_concurrent().await;
+    let app = crate::api::router(state.clone());
+    let (_, alice) = signup(&app, "alice").await;
+    let (_, bob) = signup(&app, "bobby").await;
+    let (server_id, channel) = space(&app, &alice, &[&bob]).await;
+    let path = format!("/api/channels/{channel}/messages");
+    for round in 0..8 {
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let (st, sent) = send(&app, "POST", &path, Some(&bob), Some(json!({ "ciphertext": b64(b"x") }))).await;
+            assert_eq!(st, StatusCode::OK, "{sent}");
+            ids.push(sent["message_id"].as_str().unwrap().to_string());
+        }
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(7));
+        let go = |method: &'static str, path: String, token: &str, body: Value| {
+            let (app, gate, token) = (app.clone(), gate.clone(), token.to_string());
+            tokio::spawn(async move {
+                gate.wait().await;
+                send(&app, method, &path, Some(&token), Some(body)).await
+            })
+        };
+        let clear = go("POST", format!("/api/servers/{server_id}/clear"), &alice, json!({}));
+        let edits: Vec<_> = ids.iter().map(|id| go("PATCH", format!("/api/messages/{id}"), &bob, json!({ "ciphertext": b64(b"y") }))).collect();
+        let sends: Vec<_> = (0..3).map(|_| go("POST", path.clone(), &bob, json!({ "ciphertext": b64(b"z") }))).collect();
+        let (st, body) = clear.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "round {round}: clear: {body}");
+        for e in edits {
+            let (st, body) = e.await.unwrap();
+            assert!(st == StatusCode::OK || st == StatusCode::NOT_FOUND, "round {round}: edit: {st} {body}");
+        }
+        for s in sends {
+            let (st, body) = s.await.unwrap();
+            assert_eq!(st, StatusCode::OK, "round {round}: send: {body}");
+        }
+        let older: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages m JOIN channels c ON c.id = m.channel_id WHERE c.server_id = $1 AND m.created_at <= c.cleared_at")
+            .bind(&server_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(older, 0, "round {round}: a message older than the clear outlived it");
+    }
+}
+
 /// Builds 41/42 send a channel message without an id. They get a 426 whose body is the sentence
 /// they show, their mailbox poll (the request their sync loop alerts on) answers the same from
 /// then on, and the device is let back in the moment it has been updated.

@@ -258,6 +258,16 @@ fn channel_chain_confirms_only_unbroken_signed_runs() {
     assert!(!v.push(ch, dist, 0, &CHAIN_START, b"x"));
     assert!(v.push(ch, dist, 1, &CHAIN_START, b"x"));
     assert!(!v.push(ch, dist, 1, &CHAIN_START, b"x"));
+    // Once a checkpoint confirmed up to 2, a forged message 1 is not taken (its link is gone,
+    // and it would read as confirmed).
+    let mut c = ChainView::default();
+    assert!(c.push(ch, dist, 1, &CHAIN_START, b"one"));
+    let h1 = chain_next(ch, dist, 1, &CHAIN_START, b"one");
+    assert!(c.push(ch, dist, 2, &h1, b"two"));
+    c.confirmed = 2;
+    c.heads.retain(|s, _| *s >= 2);
+    assert!(!c.push(ch, dist, 1, &CHAIN_START, b"forged"));
+    assert!(!c.push(ch, dist, 2, &h1, b"forged"));
 }
 
 #[test]

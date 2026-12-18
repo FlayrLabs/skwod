@@ -40,6 +40,9 @@ pub const MESSAGE_BODY_LIMIT: usize = 512 * 1024;
 pub const SMALL_BODY_LIMIT: usize = 64 * 1024;
 
 const RECOUNT_AFTER_MS: i64 = 60 * 60 * 1000;
+/// …but one that would refuse a message is counted again if it is older than this: the account
+/// may have deleted messages, as the refusal tells it to.
+const RECOUNT_WHEN_FULL_MS: i64 = 60 * 1000;
 const FULL: &str = "this server is almost out of disk space, so it is not accepting new messages right now";
 const OVER_QUOTA: &str = "you have used all of your message storage on this server; delete some messages, or ask the host for more";
 
@@ -89,7 +92,14 @@ pub(crate) async fn charge(state: &AppState, user_id: &str, bytes: usize) -> Res
         Some(entry) => entry,
         None => (stored_bytes(state, user_id).await?, now),
     };
-    let after = used.saturating_add(bytes as i64);
+    let mut at = at;
+    let mut after = used.saturating_add(bytes as i64);
+    if after > quota && now - at >= RECOUNT_WHEN_FULL_MS {
+        let used = stored_bytes(state, user_id).await?;
+        at = now;
+        after = used.saturating_add(bytes as i64);
+        state.usage.0.lock().expect("usage lock").insert(user_id.to_string(), (used, at));
+    }
     if after > quota {
         return Err(ApiError::PayloadTooLarge(OVER_QUOTA));
     }

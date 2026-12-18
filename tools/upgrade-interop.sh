@@ -19,8 +19,12 @@ work="$(mktemp -d)"
 old_tree="$work/old"
 target="${CARGO_TARGET_DIR:-$work/target}"
 cleanup() {
+  local code=$?
   [[ -n "${server_pid:-}" ]] && kill "$server_pid" 2>/dev/null || true
   if [[ -z "${KEEP_OLD_TREE:-}" ]]; then git -C "$repo" worktree remove --force "$old_tree" >/dev/null 2>&1 || true; fi
+  # Gigabytes of build output; kept (with the server's log) only after a failure, or when asked.
+  if [[ $code -eq 0 && -z "${KEEP_OLD_TREE:-}" ]]; then rm -rf "$work"; fi
+  return "$code"
 }
 trap cleanup EXIT
 

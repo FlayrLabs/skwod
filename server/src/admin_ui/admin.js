@@ -65,7 +65,7 @@ function render(st) {
     ? (st.invites_full === 1 ? "One invite has " : st.invites_full + " invites each have ") + st.invite_waiting_cap +
       " people waiting to be let in, so nobody else can join with it. Open the Skwod app to approve them, or reset the link and share the new one."
     : "";
-  problem(st.problem || full);
+  problem(actionError || st.problem || full);
   if (st.phase !== "running") { show("stopped"); $("start").disabled = st.phase === "starting" || busy; return; }
   show("running");
   $("members").textContent = st.members;
@@ -99,18 +99,25 @@ function render(st) {
   }
 }
 
+// The last status request got no answer.
+let away = false;
+
 async function refresh() {
   const r = await api("GET", "/admin/api/status").catch(() => null);
-  if (!r) { problem("Cannot reach the server."); return; }
+  if (!r) { away = true; problem("Cannot reach the server."); return; }
+  if (away) { away = false; problem(""); }
   if (r.status === 401) { show("login"); $("state").textContent = "Locked"; $("logout").hidden = true; return; }
   if (r.ok) render(r.data);
 }
 
+// Why the last button press did not work: shown until the next one.
+let actionError = "";
+
 async function act(button, path) {
-  busy = true; button.disabled = true;
+  busy = true; button.disabled = true; actionError = "";
   const r = await api("POST", path).catch(() => null);
   busy = false; button.disabled = false;
-  if (!r || !r.ok) problem((r && r.data && r.data.error) || "That did not work. Try again.");
+  if (!r || !r.ok) actionError = (r && r.data && r.data.error) || "That did not work. Try again.";
   await refresh();
 }
 
@@ -121,7 +128,13 @@ async function signIn(token) {
   return false;
 }
 
-$("login-form").addEventListener("submit", async (e) => { e.preventDefault(); if (await signIn($("token").value)) $("token").value = ""; });
+$("login-form").addEventListener("submit", async (e) => { e.preventDefault(); 
+  // (After wrong tries the server takes its time to answer.)
+  const button = $("login-form").querySelector("button");
+  if (button) button.disabled = true;
+  if (await signIn($("token").value)) $("token").value = "";
+  if (button) button.disabled = false;
+});
 $("start").addEventListener("click", () => act($("start"), "/admin/api/start"));
 $("restart").addEventListener("click", () => act($("restart"), "/admin/api/restart"));
 $("new-invite").addEventListener("click", () => {
@@ -133,10 +146,10 @@ $("invite-off").addEventListener("click", () => {
 });
 $("stop").addEventListener("click", () => { if (confirm("Stop the server? Everyone will be disconnected until you start it again.")) act($("stop"), "/admin/api/stop"); });
 $("lan").addEventListener("change", async () => {
-  busy = true; $("lan").disabled = true;
+  busy = true; $("lan").disabled = true; actionError = "";
   const r = await api("POST", "/admin/api/local-discovery", { enabled: $("lan").checked }).catch(() => null);
   busy = false;
-  if (!r || !r.ok) problem((r && r.data && r.data.error) || "That did not work. Try again.");
+  if (!r || !r.ok) actionError = (r && r.data && r.data.error) || "That did not work. Try again.";
   await refresh();
 });
 $("logout").addEventListener("click", async (e) => { e.preventDefault(); await api("POST", "/admin/api/logout"); await refresh(); });

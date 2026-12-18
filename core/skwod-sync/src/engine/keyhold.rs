@@ -180,6 +180,8 @@ impl Engine {
         self.held_inbound
             .iter()
             .filter(|h| h.sender.user_id == user && now - h.received_at <= MAX_HELD_AGE_MS)
+            // (From a device already trusted: only waiting to be filed, not for a decision.)
+            .filter(|h| !self.contact_device_trusted(&h.sender))
             .filter(|h| Content::decode(&h.plaintext).is_some_and(|c| is_visible(&c)))
             .count() as u32
     }
@@ -288,6 +290,40 @@ impl Engine {
         self.held_inbound = rest;
         mine.sort_by_key(|h| h.received_at);
         // (Read before any session was known for them: they arrived on none.)
+        self.spq.arrived_on = None;
+        for h in mine {
+            self.handle_content(local, h.sender, &h.plaintext, h.received_at).await;
+        }
+    }
+
+    /// Keep a message from a device this one ACCEPTS whose conversation could not be looked up.
+    /// It shares the held queue (persisted, bounded, aged out) but is no key change: nobody is
+    /// told or asked anything.
+    pub(super) fn keep_to_file(&mut self, sender: DeviceAddress, plaintext: &[u8], received_at: i64) {
+        let of_user = self.held_inbound.iter().filter(|h| h.sender.user_id == sender.user_id).count();
+        if !self.accepts_device(&sender)
+            || plaintext.len() > super::trust::MAX_HELD_BYTES_PER_USER
+            || of_user >= super::trust::MAX_HELD_PER_USER
+            || self.held_inbound.len() >= super::trust::MAX_HELD_INBOUND
+            || self.held_inbound.iter().any(|h| h.sender == sender && h.plaintext == plaintext)
+        {
+            return;
+        }
+        self.held_inbound.push(super::trust::HeldInbound { sender, plaintext: plaintext.to_vec(), received_at: received_at.min(now_ms() as i64) });
+        self.bound_held_bytes();
+    }
+
+    /// File what [`Self::keep_to_file`] kept, oldest first. What still cannot be looked up is
+    /// kept again.
+    pub(super) async fn file_waiting(&mut self, local: &DeviceAddress) {
+        let waiting: Vec<bool> = self.held_inbound.iter().map(|h| self.accepts_device(&h.sender)).collect();
+        if !waiting.contains(&true) {
+            return;
+        }
+        self.prune_held();
+        let (mut mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_inbound).into_iter().partition(|h| self.accepts_device(&h.sender));
+        self.held_inbound = rest;
+        mine.sort_by_key(|h| h.received_at);
         self.spq.arrived_on = None;
         for h in mine {
             self.handle_content(local, h.sender, &h.plaintext, h.received_at).await;

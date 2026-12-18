@@ -327,6 +327,13 @@ async fn kick_removes_the_participant_from_livekit_and_room_tokens_are_short_liv
     // Kick → LiveKit is told to drop that identity from this server's room.
     let (status, _) = send(&w.app, "DELETE", &format!("/api/servers/{server_id}/members/{member_id}"), Some(&owner), None).await;
     assert_eq!(status, axum::http::StatusCode::OK);
+    // (In the background: the moderator does not wait for the call server.)
+    for _ in 0..100 {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let calls = calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1, json!({ "room": format!("skwod-{voice}"), "identity": member_id }));

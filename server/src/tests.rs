@@ -1080,7 +1080,7 @@ mod keydir {
         // Rate limit on writes (per device).
         bind_as(&app, &token, &second, &user_id, &second_dev).await;
         let mut refused = false;
-        for _ in 0..30 {
+        for _ in 0..crate::keydir::SIBLING_READS_WRITES_PER_HOUR + 5 {
             let (path, body) = put(&second_dev, &[6u8; 64]);
             if send(&app, "PUT", &path, Some(&token), Some(body)).await.0 == StatusCode::TOO_MANY_REQUESTS {
                 refused = true;
@@ -3655,6 +3655,12 @@ mod push {
         let state = crate::state::AppState::new(db.clone(), std::env::temp_dir());
         let recipients = crate::push::channel_recipients(&state, &channel_id).await.unwrap();
         assert!(recipients.contains(&owner_id) && recipients.contains(&member_id));
+        // What a message really asks: the same people, as both have something to wake.
+        let mut woken = crate::push::channel_wake_recipients(&state, &channel_id).await.unwrap();
+        let mut all = recipients.clone();
+        woken.sort();
+        all.sort();
+        assert_eq!(woken, all);
         let wakeups = crate::push::build_wakeups(&state, &format!("channel:{channel_id}"), "msg-1", &owner_id, &recipients)
             .await
             .unwrap();
@@ -3687,6 +3693,11 @@ mod push {
         assert!(status.is_success(), "{body}");
         let readers = crate::push::channel_recipients(&state, &channel_id).await.unwrap();
         assert!(readers.contains(&owner_id) && !readers.contains(&member_id), "{readers:?}");
+        let woken = crate::push::channel_wake_recipients(&state, &channel_id).await.unwrap();
+        assert!(woken.contains(&owner_id) && !woken.contains(&member_id), "{woken:?}");
+        // A member with nothing to wake is not asked about at all.
+        sqlx::query(&crate::tests::pg("DELETE FROM push_tokens WHERE user_id = $1")).bind(&owner_id).execute(&state.db).await.unwrap();
+        assert!(crate::push::channel_wake_recipients(&state, &channel_id).await.unwrap().is_empty());
     }
 }
 

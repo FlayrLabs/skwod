@@ -432,8 +432,15 @@ pub async fn backup(data: &Path, out: &Path, passphrase: &str, owner_login: Opti
         for rel in files {
             let Some(name) = rel.to_str().map(|s| s.replace('\\', "/")) else { continue };
             let path = data.join(&rel);
-            let len = std::fs::metadata(&path)?.len();
-            put_entry(&mut sealer, &name, len, File::open(&path)?)?;
+            // Deleted since the list was made (the server is running): no reason to give up the
+            // whole backup.
+            let source = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let len = source.metadata()?.len();
+            put_entry(&mut sealer, &name, len, source)?;
             summary.files += 1;
             summary.bytes += len;
         }
@@ -616,6 +623,7 @@ pub async fn restore(file: &Path, data: &Path, passphrase: &str, replace: bool) 
         }
         // SQLite may have left `-wal`/`-shm` beside the database while checking it.
         make_private(&scratch)?;
+        let mut replaced = None;
         if data.exists() {
             let empty = std::fs::read_dir(data)?.next().is_none();
             if empty {
@@ -623,10 +631,18 @@ pub async fn restore(file: &Path, data: &Path, passphrase: &str, replace: bool) 
             } else {
                 let mut aside = data.as_os_str().to_owned();
                 aside.push(format!(".replaced-{stamp}"));
-                std::fs::rename(data, PathBuf::from(aside))?;
+                let aside = PathBuf::from(aside);
+                std::fs::rename(data, &aside)?;
+                replaced = Some(aside);
             }
         }
-        std::fs::rename(&scratch, data)?;
+        if let Err(e) = std::fs::rename(&scratch, data) {
+            // What was there goes back, rather than leaving the server with nothing.
+            if let Some(aside) = replaced {
+                let _ = std::fs::rename(aside, data);
+            }
+            return Err(e.into());
+        }
         Ok(summary)
     }
     .await;
@@ -664,8 +680,13 @@ async fn after_restore(restored: &Path, previous: Option<&Path>, now: i64) -> Re
     let pool = sqlite_one(restored, false).await?;
     // Tables are named one by one and each statement stands alone: a backup from an older
     // build does not have all of them yet.
+    // Any other failure ends the restore: sessions that were revoked must not come back unnoticed.
     for sql in AFTER_RESTORE_DELETES {
-        let _ = sqlx::query(sql).execute(&pool).await;
+        match sqlx::query(sql).execute(&pool).await {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("no such table") => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let _ = sqlx::query("INSERT INTO instance_secrets (name, value, created_at) VALUES ('restored_at', ?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value, created_at = excluded.created_at")
         .bind(now.to_string().into_bytes())
@@ -951,7 +972,13 @@ pub async fn copy_before_migrating(data: &Path, known: &[i64]) -> Result<Option<
         return Ok(None);
     }
     let pool = sqlite_one(&db, false).await?;
-    let done: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1").fetch_all(&pool).await.unwrap_or_default();
+    // Only a database that has no such table yet has nothing to lose; a record that cannot be
+    // read is no reason to migrate without the copy.
+    let done: Vec<i64> = match sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1").fetch_all(&pool).await {
+        Ok(v) => v,
+        Err(e) if e.to_string().contains("no such table") => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
     pool.close().await;
     let Some(applied) = done.iter().copied().max() else { return Ok(None) };
     if known.iter().all(|v| done.contains(v)) {

@@ -12,7 +12,7 @@ full-source tree; the apps' build notes are in `apps/README.md` there.)
 Two words in the apps: a **server** is the hosted instance you sign in to, and a **skwod** is a
 group on a server with its own channels, roles and members. One server can host several skwods.
 
-There is no central Skwod service. Someone in the group presses **Start server** on a Mac, a home
+No central Skwod server holds your chats. Someone in the group presses **Start server** on a Mac, a home
 server or a VPS and sends the others an invite link. The server stores ciphertext, public keys and
 routing metadata; it cannot read a message, and neither can whoever runs it.
 

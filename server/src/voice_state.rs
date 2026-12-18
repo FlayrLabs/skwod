@@ -249,20 +249,37 @@ pub(crate) async fn apply_listing(state: &AppState, listing: Listing) -> bool {
             continue;
         }
         let Some(channel_id) = room.strip_prefix(ROOM_PREFIX) else { continue };
-        let server_id: Option<String> = sqlx::query_scalar("SELECT server_id FROM channels WHERE id = $1 AND type = 'voice'")
+        let server_id: Option<String> = match sqlx::query_scalar("SELECT server_id FROM channels WHERE id = $1 AND type = 'voice'")
             .bind(channel_id)
             .fetch_optional(&state.db)
             .await
-            .ok()
-            .flatten();
+        {
+            Ok(found) => found,
+            Err(_) => {
+                // Could not tell (as for a direct call above): keep what was listed, decide at
+                // the next look. Read as "no such channel" it emptied a live call's roster.
+                seen.insert(channel_id.to_string());
+                continue;
+            }
+        };
         let Some(server_id) = server_id else { continue };
         seen.insert(channel_id.to_string());
         let mut members = Vec::new();
+        let mut unsure = false;
         for p in participants.iter().take(MAX_LISTED * 2) {
             let Some(m) = parse_participant(p) else { continue };
-            if is_member(state, &server_id, &m.user_id).await {
-                members.push(m);
+            match is_member(state, &server_id, &m.user_id).await {
+                Ok(true) => members.push(m),
+                Ok(false) => {}
+                Err(_) => {
+                    unsure = true;
+                    break;
+                }
             }
+        }
+        // Membership could not be read for someone: the roster stays as it was this time.
+        if unsure {
+            continue;
         }
         if let Some(event) = state.voice_states.set(channel_id, &server_id, members) {
             state.rt.publish(&crate::rt::server_topic(&server_id), "voice_state", event);
@@ -304,7 +321,15 @@ pub(crate) async fn unauthorized(state: &AppState, listing: &Listing) -> Vec<(St
             continue;
         }
         let Some(channel_id) = room.strip_prefix(ROOM_PREFIX) else { continue };
-        let Ok(server_id) = crate::structure::channel_server(state, channel_id).await else { continue };
+        let server_id = match crate::structure::channel_server(state, channel_id).await {
+            Ok(id) => id,
+            // The channel (or its whole server) was deleted: its call is over.
+            Err(crate::error::ApiError::NotFound) => {
+                out.extend(participants.iter().take(MAX_LISTED * 2).filter_map(parse_participant).map(|m| (room.clone(), m.user_id)));
+                continue;
+            }
+            Err(_) => continue,
+        };
         for p in participants.iter().take(MAX_LISTED * 2) {
             let Some(m) = parse_participant(p) else { continue };
             // Only a definite "no" evicts: a database error must not throw people out of a
@@ -334,7 +359,7 @@ pub(crate) async fn unauthorized(state: &AppState, listing: &Listing) -> Vec<(St
 /// Messages (seeing the channel) and Connect (could join it) there. Fails closed.
 pub(crate) async fn may_see(state: &AppState, user_id: &str, channel_id: &str) -> bool {
     let Ok(server_id) = crate::structure::channel_server(state, channel_id).await else { return false };
-    if !is_member(state, &server_id, user_id).await {
+    if !is_member(state, &server_id, user_id).await.unwrap_or(false) {
         return false;
     }
     crate::structure::effective_permissions(state, &server_id, user_id, Some(channel_id))
@@ -353,8 +378,8 @@ pub(crate) async fn visible_snapshot(state: &AppState, server_id: &str, user_id:
     out
 }
 
-async fn is_member(state: &AppState, server_id: &str, user_id: &str) -> bool {
-    crate::ws::may_subscribe(state, user_id, &format!("server:{server_id}")).await.unwrap_or(false)
+async fn is_member(state: &AppState, server_id: &str, user_id: &str) -> Result<bool, ApiError> {
+    crate::ws::may_subscribe(state, user_id, &format!("server:{server_id}")).await
 }
 
 /// Ask the SFU who is where. `None` = voice is not configured (or the answer was unusable).
@@ -442,7 +467,7 @@ pub fn routes() -> Router<AppState> {
 /// The server's voice rooms and who is in them — members of that server only, and only the
 /// rooms each may see ([`may_see`]).
 async fn get_voice_state(State(state): State<AppState>, auth: AuthUser, Path(server_id): Path<String>) -> Result<Json<Value>, ApiError> {
-    if !is_member(&state, &server_id, &auth.user_id).await {
+    if !is_member(&state, &server_id, &auth.user_id).await? {
         return Err(ApiError::Forbidden);
     }
     let rooms: BTreeMap<String, Value> = visible_snapshot(&state, &server_id, &auth.user_id)

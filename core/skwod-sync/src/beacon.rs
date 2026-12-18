@@ -358,6 +358,9 @@ where
     best
 }
 
+/// How long Tor itself may take to start, before any relay is asked.
+const TOR_START: Duration = Duration::from_secs(120);
+
 /// Open a websocket to `relay` over the chosen transport and hand it to `send`/`collect`.
 async fn publish_one(relay: &str, msg: &str, transport: Transport) -> bool {
     match transport {
@@ -373,9 +376,10 @@ async fn publish_one(relay: &str, msg: &str, transport: Transport) -> bool {
                 .unwrap_or(false)
         }
         Transport::Tor => {
+            // Started first, on its own clock: a cold start can take longer than one relay may.
+            let Ok(Some(tor)) = tokio::time::timeout(TOR_START, tor_client()).await else { return false };
             let fut = async {
                 let (host, port) = relay_host_port(relay)?;
-                let tor = tor_client().await?;
                 let ds = tor.connect((host.as_str(), port)).await.ok()?;
                 let (ws, _) = crate::outbound::websocket_over(relay, ds.compat())
                 .await
@@ -409,9 +413,10 @@ async fn query_one(
             tokio::time::timeout(Duration::from_secs(10), fut).await.ok().flatten()
         }
         Transport::Tor => {
+            // Started first, on its own clock: a cold start can take longer than one relay may.
+            let Ok(Some(tor)) = tokio::time::timeout(TOR_START, tor_client()).await else { return None };
             let fut = async {
                 let (host, port) = relay_host_port(relay)?;
-                let tor = tor_client().await?;
                 let ds = tor.connect((host.as_str(), port)).await.ok()?;
                 let (ws, _) = crate::outbound::websocket_over(relay, ds.compat())
                 .await
@@ -495,8 +500,10 @@ async fn newest_note(
 ) -> Option<(u64, String)> {
     let xonly = XOnlyPublicKey::from_slice(&hex::decode(beacon_pubkey_hex).ok()?).ok()?;
     let mut best: Option<(u64, String)> = None;
-    for relay in relays {
-        if let Some((ts, content)) = query_one(relay, beacon_pubkey_hex, &xonly, transport, d_tag).await {
+    // All at once: one relay that does not answer costs its own timeout, not everyone's.
+    let answers = futures_util::future::join_all(relays.iter().map(|relay| query_one(relay, beacon_pubkey_hex, &xonly, transport, d_tag))).await;
+    {
+        for (ts, content) in answers.into_iter().flatten() {
             // Freshness floor: ignore any note older than the last address we adopted. `created_at`
             // is signed (verify_event), so a relay can't forge a newer timestamp — but it CAN
             // suppress the newest note and serve an old, still-validly-signed one to pin us to a

@@ -141,7 +141,7 @@ pub fn invite_link_with(node: EndpointId, join_code: Option<&str>, lan_key: Opti
 ///   an ordinary unauthenticated connection and can try again): nobody else's entry is ever
 ///   evicted to make room, so churning node ids cannot cost another member their standing.
 #[derive(Clone, Default)]
-pub struct AuthenticatedNodes(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], NodeAuth>>>, std::sync::Arc<std::sync::OnceLock<skwod_net::host::Promoter>>);
+pub struct AuthenticatedNodes(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], NodeAuth>>>, std::sync::Arc<std::sync::RwLock<Option<skwod_net::host::Promoter>>>);
 
 #[derive(Clone)]
 struct NodeAuth {
@@ -170,15 +170,16 @@ impl AuthenticatedNodes {
         // …and it takes effect on the node's open connections NOW (net audit P2): they used
         // to stay evictable strangers until a 10–60 s timer came round.
         if self.lock().get(&node).is_some_and(|n| n.user_id == user_id) {
-            if let Some(host) = self.1.get() {
+            if let Some(host) = self.1.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 host.promote(node, user_id, since);
             }
         }
     }
 
-    /// Connect this record to the running p2p host (once, at start).
+    /// Connect this record to the running p2p host: at start, and again each time p2p is started
+    /// anew (Stop and Start on the admin page, a retry), or the one that is gone would be told.
     pub fn set_promoter(&self, promoter: skwod_net::host::Promoter) {
-        let _ = self.1.set(promoter);
+        *self.1.write().unwrap_or_else(|e| e.into_inner()) = Some(promoter);
     }
 
     fn insert(&self, node: [u8; 32], user_id: &str, session_hash: &[u8]) {

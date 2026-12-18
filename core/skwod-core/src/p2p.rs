@@ -1262,8 +1262,21 @@ impl P2pSession {
     /// signed in now — nothing re-arms a front after a sign-out but `sign_in`.
     pub async fn rotate_token(&self, credential: String, token: String) -> bool {
         let _auth = self.auth.lock().await;
-        *self.slot.voice_bearer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        skwod_sync::client::front_rotate(&self.proxy.secret(), &credential, &token)
+        let in_call = self.slot.voice_bearer.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+        let rotated = skwod_sync::client::front_rotate(&self.proxy.secret(), &credential, &token);
+        // A call in progress was let in under the token that just ended: the host would cut it at
+        // its next check. Handed the new one now.
+        if rotated && in_call {
+            if let Some(member) = self.slot.member() {
+                if tokio::time::timeout(std::time::Duration::from_secs(5), member.voice_start(&token)).await.is_ok_and(|r| r.is_ok()) {
+                    let st = self.slot.lock();
+                    if !st.closed {
+                        *self.slot.voice_bearer.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+                    }
+                }
+            }
+        }
+        rotated
     }
 
     /// Build 51: this session was judged dead or foreign. From now on no client of this app

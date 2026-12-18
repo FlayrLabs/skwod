@@ -201,6 +201,36 @@ async fn resent(state: &AppState, id: &str, channel_id: &str, author: &str) -> R
     }
 }
 
+/// The two times of a change to `channel_id`, taken INSIDE the transaction that makes it:
+/// (`created_at` of a message written now, `updated_at` of the change).
+///
+/// Readers catch up by `updated_at` (`?after=`), so the stamps must rise in the order the changes
+/// become visible. Read before the transaction — while it waited for its turn — or from a clock
+/// that was set back, a stamp could land behind a reader's cursor, and that reader never got the
+/// message. And nothing written after a clear may be dated before it: members drop what is.
+async fn change_times(tx: &mut sqlx::Transaction<'_, sqlx::Any>, postgres: bool, channel_id: &str) -> Result<(i64, i64), ApiError> {
+    if postgres {
+        // (SQLite's write transaction already is the only one.)
+        sqlx::query("SELECT id FROM channels WHERE id = $1 FOR NO KEY UPDATE").bind(channel_id).fetch_optional(&mut **tx).await?;
+    }
+    let (changed, cleared): (i64, i64) = sqlx::query_as(
+        "SELECT CAST(COALESCE((SELECT MAX(updated_at) FROM messages WHERE channel_id = $1), 0) AS BIGINT),
+                CAST(COALESCE((SELECT cleared_at FROM channels WHERE id = $2), 0) AS BIGINT)",
+    )
+    .bind(channel_id)
+    .bind(channel_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let created = now_ms().max(cleared + 1);
+    Ok((created, created.max(changed + 1)))
+}
+
+/// Run `work` to its end even if the request it belongs to is dropped (the sender's connection
+/// went away): a message that was stored is also announced.
+async fn to_the_end<T: Send + 'static>(work: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static) -> Result<T, ApiError> {
+    tokio::spawn(work).await.map_err(|_| ApiError::Internal)?
+}
+
 async fn send_message(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -211,7 +241,6 @@ async fn send_message(
     require_channel_write(&state, &channel_id, &auth.user_id, perms::SEND_MESSAGES).await?;
     let ciphertext = message_ciphertext(&req.ciphertext)?;
     let mentions = checked_refs(&req)?;
-    crate::storage::charge(&state, &auth.user_id, ciphertext.len() + mentions.as_ref().map_or(0, String::len)).await?;
     require_author_device(&state, &auth, req.author_device_id.as_deref()).await?;
     // Honour a client-chosen id exactly: it must be a canonical UUID, and one that is already
     // taken (by ANY message, deleted or not) is refused with 409 — never silently replaced by an
@@ -238,21 +267,39 @@ async fn send_message(
     if !req.blob_ids.is_empty() {
         require_channel_write(&state, &channel_id, &auth.user_id, perms::ATTACH_FILES).await?;
     }
-    let now = now_ms();
+    // (After the duplicate check: a retry of a message that is stored is not refused for space.)
+    crate::storage::charge(&state, &auth.user_id, ciphertext.len() + mentions.as_ref().map_or(0, String::len)).await?;
+    to_the_end(store_message(state, auth.user_id, channel_id, id, ciphertext, mentions, req.ciphertext, req.reply_to_id, req.author_device_id, req.blob_ids)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_message(
+    state: AppState,
+    author: String,
+    channel_id: String,
+    id: String,
+    ciphertext: Vec<u8>,
+    mentions: Option<String>,
+    sealed: String,
+    reply_to_id: Option<String>,
+    author_device_id: Option<String>,
+    blob_ids: Vec<String>,
+) -> Result<Json<Value>, ApiError> {
     let mut tx = crate::state::begin_write(&state.db).await?;
+    let (now, changed) = change_times(&mut tx, !crate::state::is_sqlite(&state.db), &channel_id).await?;
     let inserted = sqlx::query(
         "INSERT INTO messages (id, channel_id, author_id, author_device_id, ciphertext, reply_to_id, mention_user_ids, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(&channel_id)
-    .bind(&auth.user_id)
-    .bind(&req.author_device_id)
+    .bind(&author)
+    .bind(&author_device_id)
     .bind(&ciphertext)
-    .bind(&req.reply_to_id)
+    .bind(&reply_to_id)
     .bind(&mentions)
     .bind(now)
-    .bind(now)
+    .bind(changed)
     .execute(&mut *tx)
     .await;
     if let Err(e) = inserted {
@@ -260,7 +307,7 @@ async fn send_message(
         // would be told — its own message is there — or 409 when the id is someone else's.
         drop(tx);
         return match ApiError::from(e) {
-            ApiError::Conflict(_) => match resent(&state, &id, &channel_id, &auth.user_id).await? {
+            ApiError::Conflict(_) => match resent(&state, &id, &channel_id, &author).await? {
                 Some(created_at) => Ok(Json(json!({ "message_id": id, "created_at": created_at, "duplicate": true }))),
                 None => Err(ApiError::Conflict("message id already exists")),
             },
@@ -268,7 +315,7 @@ async fn send_message(
         };
     }
     // The attachments become readable by the channel in the same commit as the message.
-    crate::blobs::link_to_message(&mut tx, &auth.user_id, &id, &req.blob_ids, now).await?;
+    crate::blobs::link_to_message(&mut tx, &author, &id, &blob_ids, now).await?;
     tx.commit().await?;
     state.rt.publish(
         &channel_topic(&channel_id),
@@ -276,15 +323,19 @@ async fn send_message(
         json!({
             "message_id": id,
             "channel_id": channel_id,
-            "author_id": auth.user_id,
-            "author_device_id": req.author_device_id,
-            "ciphertext": req.ciphertext,
-            "reply_to_id": req.reply_to_id,
+            "author_id": author,
+            "author_device_id": author_device_id,
+            "ciphertext": sealed,
+            "reply_to_id": reply_to_id,
             "created_at": now,
         }),
     );
-    dispatch_push(&state, &format!("channel:{channel_id}"), &id, &auth.user_id, PushScope::Channel(&channel_id)).await;
-    Ok(Json(json!({ "message_id": id, "created_at": now })))
+    let answer = json!({ "message_id": id, "created_at": now });
+    // Who is to be woken takes several lookups per member: the sender does not wait for them.
+    tokio::spawn(async move {
+        dispatch_push(&state, &format!("channel:{channel_id}"), &id, &author, PushScope::Channel(&channel_id)).await;
+    });
+    Ok(Json(answer))
 }
 
 /// A message (or an edit) names the device that sealed it; readers decrypt it as that device.
@@ -304,6 +355,9 @@ pub(crate) async fn require_author_device(state: &AppState, auth: &AuthUser, dev
 /// id — the server does not know them. Best-effort.
 pub(crate) async fn wake_user(state: &AppState, user_id: &str) {
     crate::gateway::wake_users(state, &[user_id.to_string()], crate::gateway::Kind::Message).await;
+    if state.apns.is_none() && state.fcm.is_none() {
+        return;   // no key of its own to send with
+    }
     let Ok(wakeups) = crate::push::build_wakeups(state, "sealed", "", "", &[user_id.to_string()]).await else { return };
     for w in wakeups {
         match w.platform.as_str() {
@@ -332,7 +386,7 @@ enum PushScope<'a> {
 /// fails the send. No plaintext is ever included (SECURITY.md invariant #4).
 async fn dispatch_push(state: &AppState, scope: &str, message_id: &str, author_id: &str, target: PushScope<'_>) {
     let recipients = match target {
-        PushScope::Channel(id) => crate::push::channel_recipients(state, id).await,
+        PushScope::Channel(id) => crate::push::channel_wake_recipients(state, id).await,
         PushScope::Dm(id) => crate::push::dm_recipients(state, id).await,
     };
     let Ok(recipients) = recipients else { return };
@@ -343,6 +397,9 @@ async fn dispatch_push(state: &AppState, scope: &str, message_id: &str, author_i
     // socket of it is subscribed to that topic.
     let others: Vec<String> = recipients.iter().filter(|u| u.as_str() != author_id).cloned().collect();
     crate::gateway::wake_users_on(state, &others, crate::gateway::Kind::Message, scope).await;
+    if state.apns.is_none() && state.fcm.is_none() {
+        return;   // no key of its own to send with
+    }
     match crate::push::build_wakeups(state, scope, message_id, author_id, &recipients).await {
         Ok(wakeups) if !wakeups.is_empty() => {
             // Deliver via APNs when configured (silent wakeups; the device fetches + decrypts and
@@ -509,13 +566,21 @@ async fn edit_message(
     crate::storage::charge(&state, &auth.user_id, ciphertext.len()).await?;
     // COALESCE: a build-42 client sends no device and keeps the original (its edits only ever
     // decrypted when made on the sending device).
-    sqlx::query("UPDATE messages SET ciphertext = $1, is_edited = 1, updated_at = $2, author_device_id = COALESCE($3, author_device_id) WHERE id = $4")
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    let (_, changed) = change_times(&mut tx, !crate::state::is_sqlite(&state.db), &channel_id).await?;
+    // (Not onto one deleted meanwhile: its content is gone for good.)
+    let edited = sqlx::query("UPDATE messages SET ciphertext = $1, is_edited = 1, updated_at = $2, author_device_id = COALESCE($3, author_device_id) WHERE id = $4 AND deleted_at IS NULL")
         .bind(&ciphertext)
-        .bind(now_ms())
+        .bind(changed)
         .bind(&req.author_device_id)
         .bind(&message_id)
-        .execute(&state.db)
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if edited == 0 {
+        return Err(ApiError::NotFound);
+    }
+    tx.commit().await?;
     let device: Option<String> = sqlx::query_scalar("SELECT author_device_id FROM messages WHERE id = $1").bind(&message_id).fetch_optional(&state.db).await?.flatten();
     state.rt.publish(
         &channel_topic(&channel_id),
@@ -545,12 +610,12 @@ async fn delete_message(
     // Tombstone: keep the row for ordering/references, drop the payload (empty blob bound, not the
     // SQLite-only `x''` literal which Postgres reads as a bit-string). The attachment links and
     // the deleter's own no-longer-referenced blobs go in the same transaction (`blobs.rs`).
-    let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
+    let (now, changed) = change_times(&mut tx, !crate::state::is_sqlite(&state.db), &channel_id).await?;
     sqlx::query("UPDATE messages SET ciphertext = $1, mention_user_ids = NULL, deleted_at = $2, updated_at = $3 WHERE id = $4")
         .bind(Vec::<u8>::new())
         .bind(now)
-        .bind(now)
+        .bind(changed)
         .bind(&message_id)
         .execute(&mut *tx)
         .await?;
@@ -580,40 +645,48 @@ async fn clear_channel(
     // Irreversible: a device, not just a token (audit M-3).
     crate::keydir::destructive_authority(&state, &auth, &headers, "clear-channel", &channel_id, b"").await?;
 
+    // One step: the messages, their attachments and the time of the clear. A message posted
+    // while the files were being removed used to be older than the clear, and every member's
+    // device dropped it.
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    let (now, changed) = change_times(&mut tx, !crate::state::is_sqlite(&state.db), &channel_id).await?;
+    let cleared_at = now.max(changed - 1);
     // Capture attachment blob files before the rows cascade away.
     let blob_ids: Vec<String> = sqlx::query_scalar(
         "SELECT a.storage_path FROM message_attachments a
          JOIN messages m ON m.id = a.message_id WHERE m.channel_id = $1",
     )
     .bind(&channel_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
 
     let res = sqlx::query("DELETE FROM messages WHERE channel_id = $1")
         .bind(&channel_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-    for blob_id in &blob_ids {
-        sqlx::query("DELETE FROM blobs WHERE id = $1").bind(blob_id).execute(&state.db).await?;
-        let _ = std::fs::remove_file(state.blob_dir.join(blob_id));
-    }
+    let gone = crate::blobs::delete_unreferenced(&mut tx, blob_ids).await?;
     // Remembered on the channel: a member whose device was offline for the event below learns of
     // the clear from its next history page and purges its cache too.
-    let cleared_at = now_ms();
-    sqlx::query("UPDATE channels SET cleared_at = $1 WHERE id = $2").bind(cleared_at).bind(&channel_id).execute(&state.db).await?;
+    sqlx::query("UPDATE channels SET cleared_at = $1 WHERE id = $2").bind(cleared_at).bind(&channel_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     state.rt.publish(&channel_topic(&channel_id), "channel_cleared", json!({ "channel_id": channel_id, "cleared_at": cleared_at }));
-    Ok(Json(json!({ "cleared_messages": res.rows_affected(), "cleared_blobs": blob_ids.len() })))
+    let cleared_blobs = gone.len();
+    crate::blobs::remove_files_later(&state, gone).await;
+    Ok(Json(json!({ "cleared_messages": res.rows_affected(), "cleared_blobs": cleared_blobs })))
 }
 
 async fn set_pinned(state: &AppState, auth: &AuthUser, message_id: &str, pinned: bool) -> Result<Json<Value>, ApiError> {
     let (channel_id, _) = message_meta(state, message_id).await?;
     require_channel_permission(state, &channel_id, &auth.user_id, perms::MANAGE_MESSAGES | perms::READ_MESSAGES).await?;
+    let mut tx = crate::state::begin_write(&state.db).await?;
+    let (_, changed) = change_times(&mut tx, !crate::state::is_sqlite(&state.db), &channel_id).await?;
     sqlx::query("UPDATE messages SET is_pinned = $1, updated_at = $2 WHERE id = $3")
         .bind(pinned as i64)
-        .bind(now_ms())
+        .bind(changed)
         .bind(message_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(Json(json!({ "success": true })))
 }
 
@@ -676,7 +749,16 @@ async fn add_reaction(
 /// A message's reactions changed: bump its `updated_at` so the catch-up cursor (`?after=`)
 /// serves it again with the new set, and tell connected readers. Never pushes.
 async fn reactions_changed(state: &AppState, channel_id: &str, message_id: &str) {
-    let _ = sqlx::query("UPDATE messages SET updated_at = $1 WHERE id = $2").bind(now_ms()).bind(message_id).execute(&state.db).await;
+    let bump = async {
+        let mut tx = crate::state::begin_write(&state.db).await?;
+        let (_, changed) = change_times(&mut tx, !crate::state::is_sqlite(&state.db), channel_id).await?;
+        sqlx::query("UPDATE messages SET updated_at = $1 WHERE id = $2").bind(changed).bind(message_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok::<(), ApiError>(())
+    };
+    if bump.await.is_err() {
+        tracing::warn!("a reaction was stored, but devices that are offline now may show it late");
+    }
     state.rt.publish(&channel_topic(channel_id), "reaction", json!({ "message_id": message_id, "channel_id": channel_id }));
 }
 
@@ -1053,7 +1135,7 @@ async fn edit_dm(
     state.limiter.check(&format!("msg_send:{}", auth.user_id), SENDS_PER_MINUTE, crate::limiter::MINUTE)?;
     let ciphertext = message_ciphertext(&req.ciphertext)?;
     crate::storage::charge(&state, &auth.user_id, ciphertext.len()).await?;
-    sqlx::query("UPDATE dm_messages SET ciphertext = $1, is_edited = 1, updated_at = $2 WHERE id = $3")
+    sqlx::query("UPDATE dm_messages SET ciphertext = $1, is_edited = 1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL")
         .bind(&ciphertext)
         .bind(now_ms())
         .bind(&message_id)

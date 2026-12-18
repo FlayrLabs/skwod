@@ -95,6 +95,9 @@ pub fn run(ctl: Arc<Mutex<Controller>>, opts: Options, interrupted: Arc<std::syn
     let mut tray: Option<(TrayIcon, Items)> = None;
     let mut first_run_note = opts.first_run_note;
     let mut quitting = false;
+    // A problem stays readable for a while: the server's state, asked for every two seconds,
+    // would otherwise take its place before anyone opened the menu.
+    let mut problem_until: Option<std::time::Instant> = None;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -139,7 +142,10 @@ pub fn run(ctl: Arc<Mutex<Controller>>, opts: Options, interrupted: Arc<std::syn
             }
             Event::UserEvent(UserEvent::Phase(phase)) => {
                 if let Some((_, items)) = &tray {
-                    items.status.set_text(status_text(phase));
+                    if problem_until.is_none_or(|t| std::time::Instant::now() >= t) && !quitting {
+                        problem_until = None;
+                        items.status.set_text(status_text(phase));
+                    }
                     items.start.set_enabled(!quitting && !matches!(phase, Some(Phase::Running | Phase::Starting)));
                     items.stop.set_enabled(!quitting && matches!(phase, Some(Phase::Running | Phase::Starting)));
                 }
@@ -149,6 +155,7 @@ pub fn run(ctl: Arc<Mutex<Controller>>, opts: Options, interrupted: Arc<std::syn
                 if let Some((_, items)) = &tray {
                     let line = text.lines().next().unwrap_or_default();
                     items.status.set_text(format!("Problem: {line}"));
+                    problem_until = Some(std::time::Instant::now() + Duration::from_secs(60));
                 }
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
@@ -156,6 +163,7 @@ pub fn run(ctl: Arc<Mutex<Controller>>, opts: Options, interrupted: Arc<std::syn
                 if quitting {
                     return;
                 }
+                problem_until = None; // trying again
                 if event.id == *items.open.id() {
                     background(&ctl, &proxy, Controller::open_page);
                 } else if event.id == *items.start.id() {

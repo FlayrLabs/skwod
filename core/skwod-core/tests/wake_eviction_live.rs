@@ -1,7 +1,7 @@
 //! The owner's report (0.54): with the Mac app open, the iPhone shows no notification; with the
 //! Mac app closed, it does. The skwod is reached peer to peer.
 //!
-//! The lead tested here: a p2p host lets one ACCOUNT hold at most `MAX_PER_ACCOUNT` (4)
+//! The lead tested here: a p2p host lets one ACCOUNT hold at most `MAX_PER_ACCOUNT`
 //! connections, and a new one that goes over evicts the account's OLDEST
 //! (`skwod_net::host::ConnTable`). Every notification-extension wake dials with a fresh key. If
 //! the Mac held enough connections, the extension's arrival would evict one of them, the Mac would
@@ -328,7 +328,7 @@ async fn wake(w: &World, expect: &str) -> Wake {
 
 /// What a real install pair holds: the Mac app open (one connection, busy: its realtime socket,
 /// fetches, a redial whenever it is closed), the phone app's own connection left behind when the
-/// system suspended it, and the extension's. Three of four: nobody is evicted, and every wake
+/// system suspended it, and the extension's. Well below the cap: nobody is evicted, and every wake
 /// reads its message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn with_the_mac_open_the_extension_is_never_evicted_and_reads_each_message() {
@@ -345,8 +345,8 @@ async fn with_the_mac_open_the_extension_is_never_evicted_and_reads_each_message
 }
 
 /// Hypothetical: the account crowded past what any real set of installs holds. The extension
-/// wakes and syncs once (so it is the account's OLDEST connection), then four connections that
-/// redial whenever they are evicted arrive: the fourth one's sign-in evicts the extension
+/// wakes and syncs once (so it is the account's OLDEST connection), then a full cap of connections
+/// that redial whenever they are evicted arrives: the last one's sign-in evicts the extension
 /// mid-wake. The wake carries on (its member redials and is signed in again), and messages
 /// arrive meanwhile. Not one sync may come back as "synced, nothing new".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -364,7 +364,7 @@ async fn a_wake_cut_by_eviction_is_never_taken_for_nothing_new() {
     for _ in 0..skwod_net::host::MAX_PER_ACCOUNT {
         crowd.push(Sibling::start(w.host.clone(), w.alice_token().await, Some(Duration::from_millis(100))).await);
     }
-    // The fourth sign-in put the account over the cap: the oldest — the extension — is cut.
+    // The last sign-in put the account over the cap: the oldest — the extension — is cut.
     let mut cut = false;
     for _ in 0..100 {
         if !ext.connected().await {
@@ -392,15 +392,16 @@ async fn a_wake_cut_by_eviction_is_never_taken_for_nothing_new() {
 /// Wakes that leave their connection behind. The extension's `disconnect` runs in a detached
 /// task after the banner is handed over, and the system may suspend it first; the host then
 /// keeps the connection until its 30 s idle timeout. A busy chat wakes the phone every ~21–26 s,
-/// so two or three such connections can be alive next to the Mac's. Over the cap, the one that
+/// so two or three such connections can be alive next to the Mac's (the test fills the cap). Over it, the one that
 /// goes is the account's OLDEST — the Mac's, which redials — never the wake that just arrived.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wakes_left_behind_evict_the_macs_old_connection_never_the_new_wake() {
     let Some(w) = world().await else { return };
     let mac = Sibling::start(w.host.clone(), w.alice_token().await, Some(Duration::from_millis(150))).await;
-    // Three earlier wakes whose connections are still there (they never close; silent).
+    // Earlier wakes whose connections are still there (they never close; silent): the account is
+    // at its cap.
     let mut left_behind = Vec::new();
-    for _ in 0..3 {
+    for _ in 1..skwod_net::host::MAX_PER_ACCOUNT {
         left_behind.push(Sibling::start(w.host.clone(), w.alice_token().await, None).await);
     }
     let mut outcomes = Vec::new();

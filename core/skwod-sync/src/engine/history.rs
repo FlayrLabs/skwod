@@ -586,6 +586,10 @@ impl Engine {
     /// to the same device, if it is still one of ours (the per-day limit still applies).
     pub fn history_retry(&mut self, transfer_id: &[u8; 16]) -> bool {
         let Some(j) = self.history.exports.iter().find(|j| &j.transfer_id == transfer_id && matches!(j.state, TransferState::Failed | TransferState::Cancelled)).cloned() else { return false };
+        // (Over the day's limit it would be taken, and then quietly declined.)
+        if self.h_count_today(Some(&j.device), true) >= MAX_PER_DAY {
+            return false;
+        }
         if !self.history_source_current(&j.device, &j.identity) || self.history.exports.iter().any(|x| x.device == j.device && !x.state.finished()) {
             return false;
         }

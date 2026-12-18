@@ -34,7 +34,9 @@ const UNAUTHENTICATED_MAX: Duration = Duration::from_secs(60);
 /// Connections one ACCOUNT may hold at once (its phone, laptop, tablet… each is one). Node ids
 /// are free, so without this a single signed-in account — or a removed member whose session
 /// still lives — could take every reserved slot.
-pub const MAX_PER_ACCOUNT: usize = 4;
+/// Above the five devices an account may register: at the old value of four, somebody with five
+/// devices online had them push each other out in turn.
+pub const MAX_PER_ACCOUNT: usize = 8;
 /// How often an authenticated connection's account is re-validated.
 const AUTH_RECHECK: Duration = Duration::from_secs(60);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -243,17 +245,36 @@ pub trait HostBackend: Send + Sync + 'static {
     }
 }
 
+/// When the last stream of each `(room, identity)` ended.
+type RoomTimes = HashMap<(String, String), Arc<Mutex<Instant>>>;
+
 /// Per-connection voice grant. Not a one-shot flag: it holds the token it was granted for and is
 /// revoked the moment that token stops being valid.
 struct VoiceGate {
     token: Mutex<Option<String>>,
     /// `(room, identity)` pairs this connection has been let into; each is re-validated.
-    rooms: Mutex<HashSet<(String, String)>>,
+    /// The value says when its last stream ended ([`RoomStream`]): a room nobody is in any more
+    /// is forgotten after [`ROOM_LINGER`], so losing access to a call left long ago does not cut
+    /// the one this connection is in now.
+    rooms: Mutex<RoomTimes>,
     /// Bumped on every revocation; live LiveKit streams watch it and stop.
     revoked: tokio::sync::watch::Sender<u64>,
     /// The media forwarder and the LiveKit port it was started for.
     forwarder: Mutex<Option<(SocketAddr, tokio::task::AbortHandle)>>,
     recheck: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+/// How long a room stays re-validated after its last signaling stream ended. LiveKit keeps a
+/// participant (and its media) for a while after that, so it is not forgotten at once.
+const ROOM_LINGER: Duration = Duration::from_secs(90);
+
+/// One LiveKit stream inside a room; held for as long as the stream lives.
+struct RoomStream(Arc<Mutex<Instant>>);
+
+impl Drop for RoomStream {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
 }
 
 impl VoiceGate {
@@ -284,13 +305,23 @@ impl VoiceGate {
         self.revoked.send_modify(|generation| *generation += 1);
     }
 
-    /// Re-validate the session AND every room joined on this connection. Any failure revokes
+    /// Forget the rooms whose last stream ended more than `linger` ago.
+    fn forget_left_rooms(&self, linger: Duration) {
+        self.rooms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            // (More than our own reference: a stream of it is open.)
+            .retain(|_, left| Arc::strong_count(left) > 1 || left.lock().unwrap_or_else(|e| e.into_inner()).elapsed() < linger);
+    }
+
+    /// Re-validate the session AND every room this connection is in. Any failure revokes
     /// the whole grant (media has no per-room separation on the wire, so partial access is not
     /// a state we keep).
     async fn check(&self, backend: &dyn HostBackend) -> bool {
         let Some(token) = self.token() else { return false };
         let mut ok = backend.authorize_voice(token.clone()).await;
-        let rooms: Vec<(String, String)> = self.rooms.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        self.forget_left_rooms(ROOM_LINGER);
+        let rooms: Vec<(String, String)> = self.rooms.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
         for (room, identity) in rooms {
             ok = ok && backend.authorize_room(token.clone(), room, identity).await;
         }
@@ -300,18 +331,19 @@ impl VoiceGate {
         ok
     }
 
-    /// Admit one LiveKit stream bound for `room` as `identity`.
-    async fn admit(&self, backend: &dyn HostBackend, room: String, identity: String) -> bool {
-        let Some(token) = self.token() else { return false };
+    /// Admit one LiveKit stream bound for `room` as `identity`. The answer is held for as long
+    /// as the stream lives.
+    async fn admit(&self, backend: &dyn HostBackend, room: String, identity: String) -> Option<RoomStream> {
+        let token = self.token()?;
         if !backend.authorize_voice(token.clone()).await {
             self.revoke();
-            return false;
+            return None;
         }
         if !backend.authorize_room(token, room.clone(), identity.clone()).await {
-            return false;
+            return None;
         }
-        self.rooms.lock().unwrap_or_else(|e| e.into_inner()).insert((room, identity));
-        true
+        let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+        Some(RoomStream(rooms.entry((room, identity)).or_insert_with(|| Arc::new(Mutex::new(Instant::now()))).clone()))
     }
 }
 
@@ -1253,9 +1285,9 @@ async fn livekit_request(
     let (parts, _body) = req.into_parts();
     let Some(request) = validate_livekit_request(&parts, has_body) else { return Ok(refuse(StatusCode::BAD_REQUEST)) };
     // Session still valid AND this user may be in THIS room now (not merely "a member somewhere").
-    if !voice.admit(&*backend, request.room, request.identity).await {
+    let Some(in_room) = voice.admit(&*backend, request.room, request.identity).await else {
         return Ok(refuse(StatusCode::FORBIDDEN));
-    }
+    };
     let Some(target) = backend.livekit().await else { return Ok(refuse(StatusCode::BAD_GATEWAY)) };
     let Ok(tcp) = tokio::net::TcpStream::connect(target.signal).await else { return Ok(refuse(StatusCode::BAD_GATEWAY)) };
     let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await else {
@@ -1271,6 +1303,7 @@ async fn livekit_request(
         let mut revoked = voice.revoked.subscribe();
         revoked.mark_unchanged();
         tokio::spawn(async move {
+            let _in_room = in_room; // until the pipe ends
             if let (Ok(down), Ok(up)) = (downstream.await, upstream.await) {
                 let (mut down, mut up) = (TokioIo::new(down), TokioIo::new(up));
                 tokio::select! {
@@ -1386,6 +1419,49 @@ mod tests {
         Some(closed)
     }
 
+    /// Lets everyone into every room but the ones in `closed`.
+    struct Rooms(Mutex<HashSet<String>>);
+
+    impl HostBackend for Rooms {
+        fn serve_http(&self, _peer: EndpointId, _relayed: bool, _io: BiStream) -> BoxFuture<()> {
+            Box::pin(async {})
+        }
+        fn authorize_voice(&self, _bearer: String) -> BoxFuture<bool> {
+            Box::pin(async { true })
+        }
+        fn authorize_room(&self, _bearer: String, room: String, _identity: String) -> BoxFuture<bool> {
+            let open = !self.0.lock().unwrap().contains(&room);
+            Box::pin(async move { open })
+        }
+        fn livekit(&self) -> BoxFuture<Option<LiveKitTarget>> {
+            Box::pin(async { None })
+        }
+    }
+
+    /// A room left long ago is nobody's business; one a stream is open in (or was a moment ago)
+    /// still cuts everything when it is closed to us.
+    #[tokio::test]
+    async fn only_a_room_this_connection_is_in_can_cut_its_call() {
+        let backend = Rooms(Mutex::default());
+        let gate = VoiceGate::new();
+        *gate.token.lock().unwrap() = Some("t".into());
+        let old = gate.admit(&backend, "old".into(), "a".into()).await.unwrap();
+        let second = gate.admit(&backend, "old".into(), "a".into()).await.unwrap();
+        let _now = gate.admit(&backend, "now".into(), "a".into()).await.unwrap();
+        drop(old);
+        gate.forget_left_rooms(Duration::ZERO);
+        assert_eq!(gate.rooms.lock().unwrap().len(), 2, "its other stream is still open");
+        drop(second);
+        gate.forget_left_rooms(ROOM_LINGER);
+        assert_eq!(gate.rooms.lock().unwrap().len(), 2, "not at once");
+        gate.forget_left_rooms(Duration::ZERO);
+        backend.0.lock().unwrap().insert("old".into());
+        assert!(gate.check(&backend).await, "a room left long ago cut the call");
+        assert!(gate.admit(&backend, "old".into(), "a".into()).await.is_none());
+        backend.0.lock().unwrap().insert("now".into());
+        assert!(!gate.check(&backend).await && gate.token().is_none());
+    }
+
     #[test]
     fn unauthenticated_floods_are_dropped_first_and_never_cost_a_member_a_slot() {
         // 8 slots, 3 of them only for members.
@@ -1443,10 +1519,12 @@ mod tests {
                 assert!(holds(&t, "greedy").len() <= MAX_PER_ACCOUNT, "max {max}: the account is over its cap");
                 assert!(friends(&t), "max {max}: a friend lost a slot after {n} connections");
             }
-            assert_eq!(holds(&t, "greedy").len(), MAX_PER_ACCOUNT, "it ends with its cap and no more");
+            // (In the smallest table the ten friends leave it fewer slots than its cap.)
+            let most = MAX_PER_ACCOUNT.min(max - 10);
+            assert_eq!(holds(&t, "greedy").len(), most, "it ends with its cap and no more");
             assert!(holds(&t, "greedy").iter().all(|h| *h >= 90), "…the newest ones");
             assert!(closed.len() >= 46 && closed.iter().all(|h| *h < 1000), "only its OWN connections were closed");
-            assert_eq!(t.len(), 10 + MAX_PER_ACCOUNT);
+            assert_eq!(t.len(), 10 + most);
         }
     }
 

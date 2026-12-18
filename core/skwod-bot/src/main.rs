@@ -206,7 +206,10 @@ async fn init(args: &Args) -> Result<(), String> {
                 println!("Approved. Start it with: skwod-bot run --dir {} … -- <your program>", args.dir.display());
                 return Ok(());
             }
+            // A connection that comes and goes while somebody is looking for the button is no
+            // refusal: the setup code is spent, so giving up here means starting all over.
             Ok(false) => {}
+            Err(e) if e.to_string().contains(runner::UNREACHED) || e.to_string().contains("http status 5") => {}
             Err(e) => return Err(format!("the approval was refused: {e}")),
         }
         tokio::time::sleep(Duration::from_secs(3)).await;

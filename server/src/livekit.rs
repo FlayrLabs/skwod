@@ -294,6 +294,9 @@ impl Drop for ManagedLiveKit {
     }
 }
 
+/// How long hosting waits for the call server's first answer before going on without it.
+const FIRST_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long LiveKit gets to come up and answer on its signaling port.
 const HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -411,7 +414,10 @@ pub(crate) async fn spawn_supervised(
     let (first, decided) = tokio::sync::oneshot::channel();
     let supervisor = tokio::spawn(supervise(state.clone(), data.to_path_buf(), bin.to_path_buf(), health_timeout, backoff, first));
     let managed = ManagedLiveKit { supervisor };
-    let _ = decided.await;
+    // Waited for, so that a healthy start reports calls as up at once: but not for long. A call
+    // server that starts and never answers used to hold the whole server (its admin page and
+    // p2p too) back for up to two health timeouts after every restart; it goes on being tried.
+    let _ = tokio::time::timeout(FIRST_ANSWER_WAIT, decided).await;
     managed
 }
 

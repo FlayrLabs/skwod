@@ -262,14 +262,31 @@ impl Engine {
         // Routing only (who to tell): the placement may be a listed one. An author's deletion
         // rests on the author, not on where the channel is placed.
         let Some(server_id) = self.channel_servers.get(channel_id).cloned() else { return };
-        let Ok(devices) = self.fetch_member_devices(&server_id).await else { return };
+        let devices = match self.fetch_member_devices(&server_id).await {
+            Ok(devices) => devices,
+            // The message is gone from the server and this is the only word of it: the devices
+            // this one knows are told (or owed it) instead.
+            Err(_) => self.known_member_devices(&server_id),
+        };
         // 0.57: never to a bot that may not read this channel.
         let _ = self.sync_bots(&server_id, false).await;
         let devices = self.without_unscoped_bots(&server_id, channel_id, devices);
         let content = Content::ChannelDelete { server_id: server_id.clone(), channel_id: channel_id.to_string(), message_id: message_id.to_string() };
+        let local = self.local().ok();
+        let mut missed = Vec::new();
         for chunk in devices.chunks(100) {
-            let _ = self.send_content(chunk, &content).await;
+            let delivered = self.send_content(chunk, &content).await.unwrap_or_default();
+            missed.extend(chunk.iter().filter(|d| !delivered.contains(d) && Some(*d) != local.as_ref()).cloned());
         }
+        self.owe_notice(&format!("del:{channel_id}:{message_id}"), &content, missed);
+    }
+
+    /// The devices this one has on record for the members it accepts in `server_id` (and our own).
+    fn known_member_devices(&self, server_id: &str) -> Vec<DeviceAddress> {
+        let me = self.user_id.clone().unwrap_or_default();
+        let members = self.rosters.get(server_id).map(|r| r.members.clone()).unwrap_or_default();
+        let theirs = members.iter().filter(|u| **u != me).filter_map(|u| self.contacts.get(u).map(|c| (u, c))).flat_map(|(u, c)| c.live.iter().map(|d| DeviceAddress::new(u.clone(), d.clone())));
+        theirs.chain(self.siblings.keys().map(|d| DeviceAddress::new(me.clone(), d.clone()))).collect()
     }
 
     /// A sealed "I deleted this channel message" arrived from an authenticated device. Whose
@@ -290,7 +307,8 @@ impl Engine {
         if placed {
             self.reconfirm_owner(&server_id).await;
         }
-        let by_owner = placed && !from_own_device && self.trusted_owner(&server_id).is_some_and(|o| o == &sender.user_id);
+        // (Our own other device too, if this account is that owner.)
+        let by_owner = placed && self.trusted_owner(&server_id).is_some_and(|o| o == &sender.user_id);
         if self.guard.channel_deletes.len() >= MAX_PENDING_CLEARS {
             self.guard.channel_deletes.remove(0);
         }

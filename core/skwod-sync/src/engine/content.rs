@@ -253,8 +253,8 @@ impl Engine {
 
     /// Seal `content(sync_peer)` to every device of every one of `peers`, then (best-effort) a
     /// copy to our own other devices naming `peers[0]` as the conversation's other party.
-    /// Succeeds when at least one device of EVERY peer took it.
-    pub(super) async fn dm_fanout(&mut self, peers: &[String], content: impl Fn(Option<String>) -> Content) -> Result<(), EngineError> {
+    /// Succeeds when at least one device of EVERY peer took it; returns the devices that did not.
+    pub(super) async fn dm_fanout(&mut self, peers: &[String], content: impl Fn(Option<String>) -> Content) -> Result<Vec<DeviceAddress>, EngineError> {
         let local = self.local()?;
         let peers: Vec<&String> = peers.iter().filter(|p| **p != local.user_id).collect();
         let Some(first) = peers.first().map(|p| p.to_string()) else {
@@ -263,16 +263,24 @@ impl Engine {
         // Resolve everyone before sending to anyone: a group message must not reach half a group.
         let all = self.resolve_dm_targets(&local, &peers).await?;
         let outbound = content(None);
+        let mut missed = Vec::new();
         for devices in &all {
-            self.send_content(devices, &outbound).await?;
+            let delivered = self.send_content(devices, &outbound).await?;
+            missed.extend(devices.iter().filter(|d| !delivered.contains(d)).cloned());
         }
         if let Ok(own) = self.fetch_devices(&local.user_id).await {
             let own: Vec<DeviceAddress> = own.into_iter().map(|(d, _)| d).filter(|d| d != &local).collect();
             if !own.is_empty() {
-                let _ = self.send_content(&own, &content(Some(first))).await;
+                let delivered = self.send_content(&own, &content(Some(first))).await.unwrap_or_default();
+                missed.extend(own.into_iter().filter(|d| !delivered.contains(d)));
             }
         }
-        Ok(())
+        Ok(missed)
+    }
+
+    /// The first of `peers` who is not us: whom a synced copy names.
+    fn first_peer(&self, peers: &[String]) -> String {
+        peers.iter().find(|p| Some(p.as_str()) != self.user_id.as_deref()).cloned().unwrap_or_default()
     }
 
     /// Send a DM under a message id the CALLER chose (so a queued send can be repeated: a
@@ -338,13 +346,24 @@ impl Engine {
             return Err(EngineError::TooLarge(TOO_LARGE));
         }
         let (cid, mid, text) = (conversation_id.to_string(), message_id.to_string(), text.to_string());
-        self.dm_fanout(peers, |sync_peer| Content::DmEdit { conversation_id: cid.clone(), message_id: mid.clone(), text: text.clone(), sync_peer }).await
+        let missed = self.dm_fanout(peers, |sync_peer| Content::DmEdit { conversation_id: cid.clone(), message_id: mid.clone(), text: text.clone(), sync_peer }).await?;
+        // A device still owed the message gets it as it reads now; one that missed only this
+        // change is owed the change.
+        self.reword_sent_dm(message_id, &text);
+        let first = self.first_peer(peers);
+        self.owe_dm_op(conversation_id, &first, message_id, Some(&text), missed);
+        Ok(())
     }
 
     /// Delete a DM we wrote, for everyone.
     pub async fn delete_dm(&mut self, conversation_id: &str, peers: &[String], message_id: &str) -> Result<(), EngineError> {
+        // First of all, whatever becomes of the rest: it is never sent to anyone again.
+        self.forget_sent_dm(message_id);
         let (cid, mid) = (conversation_id.to_string(), message_id.to_string());
-        self.dm_fanout(peers, |sync_peer| Content::DmDelete { conversation_id: cid.clone(), message_id: mid.clone(), sync_peer }).await
+        let missed = self.dm_fanout(peers, |sync_peer| Content::DmDelete { conversation_id: cid.clone(), message_id: mid.clone(), sync_peer }).await?;
+        let first = self.first_peer(peers);
+        self.owe_dm_op(conversation_id, &first, message_id, None, missed);
+        Ok(())
     }
 
     /// React to a DM (or take the reaction off).
@@ -353,7 +372,8 @@ impl Engine {
             return Err(EngineError::Protocol("bad reaction"));
         }
         let (cid, mid, emoji) = (conversation_id.to_string(), message_id.to_string(), emoji.to_string());
-        self.dm_fanout(peers, |sync_peer| Content::DmReaction { conversation_id: cid.clone(), message_id: mid.clone(), emoji: emoji.clone(), remove, sync_peer }).await
+        self.dm_fanout(peers, |sync_peer| Content::DmReaction { conversation_id: cid.clone(), message_id: mid.clone(), emoji: emoji.clone(), remove, sync_peer }).await?;
+        Ok(())
     }
 
     /// Open a group DM with `member_user_ids` (2–9 other people). Returns the conversation id.

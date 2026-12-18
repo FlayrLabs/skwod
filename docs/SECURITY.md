@@ -2859,6 +2859,38 @@ channel keys follow the readers list as described above.
   from the one who left (audit 2026-12-03, L14). The shipped apps carry DM content in the
   sealed mailbox, so this governs stored rows and other clients.
 
+## Who a newcomer takes the skwod's key from (build 84)
+
+A skwod's space key decides which channel and skwod **names** a member sees; messages are under
+each member's own sender keys and do not depend on it. Until build 83 a newcomer accepted that key
+only from the skwod's pinned owner (or from one of their own verified devices), and asked only the
+owner for it. Someone let in by another member therefore waited, at "Still waiting for the skwod's
+keys", until one of the owner's devices came online.
+
+From build 84 a newcomer also asks the members who let them in, and accepts the space key from one
+of them:
+
+- **What is checked.** The server's list of member approvals must hold one that names this
+  account, signed by the sender's account, and the signature must verify under the identity key
+  this device already holds for the signing device (the same check, and the same post-quantum
+  co-signature rule, as for any member approval). The approver must be in this device's own roster
+  for the skwod. It is checked when the key arrives, not only when it is asked for.
+- **Provisional.** A key taken this way is remembered as taken from a member. When the pinned
+  owner's key arrives it replaces it; nobody else's does. A key taken from the owner is never
+  replaced, as before.
+- **Answering.** A device asked for keys by someone who was let in on another device of the same
+  account, or by another member, reads the signed approvals before deciding, instead of raising a
+  join request for someone already let in. A device that handed someone the keys answers them
+  again after a minute, per device, instead of never again in that app session.
+
+**What this trusts, and the residual.** That the approver is a member at all is the server's word:
+a newcomer has no roster of their own yet. And the server does not require the invite permission
+for filing an approval, so any member can be the one who hands a newcomer the key. A dishonest
+host, or a dishonest member, can therefore give a newcomer a space key of its choosing, and the
+newcomer sees wrong or unreadable channel and skwod names until the owner's key arrives. It gives
+no access to messages and cannot change who the newcomer's device takes as the owner. Closing it
+needs the owner to sign who may hand out the key, which is planned.
+
 ## Posting to several skwods, and viewing one or all (0.57)
 
 Every skwod has exactly one feed channel (`purpose = feed`, one per skwod by a unique index on the

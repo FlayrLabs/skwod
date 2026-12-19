@@ -416,13 +416,31 @@ async fn require_pq_serves_only_batched_one_time_keys_or_the_last_resort() {
     let payload = skwod_crypto::link::op_payload(&[&skwod_crypto::link::op_payload(&[]), &skwod_crypto::link::op_payload(&[&public])]);
     let req = json!({ "device_id": dev, "one_time_kyber_prekeys": entries, "kyber_batch": batch });
     assert_eq!(send_proved(&app, "POST", "/api/e2ee/prekeys/replenish", &token, Some(req), &proof(&store, "replenish", &alice, &dev, &payload)).await.0, StatusCode::OK);
-    // `require_pq` takes the batched key; without it the older unbatched one is next.
+    // `require_pq` takes the batched key, not the older unbatched one.
     let b = bundle(&app, &bob_t, &alice, &dev, true).await;
     assert_eq!((b["kyber_last_resort"].as_bool(), unb64(&b["kyber_prekey"]["public"])), (Some(false), public));
     assert_eq!(b["kyber_prekey"]["pq_index"], 0);
+    // A device with a PQ key is served that way whether or not the sender asks: a sender that
+    // has not anchored its key yet refuses an unbatched one-time key just the same. The
+    // unbatched key (from before the device had its key) is never served.
     let b = bundle(&app, &bob_t, &alice, &dev, false).await;
-    assert_eq!(unb64(&b["kyber_prekey"]["public"]), plain[0].public);
-    assert!(b["kyber_prekey"].get("pq_index").is_none() && b.get("kyber_batch").is_none());
+    assert_eq!(b["kyber_last_resort"], true);
+    assert_ne!(unb64(&b["kyber_prekey"]["public"]), plain[0].public);
+    assert!(pq.public().verify_cosign(&unb64(&b["kyber_prekey"]["public"]), &store.identity_key(), &unb64(&b["kyber_prekey"]["pq_signature"])));
+    // And it is told its prekeys are co-signed (a device without a PQ key is told nothing).
+    let (_, counts) = send(&app, "GET", &format!("/api/e2ee/prekeys/count?device_id={dev}"), Some(&token), None).await;
+    assert_eq!(counts["pq_signed"], true, "{counts}");
+    // The unbatched key is still stored, and not counted: it will never be served, so the
+    // device is told it has none left and uploads a co-signed batch.
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM one_time_prekeys WHERE device_id = $1 AND kind = 'kyber' AND used = 0").bind(&dev).fetch_one(&state.db).await.unwrap();
+    assert_eq!((stored, counts["kyber_remaining"].as_i64()), (1, Some(0)), "{counts}");
+    sqlx::query("UPDATE user_devices SET signed_prekey_pq_sig = NULL WHERE device_id = $1").bind(&dev).execute(&state.db).await.unwrap();
+    let (_, counts) = send(&app, "GET", &format!("/api/e2ee/prekeys/count?device_id={dev}"), Some(&token), None).await;
+    assert_eq!(counts["pq_signed"], false, "{counts}");
+    sqlx::query("UPDATE user_devices SET pq_identity = NULL, pq_bind = NULL WHERE device_id = $1").bind(&dev).execute(&state.db).await.unwrap();
+    let (_, counts) = send(&app, "GET", &format!("/api/e2ee/prekeys/count?device_id={dev}"), Some(&token), None).await;
+    assert!(counts.get("pq_signed").is_none(), "{counts}");
+    assert_eq!(counts["kyber_remaining"], 1, "without a PQ key it is served, and counted");
 }
 
 #[tokio::test]

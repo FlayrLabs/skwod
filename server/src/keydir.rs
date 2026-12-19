@@ -3104,7 +3104,10 @@ async fn prekey_bundle(
 
     let ec = claim_one_time(&state, &req.user_id, &req.device_id, "ec", false).await?;
     // One-time Kyber key if any remain; otherwise the last-resort key. Never no KEM key.
-    let (kyber_id, kyber_pub, kyber_sig, kyber_last_resort, leaf) = match claim_one_time(&state, &req.user_id, &req.device_id, "kyber", req.require_pq).await? {
+    // For a device with a PQ key only one-time keys of a co-signed batch are served: a sender
+    // refuses the bundle otherwise, and such a device may still have keys on the host from
+    // before it had the key. (The last-resort key stands in, as when none remain.)
+    let (kyber_id, kyber_pub, kyber_sig, kyber_last_resort, leaf) = match claim_one_time(&state, &req.user_id, &req.device_id, "kyber", req.require_pq || pq_public.is_some()).await? {
         Some((id, public, Some(sig), batch, index, path)) => (id, public, sig, false, batch.zip(index).map(|(b, i)| (b, i, path.unwrap_or_default()))),
         _ => (lr_id, lr, lr_sig, true, None),
     };
@@ -3166,13 +3169,22 @@ pub struct ReplenishRequest {
 }
 
 async fn remaining_counts(db: impl sqlx::Executor<'_, Database = sqlx::Any> + Copy, user_id: &str, device_id: &str) -> Result<(i64, i64), ApiError> {
-    let count = |kind: &'static str| {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM one_time_prekeys WHERE user_id = $1 AND device_id = $2 AND kind = $3 AND used = 0")
-            .bind(user_id.to_string())
-            .bind(device_id.to_string())
-            .bind(kind)
-    };
-    Ok((count("ec").fetch_one(db).await?, count("kyber").fetch_one(db).await?))
+    let count = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM one_time_prekeys WHERE user_id = $1 AND device_id = $2 AND kind = 'ec' AND used = 0")
+        .bind(user_id.to_string())
+        .bind(device_id.to_string());
+    // Kyber keys are counted as they are served (`prekey_bundle`): for a device with a PQ key
+    // only those of a co-signed batch. Counting the others would tell the device it is stocked
+    // while every sender gets its last-resort key, and it would never upload more.
+    let kyber: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM one_time_prekeys WHERE user_id = $1 AND device_id = $2 AND kind = 'kyber' AND used = 0
+           AND (pq_batch_id IS NOT NULL
+                OR NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_id = $1 AND d.device_id = $2 AND d.pq_identity IS NOT NULL))",
+    )
+    .bind(user_id.to_string())
+    .bind(device_id.to_string())
+    .fetch_one(db)
+    .await?;
+    Ok((count.fetch_one(db).await?, kyber))
 }
 
 async fn replenish_prekeys(
@@ -3227,12 +3239,24 @@ async fn prekey_count(
     require_device_session(&state, &auth, &q.device_id).await?;
     own_device_identity(&state, &auth.user_id, &q.device_id).await?;
     let (ec, kyber) = remaining_counts(&state.db, &auth.user_id, &q.device_id).await?;
-    let spk_ts: i64 = sqlx::query_scalar("SELECT spk_timestamp FROM user_devices WHERE user_id = $1 AND device_id = $2")
-        .bind(&auth.user_id)
-        .bind(&q.device_id)
-        .fetch_one(&state.db)
-        .await?;
-    Ok(Json(json!({ "remaining": ec, "kyber_remaining": kyber, "spk_timestamp": spk_ts })))
+    let (spk_ts, has_pq, signed): (i64, i64, i64) = sqlx::query_as(
+        "SELECT spk_timestamp, CASE WHEN pq_identity IS NULL THEN 0 ELSE 1 END,
+                CASE WHEN signed_prekey_pq_sig IS NULL OR kyber_last_resort_pq_sig IS NULL THEN 0 ELSE 1 END
+         FROM user_devices WHERE user_id = $1 AND device_id = $2",
+    )
+    .bind(&auth.user_id)
+    .bind(&q.device_id)
+    .fetch_one(&state.db)
+    .await?;
+    let mut out = json!({ "remaining": ec, "kyber_remaining": kyber, "spk_timestamp": spk_ts });
+    // A device with a PQ key is told whether the prekeys served for it carry its co-signatures.
+    // They do not when it uploaded them to a host from before PQ identities (which dropped the
+    // co-signatures) and published its key after the host was updated: every sender then
+    // refuses its bundle, so the device rotates as soon as it learns of it.
+    if has_pq != 0 {
+        out["pq_signed"] = json!(signed != 0);
+    }
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -3481,7 +3505,8 @@ async fn sealed_send(State(state): State<AppState>, source: crate::client_key::C
     // Below the free-space floor nothing is queued: the answer is "busy", which senders retry.
     let disk_full = crate::blobs::free_space(&state.blob_dir).is_some_and(|free| free < state.blob_free_floor_bytes);
     let mut results = Vec::with_capacity(req.messages.len());
-    let mut notify: Vec<String> = Vec::new();
+    // Who has new mail: each (user, device) once.
+    let mut notify: Vec<(String, String)> = Vec::new();
     let mut misses = 0usize;
     for m in &req.messages {
         let envelope = b64_decode(&m.envelope)?;
@@ -3555,17 +3580,24 @@ async fn sealed_send(State(state): State<AppState>, source: crate::client_key::C
             .execute(&state.db)
             .await?;
         results.push(json!({ "user_id": m.user_id, "device_id": m.device_id, "status": "ok" }));
-        if !notify.contains(&m.user_id) {
-            notify.push(m.user_id.clone());
+        let addressed = (m.user_id.clone(), m.device_id.clone());
+        if !notify.contains(&addressed) {
+            notify.push(addressed);
         }
     }
     // Nudge recipients (realtime + data-only push). The event names the RECIPIENT only, and
     // every envelope is treated alike: the server is not told (and must not be able to tell) a
     // message from a sender key or a call key. Wakes are coalesced and jittered (gateway.rs);
     // the device decides what, if anything, to show.
-    for user_id in notify {
-        state.rt.publish(&crate::rt::user_topic(&user_id), "sealed", json!({}));
-        crate::messages::wake_user(&state, &user_id).await;
+    // The push wakes only the device the envelope is addressed to: the account's other installs
+    // have nothing to fetch, and a phone woken for the Mac's mail can only show an empty alert.
+    let mut told: Vec<&str> = Vec::new();
+    for (user_id, device_id) in &notify {
+        if !told.contains(&user_id.as_str()) {
+            told.push(user_id);
+            state.rt.publish(&crate::rt::user_topic(user_id), "sealed", json!({}));
+        }
+        crate::messages::wake_device(&state, user_id, device_id).await;
     }
     Ok(Json(json!({ "results": results })))
 }

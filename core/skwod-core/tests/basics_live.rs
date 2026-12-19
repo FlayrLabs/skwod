@@ -691,6 +691,82 @@ async fn someone_let_in_on_a_members_phone_gets_the_keys_from_their_mac() {
     let_in_by_a_member(true).await;
 }
 
+/// The report: "… was let in but their keys couldn't be handed over yet: prekey bundle is not
+/// post-quantum signed". Her device put its prekeys on a host from before post-quantum
+/// identities (which dropped the co-signatures) and published its key once the host was updated,
+/// so the host served a bundle every sender refuses. Her device learns of it and signs again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_whose_prekeys_lost_their_cosignatures_signs_them_again() {
+    let Some(w) = world().await else { return };
+    let sid = w.server_id.clone();
+    let greeters = w.phone.create_role(sid.clone(), "Greeters".into(), 1024).await.expect("role"); // Manage Invites only
+    w.phone.assign_role(sid.clone(), w.bob.clone(), greeters).await.expect("assign");
+    pump(&w).await;
+    let named = |rows: Vec<skwod_core::ChannelInfo>| rows.iter().any(|ch| ch.name.as_deref() == Some("general"));
+    let carol_password = generated_password();
+    let c = ApiClient::new(&w.server.base).signup("carol", &carol_password).await.expect("signup carol");
+    let carol_token = fresh_token(&w.server.base, "carol", &carol_password).await;
+    let cache = tempfile::tempdir().unwrap();
+    let carol_cache = cache.path().join("carol.sqlite3").to_string_lossy().to_string();
+    let carols = SkwodClient::new(w.server.base.clone(), carol_token.clone());
+    carols.attach_cache(carol_cache.clone(), key('e')).await.unwrap();
+    carols.register_device().await.expect("register carol");
+    let _ = carols.process_control_inbox(c.user_id.clone()).await;
+
+    // What a host updated from before post-quantum identities holds, for everyone: the devices'
+    // keys are there, the co-signatures of their prekeys are not.
+    let db = rusqlite::Connection::open(w.server._dir.path().join("skwod.db")).expect("open the server's database");
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let cosigned = |user: &str| -> i64 {
+        db.query_row("SELECT count(*) FROM user_devices WHERE user_id = ?1 AND pq_identity IS NOT NULL AND signed_prekey_pq_sig IS NOT NULL AND kyber_last_resort_pq_sig IS NOT NULL", [user], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!((cosigned(&c.user_id), cosigned(&w.bob)), (1, 1), "a new device's prekeys are co-signed");
+    db.execute("UPDATE user_devices SET signed_prekey_pq_sig = NULL, kyber_last_resort_pq_sig = NULL", []).unwrap();
+    db.execute("UPDATE one_time_prekeys SET pq_batch_id = NULL, pq_index = NULL, pq_path = NULL WHERE kind = 'kyber'", []).unwrap();
+
+    // The owner is away from here on. A member lets her in, and she asks for the key.
+    let invite = w.phone.invite_to_space(sid.clone(), "code".into(), None).await.expect("invite");
+    let joined = carols.join_by_code(invite).await.expect("carol joins");
+    let (host, host_dev) = (joined.host_user_id.clone().unwrap(), joined.host_device_id.clone().unwrap_or_default());
+    w.bobs.approve_join_request(sid.clone(), c.user_id.clone()).await.expect("bob lets her in");
+    w.bobs.approve_member(sid.clone(), c.user_id.clone()).await.expect("bob signs for her");
+    // (The hand-over itself is refused for her unsigned bundle; the app shows that as "… was let
+    // in, but their keys couldn't be handed over yet".)
+    let direct = w.bobs.provision_member(sid.clone(), c.user_id.clone(), String::new()).await;
+    assert!(format!("{direct:?}").contains("not post-quantum signed"), "the hand-over is refused for her unsigned bundle: {direct:?}");
+    for _ in 0..2 {
+        let _ = carols.request_provision(sid.clone(), host.clone(), host_dev.clone()).await;
+        let _ = w.bobs.process_control_inbox(w.bob.clone()).await;
+        let _ = carols.process_control_inbox(c.user_id.clone()).await;
+    }
+    assert!(!named(carols.list_channels(sid.clone()).await.expect("she is a member")), "nobody can send her the key while the bundles are unsigned");
+
+    // Both open their apps again: the upkeep pass hears that the prekeys are unsigned and rotates.
+    let (bob_token, bob_cache) = (w.bob_token.clone(), w._caches.path().join("bob.sqlite3").to_string_lossy().to_string());
+    drop(w.bobs);
+    drop(carols);
+    let bobs = SkwodClient::new(w.server.base.clone(), bob_token);
+    bobs.attach_cache(bob_cache, key('c')).await.expect("bob's app opens again");
+    let carols = SkwodClient::new(w.server.base.clone(), carol_token);
+    carols.attach_cache(carol_cache, key('e')).await.expect("carol's app opens again");
+    let mut got_in = false;
+    for _ in 0..8 {
+        let _ = bobs.process_control_inbox(w.bob.clone()).await;
+        let _ = carols.process_control_inbox(c.user_id.clone()).await;
+        let _ = carols.request_provision(sid.clone(), host.clone(), host_dev.clone()).await;
+        let _ = bobs.process_control_inbox(w.bob.clone()).await;
+        let _ = carols.process_control_inbox(c.user_id.clone()).await;
+        if named(carols.list_channels(sid.clone()).await.expect("she is a member")) {
+            got_in = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!((cosigned(&c.user_id), cosigned(&w.bob)), (1, 1), "both devices put co-signed prekeys back");
+    assert!(got_in, "once the prekeys are co-signed again the key reaches her");
+}
+
 async fn let_in_by_a_member(answered_by_his_other_device: bool) {
     let Some(w) = world().await else { return };
     let sid = w.server_id.clone();

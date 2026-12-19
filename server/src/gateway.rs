@@ -588,6 +588,25 @@ pub async fn wake_users(state: &AppState, user_ids: &[String], kind: Kind) {
     }
 }
 
+/// Sealed mail for ONE device of `user_id`: only that device's install is woken. An envelope is
+/// addressed to a device, and waking the account's other installs for it made a phone light up
+/// for mail meant for the Mac, or for an install that no longer exists (it found nothing new and
+/// could only show "New message" or "New activity"). A registration from before rows named
+/// their device is woken as before.
+pub async fn wake_device(state: &AppState, user_id: &str, device_id: &str, kind: Kind) {
+    let topics = [crate::rt::user_topic(user_id)];
+    let rows: Vec<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT id, session_hash FROM push_registrations WHERE user_id = $1 AND (device_id = $2 OR device_id IS NULL)")
+            .bind(user_id)
+            .bind(device_id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+    for (id, session_hash) in rows {
+        state.waker.wake(state, id, &session_hash, kind, &topics);
+    }
+}
+
 /// The same for an event published on `topic` (a channel or a conversation). An install is
 /// left alone only if a reachable socket of it is subscribed to exactly that topic.
 pub async fn wake_users_on(state: &AppState, user_ids: &[String], kind: Kind, topic: &str) {
@@ -1116,6 +1135,25 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM push_registrations").fetch_one(&state.db).await.unwrap();
         assert_eq!(rows, 1);
+    }
+
+    /// The report: a phone was woken for every letter addressed to the account's Mac, and to an
+    /// install that had not been online for days.
+    #[tokio::test]
+    async fn mail_for_one_device_wakes_only_that_device() {
+        let (url, seen) = fake_gateway(StatusCode::ACCEPTED).await;
+        let (_app, state, user, _token) = registered(&url, false).await;
+        sqlx::query("UPDATE push_registrations SET device_id = 'phone' WHERE user_id = $1").bind(&user).execute(&state.db).await.unwrap();
+        wake_device(&state, &user, "mac", Kind::Message).await;
+        wake_device(&state, &user, "gone", Kind::Message).await;
+        assert_eq!(state.waker.pending_len(), 0, "mail for the other devices wakes nobody");
+        wake_device(&state, &user, "phone", Kind::Message).await;
+        settle().await;
+        assert_eq!(seen.0.lock().unwrap().len(), 1, "its own mail wakes it");
+        // A row from before registrations named their device: woken for any of them, as before.
+        sqlx::query("UPDATE push_registrations SET device_id = NULL WHERE user_id = $1").bind(&user).execute(&state.db).await.unwrap();
+        wake_device(&state, &user, "mac", Kind::Message).await;
+        assert_eq!(state.waker.pending_len(), 1);
     }
 
     #[tokio::test]

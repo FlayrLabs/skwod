@@ -376,6 +376,44 @@ pub(crate) async fn wake_user(state: &AppState, user_id: &str) {
     }
 }
 
+/// The same for sealed mail addressed to ONE device: only that device is woken
+/// (`gateway::wake_device`). Tokens registered directly are tied to a session, and the session
+/// says which device it speaks for; one that names none is woken as before.
+pub(crate) async fn wake_device(state: &AppState, user_id: &str, device_id: &str) {
+    crate::gateway::wake_device(state, user_id, device_id, crate::gateway::Kind::Message).await;
+    if state.apns.is_none() && state.fcm.is_none() {
+        return;
+    }
+    let tokens: Vec<(String, String)> = sqlx::query_as(
+        "SELECT t.token, t.platform FROM push_tokens t JOIN sessions s ON s.token_hash = t.session_hash
+         WHERE t.user_id = $1 AND s.expires_at > $2 AND (s.device_id = $3 OR s.device_id IS NULL) ORDER BY t.created_at DESC LIMIT 8",
+    )
+    .bind(user_id)
+    .bind(now_ms())
+    .bind(device_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for (token, platform) in tokens {
+        if !crate::push::valid_direct_token(&token, &platform) {
+            continue;
+        }
+        match platform.as_str() {
+            "ios" | "macos" => {
+                if let Some(apns) = state.apns.clone() {
+                    tokio::spawn(async move { apns.send(&token, "sealed", "").await; });
+                }
+            }
+            "android" => {
+                if let Some(fcm) = state.fcm.clone() {
+                    tokio::spawn(async move { fcm.send(&token, "sealed", "").await; });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Which recipient set a push wakeup targets.
 enum PushScope<'a> {
     Channel(&'a str),

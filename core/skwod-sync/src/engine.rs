@@ -2296,6 +2296,12 @@ impl Engine {
         let counts = self.api.get(&format!("/api/e2ee/prekeys/count?device_id={}", enc(&device_id))).await.map_err(|e| self.fatal(e.into()))?;
         let ec_left = counts["remaining"].as_i64().unwrap_or(0);
         let kyber_left = counts["kyber_remaining"].as_i64().unwrap_or(0);
+        // The host holds our PQ key but serves prekeys without our co-signatures (they were
+        // uploaded to a host from before PQ identities, which dropped them): every sender
+        // refuses that bundle, so nobody new could write to this device. Rotate in this pass.
+        if counts["pq_signed"].as_bool() == Some(false) {
+            self.pq.id.prekeys_signed = false;
+        }
         if ec_left < PREKEY_LOW_WATER || kyber_left < PREKEY_LOW_WATER {
             // Keys the server did not take must not stay behind as private halves nobody can
             // ever be handed the public half of: on a failed upload, put the store back.

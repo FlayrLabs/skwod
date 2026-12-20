@@ -4795,6 +4795,16 @@ mod security_batch {
         // Not a member of the server: cannot post or read.
         assert_eq!(send(&app, "POST", &path, Some(&outsider), Some(approval(&device, &member_id, ts))).await.0, StatusCode::FORBIDDEN);
         assert_eq!(send(&app, "GET", &path, Some(&outsider), None).await.0, StatusCode::FORBIDDEN);
+        // Build 86: a member who may not let people in cannot sign one in either (a newcomer
+        // takes the skwod's key from whoever let them in). With Manage Invites the same request
+        // gets past that check (and fails on its device, which is the owner's, not theirs).
+        assert_eq!(send(&app, "POST", &path, Some(&member), Some(approval(&device, &owner_id, ts))).await.0, StatusCode::FORBIDDEN);
+        let (status, role) = send(&app, "POST", &format!("/api/servers/{server_id}/roles"), Some(&owner),
+            Some(json!({ "name_ciphertext": "cg==", "permissions": crate::perms::MANAGE_INVITES, "position": 5 }))).await;
+        assert_eq!(status, StatusCode::OK, "{role}");
+        let role = role["role_id"].as_str().unwrap();
+        assert_eq!(send(&app, "PUT", &format!("/api/servers/{server_id}/members/{member_id}/roles/{role}"), Some(&owner), None).await.0, StatusCode::OK);
+        assert_eq!(send(&app, "POST", &path, Some(&member), Some(approval(&device, &owner_id, ts))).await.0, StatusCode::BAD_REQUEST);
         // The real thing is stored and served to members, who can verify it themselves.
         assert_eq!(send(&app, "POST", &path, Some(&owner), Some(approval(&device, &member_id, ts))).await.0, StatusCode::OK);
         let (status, body) = send(&app, "GET", &path, Some(&member), None).await;

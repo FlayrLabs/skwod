@@ -173,6 +173,9 @@ const MAX_DEFERRED_PROVISIONS: usize = 256;
 /// A device handed a server's keys is not handed them again for this long (it asks every few
 /// seconds while it waits); after it, a request is answered again.
 const PROVISION_AGAIN: Duration = Duration::from_secs(60);
+/// How often a device holding a member's key for a skwod asks the skwod's owner for the real
+/// one. The owner may be away for days; the cost is one small envelope per skwod.
+const OWNER_KEY_ASK_GAP: Duration = Duration::from_secs(10 * 60);
 
 /// One sender device in one channel has been seen writing wire v3 (M2). Recorded at the first
 /// v3 message that decrypts, and persisted.
@@ -1118,6 +1121,8 @@ pub struct Engine {
     /// Devices handed the keys a moment ago ("<server_id>|<user>|<device>" → when), so repeated
     /// provision requests don't re-send the bundle every poll.
     provisioned: HashMap<String, Instant>,
+    /// Skwod → when its owner was last asked to replace a member's key (`owner_key_asks_due`).
+    owner_key_asked: HashMap<String, Instant>,
     /// Provision requests decrypted from the inbox but not yet fulfilled: (requester, server).
     prov_queue: Vec<(DeviceAddress, String)>,
     /// channel_id → server_id for every channel this engine has placed: the confirmed ones
@@ -1331,6 +1336,7 @@ impl Engine {
             announce_tries: 0,
             announce_after: None,
             provisioned: HashMap::new(),
+            owner_key_asked: HashMap::new(),
             prov_queue: Vec::new(),
             channel_servers: HashMap::new(),
             listed_channels: VecDeque::new(),
@@ -5880,11 +5886,47 @@ impl Engine {
         asked_host.map(|_| ())
     }
 
+    /// A key taken from a member who let us in is a stand-in: it controls the names we see until
+    /// the owner's key replaces it. Nothing used to ask the owner again once names showed, so the
+    /// stand-in could stay for good. Each such skwod's pinned owner is asked, at most every
+    /// `OWNER_KEY_ASK_GAP`, until its key arrives (`Content::SpaceKey` drops the note).
+    async fn ask_owners_for_their_keys(&mut self) {
+        if self.passive {
+            return; // the notification extension asks nobody
+        }
+        for (server_id, owner) in self.owner_key_asks_due(Instant::now()) {
+            let Ok(found) = self.fetch_devices(&owner).await else { continue };
+            let devices: Vec<DeviceAddress> = found.into_iter().map(|(d, _)| d).collect();
+            let _ = self.send_content(&devices, &Content::ProvisionRequest { server_id }).await;
+        }
+    }
+
+    /// The skwods whose key came from a member and whose pinned owner is due to be asked, each
+    /// marked as asked at `now`. Only a trusted pin counts: an owner the server merely listed is
+    /// never asked here (its answer would not be taken as the owner's either).
+    pub(super) fn owner_key_asks_due(&mut self, now: Instant) -> Vec<(String, String)> {
+        let me = self.user_id.clone().unwrap_or_default();
+        let mut due: Vec<(String, String)> = self
+            .rosters
+            .keys()
+            .filter(|s| self.key_taken_from_member(s))
+            .filter(|s| self.owner_key_asked.get(*s).is_none_or(|t| now.saturating_duration_since(*t) >= OWNER_KEY_ASK_GAP))
+            .filter_map(|s| self.trusted_owner(s).filter(|o| **o != me).map(|o| (s.clone(), o.clone())))
+            .collect();
+        due.sort();
+        self.owner_key_asked.retain(|s, _| self.rosters.get(s).is_some_and(|r| r.approved_by.contains_key(&me)));
+        for (s, _) in &due {
+            self.owner_key_asked.insert(s.clone(), now);
+        }
+        due
+    }
+
     /// Inbox sync entry point for the app's timer: process the sealed mailbox (installing relayed
     /// keys, buffering DMs, fulfilling members' provision requests) and keep our prekeys stocked.
     /// Returns how many members were newly provisioned this pass.
     pub async fn process_control_inbox(&mut self, _my_user_id: &str) -> Result<u32, EngineError> {
         let outcome = self.sync_inbox().await?;
+        self.ask_owners_for_their_keys().await;
         let _ = self.maintain_keys().await;
         // Next version: what our own other devices have read (their read-marker slots).
         self.fetch_sibling_reads().await;

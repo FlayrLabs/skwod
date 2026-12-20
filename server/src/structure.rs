@@ -1209,9 +1209,12 @@ struct MemberApproval {
 }
 
 /// Publish a member approval: the caller's device signed "`user_id` is a member of this server
-/// as of `ts`". The server checks only that it is well-formed and really signed by a device of
-/// the caller (so the table cannot be filled with junk); whether the approver is someone whose
-/// word counts is decided by each CLIENT, against the identities it has verified.
+/// as of `ts`". The server checks that it is well-formed and really signed by a device of the
+/// caller, and (build 86) that the caller may let people in: the owner, or a member with Manage
+/// Invites, the same rule as approving a join request. A newcomer takes the skwod's key from
+/// whoever let them in, so without this any member could hand one a key of their own making.
+/// Whether the approver's word counts is still decided by each CLIENT, against the identities
+/// it has verified.
 async fn put_member_approval(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -1222,6 +1225,7 @@ async fn put_member_approval(
     if !is_server_member(&state, &server_id, &auth.user_id).await? {
         return Err(ApiError::Forbidden);
     }
+    require_permission(&state, &server_id, &auth.user_id, perms::MANAGE_INVITES).await?;
     if req.user_id == auth.user_id || !is_server_member(&state, &server_id, &req.user_id).await? {
         return Err(ApiError::BadRequest("not a member of this skwod"));
     }

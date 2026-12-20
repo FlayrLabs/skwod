@@ -5002,6 +5002,28 @@ async fn a_channel_name_is_checked_before_a_create_is_sent() {
 
 /// Build 83: who a newcomer may take the skwod's key from besides its owner. Only a member who
 /// signed an approval naming THEM, under the key this device holds for that member's device.
+/// A member's key is a stand-in: the owner is asked for the real one, again and again, but not
+/// more often than the gap, only where the owner is pinned, and no longer once its key is held.
+#[test]
+fn the_owner_is_asked_to_replace_a_members_key_until_it_does() {
+    let mut e = engine("me", "m1");
+    e.pin_owner("s", "host", trust::OwnerSource::Invite);
+    for s in ["s", "listed-only", "owners-key"] {
+        e.rosters.entry(s.into()).or_default().members.insert("me".into());
+    }
+    // "listed-only": the owner is only what the server said, no trusted pin.
+    e.expected_provisioner.insert("listed-only".into(), "someone".into());
+    e.note_key_from_member("s", "bob");
+    e.note_key_from_member("listed-only", "bob");
+    let t0 = Instant::now();
+    assert_eq!(e.owner_key_asks_due(t0), vec![("s".to_string(), "host".to_string())]);
+    assert!(e.owner_key_asks_due(t0 + Duration::from_secs(60)).is_empty(), "not again within the gap");
+    assert_eq!(e.owner_key_asks_due(t0 + OWNER_KEY_ASK_GAP).len(), 1, "again after it");
+    e.key_is_the_owners("s");
+    assert!(e.owner_key_asks_due(t0 + OWNER_KEY_ASK_GAP * 3).is_empty(), "the owner's key is held: nobody is asked");
+    assert!(e.owner_key_asked.is_empty(), "and nothing is kept about it");
+}
+
 #[tokio::test]
 async fn only_a_member_who_let_us_in_counts_and_the_owners_key_replaces_theirs() {
     let mut e = engine("me", "m1");

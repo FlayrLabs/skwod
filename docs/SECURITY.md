@@ -2883,13 +2883,22 @@ of them:
   join request for someone already let in. A device that handed someone the keys answers them
   again after a minute, per device, instead of never again in that app session.
 
-**What this trusts, and the residual.** That the approver is a member at all is the server's word:
-a newcomer has no roster of their own yet. And the server does not require the invite permission
-for filing an approval, so any member can be the one who hands a newcomer the key. A dishonest
-host, or a dishonest member, can therefore give a newcomer a space key of its choosing, and the
-newcomer sees wrong or unreadable channel and skwod names until the owner's key arrives. It gives
-no access to messages and cannot change who the newcomer's device takes as the owner. Closing it
-needs the owner to sign who may hand out the key, which is planned.
+**Build 86: who may let someone in, and asking the owner again.** The host refuses a member
+approval from an account that may not let people in: the owner, or a member with Manage Invites,
+the same rule as approving a join request. The apps offer "Let in" only to those. And a device
+holding a member's key now asks the skwod's pinned owner for the real one, at most every ten
+minutes, until it arrives; before, nothing asked again once names showed, so the stand-in could
+stay for good.
+
+**What this trusts, and the residual.** That the approver is a member, and that they hold the
+invite permission, is the server's word: a newcomer has no roster of their own yet. An honest
+host therefore limits the hand-over to the people the owner allowed. A dishonest host, or a
+member the owner gave the invite permission to, can still give a newcomer a space key of its
+choosing, and the newcomer sees wrong or unreadable channel and skwod names until the owner's key
+arrives. It gives no access to messages and cannot change who the newcomer's device takes as the
+owner. Closing it against the host needs the owner to sign who may hand out the key, which is
+planned. Approvals filed before build 86 by members without the permission stay on a host that is
+updated.
 
 ## Posting to several skwods, and viewing one or all (0.57)
 

@@ -13,14 +13,18 @@
 mod ports;
 
 use std::process::{Child, Command};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, LazyLock, Once};
 use std::time::Duration;
 
 use skwod_core::SkwodClient;
 use skwod_sync::ApiClient;
 
 static BUILD: Once = Once::new();
-const PASSWORD: &str = "password123";
+/// The test accounts' password: a new one every run, for a throwaway server on this machine.
+static PASSWORD: LazyLock<String> = LazyLock::new(|| {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    format!("{:x}-{:x}", std::process::id(), t.as_nanos())
+});
 
 fn server_manifest() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/Cargo.toml")
@@ -86,7 +90,7 @@ fn key(c: char) -> String {
 }
 
 async fn install(base: &str, server: &ServerGuard, caches: &tempfile::TempDir, user: &str, file: &str, k: char) -> (Arc<SkwodClient>, String) {
-    let token = ApiClient::new(&server.base).login(user, PASSWORD).await.expect("login").token;
+    let token = ApiClient::new(&server.base).login(user, &PASSWORD).await.expect("login").token;
     let client = SkwodClient::new(base.to_string(), token.clone());
     client.attach_cache(caches.path().join(file).to_string_lossy().to_string(), key(k)).await.expect("attach");
     (client, token)
@@ -191,8 +195,8 @@ async fn crew() -> Option<Crew> {
     let server = start().await?;
     let (front, faults, hits) = proxy(&server.base).await;
     let caches = tempfile::tempdir().unwrap();
-    let a = ApiClient::new(&server.base).signup("alice", PASSWORD).await.unwrap();
-    let c = ApiClient::new(&server.base).signup("carol", PASSWORD).await.unwrap();
+    let a = ApiClient::new(&server.base).signup("alice", &PASSWORD).await.unwrap();
+    let c = ApiClient::new(&server.base).signup("carol", &PASSWORD).await.unwrap();
     let (carols, _) = install(&server.base, &server, &caches, "carol", "carol.sqlite3", 'c').await;
     carols.register_device().await.unwrap();
     let space = carols.create_space("Crew".into(), "general".into()).await.unwrap();
@@ -242,7 +246,7 @@ async fn an_error_about_one_channel_holds_only_that_channel() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_who_cannot_be_keyed_slows_only_the_first_message() {
     let Some(k) = crew().await else { return };
-    let d = ApiClient::new(&k.server.base).signup("dave", PASSWORD).await.unwrap();
+    let d = ApiClient::new(&k.server.base).signup("dave", &PASSWORD).await.unwrap();
     let (daves, _) = install(&k.server.base, &k.server, &k._caches, "dave", "dave.sqlite3", 'd').await;
     daves.register_device().await.unwrap();
     k.faults.lock().unwrap().push(Fault::Silent(format!("prekey-bundle+{}", d.user_id)));

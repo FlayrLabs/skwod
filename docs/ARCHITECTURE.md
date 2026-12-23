@@ -31,7 +31,7 @@ The technical blueprint for the native Skwod rewrite. Every later phase builds t
 | Clients | iOS + macOS (SwiftUI, one shared app codebase, two targets) · Android (Kotlin + Jetpack Compose) |
 | Shared core | Rust, exposed via UniFFI → Swift + Kotlin bindings |
 | Encryption scope | DMs, channel messages, files/media, feed/stories, voice/video — all E2EE |
-| Protocol | libsignal v0.108.0: PQXDH (X25519 + Kyber-1024) · Double Ratchet + SPQR · Sender Keys · Sealed Sender |
+| Protocol | libsignal v0.110.0: PQXDH (X25519 + Kyber-1024) · Double Ratchet + SPQR · Sender Keys · Sealed Sender |
 | Key storage | iOS/macOS: Secure Enclave–gated Keychain · Android: StrongBox/TEE Keystore |
 | Server | Rust single binary; SQLite + filesystem blob store default; Postgres + S3 optional |
 | Realtime | Authenticated WebSocket; server relays ciphertext + presence/typing |

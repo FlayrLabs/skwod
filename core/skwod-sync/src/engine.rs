@@ -390,6 +390,11 @@ const MAX_POSTPONED: u8 = 20;
 /// How long a delivery does not wait again for a mailbox that stayed full.
 const FULL_MAILBOX_PAUSE: Duration = Duration::from_secs(120);
 
+/// A channel-key hand-off that took this long and still missed a device: that device is slow…
+const SLOW_HAND_OFF: Duration = Duration::from_secs(3);
+/// …and is not waited for again before every message for this long (see `sync_channel_key`).
+const SLOW_HAND_OFF_PAUSE: Duration = Duration::from_secs(30);
+
 fn skip_unreadable(r: Result<bool, EngineError>) -> Result<bool, EngineError> {
     match r {
         Err(EngineError::Client(ClientError::Status { status: 403, .. })) => Ok(false),
@@ -1114,6 +1119,8 @@ pub struct Engine {
     key_asked: HashMap<(String, DeviceAddress), Instant>,
     /// Devices whose mailbox stayed full through every try of one delivery, and when.
     full_mailboxes: HashMap<DeviceAddress, Instant>,
+    /// Devices a channel key could not be handed to, slowly, and when ([`SLOW_HAND_OFF`]).
+    slow_hand_offs: HashMap<DeviceAddress, Instant>,
     /// [`Engine::announce_restore`]: the devices already told, and when to go on with the rest.
     announced: HashSet<DeviceAddress>,
     announce_tries: u32,
@@ -1332,6 +1339,7 @@ impl Engine {
             speaker_unknown: false,
             key_asked: HashMap::new(),
             full_mailboxes: HashMap::new(),
+            slow_hand_offs: HashMap::new(),
             announced: HashSet::new(),
             announce_tries: 0,
             announce_after: None,
@@ -5028,11 +5036,24 @@ impl Engine {
         // (baseline, or a signed approval from someone already accepted) and only once their
         // arrival — or their new device — has been shown in this channel.
         let admitted = self.admit(server_id, &scope, devices.into_iter().collect()).await;
-        let need: Vec<DeviceAddress> = admitted.into_iter().filter(|d| !holders.contains(d)).collect();
+        // 87: one that was just waited for in vain is passed over for a moment. It holds no key
+        // either way; trying it again before EVERY message made each one take as long ("all my
+        // messages just say sending…", after a member whose device could not be reached joined).
+        self.slow_hand_offs.retain(|_, at| at.elapsed() < SLOW_HAND_OFF_PAUSE);
+        let need: Vec<DeviceAddress> = admitted.into_iter().filter(|d| !holders.contains(d) && !self.slow_hand_offs.contains_key(d)).collect();
         if !need.is_empty() {
             let skdm = self.store.create_distribution(&local, id)?;
             let content = Content::SenderKey { channel_id: channel_id.to_string(), skdm };
-            if let Ok(delivered) = self.send_content(&need, &content).await {
+            let started = Instant::now();
+            let sent = self.send_content(&need, &content).await;
+            // Only where somebody has this key: with nobody reached at all (just rotated, the
+            // connection gone) it is not those devices that are slow, and passing them over would
+            // send a message nobody can read.
+            let reached: &[DeviceAddress] = sent.as_deref().unwrap_or_default();
+            if started.elapsed() >= SLOW_HAND_OFF && (!holders.is_empty() || !reached.is_empty()) {
+                self.slow_hand_offs.extend(need.iter().filter(|d| !reached.contains(d)).map(|d| (d.clone(), Instant::now())));
+            }
+            if let Ok(delivered) = sent {
                 let now = now_ms() as i64;
                 for device in &delivered {
                     if let Ok(name) = device.name() {
@@ -5108,6 +5129,8 @@ impl Engine {
         if !devices.iter().any(|d| d.user_id == peer.user_id) {
             return Err(EngineError::Protocol("recipient may not read this channel"));
         }
+        // Asked for by name: tried now, however it went a moment ago.
+        self.slow_hand_offs.retain(|d, _| d.user_id != peer.user_id);
         self.sync_channel_key(channel_id, &server_id).await?;
         let reached = self.send_keys.get(&scope).is_some_and(|k| k.holders.iter().any(|d| d.user_id == peer.user_id));
         if reached {

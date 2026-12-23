@@ -2,7 +2,7 @@
 //!
 //! skwod's end-to-end-encryption layer. The message protocol is **Signal's official
 //! [`libsignal`](https://github.com/signalapp/libsignal)** (`libsignal-protocol`, pinned to release
-//! `v0.108.0` in `Cargo.toml`) — this crate contains **no** protocol cryptography of its own:
+//! `v0.110.0` in `Cargo.toml`) — this crate contains **no** protocol cryptography of its own:
 //!
 //! | Property | Provided by |
 //! |---|---|

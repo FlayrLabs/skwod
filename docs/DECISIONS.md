@@ -212,7 +212,8 @@ cannot make that claim; the audited, widely deployed implementation can.
 **Decision.**
 1. The message protocol is **Signal's official `libsignal`** (`libsignal-protocol`, pinned to
    release `v0.108.0`, commit `8be00c282001caa3585d18de0f044c6d500348ab`, as a git dependency — it
-   is not published on crates.io). PQXDH, Double Ratchet + SPQR, Sender Keys, Sealed Sender and
+   is not published on crates.io; since 2026-12-21 `v0.110.0`, whose one change that concerns us
+   refuses a malformed post-quantum prekey when a session is set up). PQXDH, Double Ratchet + SPQR, Sender Keys, Sealed Sender and
    safety numbers all come from it.
 2. The in-house protocol implementation and the `CryptoProvider` trait are **deleted**, not kept
    behind a switch. Two protocol code paths would mean two things to audit and a downgrade surface.

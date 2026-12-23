@@ -1,6 +1,6 @@
 # Security model
 
-> Skwod's message protocol is **Signal's official `libsignal`** (v0.108.0, ADR-011). The protocol
+> Skwod's message protocol is **Signal's official `libsignal`** (v0.110.0, ADR-011). The protocol
 > itself is audited and widely deployed. How Skwod *uses* it — everything described below that is
 > not libsignal — has **not** had an independent audit. "Remaining gaps versus Signal" at the end
 > is part of the model, not a footnote.

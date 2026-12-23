@@ -18,8 +18,8 @@ The crates that are not simply MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode are
 
 | Component | Version | Licence | Source |
 |---|---|---|---|
-| libsignal (`libsignal-protocol`, `libsignal-core`, `signal-crypto`) | v0.108.0 (commit `8be00c282001caa3585d18de0f044c6d500348ab`) | AGPL-3.0-only — Copyright Signal Messenger, LLC | https://github.com/signalapp/libsignal |
-| SparsePostQuantumRatchet (`spqr`) | v1.7.0 | AGPL-3.0-only — Copyright Signal Messenger, LLC | https://github.com/signalapp/SparsePostQuantumRatchet |
+| libsignal (`libsignal-protocol`, `libsignal-core`, `signal-crypto`) | v0.110.0 (commit `8e12b1526f34313ca1d5a59dcea355e47caecde8`) | AGPL-3.0-only — Copyright Signal Messenger, LLC | https://github.com/signalapp/libsignal |
+| SparsePostQuantumRatchet (`spqr`) | v1.7.1 | AGPL-3.0-only — Copyright Signal Messenger, LLC | https://github.com/signalapp/SparsePostQuantumRatchet |
 
 Skwod is not affiliated with, endorsed by, or sponsored by Signal Messenger, LLC. "Signal" is a
 trademark of Signal Messenger, LLC.

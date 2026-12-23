@@ -29,7 +29,7 @@ routing metadata; it cannot read a message, and neither can whoever runs it.
 | | |
 |---|---|
 | Shared core | Rust (`core/`): protocol, sync engine, encrypted on-device cache, p2p transport; the surface every app calls (`core/skwod-core`, bound into Swift and Kotlin with [UniFFI](https://mozilla.github.io/uniffi-rs/)) |
-| Protocol | `libsignal` v0.108.0: PQXDH (X25519 + Kyber-1024), Double Ratchet + SPQR, Sender Keys, Sealed Sender, safety numbers. No in-house protocol code. |
+| Protocol | `libsignal` v0.110.0: PQXDH (X25519 + Kyber-1024), Double Ratchet + SPQR, Sender Keys, Sealed Sender, safety numbers. No in-house protocol code. |
 | Server | One Rust binary (`server/`). SQLite and an encrypted blob directory by default, Postgres optional. |
 | Reaching a server | By the server's key over [iroh](https://github.com/n0-computer/iroh) (QUIC, hole punching, relay fallback) — no domain, no port forwarding. An `https://` address on a VPS also works. See [`docs/P2P.md`](docs/P2P.md). |
 | Calls | A self-hosted [LiveKit](https://github.com/livekit/livekit) SFU bundled with the server; media frames are encrypted end to end with keys the clients distribute over libsignal sessions. |

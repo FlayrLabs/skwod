@@ -245,7 +245,7 @@ pub(crate) enum Verdict {
     /// queued waits for the next pass (there is no point knocking for each entry).
     Wait,
     /// Not now for THIS operation's target — a rate limit on it (429: e.g. the per-target prekey
-    /// bundle limit, shared by all of the account's devices) or a 425: keep trying, with a
+    /// bundle limit, shared by all of the account's devices), a 425 or a 500: keep trying, with a
     /// backoff, while only its own conversation waits behind it. Everything else goes ahead.
     WaitScope,
     /// Might pass on another try (keys in flight); becomes `Fatal` after [`SOFT_TRIES`].
@@ -314,7 +314,10 @@ pub(crate) fn judge(kind: &str, e: &EngineError) -> Verdict {
             // bundles, a mailbox), not the host: only this conversation waits. A 425 ("too
             // early", a proxy's replay guard) is about this one request.
             425 | 429 => Verdict::WaitScope,
-            401 | 408 | 500..=599 => Verdict::Wait,
+            // 87: a 500 is about this request (one channel's records, say). Read as "the host is
+            // away" it held every conversation back for as long as that one kept failing.
+            500 => Verdict::WaitScope,
+            401 | 408 | 501..=599 => Verdict::Wait,
             404 if kind == "delete" => Verdict::Done,
             404 => Verdict::Fatal("That message or conversation no longer exists.".into()),
             403 => Verdict::Fatal(server_sentence(body).filter(|s| s.contains(' ')).unwrap_or_else(|| "You are not allowed to do that here.".into())),
@@ -1516,12 +1519,12 @@ mod tests {
     #[test]
     fn a_missing_network_waits_and_a_refusal_fails_with_a_sentence() {
         assert_eq!(judge("send", &EngineError::Client(ClientError::Transport("connection refused".into()))), Verdict::Wait);
-        for s in [401, 408, 500, 502, 503] {
+        for s in [401, 408, 502, 503, 504] {
             assert_eq!(judge("send", &status(s, "")), Verdict::Wait, "{s}");
         }
-        // A rate limit (or a replay guard) is about this operation's target: only its
-        // conversation waits.
-        for s in [425, 429] {
+        // A rate limit, a replay guard or a failure inside the host (500) is about this
+        // operation's target: only its conversation waits.
+        for s in [425, 429, 500] {
             assert_eq!(judge("send", &status(s, r#"{"error":"rate limited"}"#)), Verdict::WaitScope, "{s}");
         }
         assert_eq!(judge("delete", &status(404, "")), Verdict::Done, "deleting what is gone is done");

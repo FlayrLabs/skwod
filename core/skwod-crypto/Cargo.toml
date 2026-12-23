@@ -11,8 +11,8 @@ workspace = true
 
 [dependencies]
 # Signal's official protocol implementation (AGPL-3.0-only). Not on crates.io; pinned to the
-# v0.108.0 release tag by commit hash so a moved tag can never change what we build.
-libsignal-protocol = { version = "0.1.0", git = "https://github.com/signalapp/libsignal", rev = "8be00c282001caa3585d18de0f044c6d500348ab" } # tag v0.108.0
+# v0.110.0 release tag by commit hash so a moved tag can never change what we build.
+libsignal-protocol = { version = "0.1.0", git = "https://github.com/signalapp/libsignal", rev = "8e12b1526f34313ca1d5a59dcea355e47caecde8" } # tag v0.110.0
 async-trait = "0.1"          # libsignal's store traits are async_trait(?Send)
 rand = "0.9"                 # the RNG traits libsignal's API takes (OsRng only)
 uuid = "1"                   # sender-key distribution ids
@@ -36,7 +36,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }   # the server INSTA
 # (FIPS 203) key of the session proof. The formally verified libcrux family libsignal already uses
 # for ML-KEM; >= 0.0.9 for RUSTSEC-2026-0125 (AVX2 only; we call the portable code everywhere).
 libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["std", "mldsa65"] }
-libcrux-ml-kem = { version = "0.0.10", default-features = false, features = ["mlkem1024"] }
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem1024"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [dev-dependencies]

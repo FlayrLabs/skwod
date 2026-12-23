@@ -50,8 +50,8 @@ bad() { echo "✗ $*"; fail=1; }
 
 # The only git sources allowed, exactly as Cargo.lock records them (URL, requested ref, resolved
 # commit). Bumping libsignal means changing these on purpose, in the same commit.
-ALLOWED_GIT_SOURCES='git+https://github.com/signalapp/libsignal?rev=8be00c282001caa3585d18de0f044c6d500348ab#8be00c282001caa3585d18de0f044c6d500348ab
-git+https://github.com/signalapp/SparsePostQuantumRatchet.git?tag=v1.7.0#3a69df8f01179fce970693f072b710a8ab8dc6c2'
+ALLOWED_GIT_SOURCES='git+https://github.com/signalapp/libsignal?rev=8e12b1526f34313ca1d5a59dcea355e47caecde8#8e12b1526f34313ca1d5a59dcea355e47caecde8
+git+https://github.com/signalapp/SparsePostQuantumRatchet.git?tag=v1.7.1#9b848ebbdc8d27571859806d2d55a56206d95dd3'
 
 echo "==> advisory ignores: reasons and expiry dates"
 /usr/bin/env python3 "$HERE/tools/release/deny-expiry.py" "$HERE/deny.toml" || fail=1

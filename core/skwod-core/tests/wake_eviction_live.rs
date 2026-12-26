@@ -245,8 +245,17 @@ impl Sibling {
                         }
                     }
                 }
+                let was_open = current.as_ref().is_some_and(|c| c.close_reason().is_none());
                 let _ = skwod_net::proxy::upstream_request(member.clone(), "GET", "/api/auth/me", &token, None, Duration::from_secs(10)).await;
-                current = member.connection().await.ok();
+                let next = member.connection().await.ok();
+                // Closed while that request was under way: the member has already redialed, so
+                // the old connection is looked at once more before it is let go.
+                if let Some(reason) = current.as_ref().filter(|_| was_open).and_then(|c| c.close_reason()) {
+                    if format!("{reason} {reason:?}").contains("replaced by a newer connection") {
+                        e.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                current = next;
             }
             member.close().await;
         });

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use skwod_crypto::{aead, DeviceAddress};
 
+use super::resend::ASK_PAUSE;
 use super::{enc, now_ms, trust, Content, Engine, EngineError, InboundMessage, SecurityNotice, MAX_SERVER_ARRAY, MAX_TEXT};
 use crate::client::ClientError;
 
@@ -41,15 +42,13 @@ pub(super) const SECTION_CONTACT_TOMBSTONES: u8 = 0xA2;
 /// How long a sent message can be resent from, and an unanswered delivery is retried.
 pub const SENT_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Ids one retry request may carry / one pass may answer.
-const MAX_RETRY_IDS: usize = 200;
+pub(super) const MAX_RETRY_IDS: usize = 200;
 /// Outstanding "please resend" records kept.
 const MAX_RETRY_ASKS: usize = 5_000;
 /// A request that got no answer may be made again after this long.
 const RETRY_REASK_MS: i64 = 10 * 60 * 1000;
 /// `retry_asked` keys of channel rows held for a re-read (`Engine::hold_channel_row`).
 const HELD_ROW: &str = "held:";
-/// A device that never gave us its key for a channel is asked for it at most this often.
-const KEY_ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(3_600);
 /// `retry_asked` marker: `Engine::sweep_refused_asks` has run on this state.
 const SWEPT: &str = "swept:held-rows";
 /// Per-device DM deliveries still owed, at most.
@@ -925,8 +924,8 @@ impl Engine {
     /// there distributes a new one). Sessions are left to the restore's own session reset.
     pub(super) fn install_replaced(&mut self, peer: &DeviceAddress) {
         self.delivery_key_exposed();
-        for (scope, key) in &self.send_keys {
-            if key.holders.contains(peer) {
+        for scope in self.send_keys.keys() {
+            if self.key_given_to(scope).any(|d| d == peer) {
                 self.stale_scopes.insert(scope.clone());
             }
         }
@@ -986,8 +985,8 @@ impl Engine {
                 self.store.delete_sender_key(peer, uuid);
             }
         }
-        for (scope, key) in &self.send_keys {
-            if key.holders.contains(peer) {
+        for scope in self.send_keys.keys() {
+            if self.key_given_to(scope).any(|d| d == peer) {
                 self.stale_scopes.insert(scope.clone());
             }
         }
@@ -1004,6 +1003,7 @@ impl Engine {
         if let Ok(name) = peer.name() {
             let suffix = format!("|{name}");
             self.acct.keyed_at.retain(|k, _| !k.ends_with(&suffix));
+            self.owed_since.retain(|k, _| !k.ends_with(&suffix));
         }
         for roster in self.rosters.values_mut() {
             for cleared in roster.cleared.values_mut() {
@@ -2056,23 +2056,6 @@ impl Engine {
         }
     }
 
-    /// Ask devices we accept, but hold no key of for `channel_id`, for theirs, naming one row we
-    /// could not read. They answer only if we may have it (`on_retry_request`), so this gives
-    /// nothing away and gets nothing that was not ours; without it, a device whose key was sent
-    /// before we knew it would never be heard here until its next rotation.
-    pub(super) async fn ask_for_key(&mut self, channel_id: &str, devices: BTreeMap<DeviceAddress, String>) {
-        let scope = format!("channel:{channel_id}");
-        self.key_asked.retain(|_, t| t.elapsed() < KEY_ASK_EVERY);
-        for (device, mid) in devices {
-            let key = (scope.clone(), device.clone());
-            if self.key_asked.contains_key(&key) || self.recv_keys.values().any(|k| k.scope == scope && k.sender == device) {
-                continue;
-            }
-            self.key_asked.insert(key, std::time::Instant::now());
-            let _ = self.send_content(std::slice::from_ref(&device), &Content::RetryRequest { channel_id: Some(channel_id.to_string()), ids: vec![mid] }).await;
-        }
-    }
-
     // ---- retry: answering ----
 
     /// `sender` asks us to send something again.
@@ -2114,47 +2097,92 @@ impl Engine {
         if channel_id.len() > 128 {
             return;
         }
+        if let Some(why) = self.may_not_ask(sender, &channel_id) {
+            return self.refuse_resend(sender, why, &ids);
+        }
+        // Each answer costs a hand-off and a send: not as often as somebody likes to ask.
+        if self.asks_too_often(sender, &channel_id) {
+            return self.resend_after(sender, &channel_id, ids, 0, ASK_PAUSE, "it asks too often");
+        }
+        self.answer_channel_request(sender, channel_id, ids, 0).await;
+    }
+
+    /// `sender` could not read channel messages `ids`. Every request is answered, tried again
+    /// (`resend_later`: the host was away) or refused with a line for the log.
+    pub(super) async fn answer_channel_request(&mut self, sender: &DeviceAddress, channel_id: String, ids: Vec<String>, tries: u32) {
         // Channel history goes only to a device that may hold our key for that channel NOW: one
         // of the channel's readers (a member who may not read a private channel is not one, even
         // if they held a key of ours before losing access), and of those a verified sibling or a
         // device of an accepted member whose arrival was shown there.
         let scope = format!("channel:{channel_id}");
-        let Ok(server_id) = self.channel_server(&channel_id).await else { return };
-        let Ok(members) = self.fetch_channel_devices(&server_id, &channel_id, super::KeyAudience::Read).await else { return };
-        let own = sender.user_id == local.user_id;
-        let eligible = members.contains(sender)
-            && (own
-                || self.rosters.get(&server_id).is_some_and(|r| r.members.contains(&sender.user_id) && r.cleared.get(&scope).is_some_and(|c| c.contains(sender))));
-        // …and only what was sent since it has held our key: a retry request is not a way for
-        // a member to be handed history from before they were let in.
-        let Some(since) = sender.name().ok().and_then(|n| self.acct.keyed_at.get(&format!("{scope}|{n}")).copied()).filter(|_| eligible) else {
-            return;
+        let server_id = match self.channel_server(&channel_id).await {
+            Ok(s) => s,
+            Err(e) => return self.resend_later(sender, &channel_id, ids, tries, &e),
         };
-        // It evidently lacks our current key: hand it over again.
+        let members = match self.fetch_channel_devices(&server_id, &channel_id, super::KeyAudience::Read).await {
+            Ok(m) => m,
+            Err(e) => return self.resend_later(sender, &channel_id, ids, tries, &e),
+        };
+        if !members.contains(sender) {
+            return self.refuse_resend(sender, "it may not read that channel", &ids);
+        }
+        let own = self.user_id.as_deref() == Some(sender.user_id.as_str());
+        let roster = self.rosters.get(&server_id);
+        if !own && !roster.is_some_and(|r| r.members.contains(&sender.user_id)) {
+            return self.refuse_resend(sender, "it belongs to nobody accepted here", &ids);
+        }
+        if !own && !roster.is_some_and(|r| r.cleared.get(&scope).is_some_and(|c| c.contains(sender))) {
+            return self.refuse_resend(sender, "its arrival was not shown in that channel yet", &ids);
+        }
+        // It evidently lacks our current key, and it is there: hand it over again, now. (That it
+        // was given the key stays known, whatever comes of this: `Engine::given`.)
         if let Some(key) = self.send_keys.get_mut(&scope) {
             key.holders.remove(sender);
         }
-        let _ = self.sync_channel_key(&channel_id, &server_id).await;
-        let (mut batch, mut size, mut lost) = (Vec::new(), 0usize, Vec::new());
+        self.slow_hand_offs.remove(sender);
+        if let Err(e) = self.sync_channel_key(&channel_id, &server_id).await {
+            return self.resend_later(sender, &channel_id, ids, tries, &e);
+        }
+        // …and only what was sent since it has held our key, or since that key should have
+        // reached it and did not (`owed_since`): a retry request is not a way for a member to be
+        // handed history from before they were let in. (Read now: it may just have been given
+        // its first key, and what was sent before that is not for it.)
+        let since = sender.name().ok().and_then(|n| {
+            let key = format!("{scope}|{n}");
+            self.acct.keyed_at.get(&key).or_else(|| self.owed_since.get(&key)).copied()
+        });
+        let (mut batches, mut size, mut lost) = (vec![Vec::new()], 0usize, Vec::new());
         for id in ids {
-            match self.sent.get(&format!("ch:{channel_id}:{id}")).and_then(|b| postcard::from_bytes::<SentChannel>(&b).ok()).filter(|m| m.at_ms >= since) {
+            let kept = self.sent.get(&format!("ch:{channel_id}:{id}")).and_then(|b| postcard::from_bytes::<SentChannel>(&b).ok());
+            match kept.filter(|m| since.is_some_and(|t| m.at_ms >= t)) {
                 Some(m) => {
-                    if size + m.text.len() > RESEND_CHUNK_BYTES && !batch.is_empty() {
-                        let messages = std::mem::take(&mut batch);
-                        let _ = self.send_content(std::slice::from_ref(sender), &Content::ChannelResend { channel_id: channel_id.clone(), messages }).await;
+                    // (The other side takes `MAX_RETRY_IDS` of one answer; `ids` may be the ids
+                    // of several requests, put together.)
+                    let full = batches.last().is_some_and(|b| b.len() >= MAX_RETRY_IDS);
+                    if full || (size + m.text.len() > RESEND_CHUNK_BYTES && size > 0) {
+                        batches.push(Vec::new());
                         size = 0;
                     }
                     size += m.text.len();
-                    batch.push((id, m.reply_to, m.edited, m.text));
+                    batches.last_mut().expect("never empty").push((id, m.reply_to, m.edited, m.text));
                 }
                 None => lost.push(id),
             }
         }
-        if !batch.is_empty() {
-            let _ = self.send_content(std::slice::from_ref(sender), &Content::ChannelResend { channel_id: channel_id.clone(), messages: batch }).await;
+        for messages in batches.into_iter().filter(|b| !b.is_empty()) {
+            let ids = messages.iter().map(|m| m.0.clone()).collect();
+            if let Err(e) = self.send_content(std::slice::from_ref(sender), &Content::ChannelResend { channel_id: channel_id.clone(), messages }).await {
+                self.resend_later(sender, &channel_id, ids, tries, &e);
+            }
         }
         if !lost.is_empty() {
-            let _ = self.send_content(std::slice::from_ref(sender), &Content::RetryNone { channel_id: Some(channel_id), ids: lost, lost: true }).await;
+            self.refuse_resend(sender, "sent before it held the key, or no longer kept", &lost);
+            for ids in lost.chunks(MAX_RETRY_IDS) {
+                let none = Content::RetryNone { channel_id: Some(channel_id.clone()), ids: ids.to_vec(), lost: true };
+                if let Err(e) = self.send_content(std::slice::from_ref(sender), &none).await {
+                    self.resend_later(sender, &channel_id, ids.to_vec(), tries, &e);
+                }
+            }
         }
     }
 

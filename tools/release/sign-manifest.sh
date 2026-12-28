@@ -7,7 +7,7 @@
 #       [--valid-days 120] [--now <unix seconds>] \
 #       [--mac-file Skwod-46-macos.zip --mac-url https://…/Skwod-46-macos.zip --mac-sha256 <hex> \
 #        --mac-length <bytes> --mac-ed-signature <base64>] [--file <name>=<sha256 hex> …] \
-#       [--pq-key <ml-dsa-65.pem>]   > manifest.json
+#       [--pq-key <ml-dsa-65.pem>] [--changelog <CHANGELOG.json>] [--iphone]   > manifest.json
 #
 # The manifest has two layers:
 #
@@ -28,6 +28,16 @@
 # the Mac app checks it before Sparkle downloads anything. "files" lists the SHA-256 of other
 # downloads (the DMG), so a first install can be checked against a post-quantum signature too.
 #
+# With --changelog the statement carries "changelog": what changed in this build and the ones
+# before it, newest first ([{"build", "version", "items": [{"text", "on"?}]}]; "on" lists the
+# platforms a line is for: "iphone", "android", "mac"; absent = all). The apps list every entry
+# newer than the build they are in the update window. Older entries are left out once the text
+# passes 9000 bytes: the apps read no statement over 16 KB.
+#
+# With --iphone the statement has an "iphone" entry (build, version, notes): the build exists for
+# iPhone / iPad. Apps up to build 87 do not read it ("ios" is theirs: it would send an App Store
+# install to TestFlight); newer ones decide by how they were installed (UpdateChannel).
+#
 #   "android", "ios"   the same facts once more, UNSIGNED, in the shape earlier builds read.
 #                 Builds that know the statement never read these (apart from Android < 13,
 #                 which cannot check Ed25519 and takes only the bare build number from them).
@@ -37,8 +47,9 @@
 set -euo pipefail
 
 KEY="" BUILD="" VERSION="" APK_FILE="" APK_URL="" APK_SHA="" NOTES="" TESTFLIGHT="" COMMIT="" VALID_DAYS=120 NOW=""
-MAC_FILE="" MAC_URL="" MAC_SHA="" MAC_LEN="" MAC_EDSIG="" PQ_KEY="" FILES=()
+MAC_FILE="" MAC_URL="" MAC_SHA="" MAC_LEN="" MAC_EDSIG="" PQ_KEY="" CHANGELOG="" IPHONE="" FILES=()
 while [ $# -gt 0 ]; do
+  if [ "$1" = --iphone ]; then IPHONE=1; shift; continue; fi
   case "$1" in
     --key) KEY="$2" ;; --build) BUILD="$2" ;; --version) VERSION="$2" ;;
     --apk-file) APK_FILE="$2" ;; --apk-url) APK_URL="$2" ;; --apk-sha256) APK_SHA="$2" ;;
@@ -46,7 +57,7 @@ while [ $# -gt 0 ]; do
     --valid-days) VALID_DAYS="$2" ;; --now) NOW="$2" ;;
     --mac-file) MAC_FILE="$2" ;; --mac-url) MAC_URL="$2" ;; --mac-sha256) MAC_SHA="$2" ;;
     --mac-length) MAC_LEN="$2" ;; --mac-ed-signature) MAC_EDSIG="$2" ;;
-    --file) FILES+=("$2") ;; --pq-key) PQ_KEY="$2" ;;
+    --file) FILES+=("$2") ;; --pq-key) PQ_KEY="$2" ;; --changelog) CHANGELOG="$2" ;;
     *) echo "sign-manifest.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift 2
@@ -79,6 +90,7 @@ fi
 for f in ${FILES[@]+"${FILES[@]}"}; do
   [[ "$f" =~ ^[A-Za-z0-9._-]+=[0-9a-f]{64}$ ]] || die "--file must be <name>=<64 lowercase hex>"
 done
+[ -z "$CHANGELOG" ] || [ -s "$CHANGELOG" ] || die "--changelog: no such file"
 [ -z "$PQ_KEY" ] || [ -s "$PQ_KEY" ] || die "--pq-key: no such key file"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/skwod-manifest.XXXXXX")"
@@ -94,11 +106,12 @@ SIG=$(base64 < "$WORK/apk.sig" | tr -d '\n')
 SIG2=$(base64 < "$WORK/apk.sig2" | tr -d '\n')
 
 /usr/bin/python3 - "$WORK/statement" "$BUILD" "$VERSION" "$APK_FILE" "$APK_URL" "$APK_SHA" "$SIG2" "$NOTES" "$TESTFLIGHT" "$COMMIT" "$NOW" "$VALID_DAYS" \
-    "$MAC_FILE" "$MAC_URL" "$MAC_SHA" "$MAC_LEN" "$MAC_EDSIG" ${FILES[@]+"${FILES[@]}"} <<'PY'
+    "$MAC_FILE" "$MAC_URL" "$MAC_SHA" "$MAC_LEN" "$MAC_EDSIG" "$CHANGELOG" "$IPHONE" ${FILES[@]+"${FILES[@]}"} <<'PY'
 import json, sys
 out, build, version, apk, url, sha, sig2, notes, testflight, commit, now, days = sys.argv[1:13]
 mac_file, mac_url, mac_sha, mac_len, mac_edsig = sys.argv[13:18]
-files = dict(f.split("=", 1) for f in sys.argv[18:])
+changelog, iphone = sys.argv[18:20]
+files = dict(f.split("=", 1) for f in sys.argv[20:])
 s = {"v": 1, "issued": int(now), "expires": int(now) + int(days) * 86400,
      "android": {"build": int(build), "version": version, "file": apk, "url": url,
                  "sha256": sha, "sig2": sig2, "notes": notes}}
@@ -115,6 +128,36 @@ if commit:
     s["commit"] = commit
 if testflight:
     s["ios"] = {"build": int(build), "version": version, "testflight": testflight, "notes": notes}
+if iphone:
+    s["iphone"] = {"build": int(build), "version": version, "notes": notes}
+
+
+def read_changelog(path):
+    """Checked before it is signed: what is wrong here would be wrong on everyone's screen."""
+    log, last, entries = json.load(open(path, encoding="utf-8")), None, []
+    for e in log:
+        assert set(e) == {"build", "version", "items"} and type(e["build"]) is int and e["version"] and e["items"], f"bad entry: {e}"
+        assert last is None or e["build"] < last, "newest build first, each once"
+        last = e["build"]
+        for i in e["items"]:
+            assert set(i) <= {"text", "on"} and 0 < len(i["text"].strip()) <= 300 and "\n" not in i["text"], f"bad line: {i}"
+            assert "on" not in i or (i["on"] and set(i["on"]) <= {"iphone", "android", "mac"}), f"bad platforms: {i}"
+        if e["build"] <= int(build):
+            entries.append(e)
+    assert entries and entries[0]["build"] == int(build), f"the changelog has no entry for build {build}"
+    assert entries[0]["version"] == version, f"the changelog calls build {build} {entries[0]['version']}, not {version}"
+    size = lambda: len(json.dumps(entries, separators=(",", ":")))
+    while len(entries) > 1 and size() > 9000:
+        entries.pop()
+    assert size() <= 9000, "this build's entry is too long"
+    return entries
+
+
+if changelog:
+    try:
+        s["changelog"] = read_changelog(changelog)
+    except (AssertionError, ValueError, KeyError, TypeError, AttributeError) as err:
+        sys.exit(f"sign-manifest.sh: --changelog: {err}")
 open(out, "wb").write(json.dumps(s, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii"))
 PY
 { printf 'skwod-release-manifest-v1\n'; cat "$WORK/statement"; } > "$WORK/statement.msg"

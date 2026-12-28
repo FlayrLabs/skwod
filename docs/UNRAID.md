@@ -603,7 +603,8 @@ may not look inside the data folder, and it fails with *"there is no Skwod serve
 (Apps tab) can run step 2 every night.
 
 The server also keeps a daily copy of its database in `appdata/skwod/snapshots/`, with the
-newest seven kept. That copy is on the same disk, so it doesn't replace a real backup.
+newest seven kept. That copy is on the same disk, so it doesn't replace a real backup. On a disk
+where less than 1 GB would stay free after it, no copy is made at all (the log says so).
 
 ## Moving to another box
 

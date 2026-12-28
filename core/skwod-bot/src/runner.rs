@@ -55,6 +55,9 @@ struct State {
     commands: Vec<Command>,
     rescoped: Option<Instant>,
     fresh_keys: Option<Instant>,
+    /// What was last said in the log about keys and requests (`trouble_lines`).
+    said: Said,
+    keys_failing: bool,
     /// The bot's directory (its keys; `uploads` in it holds files being sent, encrypted).
     dir: PathBuf,
     /// The maker opted in (`--attachment-keys`): raw bodies, file keys included, reach the
@@ -76,6 +79,8 @@ pub async fn run(client: Arc<SkwodClient>, cfg: Config, program: Vec<String>, ke
         commands: Vec::new(),
         rescoped: None,
         fresh_keys: None,
+        said: Said::new(),
+        keys_failing: false,
         dir: dir.to_path_buf(),
         attachment_keys,
     };
@@ -113,6 +118,35 @@ pub async fn run(client: Arc<SkwodClient>, cfg: Config, program: Vec<String>, ke
             Exit::Fatal(e) => return Err(e),
         }
     }
+}
+
+/// When a line about a device was last logged, and how many like it were left out since.
+type Said = HashMap<(&'static str, &'static str, String), (Instant, u32)>;
+
+/// The same trouble with the same device is logged once in this long.
+const SAY_AGAIN: Duration = Duration::from_secs(600);
+
+/// Log lines for channel keys that were not handed over and requests that were not answered:
+/// what, why, how many, and a short hash of the device. No message, key or id.
+fn trouble_lines(said: &mut Said, trouble: Vec<skwod_core::KeyTrouble>, now: Instant) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in trouble {
+        let key = (t.what, t.why, t.device);
+        let left_out = match said.get_mut(&key) {
+            Some((at, n)) if now.saturating_duration_since(*at) < SAY_AGAIN => {
+                *n = n.saturating_add(t.count);
+                continue;
+            }
+            Some((_, n)) => *n,
+            None => 0,
+        };
+        out.push(format!("skwod-bot: {}: {} (device {}, {} now, {left_out} since the last line)", key.0, key.1, key.2, t.count));
+        if said.len() >= 1_000 {
+            said.clear();
+        }
+        said.insert(key, (now, 0));
+    }
+    out
 }
 
 enum Exit {
@@ -248,8 +282,27 @@ impl State {
             self.fresh_keys = Some(Instant::now());
             self.client.bot_fresh_keys().await;
         }
+        let mut failed = 0;
         for ch in self.scope.channels.clone() {
-            let _ = self.client.sync_channel_membership(ch, self.cfg.server_id.clone(), self.cfg.bot_id.clone()).await;
+            if let Err(e) = self.client.sync_channel_membership(ch, self.cfg.server_id.clone(), self.cfg.bot_id.clone()).await {
+                trace("keys", &json!({ "type": "failed", "error": e.to_string() }));
+                failed += 1;
+            }
+        }
+        // (Every 30 seconds while the server is away: said when it starts and when it ends.)
+        if (failed > 0) != self.keys_failing {
+            self.keys_failing = failed > 0;
+            match failed {
+                0 => eprintln!("skwod-bot: the channel keys could be checked again"),
+                n => eprintln!("skwod-bot: the keys of {n} channel(s) could not be checked"),
+            }
+        }
+        self.say_trouble().await;
+    }
+
+    async fn say_trouble(&mut self) {
+        for line in trouble_lines(&mut self.said, self.client.take_key_trouble().await, Instant::now()) {
+            eprintln!("{line}");
         }
     }
 
@@ -261,6 +314,7 @@ impl State {
         for ch in self.scope.channels.clone() {
             self.poll_channel(&ch, out, false).await;
         }
+        self.say_trouble().await;
     }
 
     /// New, edited and deleted messages and reaction changes in `channel`. `quiet`: only learn
@@ -649,6 +703,15 @@ async fn read_lines(stdout: tokio::process::ChildStdout, tx: mpsc::Sender<Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_trouble_is_logged_once_in_ten_minutes() {
+        let t = |count| vec![skwod_core::KeyTrouble { what: "a channel key was not handed over", why: "the server refused", device: "0a1b2c3d".into(), count }];
+        let (mut said, at) = (Said::new(), Instant::now());
+        assert_eq!(trouble_lines(&mut said, t(1), at), ["skwod-bot: a channel key was not handed over: the server refused (device 0a1b2c3d, 1 now, 0 since the last line)"]);
+        assert!(trouble_lines(&mut said, t(2), at + Duration::from_secs(30)).is_empty());
+        assert_eq!(trouble_lines(&mut said, t(1), at + SAY_AGAIN), ["skwod-bot: a channel key was not handed over: the server refused (device 0a1b2c3d, 1 now, 2 since the last line)"]);
+    }
 
     fn set(ids: &[&str]) -> BTreeSet<String> {
         ids.iter().map(|s| s.to_string()).collect()

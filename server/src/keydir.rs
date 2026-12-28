@@ -83,6 +83,10 @@ const CROWDED_PER_SOURCE_PER_DAY: u32 = 500;
 /// Undelivered envelopes older than this are dropped.
 const MAILBOX_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const INBOX_PAGE: i64 = 200;
+/// Most bytes of (base64) envelopes in one inbox page. Every shipped client refuses an answer
+/// over 8 MiB whole, and what it never read it never acknowledges: 24 envelopes of the largest
+/// size used to jam a mailbox until they expired 30 days later.
+const INBOX_PAGE_BYTES: usize = 6 * 1024 * 1024;
 
 pub fn routes() -> Router<AppState> {
     use axum::routing::{delete, get, post, put};
@@ -351,13 +355,29 @@ pub(crate) async fn device_proof_signer(
     // encodings are also refused outright by `verify_device_op`.) The primary key makes "first
     // one wins" atomic; rows outlive the freshness window.
     sqlx::query("DELETE FROM device_op_proofs WHERE expires_at < $1").bind(now).execute(&state.db).await?;
+    #[cfg(test)]
+    lock_before_proof(state).await;
     let recorded = sqlx::query("INSERT INTO device_op_proofs (proof_hash, user_id, expires_at) VALUES ($1, $2, $3)")
         .bind(hex::encode(skwod_crypto::link::device_op_id(op, user_id, target, timestamp as u64, payload)))
         .bind(user_id)
         .bind(timestamp + 2 * DEVICE_OP_WINDOW_MS)
         .execute(&state.db)
         .await;
-    Ok(recorded.is_ok().then_some(signer))
+    match recorded {
+        Ok(_) => Ok(Some(signer)),
+        // Recorded before: used.
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(None),
+        // Not recorded, so not accepted; but nobody was refused either.
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+async fn lock_before_proof(state: &AppState) {
+    let test = state.lock_before_proof.lock().unwrap().take();
+    if let Some(test) = test {
+        let _ = test.send(crate::state::begin_write(&state.db).await.unwrap());
+    }
 }
 
 /// Header carrying the ML-DSA co-signature of a device proof (base64).
@@ -3060,18 +3080,25 @@ type ClaimedKey = (i64, Vec<u8>, Option<Vec<u8>>, Option<String>, Option<i64>, O
 /// that belongs to a Kyber batch).
 async fn claim_one_time(state: &AppState, user_id: &str, device_id: &str, kind: &str, batched_only: bool) -> Result<Option<ClaimedKey>, ApiError> {
     let batched = if batched_only { " AND pq_batch_id IS NOT NULL" } else { "" };
-    Ok(sqlx::query_as(&format!(
+    // `used = 0` twice: on PostgreSQL a second request that picked the same key waits for the
+    // first and then looks only at the outer condition again. Without it there, both were handed
+    // the same one-time key. It gets nothing now, and asks again.
+    let sql = format!(
         "UPDATE one_time_prekeys SET used = 1
          WHERE id = (SELECT id FROM one_time_prekeys
                      WHERE user_id = $1 AND device_id = $2 AND kind = $3 AND used = 0{batched}
                      ORDER BY created_at, key_id LIMIT 1)
+           AND used = 0
          RETURNING key_id, public_key, signature, pq_batch_id, pq_index, pq_path"
-    ))
-    .bind(user_id)
-    .bind(device_id)
-    .bind(kind)
-    .fetch_optional(&state.db)
-    .await?)
+    );
+    let tries = if crate::state::is_sqlite(&state.db) { 1 } else { 4 };
+    for _ in 0..tries {
+        let claimed = sqlx::query_as(&sql).bind(user_id).bind(device_id).bind(kind).fetch_optional(&state.db).await?;
+        if claimed.is_some() {
+            return Ok(claimed);
+        }
+    }
+    Ok(None)
 }
 
 async fn prekey_bundle(
@@ -3621,31 +3648,110 @@ async fn sealed_inbox(
     }
     gate?;
     let now = now_ms();
-    sqlx::query("DELETE FROM sealed_envelopes WHERE user_id = $1 AND device_id = $2 AND created_at < $3")
-        .bind(&auth.user_id)
-        .bind(&q.device_id)
-        .bind(now - MAILBOX_RETENTION_MS)
-        .execute(&state.db)
-        .await?;
-    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT id, envelope, created_at FROM sealed_envelopes WHERE user_id = $1 AND device_id = $2
-         ORDER BY seq LIMIT $3",
+    // Expired mail is not served, whether or not it could be deleted yet.
+    let oldest = now - MAILBOX_RETENTION_MS;
+    // The sizes first: a page of 200 large envelopes is not loaded to be cut down afterwards.
+    let sizes: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT seq, CAST(length(envelope) AS BIGINT) FROM sealed_envelopes WHERE user_id = $1 AND device_id = $2 AND created_at >= $3
+         ORDER BY seq LIMIT $4",
     )
     .bind(&auth.user_id)
     .bind(&q.device_id)
+    .bind(oldest)
     .bind(INBOX_PAGE)
     .fetch_all(&state.db)
     .await?;
-    sqlx::query("UPDATE user_devices SET last_active_at = $1 WHERE user_id = $2 AND device_id = $3")
-        .bind(now)
-        .bind(&auth.user_id)
-        .bind(&q.device_id)
-        .execute(&state.db)
-        .await?;
-    let more = rows.len() as i64 == INBOX_PAGE;
+    let mut bytes = 0;
+    // (128: the ids, the time and the JSON around one envelope.) At least one is always served.
+    let fits = sizes
+        .iter()
+        .enumerate()
+        .take_while(|(i, (_, len))| {
+            bytes += (*len as usize).div_ceil(3) * 4 + 128;
+            *i == 0 || bytes <= INBOX_PAGE_BYTES
+        })
+        .count();
+    let more = fits < sizes.len() || sizes.len() as i64 == INBOX_PAGE;
+    let rows: Vec<(String, Vec<u8>, i64)> = match sizes[..fits].last() {
+        None => Vec::new(),
+        Some((last, _)) => {
+            sqlx::query_as(
+                "SELECT id, envelope, created_at FROM sealed_envelopes WHERE user_id = $1 AND device_id = $2 AND created_at >= $3 AND seq <= $4
+                 ORDER BY seq LIMIT $5",
+            )
+            .bind(&auth.user_id)
+            .bind(&q.device_id)
+            .bind(oldest)
+            .bind(last)
+            .bind(fits as i64)
+            .fetch_all(&state.db)
+            .await?
+        }
+    };
+    // The mail is read: a database that cannot be written just now does not keep it from its owner.
+    if let Ok(place) = state.inbox_housekeeping.clone().try_acquire_owned() {
+        // In a task of its own, which finishes also when this request stops waiting for it (or its
+        // client goes away): no statement is dropped halfway. It keeps its place until then.
+        let (state, user_id, device_id) = (state.clone(), auth.user_id.clone(), q.device_id.clone());
+        let task = tokio::spawn(async move {
+            if let Err(e) = inbox_housekeeping(&state, &user_id, &device_id, now, oldest).await {
+                tracing::warn!(error = %e, "mailbox housekeeping failed; a later read does it");
+            }
+            drop(place);
+        });
+        let _ = tokio::time::timeout(HOUSEKEEPING_WAIT, task).await;
+    }
     let envelopes: Vec<Value> =
         rows.into_iter().map(|(id, env, created_at)| json!({ "id": id, "envelope": B64.encode(env), "created_at": created_at })).collect();
     Ok(Json(json!({ "envelopes": envelopes, "more": more })))
+}
+
+/// How old `last_active_at` may get before a read of the mailbox writes it again. (A write waits
+/// its turn behind all others on SQLite, and a mailbox is read every few seconds. The apps show
+/// it as "Active now" for five minutes.)
+const ACTIVE_EVERY_MS: i64 = 60 * 1000;
+
+/// How long an answer with mail in it waits for the housekeeping. (The apps give up on a request
+/// after 15 seconds, and one write may wait 5 for its turn.)
+const HOUSEKEEPING_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How many mailbox reads do housekeeping at once; the others leave it to a later read. While the
+/// database is locked each one holds a connection for seconds, after its request was answered too,
+/// and there are few connections (8 on SQLite).
+pub(crate) const HOUSEKEEPING_PLACES: usize = 2;
+
+/// What a read of the mailbox leaves behind: its expired mail deleted (from before `oldest`; the
+/// timer does it too, `retention.rs`, also for a device that never reads) and the device noted
+/// as active. Written only when due, and after the first write that fails no other is tried.
+async fn inbox_housekeeping(state: &AppState, user_id: &str, device_id: &str, now: i64, oldest: i64) -> Result<(), sqlx::Error> {
+    // Mail is numbered as it arrives: the first is the oldest.
+    let first: Option<i64> = sqlx::query_scalar("SELECT created_at FROM sealed_envelopes WHERE user_id = $1 AND device_id = $2 ORDER BY seq LIMIT 1")
+        .bind(user_id)
+        .bind(device_id)
+        .fetch_optional(&state.db)
+        .await?;
+    if first.is_some_and(|at| at < oldest) {
+        sqlx::query("DELETE FROM sealed_envelopes WHERE user_id = $1 AND device_id = $2 AND created_at < $3")
+            .bind(user_id)
+            .bind(device_id)
+            .bind(oldest)
+            .execute(&state.db)
+            .await?;
+    }
+    let active: Option<i64> = sqlx::query_scalar("SELECT last_active_at FROM user_devices WHERE user_id = $1 AND device_id = $2")
+        .bind(user_id)
+        .bind(device_id)
+        .fetch_optional(&state.db)
+        .await?;
+    // (Either way: a time ahead of ours is from before the host's clock was set back.)
+    if active.is_some_and(|at| now.abs_diff(at) >= ACTIVE_EVERY_MS as u64) {
+        sqlx::query("UPDATE user_devices SET last_active_at = $1 WHERE user_id = $2 AND device_id = $3")
+            .bind(now)
+            .bind(user_id)
+            .bind(device_id)
+            .execute(&state.db)
+            .await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -3761,9 +3867,20 @@ async fn put_backup(
     if crate::blobs::free_space(&state.blob_dir).is_some_and(|free| free < state.blob_free_floor_bytes.saturating_add(blob.len() as u64)) {
         return Err(ApiError::InsufficientStorage("this server is almost out of disk space, so it cannot store a backup right now"));
     }
-    let held: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(length(encrypted_blob)), 0) AS BIGINT) FROM backup_blobs WHERE user_id = $1").bind(&auth.user_id).fetch_one(&state.db).await?;
+    // (Not counted: what this upload itself removes below, blobs of keys that are over. Counted,
+    // they refused every upload that would have removed them.)
+    let held: i64 = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(SUM(length(encrypted_blob)), 0) AS BIGINT) FROM backup_blobs WHERE user_id = $1
+            AND key_id NOT IN (SELECT id FROM backup_keys WHERE user_id = $2 AND retired_at IS NOT NULL AND retired_at + $3 < $4)",
+    )
+    .bind(&auth.user_id)
+    .bind(&auth.user_id)
+    .bind(RESET_DELAY_MS)
+    .bind(now)
+    .fetch_one(&state.db)
+    .await?;
     if held.saturating_add(blob.len() as i64) > MAX_BACKUP_HISTORY_BYTES {
-        return Err(ApiError::PayloadTooLarge("this account's backup history is full; it empties as old recovery keys expire (7 days)"));
+        return Err(ApiError::PayloadTooLarge("this account's backup history is full; it empties as old recovery keys expire (up to 14 days)"));
     }
     let mut tx = crate::state::begin_write(&state.db).await?;
     sqlx::query(

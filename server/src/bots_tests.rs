@@ -25,8 +25,11 @@ struct World {
 }
 
 async fn world() -> World {
+    world_on(test_state().await).await
+}
+
+async fn world_on(state: AppState) -> World {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-    let state = test_state().await;
     let (app, owner, owner_t, server, first) = hosted(&state).await;
     let (owner_store, owner_dev) = first_device(&app, &owner_t).await;
     World { app, state, owner, owner_t, owner_store, owner_dev, server, first }
@@ -142,7 +145,10 @@ const RSR: u32 = cbot::BOT_READ | cbot::BOT_SEND | cbot::BOT_REACT;
 
 /// Host on, owner on: the chain every bot test starts from.
 async fn enabled_world() -> World {
-    let w = world().await;
+    enabled(world().await).await
+}
+
+async fn enabled(w: World) -> World {
     assert_eq!(host_switch(&w, true).await, StatusCode::OK);
     let (status, res) = skwod_switch(&w, true, 1).await;
     assert_eq!(status, StatusCode::OK, "{res}");
@@ -229,6 +235,84 @@ async fn switching_off_refuses_every_bot_request_and_deletes_nothing() {
     let (_, list) = send(&w.app, "GET", &format!("/api/servers/{}/bots", w.server), Some(&carol_t), None).await;
     assert_eq!(list["bots"].as_array().unwrap().len(), 1);
     assert_eq!(list["host_enabled"], false);
+}
+
+/// "Last seen" is a note for the bot's manager: a database that cannot be written just now does
+/// not keep the bot out, and a bot seen a moment ago does not even wait for it.
+#[tokio::test]
+async fn a_bot_is_served_while_another_connection_holds_the_write_lock() {
+    let state = crate::tests::test_state_concurrent().await;
+    if !crate::state::is_sqlite(&state.db) {
+        eprintln!("SKIP: only SQLite has one write lock for the whole database");
+        return;
+    }
+    let w = enabled(world_on(state).await).await;
+    let (_, carol_t, _, _) = person(&w, "carol").await;
+    let bot = make_bot(&w, &carol_t, "echo_bot").await;
+    let seen = || async { sqlx::query_scalar::<_, Option<i64>>("SELECT last_seen_at FROM bots WHERE user_id = $1").bind(&bot.id).fetch_one(&w.state.db).await.unwrap() };
+    let me = || async { send(&w.app, "GET", "/api/auth/me", Some(&bot.token), None).await.0 };
+    let set = |at: i64| sqlx::query("UPDATE bots SET last_seen_at = $1 WHERE user_id = $2").bind(at).bind(&bot.id).execute(&w.state.db);
+
+    // Seen seconds ago: nothing to write, so nothing to wait for.
+    let recent = now_ms() - 20_000;
+    set(recent).await.unwrap();
+    let lock = crate::state::begin_write(&w.state.db).await.unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(me().await, StatusCode::OK, "not due");
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "it waited for the lock: {:?}", started.elapsed());
+    lock.rollback().await.unwrap();
+    assert_eq!(seen().await, Some(recent));
+
+    // Due, and it cannot be written: served all the same.
+    let long_ago = now_ms() - 61_000;
+    set(long_ago).await.unwrap();
+    let lock = crate::state::begin_write(&w.state.db).await.unwrap();
+    assert_eq!(me().await, StatusCode::OK, "due");
+    // What refuses a bot still does: this is no route of a bot's.
+    assert_eq!(send(&w.app, "GET", "/api/auth/users", Some(&bot.token), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(seen().await, Some(long_ago), "(it could not be written)");
+    // That was found out a moment ago: this request does not wait to find out again.
+    let started = std::time::Instant::now();
+    assert_eq!(me().await, StatusCode::OK);
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "it waited again: {:?}", started.elapsed());
+    lock.rollback().await.unwrap();
+    // The next request after the pause writes it.
+    w.state.touch_failed_at.fetch_sub(crate::auth::TOUCH_PAUSE_MS, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(me().await, StatusCode::OK);
+    assert!(seen().await.unwrap() > long_ago);
+}
+
+/// What refuses a bot is read, never written: a locked database lets none of them in, and none
+/// waits for it.
+#[tokio::test]
+async fn a_bot_that_is_off_or_gone_is_refused_under_a_lock() {
+    let state = crate::tests::test_state_concurrent().await;
+    if !crate::state::is_sqlite(&state.db) {
+        eprintln!("SKIP: only SQLite has one write lock for the whole database");
+        return;
+    }
+    let w = enabled(world_on(state).await).await;
+    let (_, carol_t, _, _) = person(&w, "carol").await;
+    let off = make_bot(&w, &carol_t, "off_bot").await;
+    let deleted = make_bot(&w, &carol_t, "deleted_bot").await;
+    let orphan = make_bot(&w, &carol_t, "orphan_bot").await;
+    assert_eq!(send(&w.app, "DELETE", &format!("/api/bots/{}", deleted.id), Some(&carol_t), None).await.0, StatusCode::OK);
+    sqlx::query("DELETE FROM bots WHERE user_id = $1").bind(&orphan.id).execute(&w.state.db).await.unwrap();
+    sqlx::query("UPDATE bots SET last_seen_at = 1000").execute(&w.state.db).await.unwrap();
+    for (skwod, host) in [(false, true), (true, false)] {
+        // Off by the skwod's owner, then by the host.
+        assert_eq!(skwod_switch(&w, skwod, if skwod { 3 } else { 2 }).await.0, StatusCode::OK);
+        assert_eq!(host_switch(&w, host).await, StatusCode::OK);
+        let lock = crate::state::begin_write(&w.state.db).await.unwrap();
+        let started = std::time::Instant::now();
+        let mut answers = Vec::new();
+        for bot in [&off, &deleted, &orphan] {
+            answers.push(send(&w.app, "GET", "/api/auth/me", Some(&bot.token), None).await.0);
+        }
+        assert_eq!(answers, [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN], "{skwod} {host}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+        lock.rollback().await.unwrap();
+    }
 }
 
 // ---- setup ----

@@ -33,6 +33,7 @@ INTERNAL="
 SKWOD_DATA fixed by the image (/data); the template's Data path decides where that is on the array
 SKWOD_LISTEN fixed by the image (0.0.0.0:3000 inside the container); the API port is not published by the template
 SKWOD_IMAGE read by skwod init only, which writes a Compose bundle; Unraid's Repository field is the image
+SKWOD_ADMIN_PORT read by skwod init only, to print the admin page's address for its Compose bundle; Unraid's Admin page field sets the port
 SKWOD_DEFAULT_PUSH_GATEWAY build-time (option_env! at compile time, a Dockerfile build argument); no effect at run time
 SKWOD_DEV_INSECURE_PUSH_GATEWAY debug builds only; a release build cannot turn it on
 SKWOD_DEV_NO_OWNER debug builds only (the live tests' server without an owner); a release build cannot turn it on

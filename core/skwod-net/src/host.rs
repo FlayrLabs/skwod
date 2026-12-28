@@ -550,12 +550,19 @@ impl Host {
         addr
     }
 
+    /// Close every connection and stop. The UDP sockets are closed with the last copy of the
+    /// endpoint: this host's own are gone when this returns (the system frees the port within
+    /// moments of that); a caller that kept one from [`Self::endpoint`] keeps the port too.
     pub async fn shutdown(self) {
-        if let Some(lan) = &self.lan {
-            lan.abort(); // dropping the task drops the announcement
+        let tasks = [Some(self.accept), self.lan];
+        for task in tasks.iter().flatten() {
+            task.abort(); // (dropping the LAN task drops the announcement)
         }
-        self.accept.abort();
         self.endpoint.close().await;
+        // Each task has a copy until it has really ended.
+        for task in tasks.into_iter().flatten() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
     }
 }
 

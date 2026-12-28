@@ -787,6 +787,11 @@ impl Cache {
         Ok(())
     }
 
+    /// How many messages on this device name `id` anywhere in their body.
+    pub fn messages_naming(&self, id: &str) -> Result<i64, CacheError> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM messages WHERE instr(content, ?) > 0", params![id], |r| r.get(0))?)
+    }
+
     /// Remove one message outright (an expired story: nothing is left to show as "removed").
     pub fn remove_message(&self, scope: &str, message_id: &str) -> Result<(), CacheError> {
         self.conn.execute("DELETE FROM messages WHERE scope = ? AND message_id = ?", params![scope, message_id])?;

@@ -157,6 +157,67 @@ pub async fn ensure_initialized(pool: &crate::state::Db) -> Result<Bootstrap, sq
     Ok(Bootstrap::AutoInitialized { join_code })
 }
 
+/// The folder the compose file is in: `init` writes it into the data folder, so this stays right
+/// when that folder is moved, restored somewhere else or renamed by hand.
+const COMPOSE_DATA: (&str, &str) = ("SKWOD_DATA", "./");
+const COMPOSE_ENV: &str = ".env";
+
+/// Set `values` in `<data>/.env`, what the compose file beside it is run with: started by hand
+/// later without these, it would use an empty volume and another user. Compose reads the file by
+/// itself, and a variable set in the shell still goes first. Whatever else the host wrote into it
+/// stays.
+fn save_compose_env(data: &Path, values: &[(&str, &str)]) -> std::io::Result<()> {
+    let path = data.join(COMPOSE_ENV);
+    let old = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "# Written by `skwod`: what docker-compose.yml in this folder runs with.\n".into(),
+        Err(e) => return Err(e),
+    };
+    let name = |line: &str| line.trim_start().trim_start_matches("export ").split('=').next().unwrap_or("").trim().to_string();
+    let mut text: String = old.lines().filter(|l| !values.iter().any(|(k, _)| *k == name(l))).map(|l| format!("{l}\n")).collect();
+    for (name, value) in values {
+        // Single quotes: taken as it is. (In them only a quote itself needs escaping.)
+        text.push_str(&format!("{name}='{}'\n", value.replace('\'', "\\'")));
+    }
+    crate::hostbackup::write_private(&path, text.as_bytes())
+}
+
+/// The server in `data` was moved there or restored: `docker compose up` on the compose file it
+/// brought along must start this one, not a new, empty one somewhere else. `replaced` is the
+/// folder it took the place of: a backup does not carry the `.env`, so that one's is taken over.
+/// Returns the image compose will start, when one is saved.
+pub fn settle_compose(data: &Path, replaced: Option<&Path>) -> std::io::Result<Option<String>> {
+    if let Some(env) = replaced.map(|r| r.join(COMPOSE_ENV)).filter(|e| e.is_file() && !data.join(COMPOSE_ENV).exists()) {
+        crate::hostbackup::write_private(&data.join(COMPOSE_ENV), &std::fs::read(env)?)?;
+    }
+    if !data.join("docker-compose.yml").is_file() {
+        return Ok(None);
+    }
+    save_compose_env(data, &[COMPOSE_DATA])?;
+    let text = String::from_utf8_lossy(&std::fs::read(data.join(COMPOSE_ENV))?).into_owned();
+    Ok(text.lines().find_map(|l| l.strip_prefix("SKWOD_IMAGE=")).map(|v| v.trim_matches(['\'', '"']).to_string()))
+}
+
+/// `docker compose up` on the file `init` wrote into `data`.
+fn start_services(data: &Path) -> Result<(), String> {
+    print!("Starting services... ");
+    let data_abs = std::fs::canonicalize(data).map_err(|e| format!("data dir: {e}"))?;
+    let status = Command::new("docker")
+        .args(["compose", "-f"])
+        .arg(data.join("docker-compose.yml"))
+        .args(["up", "-d"])
+        .env("SKWOD_DATA", &data_abs)
+        // The container runs as the user who ran `init`, so both can use the data dir.
+        .env("SKWOD_RUN_AS", host_user())
+        .status()
+        .map_err(|e| format!("docker compose failed to start: {e}"))?;
+    if !status.success() {
+        return Err("docker compose up failed (see output above)".to_string());
+    }
+    println!("done");
+    Ok(())
+}
+
 pub async fn run_init(opts: InitOptions) -> Result<(), String> {
     println!("\nWelcome to Skwod!\n");
     crate::ensure_data_dir(&opts.data).map_err(|e| format!("cannot create data dir: {e}"))?;
@@ -194,7 +255,7 @@ pub async fn run_init(opts: InitOptions) -> Result<(), String> {
     write_config(&opts.data, &opts.domain, livekit.as_ref().map(|(k, s)| (k.as_str(), s.as_str())))
         .map_err(|e| format!("cannot write config.toml: {e}"))?;
 
-    // [3/4] Services.
+    // [3/4] Services: what they need. (They are started last, below.)
     match &livekit {
         Some(_) => {
             // The compose file names no image by itself: it runs exactly the image the host
@@ -207,23 +268,9 @@ pub async fn run_init(opts: InitOptions) -> Result<(), String> {
             if !image_is_pinned(Some(&image)) {
                 println!("  ! SKWOD_IMAGE is a tag, not a digest. Fine for an image you built on this machine; a tag pulled from a registry is whatever the registry serves today.");
             }
-            print!("[3/4] Starting services... ");
             let compose_path = opts.data.join("docker-compose.yml");
             std::fs::write(&compose_path, COMPOSE_YML).map_err(|e| format!("cannot write compose file: {e}"))?;
-            let data_abs = std::fs::canonicalize(&opts.data).map_err(|e| format!("data dir: {e}"))?;
-            let status = Command::new("docker")
-                .args(["compose", "-f"])
-                .arg(&compose_path)
-                .args(["up", "-d"])
-                .env("SKWOD_DATA", &data_abs)
-                // The container runs as the user who ran `init`, so both can use the data dir.
-                .env("SKWOD_RUN_AS", host_user())
-                .status()
-                .map_err(|e| format!("docker compose failed to start: {e}"))?;
-            if !status.success() {
-                return Err("docker compose up failed (see output above)".to_string());
-            }
-            println!("done");
+            save_compose_env(&opts.data, &[COMPOSE_DATA, ("SKWOD_RUN_AS", host_user().as_str()), ("SKWOD_IMAGE", image.as_str())]).map_err(|e| format!("cannot write .env: {e}"))?;
         }
         None => {
             println!("[3/4] Starting services... skipped (single-process: run `skwod run --data {}`)", opts.data.display());
@@ -252,8 +299,35 @@ pub async fn run_init(opts: InitOptions) -> Result<(), String> {
         }
     }
 
+    // The server in the container answers nobody until Start is pressed on its admin page, and
+    // that makes a new owner code (it does not have this one in memory). So none is printed here:
+    // a code and an invite that never work.
+    if livekit.is_some() {
+        ensure_initialized(&pool).await.map_err(|e| format!("cannot store admin code: {e}"))?;
+        // Everything `init` writes is written before the services start: the first of them gives
+        // the data folder to the user the server runs as, and what came later stayed root's
+        // after `sudo skwod init`.
+        pool.close().await;
+        start_services(&opts.data)?;
+        let port = std::env::var("SKWOD_ADMIN_PORT").ok().filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "3477".to_string());
+        println!("\n✓ Your server is running, and waits for you to start it:\n");
+        println!("1. Read the one-time admin token:");
+        println!("     docker compose -f '{}' logs skwod     # \"One-time admin token: …\"", opts.data.join("docker-compose.yml").display());
+        println!("2. ON THIS MACHINE open http://127.0.0.1:{port} and sign in with it.");
+        println!("3. Press \"Start server\". The page then shows your owner code and the invite.");
+        return Ok(());
+    }
+
+    // An instance with an owner takes no setup code any more: a new one would only be refused.
+    let owned = sqlx::query_scalar::<_, Vec<u8>>("SELECT value FROM instance_secrets WHERE name = 'owner_user_id'")
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| format!("cannot read the owner: {e}"))?
+        .is_some();
     let join_code = generate_join_code();
-    store_admin_code_hash(&pool, &join_code).await.map_err(|e| format!("cannot store admin code: {e}"))?;
+    if !owned {
+        store_admin_code_hash(&pool, &join_code).await.map_err(|e| format!("cannot store admin code: {e}"))?;
+    }
 
     let url = if opts.domain.starts_with("localhost") || opts.domain.contains(':') {
         format!("http://{}", opts.domain)
@@ -262,6 +336,10 @@ pub async fn run_init(opts: InitOptions) -> Result<(), String> {
     };
     println!("\n✓ Your instance is ready!\n");
     println!("URL: {url}");
+    if owned {
+        println!("It has an owner already: sign in, or ask the owner for an invite.");
+        return Ok(());
+    }
     println!("Join code: {join_code}");
     // The p2p address is the instance's key (created here so the invite is complete on first print).
     match crate::p2p::node_id(&opts.data) {

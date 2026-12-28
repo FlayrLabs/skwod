@@ -692,6 +692,58 @@ async fn a_queued_message_can_be_changed_and_taken_back_and_an_attachment_holds_
     assert!(!row.content.unwrap().contains(&blob), "with the attachment's new id");
 }
 
+/// The file of a direct message goes from the host with the message,
+/// and so does one that went up for a message that was then discarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_file_of_a_deleted_direct_message_leaves_the_host() {
+    let Some(mut w) = world().await else { return };
+    let convo = w.phone.open_dm(w.bob.clone()).await.unwrap();
+    let to_bob = vec![w.bob.clone()];
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("photo.bin");
+    std::fs::write(&source, vec![7u8; 90_000]).unwrap();
+    let prepare = || w.phone.prepare_upload(source.to_string_lossy().into(), dir.path().join("work").to_string_lossy().into(), true);
+    let base = w.server.base.clone();
+    let there = |blob: String, token: String| {
+        let base = base.clone();
+        async move { reqwest::Client::new().get(format!("{base}/api/blobs/{blob}")).header("x-skwod-blob-token", token).send().await.unwrap().status().as_u16() }
+    };
+    let up = prepare().await.unwrap();
+    let body = |id: &str| format!("\u{2}skwod/attach|{{\"blobId\":\"{id}\"}}");
+    let photo = w.phone.queue_dm(convo.clone(), to_bob.clone(), body(&up.placeholder_blob_id), None, vec![up.upload_id.clone()]).await.unwrap();
+    assert_eq!(w.phone.flush_outbox().await.sent, 1);
+    let sent = w.phone.cached_message(format!("dm:{convo}"), photo.clone()).await.unwrap().content.unwrap();
+    let blob = sent.split('"').nth(3).unwrap().to_string();
+    let token = up.download_token.unwrap();
+    assert_eq!(there(blob.clone(), token.clone()).await, 200);
+
+    // Deleted while there is no network: the file goes once the delete is out, not before.
+    w.server.stop();
+    w.phone.queue_dm_delete(convo.clone(), to_bob.clone(), photo).await.unwrap();
+    w.phone.flush_outbox().await;
+    w.server.start().await;
+    assert_eq!(there(blob.clone(), token.clone()).await, 200);
+    for _ in 0..60 {
+        if w.phone.flush_outbox().await.pending == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(there(blob, token).await, 404, "and nobody who kept its key can have it");
+
+    // Up already when its message is discarded unsent.
+    let up = prepare().await.unwrap();
+    w.phone.resume_uploads().await;
+    let blob = w.phone.pending_uploads().await.into_iter().find(|p| p.upload_id == up.upload_id).and_then(|p| p.blob_id).expect("uploaded");
+    let token = up.download_token.unwrap();
+    w.phone.queue_dm(convo.clone(), to_bob.clone(), body(&up.placeholder_blob_id), None, vec![up.upload_id.clone()]).await.unwrap();
+    assert_eq!(there(blob.clone(), token.clone()).await, 200);
+    let waiting = w.phone.pending_sends(None).await[0].local_id.clone();
+    w.phone.discard_send(waiting).await;
+    w.phone.flush_outbox().await;
+    assert_eq!(there(blob, token).await, 404);
+}
+
 // ---- 3. DM parity ----
 
 #[tokio::test(flavor = "multi_thread")]

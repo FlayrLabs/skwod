@@ -31,6 +31,26 @@ const REACTIONS_PER_MINUTE: u32 = 120;
 const DMS_PER_HOUR: u32 = 30;
 const DEFAULT_PAGE: i64 = 50;
 const MAX_PAGE: i64 = 100;
+/// Most bytes of messages (with their reactions) in one page. Every shipped client refuses an
+/// answer over 8 MiB whole and asks for the same page again: 24 messages of the largest size
+/// kept everyone from reading on in a channel. A page that would be
+/// larger is shorter instead, and says that there is `more`.
+const PAGE_BYTES: usize = 7 * 1024 * 1024;
+/// …but never shorter than this, or a client could not move on: catching up starts AT the
+/// newest change it has, so that row comes again first.
+const PAGE_ROWS_MIN: usize = 2;
+/// Rows a page may have over its limit, to finish a millisecond ([`page_ids`]); clients take up
+/// to 1,000 in one answer.
+const PAGE_TIES_MAX: i64 = 800;
+/// Reactions loaded for one page. (More than this do not fit in one, however short they are.)
+const PAGE_REACTIONS_MAX: i64 = 50_000;
+/// Bytes of history served to one account in a minute. Not how often it asks: a bot looks into
+/// each of its channels every two seconds (6,000 pages a minute with 200 of them), and all of a
+/// person's devices catch up at once when the server is back. Those pages are small.
+pub(crate) const PAGE_BYTES_PER_MINUTE: u32 = 1024 * 1024 * 1024;
+/// …and of the newest message an app already has, with which every catching up begins. Counted by
+/// itself: room for 200 channels, each ending in a message of the largest size, every two seconds.
+pub(crate) const KNOWN_BYTES_PER_MINUTE: u32 = 3 * 1024 * 1024 * 1024;
 
 pub fn routes() -> Router<AppState> {
     use axum::routing::{delete, post, put};
@@ -482,7 +502,7 @@ async fn reactions_for(state: &AppState, ids: &[String]) -> Result<std::collecti
         return Ok(out);
     }
     let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("${i}")).collect();
-    let sql = format!("SELECT message_id, user_id, emoji_hash, emoji_ciphertext FROM reactions WHERE message_id IN ({}) ORDER BY created_at", placeholders.join(", "));
+    let sql = format!("SELECT message_id, user_id, emoji_hash, emoji_ciphertext FROM reactions WHERE message_id IN ({}) ORDER BY created_at LIMIT {PAGE_REACTIONS_MAX}", placeholders.join(", "));
     let mut q = sqlx::query_as::<_, (String, String, String, Vec<u8>)>(&sql);
     for id in ids {
         q = q.bind(id);
@@ -523,34 +543,133 @@ fn message_row_json(
     })
 }
 
+#[cfg(test)]
+async fn mid_page(state: &AppState) {
+    let waiting = std::mem::take(&mut *state.mid_page.lock().unwrap());
+    for sql in waiting {
+        sqlx::query(&sql).execute(&state.db).await.unwrap();
+    }
+}
+
+/// Which rows a page of up to `limit` holds: their ids, and whether rows were left out. Decided
+/// from the rows' sizes, before any of them is loaded; those are then read in the same snapshot
+/// (`db`, [`begin_snapshot`](crate::state::begin_snapshot)). `table` and `scope` name the messages
+/// table and its channel (or conversation) column; `select` is the page's own condition on
+/// `$2` and its order.
+///
+/// Going back (`before`), the next page starts strictly before the oldest time in this one, and
+/// that time is not unique: the rest of the last row's millisecond comes with it while it fits,
+/// or it would be skipped for good.
+async fn page_ids(db: &mut sqlx::AnyConnection, table: &str, scope: &str, id: &str, select: &str, cursor: i64, limit: i64) -> Result<(Vec<String>, bool), ApiError> {
+    const SIZE: &str = "id, CAST(length(ciphertext) + COALESCE(length(mention_user_ids), 0) AS BIGINT), created_at";
+    let mut sizes: Vec<(String, i64, i64)> = sqlx::query_as(&format!("SELECT {SIZE} FROM {table} WHERE {scope} = $1 AND {select} LIMIT $3"))
+        .bind(id)
+        .bind(cursor)
+        .bind(limit + 1)
+        .fetch_all(&mut *db)
+        .await?;
+    let mut limit = limit as usize;
+    let mut more = sizes.len() > limit;
+    let backwards = select.starts_with("created_at <");
+    if let (true, [.., (last_id, _, last), (_, _, next)]) = (backwards && more, &sizes[..]) {
+        if last == next {
+            let ties: Vec<(String, i64, i64)> =
+                sqlx::query_as(&format!("SELECT {SIZE} FROM {table} WHERE {scope} = $1 AND created_at = $2 AND id < $3 ORDER BY id DESC LIMIT $4"))
+                    .bind(id)
+                    .bind(*last)
+                    .bind(last_id)
+                    .bind(PAGE_TIES_MAX)
+                    .fetch_all(&mut *db)
+                    .await?;
+            sizes.truncate(limit);
+            limit += ties.len();
+            sizes.extend(ties);
+        }
+    }
+    let mut bytes = 0;
+    let n = sizes
+        .iter()
+        .take(limit)
+        .enumerate()
+        .take_while(|(i, (_, len, _))| {
+            bytes += (*len as usize).div_ceil(3) * 4;
+            *i < PAGE_ROWS_MIN || bytes <= PAGE_BYTES
+        })
+        .count();
+    more |= n < sizes.len();
+    Ok((sizes[..n].iter().map(|(id, ..)| id.clone()).collect(), more))
+}
+
+/// Cut `messages` (as they will be sent) to [`PAGE_BYTES`]. Returns whether any was left out, and
+/// the size of the first one and of all.
+/// Of the first [`PAGE_ROWS_MIN`], which always stay, surplus reactions go if nothing else helps.
+fn cut_page(messages: &mut Vec<Value>) -> (bool, usize, usize) {
+    let size = |v: &Value| v.to_string().len() + 1;
+    let (mut bytes, mut first, mut keep) = (0, 0, 0);
+    for m in messages.iter_mut() {
+        let mut len = size(m);
+        if bytes + len > PAGE_BYTES {
+            if keep >= PAGE_ROWS_MIN {
+                break;
+            }
+            while len > PAGE_BYTES / PAGE_ROWS_MIN {
+                let Some(gone) = m.get_mut("reactions").and_then(Value::as_array_mut).and_then(Vec::pop) else { break };
+                len -= size(&gone);
+            }
+        }
+        bytes += len;
+        if keep == 0 {
+            first = len;
+        }
+        keep += 1;
+    }
+    let cut = keep < messages.len();
+    messages.truncate(keep);
+    (cut, first, bytes)
+}
+
 async fn list_messages(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(channel_id): Path<String>,
     Query(page): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let read = format!("msg_page_bytes:{}", auth.user_id);
+    let known = format!("msg_known_bytes:{}", auth.user_id);
+    let read = state.limiter.reserve(read, PAGE_BYTES as u32, PAGE_BYTES_PER_MINUTE, crate::limiter::MINUTE)?;
+    if page.after.is_some() {
+        state.limiter.has_room(&known, KNOWN_BYTES_PER_MINUTE)?;
+    }
     require_channel_permission(&state, &channel_id, &auth.user_id, perms::READ_MESSAGES).await?;
     let limit = page.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let (sql, cursor) = match page.after {
-        Some(after) => (
-            "SELECT id, author_id, author_device_id, ciphertext, is_edited, is_pinned, reply_to_id, deleted_at, mention_user_ids, created_at, updated_at
-             FROM messages WHERE channel_id = $1 AND updated_at >= $2
-             ORDER BY updated_at ASC, id ASC LIMIT $3",
-            after,
-        ),
-        None => (
-            "SELECT id, author_id, author_device_id, ciphertext, is_edited, is_pinned, reply_to_id, deleted_at, mention_user_ids, created_at, updated_at
-             FROM messages WHERE channel_id = $1 AND created_at < $2
-             ORDER BY created_at DESC, id DESC LIMIT $3",
-            page.before.unwrap_or(i64::MAX),
-        ),
+    let (select, order, cursor) = match page.after {
+        Some(after) => ("updated_at >= $2", "ORDER BY updated_at ASC, id ASC", after),
+        None => ("created_at < $2", "ORDER BY created_at DESC, id DESC", page.before.unwrap_or(i64::MAX)),
     };
-    let rows: Vec<(String, Option<String>, Option<String>, Vec<u8>, i64, i64, Option<String>, Option<i64>, Option<String>, i64, i64)> =
-        sqlx::query_as(sql).bind(&channel_id).bind(cursor).bind(limit).fetch_all(&state.db).await?;
-    let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    // One snapshot for both steps. Somebody reacting to, editing or pinning a message between them
+    // made its `updated_at` the newest on the page: an app catching up goes on from there, and
+    // never asked for what lay in between.
+    let mut db = crate::state::begin_snapshot(&state.db).await?;
+    let (ids, left_out) = page_ids(&mut db, "messages", "channel_id", &channel_id, &format!("{select} {order}"), cursor, limit).await?;
+    #[cfg(test)]
+    mid_page(&state).await;
+    let mut rows: Vec<(String, Option<String>, Option<String>, Vec<u8>, i64, i64, Option<String>, Option<i64>, Option<String>, i64, i64)> = Vec::new();
+    if !ids.is_empty() {
+        let sql = format!(
+            "SELECT id, author_id, author_device_id, ciphertext, is_edited, is_pinned, reply_to_id, deleted_at, mention_user_ids, created_at, updated_at
+             FROM messages WHERE id IN ({}) {order}",
+            (1..=ids.len()).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ")
+        );
+        let mut q = sqlx::query_as(&sql);
+        for id in &ids {
+            q = q.bind(id);
+        }
+        rows = q.fetch_all(&mut *db).await?;
+    }
+    db.commit().await?;
     // Reactions ride along, so a client never has to ask per message.
     let mut reactions = reactions_for(&state, &ids).await?;
-    let messages: Vec<Value> = rows
+    let mut messages: Vec<Value> = rows
         .into_iter()
         .map(|row| {
             let r = reactions.remove(&row.0).unwrap_or_default();
@@ -559,8 +678,15 @@ async fn list_messages(
             v
         })
         .collect();
+    let (cut, first, bytes) = cut_page(&mut messages);
+    let more = cut || left_out;
+    // Catching up starts at the newest change the app has. That one is no history being read: a
+    // few large messages would use up the allowance of a bot that asks every two seconds.
+    let again = if page.after.is_some() { first } else { 0 };
+    read.used(bytes - again);
+    state.limiter.add(&known, again, crate::limiter::MINUTE);
     let cleared_at: Option<i64> = sqlx::query_scalar("SELECT cleared_at FROM channels WHERE id = $1").bind(&channel_id).fetch_optional(&state.db).await?.flatten();
-    Ok(Json(json!({ "messages": messages, "cleared_at": cleared_at })))
+    Ok(Json(json!({ "messages": messages, "cleared_at": cleared_at, "more": more })))
 }
 
 #[derive(Deserialize)]
@@ -893,6 +1019,10 @@ pub(crate) async fn dm_peer(state: &AppState, conversation_id: &str, user_id: &s
 
 /// Participants of one conversation, the caller included (the apps allow 10 in a group).
 const MAX_DM_PARTICIPANTS: usize = 32;
+/// Largest sealed conversation name (decoded bytes), as for the other names a server stores
+/// (`structure::bounded_name`). Every conversation's name comes with the list of conversations,
+/// in one answer that clients refuse whole when it is over 8 MiB.
+const MAX_DM_NAME: usize = 2048;
 
 #[derive(Deserialize)]
 pub struct CreateDm {
@@ -981,6 +1111,13 @@ async fn create_dm(
             return Err(ApiError::NotFound);
         }
     }
+    let name = req.name_ciphertext.as_deref().map(b64_decode).transpose()?;
+    if let Some(name) = &name {
+        if name.len() > MAX_DM_NAME {
+            return Err(ApiError::BadRequest("conversation name too long"));
+        }
+        crate::storage::charge(&state, &auth.user_id, name.len()).await?;
+    }
     // Counted only when a row is actually created (re-opening an existing one is free).
     state.limiter.check(&format!("dm_create:{}", auth.user_id), DMS_PER_HOUR, crate::limiter::HOUR)?;
 
@@ -992,7 +1129,7 @@ async fn create_dm(
     )
     .bind(&id)
     .bind(is_group as i64)
-    .bind(req.name_ciphertext.as_deref().map(b64_decode).transpose()?)
+    .bind(name)
     .bind(is_group.then_some(&auth.user_id))
     .bind(now)
     .bind(now)
@@ -1013,10 +1150,12 @@ async fn create_dm(
 
 async fn list_dms(State(state): State<AppState>, auth: AuthUser) -> Result<Json<Value>, ApiError> {
     let rows: Vec<(String, i64, Option<Vec<u8>>, i64)> = sqlx::query_as(
-        "SELECT c.id, c.is_group, c.name_ciphertext, c.updated_at
+        // (A name stored before there was a limit is not served.)
+        "SELECT c.id, c.is_group, CASE WHEN length(c.name_ciphertext) <= $1 THEN c.name_ciphertext END, c.updated_at
          FROM dm_conversations c JOIN dm_participants p ON p.conversation_id = c.id
-         WHERE p.user_id = $1 ORDER BY c.updated_at DESC",
+         WHERE p.user_id = $2 ORDER BY c.updated_at DESC",
     )
+    .bind(MAX_DM_NAME as i64)
     .bind(&auth.user_id)
     .fetch_all(&state.db)
     .await?;
@@ -1114,9 +1253,19 @@ async fn list_dm_messages(
     Path(conversation_id): Path<String>,
     Query(page): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let read = format!("msg_page_bytes:{}", auth.user_id);
+    let read = state.limiter.reserve(read, PAGE_BYTES as u32, PAGE_BYTES_PER_MINUTE, crate::limiter::MINUTE)?;
     require_dm_participant(&state, &conversation_id, &auth.user_id).await?;
     let limit = page.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let before = page.before.unwrap_or(i64::MAX);
+    // (One snapshot: a message sent in between pushed the oldest one off the page.)
+    let mut db = crate::state::begin_snapshot(&state.db).await?;
+    let (ids, left_out) =
+        page_ids(&mut db, "dm_messages", "conversation_id", &conversation_id, "created_at < $2 ORDER BY created_at DESC, id DESC", before, limit).await?;
+    #[cfg(test)]
+    mid_page(&state).await;
+    // (The same rows from the top: as many of them as fit.)
+    let limit = ids.len() as i64;
     let rows: Vec<(String, Option<String>, Option<String>, Vec<u8>, i64, Option<String>, Option<i64>, Option<String>, i64, i64)> =
         sqlx::query_as(
             "SELECT id, author_id, author_device_id, ciphertext, is_edited, reply_to_id, deleted_at, mention_user_ids, created_at, updated_at
@@ -1126,9 +1275,10 @@ async fn list_dm_messages(
         .bind(&conversation_id)
         .bind(before)
         .bind(limit)
-        .fetch_all(&state.db)
+        .fetch_all(&mut *db)
         .await?;
-    let messages: Vec<Value> = rows
+    db.commit().await?;
+    let mut messages: Vec<Value> = rows
         .into_iter()
         .map(|(id, author_id, author_device_id, ciphertext, is_edited, reply_to_id, deleted_at, mentions, created_at, updated_at)| {
             json!({
@@ -1145,7 +1295,10 @@ async fn list_dm_messages(
             })
         })
         .collect();
-    Ok(Json(json!({ "messages": messages })))
+    let (cut, _, bytes) = cut_page(&mut messages);
+    let more = cut || left_out;
+    read.used(bytes);
+    Ok(Json(json!({ "messages": messages, "more": more })))
 }
 
 /// Resolve a DM message to (conversation_id, author_id).

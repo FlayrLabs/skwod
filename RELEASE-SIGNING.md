@@ -146,6 +146,11 @@ running it here.
 git commit -am "chore(skwod): build <n>"
 ```
 
+Write what changed for users in `apps/CHANGELOG.json`, newest build first (`on` limits a line to
+`iphone`, `android` or `mac`; left out, it is for all three). It goes into the signed statement,
+and the update window on all three apps lists every build newer than the one installed.
+`package-release.sh` refuses a build with no entry there.
+
 Bump `MARKETING_VERSION` (project.yml) and `versionName` (app/build.gradle.kts) by hand when the
 user-visible version changes.
 
@@ -153,7 +158,6 @@ user-visible version changes.
 produce a release it can't verify.
 
 ```sh
-SKWOD_RELEASE_NOTES="What changed, in a sentence or two." \
 SKWOD_TESTFLIGHT_URL=https://testflight.apple.com/join/XXXX \
   ./package-release.sh               # → releases/<n>/   (15–30 min; two notarization round trips)
 ```
@@ -169,7 +173,7 @@ What it does, in order:
 3. `appcast.xml`, EdDSA-signed, enclosure → `…/releases/download/v<n>/Skwod-<n>-macos.zip`.
 4. Android release apk (release keystore) → `skwod-<n>.apk`, publisher-signed → `manifest.json`
    with the apk's url (`…/releases/download/v<n>/skwod-<n>.apk`), sha256 and signature, plus the
-   iOS TestFlight link and the macOS build number — all of it inside the signed statement
+   iOS TestFlight link (`iphone`), the macOS build number and the change log — all of it inside the signed statement
    (`tools/release/sign-manifest.sh`), together with an expiry and the source commit.
 5. Verification: the archive signature with Sparkle's `sign_update --verify` and again against the
    `SUPublicEDKey` inside the built app; the **feed's own** signature (the trailing
@@ -196,7 +200,10 @@ and the output is marked unpublishable), because nothing ties a reused core to t
 The release apk must be signed by the official certificate (`tools/release/official-signers.txt`,
 checked by `tools/release/check-signers.sh`); the script stops otherwise. `SKWOD_MAC_PROFILE=<file>` — see the keychain note below.
 
-**3. Publish** — the irreversible step: from here installs update themselves within a day.
+**3. Publish** — the irreversible step: from here installs update themselves within a day, and
+iPhones are told of this build too. **Do step 4 first**, so that TestFlight has the build when the
+window opens it (`SKWOD_NO_IPHONE=1` in step 2 leaves iPhones out of a release that has none).
+An App Store install is told only once Apple's own listing shows the newer version.
 
 ```sh
 ./publish-release.sh <n>
@@ -218,7 +225,7 @@ serves assets from a host the Android app does not allow redirects to (`REDIRECT
 A published build is never replaced: if something is wrong, bump the build and publish the fix.
 (Deleting a bad release in the GitHub UI makes `latest` fall back to the previous one.)
 
-**4. TestFlight** — iOS, same build number.
+**4. TestFlight** — iOS, same build number; before step 3.
 
 ```sh
 SKWOD_PUSH_GATEWAY=https://… apps/apple/upload-ios.sh    # archive + upload with the Apple ID signed in to Xcode

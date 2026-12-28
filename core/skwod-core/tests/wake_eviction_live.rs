@@ -215,6 +215,15 @@ struct Sibling {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Is a connection with this `close_reason` closed? An eviction is counted.
+fn closed(reason: Option<impl std::fmt::Display + std::fmt::Debug>, evicted: &AtomicUsize) -> bool {
+    let Some(reason) = reason else { return false };
+    if format!("{reason} {reason:?}").contains("replaced by a newer connection") {
+        evicted.fetch_add(1, Ordering::SeqCst);
+    }
+    true
+}
+
 impl Sibling {
     async fn start(host: EndpointAddr, token: String, every: Option<Duration>) -> Self {
         let member = Member::connect(&local_only(NetConfig::member()), host).await.expect("sibling dial");
@@ -235,27 +244,20 @@ impl Sibling {
                         }
                     }
                 }
-                if let Some(c) = &current {
-                    if let Some(reason) = c.close_reason() {
-                        if format!("{reason} {reason:?}").contains("replaced by a newer connection") {
-                            e.fetch_add(1, Ordering::SeqCst);
-                        }
-                        if every.is_none() {
-                            return; // a suspended app does not redial
-                        }
+                // The host may close it while idle, during the request, or while the next
+                // connection is asked for (which redials). So the handle is looked at once more
+                // before it is given up; once seen closed it is dropped, and so counted once.
+                if closed(current.as_ref().and_then(|c| c.close_reason()), &e) {
+                    current = None;
+                    if every.is_none() {
+                        return; // a suspended app does not redial
                     }
                 }
-                let was_open = current.as_ref().is_some_and(|c| c.close_reason().is_none());
                 let _ = skwod_net::proxy::upstream_request(member.clone(), "GET", "/api/auth/me", &token, None, Duration::from_secs(10)).await;
                 let next = member.connection().await.ok();
-                // Closed while that request was under way: the member has already redialed, so
-                // the old connection is looked at once more before it is let go.
-                if let Some(reason) = current.as_ref().filter(|_| was_open).and_then(|c| c.close_reason()) {
-                    if format!("{reason} {reason:?}").contains("replaced by a newer connection") {
-                        e.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                current = next;
+                let same = matches!((&current, &next), (Some(c), Some(n)) if c.stable_id() == n.stable_id());
+                let gone = closed(current.as_ref().and_then(|c| c.close_reason()), &e);
+                current = next.filter(|_| !(same && gone));
             }
             member.close().await;
         });

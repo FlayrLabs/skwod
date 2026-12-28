@@ -234,6 +234,12 @@ impl SkwodClient {
         self.engine.lock().await.bot_fresh_keys();
     }
 
+    /// What went wrong with channel keys and "send it again" requests since the last call, for the
+    /// bot's log: reasons, counts and short device hashes; no content, no key, no id.
+    pub async fn take_key_trouble(&self) -> Vec<skwod_sync::KeyTrouble> {
+        self.engine.lock().await.take_key_trouble()
+    }
+
     /// The bot's session ran out: a fresh token by proving this device's key (no new code or
     /// approval). The caller stores it and switches to it (`go_online`).
     pub async fn bot_relogin(&self, base_url: &str) -> Result<String, CoreError> {

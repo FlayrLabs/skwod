@@ -62,6 +62,8 @@ pub(crate) const MAX_SOCKETS_PER_USER: u32 = 16;
 /// this. A connection that goes over it is closed.
 pub(crate) const FRAMES_PER_WINDOW: u32 = 600;
 pub(crate) const FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longest topic there is: a prefix and an id.
+const MAX_TOPIC: usize = 128;
 /// Topics one connection may be subscribed to.
 pub(crate) const MAX_TOPICS: usize = 4096;
 /// Largest frame and message a client may send. Every client frame is a few hundred bytes of
@@ -241,10 +243,33 @@ async fn session_ended(state: &AppState, session_hash: &[u8]) -> Option<&'static
     }
 }
 
+/// Write one frame, within the time an event has too. `false`: the client does not read what it
+/// is sent (or is gone), and the socket is to be closed: a task stuck in a write hears of
+/// nothing else, its session's end included, and every event published meanwhile is kept in
+/// memory for it. Clients reconnect and catch up.
+async fn put<S: futures_util::Sink<Message> + Unpin>(sink: &mut S, state: &AppState, frame: Message) -> bool {
+    matches!(tokio::time::timeout(state.ws_ack + state.ws_ack_jitter, sink.send(frame)).await, Ok(Ok(())))
+}
+
+fn error_frame(message: &str) -> Message {
+    Message::Text(json!({ "type": "error", "message": message }).to_string())
+}
+
+/// The answer to a topic the client may not have. The topic is repeated only when it can be a
+/// real one (a prefix and an id): not up to 64 KiB of whatever the client wrote.
+fn refused_frame(topic: &str) -> Message {
+    let mut frame = json!({ "type": "error", "message": "subscription refused" });
+    if topic.len() <= MAX_TOPIC {
+        frame["topic"] = json!(topic);
+    }
+    Message::Text(frame.to_string())
+}
+
 /// Close frame for a socket whose session ended.
-async fn end_session(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>, why: &str) {
-    let _ = sink.send(Message::Text(json!({"type":"error","message":why}).to_string())).await;
-    let _ = sink.send(Message::Close(None)).await;
+async fn end_session(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>, state: &AppState, why: &str) {
+    if put(sink, state, error_frame(why)).await {
+        put(sink, state, Message::Close(None)).await;
+    }
 }
 
 /// How long this event's probe may go unanswered: `ws_ack` ± a uniform random 0–`ws_ack_jitter`
@@ -395,6 +420,13 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
     {
         let mut conns = state.ws_conns.lock().await;
         let n = conns.entry(user_id.clone()).or_insert(0);
+        // Counted again here: sockets opened at the same moment all pass the look at the upgrade.
+        if *n >= MAX_SOCKETS_PER_USER {
+            drop(conns);
+            reach.close(&state, &session_hash);
+            put(&mut sink, &state, Message::Close(None)).await;
+            return;
+        }
         *n += 1;
         if *n == 1 {
             // First socket: refresh liveness for a visible status. A stored "offline" is NOT
@@ -426,7 +458,7 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
     session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     session_check.tick().await; // the first tick completes immediately
 
-    loop {
+    'socket: loop {
         // The earlier of: the ack deadline, the (equally jittered) wake for a lag gap.
         let ack_due = match (owed.map(|o| o.due), lag_due) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -466,17 +498,17 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
             }
             _ = session_check.tick() => {
                 if let Some(why) = session_ended(&state, &session_hash).await {
-                    end_session(&mut sink, why).await;
+                    end_session(&mut sink, &state, why).await;
                     break;
                 }
             }
             _ = ping.tick() => {
                 if last_heard.elapsed() > deadline {
-                    let _ = sink.send(Message::Close(None)).await;
+                    put(&mut sink, &state, Message::Close(None)).await;
                     break;
                 }
                 ping_seq += 1;
-                if sink.send(Message::Ping(ping_seq.to_be_bytes().to_vec())).await.is_err() {
+                if !put(&mut sink, &state, Message::Ping(ping_seq.to_be_bytes().to_vec())).await {
                     break;
                 }
             }
@@ -521,33 +553,44 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                 // Every text frame costs a parse and most cost database queries: a connection
                 // that floods is closed, not served.
                 if !budget.take(last_heard) {
-                    let _ = sink.send(Message::Text(json!({"type":"error","message":"too many frames"}).to_string())).await;
-                    let _ = sink.send(Message::Close(None)).await;
+                    if put(&mut sink, &state, error_frame("too many frames")).await {
+                        put(&mut sink, &state, Message::Close(None)).await;
+                    }
                     break;
                 }
                 let Ok(frame) = serde_json::from_str::<Value>(&text) else {
-                    let _ = sink.send(Message::Text(json!({"type":"error","message":"invalid json"}).to_string())).await;
+                    if !put(&mut sink, &state, error_frame("invalid json")).await {
+                        break 'socket;
+                    }
                     continue;
                 };
                 match frame["type"].as_str() {
                     Some("ping") => {
-                        let _ = sink.send(Message::Text(json!({"type":"pong"}).to_string())).await;
+                        if !put(&mut sink, &state, Message::Text(json!({"type":"pong"}).to_string())).await {
+                            break 'socket;
+                        }
                     }
                     Some("subscribe") => {
                         let Some(topic) = frame["topic"].as_str() else { continue };
-                        if reach.topics.len() >= MAX_TOPICS && !reach.topics.contains(topic) {
-                            let _ = sink.send(Message::Text(json!({"type":"error","message":"subscription refused","topic":topic}).to_string())).await;
+                        if topic.len() > MAX_TOPIC || (reach.topics.len() >= MAX_TOPICS && !reach.topics.contains(topic)) {
+                            if !put(&mut sink, &state, refused_frame(topic)).await {
+                                break 'socket;
+                            }
                             continue;
                         }
                         match may_subscribe(&state, &user_id, topic).await {
                             Ok(true) => {
                                 reach.subscribe(&state, &session_hash, topic);
-                                let _ = sink.send(Message::Text(json!({"type":"subscribed","topic":topic}).to_string())).await;
+                                if !put(&mut sink, &state, Message::Text(json!({"type":"subscribed","topic":topic}).to_string())).await {
+                                    break 'socket;
+                                }
                                 // A server's topic: who is in its voice rooms right now.
                                 if let Some(server_id) = topic.strip_prefix("server:") {
                                     for payload in crate::voice_state::visible_snapshot(&state, server_id, &user_id).await {
                                         let frame = json!({ "type": "event", "topic": topic, "event": "voice_state", "payload": payload });
-                                        let _ = sink.send(Message::Text(frame.to_string())).await;
+                                        if !put(&mut sink, &state, Message::Text(frame.to_string())).await {
+                                            break 'socket;
+                                        }
                                     }
                                 }
                                 // A call that started ringing before this socket existed (the
@@ -556,31 +599,41 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                                 if topic == user_topic(&user_id) {
                                     for payload in crate::voice::pending_rings(&state, &user_id).await {
                                         let frame = json!({ "type": "event", "topic": topic, "event": "ring", "payload": payload });
-                                        let _ = sink.send(Message::Text(frame.to_string())).await;
+                                        if !put(&mut sink, &state, Message::Text(frame.to_string())).await {
+                                            break 'socket;
+                                        }
                                     }
                                     // Direct-message rings and calls: only to a session that
                                     // declared it can show them (`dm_calls.rs`).
                                     if crate::auth::session_has(&state, &session_hash, crate::auth::CAP_DM_CALLS).await {
                                         for payload in crate::dm_calls::pending_rings(&state, &user_id).await {
                                             let frame = json!({ "type": "event", "topic": topic, "event": "dm_ring", "payload": payload });
-                                            let _ = sink.send(Message::Text(frame.to_string())).await;
+                                            if !put(&mut sink, &state, Message::Text(frame.to_string())).await {
+                                                break 'socket;
+                                            }
                                         }
                                         for payload in crate::dm_calls::visible_voice_states(&state, &user_id).await {
                                             let frame = json!({ "type": "event", "topic": topic, "event": "dm_voice_state", "payload": payload });
-                                            let _ = sink.send(Message::Text(frame.to_string())).await;
+                                            if !put(&mut sink, &state, Message::Text(frame.to_string())).await {
+                                                break 'socket;
+                                            }
                                         }
                                     }
                                 }
                             }
                             _ => {
-                                let _ = sink.send(Message::Text(json!({"type":"error","message":"subscription refused","topic":topic}).to_string())).await;
+                                if !put(&mut sink, &state, refused_frame(topic)).await {
+                                    break 'socket;
+                                }
                             }
                         }
                     }
                     Some("unsubscribe") => {
-                        if let Some(topic) = frame["topic"].as_str() {
+                        if let Some(topic) = frame["topic"].as_str().filter(|t| t.len() <= MAX_TOPIC) {
                             reach.unsubscribe(&state, &session_hash, topic);
-                            let _ = sink.send(Message::Text(json!({"type":"unsubscribed","topic":topic}).to_string())).await;
+                            if !put(&mut sink, &state, Message::Text(json!({"type":"unsubscribed","topic":topic}).to_string())).await {
+                                break 'socket;
+                            }
                         }
                     }
                     Some("typing" | "presence") if is_bot => continue,
@@ -599,7 +652,9 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                                 // permission override): re-check and fail closed.
                                 if !still_authorized(&state, &user_id, topic).await {
                                     reach.unsubscribe(&state, &session_hash, topic);
-                                    let _ = sink.send(Message::Text(revoked_frame(topic))).await;
+                                    if !put(&mut sink, &state, Message::Text(revoked_frame(topic))).await {
+                                        break 'socket;
+                                    }
                                     continue;
                                 }
                                 // Block enforcement in the relay: a blocked user's typing indicator
@@ -666,7 +721,9 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                         }
                     }
                     _ => {
-                        let _ = sink.send(Message::Text(json!({"type":"error","message":"unknown type"}).to_string())).await;
+                        if !put(&mut sink, &state, error_frame("unknown type")).await {
+                            break 'socket;
+                        }
                     }
                 }
             }
@@ -704,7 +761,7 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                             // is written to it — not at the next timer tick.
                             if ev.security {
                                 if let Some(why) = session_ended(&state, &session_hash).await {
-                                    end_session(&mut sink, why).await;
+                                    end_session(&mut sink, &state, why).await;
                                     break;
                                 }
                             }
@@ -728,7 +785,7 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                                 }
                                 let mut closed = false;
                                 for t in evicted {
-                                    if sink.send(Message::Text(revoked_frame(&t))).await.is_err() {
+                                    if !put(&mut sink, &state, Message::Text(revoked_frame(&t))).await {
                                         closed = true;
                                         break;
                                     }
@@ -749,7 +806,7 @@ async fn connection(state: AppState, user_id: String, session_hash: Vec<u8>, soc
                         // closed, and evict the topic so later events skip the query.
                         if !still_authorized(&state, &user_id, &ev.topic).await {
                             reach.unsubscribe(&state, &session_hash, &ev.topic);
-                            if sink.send(Message::Text(revoked_frame(&ev.topic))).await.is_err() {
+                            if !put(&mut sink, &state, Message::Text(revoked_frame(&ev.topic))).await {
                                 break;
                             }
                             continue;

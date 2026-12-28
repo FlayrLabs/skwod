@@ -22,6 +22,31 @@ struct Windows {
     swept_at: i64,
 }
 
+/// What [`RateLimiter::reserve`] took. Whatever was not used is given back when this is dropped,
+/// so also when the request fails or its client goes away.
+pub struct Reserved {
+    limiter: RateLimiter,
+    key: String,
+    /// The window it was taken from: a later one has nothing to give back.
+    since: i64,
+    unused: u32,
+}
+
+impl Reserved {
+    pub fn used(mut self, amount: usize) {
+        self.unused = self.unused.saturating_sub(u32::try_from(amount).unwrap_or(u32::MAX));
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let mut windows = self.limiter.windows.lock().expect("limiter lock");
+        if let Some(entry) = windows.map.get_mut(stored_key(&self.key).as_ref()).filter(|e| e.0 == self.since) {
+            entry.1 = entry.1.saturating_sub(self.unused);
+        }
+    }
+}
+
 /// Entries above which a `check` first sweeps out expired windows…
 const GC_THRESHOLD: usize = 10_000;
 /// …and how often they are swept whatever the count (audit M-1: with only the count, a few
@@ -68,7 +93,7 @@ impl RateLimiter {
             *entry = (now, 0, window_ms);
         }
         entry.2 = window_ms;
-        entry.1 += 1;
+        entry.1 = entry.1.saturating_add(1);
         if entry.1 > limit {
             Err(ApiError::RateLimited)
         } else {
@@ -93,6 +118,35 @@ impl RateLimiter {
     /// Count one completed operation for `key`. Never refuses: by now it has happened.
     pub fn hit(&self, key: &str, window_ms: i64) {
         let _ = self.check(key, u32::MAX, window_ms);
+    }
+
+    /// Count `amount` for `key` after the fact (bytes that were served); never refuses. Looked
+    /// at beforehand with [`has_room`](RateLimiter::has_room).
+    pub fn add(&self, key: &str, amount: usize, window_ms: i64) {
+        self.hit(key, window_ms);
+        let more = u32::try_from(amount).unwrap_or(u32::MAX).saturating_sub(1);
+        if let Some(entry) = self.windows.lock().expect("limiter lock").map.get_mut(stored_key(key).as_ref()) {
+            entry.1 = entry.1.saturating_add(more);
+        }
+    }
+
+    /// Room for up to `amount` more for `key`, taken before it is known how much it will be: of
+    /// many requests at once only those get through whose largest answers fit together.
+    /// [`Reserved::used`] says how much it was; the rest, or all of it, is given back.
+    pub fn reserve(&self, key: String, amount: u32, limit: u32, window_ms: i64) -> Result<Reserved, ApiError> {
+        let now = now_ms();
+        let mut windows = self.windows.lock().expect("limiter lock");
+        let entry = windows.map.entry(stored_key(&key).into_owned()).or_insert((now, 0, window_ms));
+        if now - entry.0 >= entry.2 {
+            *entry = (now, 0, window_ms);
+        }
+        if entry.1.saturating_add(amount) > limit {
+            return Err(ApiError::RateLimited);
+        }
+        entry.1 += amount;
+        let since = entry.0;
+        drop(windows);
+        Ok(Reserved { limiter: self.clone(), key, since, unused: amount })
     }
 
     /// Count one attempt for `key` BEFORE it is judged, to be given back with [`refund`] if
@@ -213,6 +267,17 @@ mod tests {
         assert!(l.check("k", 2, MINUTE).is_err(), "third hit exceeds limit 2");
         // Independent keys don't interfere.
         assert!(l.check("other", 2, MINUTE).is_ok());
+    }
+
+    /// A count that is as high as it goes stays there: it does not start again at nothing.
+    #[test]
+    fn a_full_count_never_starts_over() {
+        let l = RateLimiter::new();
+        l.add("k", usize::MAX, MINUTE);
+        assert!(l.check("k", 10, MINUTE).is_err());
+        assert!(l.check("k", 10, MINUTE).is_err());
+        l.add("k", 5, MINUTE);
+        assert!(l.has_room("k", u32::MAX).is_err());
     }
 
     #[test]

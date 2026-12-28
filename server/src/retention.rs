@@ -100,6 +100,21 @@ pub async fn sweep(state: &AppState) -> Swept {
         presence: 0,
         policy_messages: crate::retention_policy::sweep(state).await,
     };
+    // Backups under a recovery key that is over: the hold after it left force has passed, or it
+    // was reported compromised, and nothing is restored from it any more (`keydir.rs`,
+    // KEY_VALID). Only another upload of the same account used to remove them.
+    run(
+        state,
+        "DELETE FROM backup_blobs WHERE key_id IN (SELECT id FROM backup_keys WHERE retired_at IS NOT NULL AND retired_at < $1)",
+        Some(now - crate::keydir::RESET_DELAY_MS),
+    )
+    .await;
+    run(
+        state,
+        "DELETE FROM backup_blobs WHERE key_id IN (SELECT id FROM backup_keys WHERE retire_reason = 'compromised' AND retired_at <= $1)",
+        Some(now),
+    )
+    .await;
     run(state, "DELETE FROM join_requests WHERE status <> 'pending' AND updated_at < $1", Some(now - RESOLVED_RETENTION_MS)).await;
     run(state, "DELETE FROM abuse_reports WHERE status <> 'open' AND created_at < $1", Some(now - RESOLVED_RETENTION_MS)).await;
 

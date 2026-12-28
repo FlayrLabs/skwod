@@ -48,12 +48,13 @@ const MAX_NAME: usize = 4096;
 const MAX_OWNER_LOGIN: u64 = 64 * 1024;
 
 /// Never part of a backup: the live database files (a consistent copy goes in instead), this
-/// run's process bookkeeping, and the local snapshots themselves.
+/// run's process bookkeeping, where this machine keeps the folder (`skwod init`'s `.env`), and
+/// the local snapshots themselves.
 fn skipped(rel: &Path) -> bool {
     let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else { return true };
     matches!(
         first,
-        "skwod.db" | "skwod.db-wal" | "skwod.db-shm" | "skwod.db-journal" | ".server.pid" | crate::admin::LAUNCH_FILE | SNAPSHOT_DIR
+        "skwod.db" | "skwod.db-wal" | "skwod.db-shm" | "skwod.db-journal" | ".server.pid" | ".env" | crate::runmark::FILE | crate::admin::LAUNCH_FILE | SNAPSHOT_DIR
     ) || first.starts_with(".write-test-")
         || first.starts_with(".restore-")
         || first.starts_with(".backup-")
@@ -107,6 +108,8 @@ pub struct Summary {
     /// What the restore brought BACK that had been taken away since the backup (restore over
     /// an existing skwod only): one line each, for the host to read and act on.
     pub reverted: Vec<String>,
+    /// Where the server that was in the folder was set aside (restore only).
+    pub replaced: Option<PathBuf>,
 }
 
 // ---- private files ----
@@ -498,7 +501,8 @@ enum Unpack {
     /// Every entry (a restore).
     Everything,
     /// The database only (a verify: the rest is authenticated as it streams past and dropped).
-    DatabaseOnly,
+    /// It must leave `reserve` bytes of the volume free.
+    DatabaseOnly { reserve: u64 },
 }
 
 /// Create the directories of `rel`'s parent inside `root`, one level at a time, each 0700 and
@@ -556,6 +560,11 @@ fn unpack(opener: &mut Opener<BufReader<File>>, into: &Path, mode: Unpack) -> Re
         }
         // The archive is authenticated, but a path is still never trusted to stay inside.
         let rel = safe_relative(&name).ok_or(BackupError::Corrupt)?;
+        if let (Unpack::DatabaseOnly { reserve }, DB_FILE) = (mode, name.as_str()) {
+            if crate::blobs::free_space(into).is_some_and(|free| free < left.saturating_add(reserve)) {
+                return Err(no_room(into.parent().unwrap_or(into), left, reserve));
+            }
+        }
         let mut file = if mode == Unpack::Everything || name == DB_FILE {
             private_parent(into, &rel)?;
             // `create_new`: a second entry of the same name, or anything already at the path,
@@ -615,6 +624,9 @@ pub async fn restore(file: &Path, data: &Path, passphrase: &str, replace: bool) 
             return Err(BackupError::Corrupt);
         }
         ensure_private_dir(&scratch.join("blobs"))?;
+        // An archive made before the mark was left out carries the one of the run it was made
+        // in: not a crash of this server.
+        let _ = std::fs::remove_file(scratch.join(crate::runmark::FILE));
         // A backup is the skwod as it WAS (audit M-6): see `after_restore`.
         let mut summary = summary;
         summary.reverted = after_restore(&scratch.join(DB_FILE), occupied.then(|| data.join(DB_FILE)).as_deref(), stamp).await?;
@@ -643,6 +655,7 @@ pub async fn restore(file: &Path, data: &Path, passphrase: &str, replace: bool) 
             }
             return Err(e.into());
         }
+        summary.replaced = replaced;
         Ok(summary)
     }
     .await;
@@ -671,8 +684,9 @@ pub const RESTORE_REPORT: &str = "restore-report.txt";
 ///   (`instance_secrets.restored_at`).
 /// - when the restore REPLACES a skwod whose database can still be read, what comes back is
 ///   listed for the host — devices that had been removed, members that had been removed,
-///   bans that are no longer there, accounts that had been deleted, recovery keys that had
-///   been retired. It is NOT undone automatically: a restore is also how a host recovers from
+///   bans that are no longer there (the instance's too), accounts that had been deleted,
+///   recovery keys that had been retired, invites that had been revoked, passwords that had
+///   been changed. It is NOT undone automatically: a restore is also how a host recovers from
 ///   a mistaken or malicious removal, and only the host knows which this is.
 ///
 /// Returns those lines. A failure to compare is not a failure to restore.
@@ -698,7 +712,7 @@ async fn after_restore(restored: &Path, previous: Option<&Path>, now: i64) -> Re
         let attached = sqlx::query("ATTACH DATABASE ? AS live").bind(previous.to_string_lossy().to_string()).execute(&pool).await.is_ok();
         if attached {
             // (what, query listing who) — rows in the backup that the replaced skwod no longer had.
-            let checks: [(&str, &str); 5] = [
+            let checks: [(&str, &str); 9] = [
                 (
                     "a device that had been removed is on the account again",
                     "SELECT p.username FROM user_devices d JOIN profiles p ON p.id = d.user_id
@@ -724,6 +738,30 @@ async fn after_restore(restored: &Path, previous: Option<&Path>, now: i64) -> Re
                     "a recovery key that had been retired is in force again",
                     "SELECT p.username FROM backup_keys k JOIN profiles p ON p.id = k.user_id
                       WHERE k.retired_at IS NULL AND EXISTS(SELECT 1 FROM live.backup_keys l WHERE l.id = k.id AND l.retired_at IS NOT NULL)",
+                ),
+                // Whose invite, never its code; that a password is another one, never its hash.
+                (
+                    "an invite of theirs that had been revoked or used up works again",
+                    "SELECT p.username FROM invites i JOIN profiles p ON p.id = i.inviter_id
+                      WHERE i.status = 'active' AND (i.max_uses IS NULL OR i.use_count < i.max_uses)
+                        AND (i.expires_at IS NULL OR i.expires_at > CAST(strftime('%s','now') AS INTEGER) * 1000)
+                        AND EXISTS(SELECT 1 FROM live.servers s WHERE s.id = i.server_id)
+                        AND NOT EXISTS(SELECT 1 FROM live.invites l WHERE l.id = i.id AND l.status = 'active')",
+                ),
+                (
+                    "an instance ban on this username is no longer in force",
+                    "SELECT CAST(b.value AS TEXT) FROM live.instance_bans b
+                      WHERE b.kind = 'username' AND NOT EXISTS(SELECT 1 FROM instance_bans r WHERE r.kind = b.kind AND r.value = b.value)",
+                ),
+                (
+                    "an instance ban on its key is no longer in force",
+                    "SELECT 'a device' FROM live.instance_bans b
+                      WHERE b.kind = 'identity_key' AND NOT EXISTS(SELECT 1 FROM instance_bans r WHERE r.kind = b.kind AND r.value = b.value)",
+                ),
+                (
+                    "a password that had been changed works again",
+                    "SELECT p.username FROM users u JOIN profiles p ON p.id = u.id
+                      WHERE EXISTS(SELECT 1 FROM live.users l WHERE l.id = u.id AND l.password_hash <> u.password_hash)",
                 ),
             ];
             for (what, sql) in checks {
@@ -783,17 +821,66 @@ pub async fn after_restore_in_place(db: &crate::state::Db, now: i64) -> Result<A
 /// login are authenticated in memory and never touch the disk; only the database is written —
 /// SQLite has to open it to check it — into a private (0700, randomly named, atomically
 /// created) directory that is removed before returning.
-pub async fn verify(file: &Path, passphrase: &str) -> Result<Summary, BackupError> {
-    verify_in(file, passphrase, &std::env::temp_dir()).await
+///
+/// That directory is made in `data` when there is one that can be written to: the database is
+/// as large as the one there, and the official containers have 64 MB of `/tmp`. Otherwise in the
+/// system's temporary folder. On the volume of `data` the database must leave `reserve` bytes
+/// free, as everything a running server stores there does.
+pub async fn verify(file: &Path, passphrase: &str, data: Option<&Path>, reserve: u64) -> Result<Summary, BackupError> {
+    let tmp = std::env::temp_dir();
+    let Some(data) = data else { return verify_in(file, passphrase, &tmp, 0).await };
+    remove_old_checks(data);
+    if let Ok(probe) = private_scratch(data, VERIFY_PREFIX) {
+        let _ = std::fs::remove_dir(&probe);
+        match verify_in(file, passphrase, data, reserve).await {
+            Err(BackupError::Refused(_)) => {} // no room there: the temporary folder may have it
+            done => return done,
+        }
+    }
+    let reserve = if same_volume(&tmp, data) { reserve } else { 0 };
+    verify_in(file, passphrase, &tmp, reserve).await
+}
+
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    device(a).is_some() && device(a) == device(b)
+}
+/// (Not known here: then the space is left free wherever the check runs.)
+#[cfg(not(unix))]
+fn same_volume(_: &Path, _: &Path) -> bool {
+    true
+}
+
+/// The scratch directory of a check; like every `.restore-*` it is never part of a backup.
+const VERIFY_PREFIX: &str = ".restore-verify-";
+
+fn no_room(dir: &Path, needed: u64, reserve: u64) -> BackupError {
+    let mb = |bytes: u64| bytes.div_ceil(1024 * 1024);
+    let besides = if reserve > 0 { format!(", besides the {} MB the server keeps free", mb(reserve)) } else { String::new() };
+    BackupError::Refused(format!("there is not enough free space in {} to check the database in this backup ({} MB{besides})", dir.display(), mb(needed)))
+}
+
+/// Remove what interrupted checks left in `data`: hours old, so never one that is still going on.
+fn remove_old_checks(data: &Path) {
+    let Ok(entries) = std::fs::read_dir(data) else { return };
+    for e in entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(VERIFY_PREFIX)) {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 6 * 60 * 60);
+        if old && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// [`verify`] with its scratch directory made under `parent` (tests give each run its own, so
-/// runs at the same time never see each other's `skwod-verify-*` entries).
-pub(crate) async fn verify_in(file: &Path, passphrase: &str, parent: &Path) -> Result<Summary, BackupError> {
+/// runs at the same time never see each other's entries).
+pub(crate) async fn verify_in(file: &Path, passphrase: &str, parent: &Path, reserve: u64) -> Result<Summary, BackupError> {
     let mut opener = open_archive(file, passphrase)?;
-    let scratch = private_scratch(parent, "skwod-verify-")?;
+    let scratch = private_scratch(parent, VERIFY_PREFIX)
+        .map_err(|e| BackupError::Refused(format!("cannot unpack the database in {} to check it: {e}", parent.display())))?;
     let result = async {
-        let mut summary = unpack(&mut opener, &scratch, Unpack::DatabaseOnly)?;
+        let mut summary = unpack(&mut opener, &scratch, Unpack::DatabaseOnly { reserve })?;
         if !scratch.join(DB_FILE).is_file() || !database_ok(&scratch.join(DB_FILE)).await {
             return Err(BackupError::Corrupt);
         }
@@ -927,7 +1014,11 @@ fn prune_by_age(dir: &Path, now_ms: i64) {
 /// Take today's snapshot of the database in `data` unless there is one already, then keep the
 /// newest [`SNAPSHOTS_KEPT`]. Old pre-migration copies are removed by age first
 /// ([`prune_by_age`]), every pass. Returns the file written, if any.
-pub async fn snapshot_if_due(data: &Path, now_ms: i64) -> Result<Option<PathBuf>, BackupError> {
+///
+/// Not when the copy could leave the volume with less than `reserve` bytes free: the server
+/// itself stops storing at that floor, and a copy that filled the disk would stop it altogether.
+/// Older snapshots are kept then, not dropped to make room.
+pub async fn snapshot_if_due(data: &Path, now_ms: i64, reserve: u64) -> Result<Option<PathBuf>, BackupError> {
     prune_by_age(&data.join(SNAPSHOT_DIR), now_ms);
     let db = data.join(DB_FILE);
     if !db.is_file() {
@@ -939,19 +1030,35 @@ pub async fn snapshot_if_due(data: &Path, now_ms: i64) -> Result<Option<PathBuf>
     if dest.exists() {
         return Ok(None);
     }
+    // What a run that was interrupted, or an earlier version, left half-written.
+    for name in std::fs::read_dir(&dir)?.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+        if name.starts_with(".daily-") && name.ends_with(".partial") {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+    let size = |name: &str| std::fs::metadata(data.join(name)).map_or(0, |m| m.len());
+    let needed = size(DB_FILE) + size(&format!("{DB_FILE}-wal"));
+    if crate::blobs::free_space(&dir).is_some_and(|free| free < needed.saturating_add(reserve)) {
+        return Err(BackupError::Refused(format!("not enough free space for today's snapshot ({} MB, besides the reserve)", needed.div_ceil(1024 * 1024))));
+    }
     // Written under another name first: a half-written file is never mistaken for a snapshot.
     let partial = dir.join(format!(".daily-{}.partial", std::process::id()));
-    copy_database(&db, &partial).await?;
+    if let Err(e) = copy_database(&db, &partial).await {
+        for suffix in ["", "-journal"] {
+            let _ = std::fs::remove_file(dir.join(format!(".daily-{}.partial{suffix}", std::process::id())));
+        }
+        return Err(e);
+    }
     std::fs::rename(&partial, &dest)?;
     prune(&dir, "daily-", SNAPSHOTS_KEPT);
     Ok(Some(dest))
 }
 
 /// The daily snapshot task of a running server (SQLite only).
-pub fn spawn_snapshots(data: PathBuf) -> tokio::task::JoinHandle<()> {
+pub fn spawn_snapshots(data: PathBuf, reserve: u64) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            match snapshot_if_due(&data, crate::state::now_ms()).await {
+            match snapshot_if_due(&data, crate::state::now_ms(), reserve).await {
                 Ok(Some(path)) => tracing::info!(file = %path.display(), "daily snapshot written"),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "daily snapshot failed"),
@@ -1062,7 +1169,7 @@ mod tests {
         }
         assert!(std::fs::read_dir(&data).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".backup-")), "no staging file left behind");
 
-        assert_eq!(verify(&file, PASS).await.unwrap().files, 3);
+        assert_eq!(verify(&file, PASS, None, 0).await.unwrap().files, 3);
         let restored = restore(&file, &fresh, PASS, false).await.unwrap();
         assert_eq!(restored.owner_login.as_deref(), Some(r#"{"username":"alice","password":"pw"}"#));
         assert_eq!(usernames(&fresh).await, ["alice", "bob"], "including what was only in the write-ahead log");
@@ -1223,7 +1330,7 @@ mod tests {
         // Snapshots: the directory and every file in it, also when the directory pre-existed loose.
         std::fs::create_dir_all(data.join(SNAPSHOT_DIR)).unwrap();
         std::fs::set_permissions(data.join(SNAPSHOT_DIR), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let snap = snapshot_if_due(&data, 1_763_510_400_000).await.unwrap().unwrap();
+        let snap = snapshot_if_due(&data, 1_763_510_400_000, 0).await.unwrap().unwrap();
         assert_eq!((mode(&data.join(SNAPSHOT_DIR)), mode(&snap)), (0o700, 0o600));
 
         // The owner-login hand-off file, over a loose file that was already there.
@@ -1285,7 +1392,7 @@ mod tests {
 
         // A verify materialises the database and nothing else.
         let target = private_scratch(tmp.path(), "v-").unwrap();
-        let seen = unpack(&mut open_archive(&file, PASS).unwrap(), &target, Unpack::DatabaseOnly).unwrap();
+        let seen = unpack(&mut open_archive(&file, PASS).unwrap(), &target, Unpack::DatabaseOnly { reserve: 0 }).unwrap();
         assert_eq!(seen.files, 3, "every entry was read and authenticated");
         let written: Vec<_> = std::fs::read_dir(&target).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         assert_eq!(written, [DB_FILE]);
@@ -1296,14 +1403,14 @@ mod tests {
         // same moment, whose scratch entries come and go while this one looks.)
         let parent = tmp.path().join("scratch-parent");
         std::fs::create_dir(&parent).unwrap();
-        let verifying = |dir: &Path| std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("skwod-verify-")).count();
-        let checked = verify_in(&file, PASS, &parent).await.unwrap();
+        let verifying = |dir: &Path| std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(VERIFY_PREFIX)).count();
+        let checked = verify_in(&file, PASS, &parent, 0).await.unwrap();
         assert_eq!((checked.files, checked.owner_login.as_deref()), (3, Some("")), "a login is reported as present, never returned");
         assert_eq!(verifying(&parent), 0, "the scratch directory is removed");
         let damaged = tmp.path().join("damaged.backup");
         let bytes = std::fs::read(&file).unwrap();
         std::fs::write(&damaged, &bytes[..bytes.len() - 40]).unwrap();
-        assert!(verify_in(&damaged, PASS, &parent).await.is_err());
+        assert!(verify_in(&damaged, PASS, &parent, 0).await.is_err());
         assert_eq!(verifying(&parent), 0, "…also when the check fails");
     }
 
@@ -1381,7 +1488,7 @@ mod tests {
             assert!(matches!(r, Err(BackupError::Corrupt)), "{what}: {r:?}");
             assert!(!target.exists(), "{what}");
             assert!(!tmp.path().join("escaped").exists() && !tmp.path().parent().unwrap().join("escaped").exists(), "{what}");
-            assert!(matches!(verify(&file, PASS).await, Err(BackupError::Corrupt)), "{what} (verify)");
+            assert!(matches!(verify(&file, PASS, None, 0).await, Err(BackupError::Corrupt)), "{what} (verify)");
         }
     }
 
@@ -1422,12 +1529,12 @@ mod tests {
         assert_eq!(day_of(0), "1970-01-01");
         assert_eq!(day_of(951_782_400_000), "2000-02-29");
 
-        let first = snapshot_if_due(&data, start).await.unwrap().expect("first snapshot");
+        let first = snapshot_if_due(&data, start, 0).await.unwrap().expect("first snapshot");
         assert_eq!(first.file_name().unwrap(), "daily-2025-11-19.db");
         assert!(database_ok(&first).await);
-        assert!(snapshot_if_due(&data, start + DAY - 1).await.unwrap().is_none(), "one per day");
+        assert!(snapshot_if_due(&data, start + DAY - 1, 0).await.unwrap().is_none(), "one per day");
         for d in 1..10 {
-            snapshot_if_due(&data, start + d * DAY).await.unwrap().expect("a new day");
+            snapshot_if_due(&data, start + d * DAY, 0).await.unwrap().expect("a new day");
         }
         let mut kept: Vec<String> = std::fs::read_dir(data.join(SNAPSHOT_DIR)).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         kept.sort();
@@ -1481,9 +1588,117 @@ mod tests {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
         let now = 1_763_510_400_000; // 2025-11-19
-        snapshot_if_due(&data, now).await.unwrap();
+        snapshot_if_due(&data, now, 0).await.unwrap();
         let mut kept: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         kept.sort();
         assert_eq!(kept, ["daily-2025-11-01.db", "daily-2025-11-15.db", "daily-2025-11-19.db", "pre-migrate-v0022-2025-11-01.db", "unrelated.db"], "dailies are kept by count, not age");
+    }
+
+    // ---- free space ----
+
+    #[tokio::test]
+    async fn a_snapshot_never_takes_the_space_the_server_keeps_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        skwod(&data, "alice").await;
+        let dir = data.join(SNAPSHOT_DIR);
+        create_private_dir(&dir).unwrap();
+        // What an earlier version left behind when the disk filled up under it.
+        std::fs::write(dir.join(".daily-1.partial"), b"half").unwrap();
+        std::fs::write(dir.join("daily-2020-01-01.db"), b"an older snapshot").unwrap();
+        let now = 1_800_000_000_000;
+        let refused = snapshot_if_due(&data, now, u64::MAX).await;
+        assert!(refused.is_err(), "there is no room for it: {refused:?}");
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["daily-2020-01-01.db"], "no partial copy, and the older snapshot stays");
+        assert!(snapshot_if_due(&data, now, 0).await.unwrap().is_some(), "with room it is written as before");
+    }
+
+    /// Checking a backup on the machine of a running server leaves that server the free space it
+    /// keeps for itself, in the data folder and in a temporary folder on the same disk.
+    #[tokio::test]
+    async fn checking_a_backup_never_takes_the_space_the_server_keeps_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        skwod(&data, "alice").await;
+        let file = tmp.path().join("skwod.backup");
+        backup(&data, &file, PASS, None, FAST).await.unwrap();
+        let refused = verify(&file, PASS, Some(&data), u64::MAX).await;
+        assert!(matches!(refused, Err(BackupError::Refused(_))), "{refused:?}");
+        assert!(verify(&file, PASS, Some(&data), 0).await.is_ok(), "with room it is checked");
+    }
+
+    #[tokio::test]
+    async fn a_failed_snapshot_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        skwod(&data, "alice").await;
+        // A page in the middle is damaged: the copy fails part way.
+        let db = data.join(DB_FILE);
+        let mut bytes = std::fs::read(&db).unwrap();
+        let from = bytes.len() / 2;
+        bytes[from..].fill(0xff);
+        std::fs::write(&db, bytes).unwrap();
+        assert!(snapshot_if_due(&data, 1_800_000_000_000, 0).await.is_err());
+        assert_eq!(std::fs::read_dir(data.join(SNAPSHOT_DIR)).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restore_also_lists_invites_instance_bans_and_passwords() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, file) = (tmp.path().join("data"), tmp.path().join("skwod.backup"));
+        skwod(&data, "alice").await;
+        let live = crate::open_db(&data, None).await.unwrap();
+        for sql in [
+            "INSERT INTO users (id, password_hash, created_at, updated_at) VALUES ('u1', 'old-hash', 1, 1), ('u2', 'same-hash', 1, 1)",
+            "INSERT INTO profiles (id, username) VALUES ('u1', 'carol'), ('u2', 'david')",
+            "INSERT INTO servers (id, owner_id, name_ciphertext, created_at, updated_at) VALUES ('sv', 'u1', X'00', 1, 1)",
+            "INSERT INTO invites (id, server_id, inviter_id, code, kind, requires_approval, status, created_at, updated_at)
+             VALUES ('i1', 'sv', 'u1', 'LEAKEDCD', 'code', 1, 'active', 1, 1), ('i2', 'sv', 'u2', 'FINECODE', 'code', 1, 'active', 1, 1), ('i3', 'sv', 'u2', 'DEADCODE', 'code', 1, 'revoked', 1, 1)",
+        ] {
+            sqlx::query(sql).execute(&live).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        backup(&data, &file, PASS, None, FAST).await.unwrap();
+        for sql in [
+            "UPDATE users SET password_hash = 'new-hash' WHERE id = 'u1'",
+            "UPDATE invites SET status = 'revoked' WHERE id = 'i1'",
+            "INSERT INTO instance_bans (kind, value, created_at) VALUES ('username', CAST('mallory' AS BLOB), 2), ('identity_key', X'05AABB', 2)",
+        ] {
+            sqlx::query(sql).execute(&live).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        live.close().await;
+        let said = restore(&file, &data, PASS, true).await.unwrap().reverted;
+        assert_eq!(
+            said,
+            [
+                "carol: an invite of theirs that had been revoked or used up works again",
+                "mallory: an instance ban on this username is no longer in force",
+                "a device: an instance ban on its key is no longer in force",
+                "carol: a password that had been changed works again",
+            ]
+        );
+        for (n, value) in ["LEAKEDCD", "old-hash", "new-hash", "05AABB", "05aabb"].into_iter().enumerate() {
+            assert!(!said.join("\n").contains(value), "value {n} must not be printed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restored_server_does_not_report_a_crash_it_never_had() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, file, fresh) = (tmp.path().join("data"), tmp.path().join("skwod.backup"), tmp.path().join("fresh"));
+        skwod(&data, "alice").await;
+        // Backed up while it runs: this run's mark is there.
+        crate::runmark::Mark::begin(&data, "0.57.0", 4242, 1_800_000_000);
+        backup(&data, &file, PASS, None, FAST).await.unwrap();
+        restore(&file, &fresh, PASS, false).await.unwrap();
+        assert!(!fresh.join(crate::runmark::FILE).exists());
+        assert_eq!(crate::runmark::Mark::begin(&fresh, "0.57.0", 1, 1_800_000_001).1, None);
+        assert!(data.join(crate::runmark::FILE).exists(), "the running server keeps its own");
+    }
+
+    #[test]
+    fn the_run_mark_is_never_part_of_a_backup() {
+        assert!(skipped(Path::new(crate::runmark::FILE)));
     }
 }

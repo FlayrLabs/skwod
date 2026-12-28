@@ -287,10 +287,11 @@ impl Rings {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn start(&self, channel_id: &str, ring: ActiveRing, now: i64) {
+    /// Start ringing; returns a ring of the channel that was still going on and is replaced.
+    pub(crate) fn start(&self, channel_id: &str, ring: ActiveRing, now: i64) -> Option<ActiveRing> {
         let mut map = self.lock();
         map.retain(|_, r| r.expires_at > now);
-        map.insert(channel_id.to_string(), ring);
+        map.insert(channel_id.to_string(), ring)
     }
 
     /// Live rings that target `user_id`, as `(channel id, ring)`.
@@ -406,7 +407,17 @@ async fn ring(
     };
     let payload = active.payload(&channel_id, false);
     if !targets.is_empty() {
-        state.rings.start(&channel_id, active, now);
+        // One ring per channel. Whoever the new one does not ring stops ringing: nobody could
+        // cancel the one they have any more.
+        if let Some(replaced) = state.rings.start(&channel_id, active, now) {
+            for user_id in replaced.targets.iter().filter(|t| !targets.contains(*t)) {
+                state.rt.publish(
+                    &crate::rt::user_topic(user_id),
+                    "ring_cancel",
+                    json!({ "channel_id": channel_id, "server_id": server_id, "ring_id": replaced.ring_id, "reason": "replaced" }),
+                );
+            }
+        }
     }
     for user_id in &targets {
         state.rt.publish(&crate::rt::user_topic(user_id), "ring", payload.clone());

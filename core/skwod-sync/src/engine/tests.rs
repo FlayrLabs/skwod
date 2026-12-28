@@ -11,6 +11,9 @@ mod keyhold_tests;
 #[path = "tests_kept.rs"]
 mod kept;
 
+#[path = "tests_resend.rs"]
+mod resend_tests;
+
 /// 0.54: bundle fetches and session repairs are paced (in a file of their own; uses the helpers below).
 #[path = "tests_pacing.rs"]
 mod pacing_tests;
@@ -105,6 +108,8 @@ fn wire_v2(e: &mut Engine, channel: &str, text: &str) -> Vec<u8> {
 struct Mock {
     base: String,
     seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// The bodies of the sealed deposits, in order.
+    deposited: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Mock {
@@ -114,6 +119,8 @@ impl Mock {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
+        let deposited = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bodies = deposited.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -129,12 +136,15 @@ impl Mock {
                 let mut words = head.split_whitespace();
                 let (method, path) = (words.next().unwrap_or_default().to_string(), words.next().unwrap_or_default().to_string());
                 log.lock().unwrap().push((method.clone(), path.clone()));
+                if path == "/api/e2ee/sealed/send" {
+                    bodies.lock().unwrap().push(body);
+                }
                 let (status, json) = answer(&method, &path);
                 let json = json.to_string();
                 let _ = write!(stream, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json}", json.len());
             }
         });
-        Self { base, seen }
+        Self { base, seen, deposited }
     }
 
     fn engine(&self, user: &str, device: &str) -> Engine {
@@ -5141,11 +5151,11 @@ async fn a_failed_look_at_the_bots_is_not_taken_for_an_answer() {
     assert_eq!(asked, 1, "and not asked again at once");
 }
 
-/// December 2026: a key sent while this device did not know its sender was refused, and the
-/// sender counts us as holding it. A row of theirs from after we were let in asks them for it,
-/// once; one from before we were let in asks nobody.
+/// December 2026: a key that never reached this device (its hand-off failed, or it came while
+/// this device did not know its sender). A row of theirs from after we were let in shows "could
+/// not read this" and asks them for it, once; one from before shows nothing and asks nobody.
 #[tokio::test]
-async fn a_member_whose_key_never_reached_us_is_asked_for_it_once() {
+async fn a_row_whose_key_never_reached_us_is_shown_only_from_after_we_were_let_in() {
     let mut carol = engine("carol", "c1");
     let row = B64.encode(wire(&mut carol, "c1", "hello"));
     let at = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(50));
@@ -5167,10 +5177,35 @@ async fn a_member_whose_key_never_reached_us_is_asked_for_it_once() {
 
     let page = alice.channel_page("c1", "alice", PageCursor::Before(i64::MAX)).await.unwrap();
     assert_eq!((page.messages.len(), page.unreadable), (0, 1), "no placeholder");
-    assert!(alice.key_asked.is_empty(), "from before we were let in");
+    assert!(!alice.acct.retry_asked.keys().any(|k| k.starts_with("ch:")), "from before we were let in");
     at.store(200, std::sync::atomic::Ordering::SeqCst);
     for _ in 0..2 {
-        alice.channel_page("c1", "alice", PageCursor::Before(i64::MAX)).await.unwrap();
-        assert_eq!(alice.key_asked.keys().collect::<Vec<_>>(), [&("channel:c1".to_string(), addr("carol", "c1"))]);
+        let page = alice.channel_page("c1", "alice", PageCursor::Before(i64::MAX)).await.unwrap();
+        assert_eq!(page.messages.iter().map(|m| (m.message_id.as_str(), m.undecryptable)).collect::<Vec<_>>(), [("m1", true)]);
+        assert_eq!(alice.acct.retry_asked["ch:c1:m1"].device, addr("carol", "c1"));
+    }
+}
+
+/// A page cut short because its messages are large is not the last one, and the server says so.
+/// An older server says nothing: there a full page means that there is more.
+#[tokio::test]
+async fn a_short_page_with_more_behind_it_is_not_the_last() {
+    for (said, rows, more) in [(Some(true), 24, true), (Some(false), PAGE, false), (None, 24, false), (None, PAGE, true)] {
+        let mock = Mock::start(move |_, path| match path {
+            p if p.contains("/messages?") => {
+                let rows: Vec<_> = (0..rows).map(|i| serde_json::json!({ "message_id": format!("m{i}"), "deleted_at": 1, "created_at": i, "updated_at": i })).collect();
+                let mut answer = serde_json::json!({ "messages": rows });
+                if let Some(said) = said {
+                    answer["more"] = said.into();
+                }
+                (200, answer)
+            }
+            _ => (404, serde_json::json!({})),
+        });
+        let mut alice = mock.engine("alice", "a1");
+        alice.channel_servers.insert("c1".into(), "srv".into());
+        alice.rosters.insert("srv".into(), trust::Roster::default());
+        let page = alice.channel_page("c1", "alice", PageCursor::Before(i64::MAX)).await.unwrap();
+        assert_eq!((page.rows, page.more), (rows, more), "{said:?}");
     }
 }

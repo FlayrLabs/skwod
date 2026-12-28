@@ -431,8 +431,18 @@ pub async fn start(state: AppState, router: Router, data: &Path, opts: &P2pOptio
     cfg.external_addrs = opts.external_addrs.clone();
     cfg.local_discovery = opts.local_discovery;
     cfg.lan_key = if opts.local_discovery { lan_key(data, true) } else { None };
+    // Tests start and stop a host without telling the DHT, the router or anybody else.
+    #[cfg(test)]
+    {
+        cfg.discovery = skwod_net::Discovery::None;
+        cfg.portmapper = false;
+    }
     start_on_last_port(state, router, cfg, data).await
 }
+
+/// How often, and how far apart, the port of the last start is tried again.
+const PORT_TRIES: u32 = 5;
+const PORT_TRY_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// [`start_with`], on the port the operator chose, else on that of the last start, else on any.
 pub(crate) async fn start_on_last_port(state: AppState, router: Router, mut cfg: NetConfig, data: &Path) -> Result<skwod_net::Host, String> {
@@ -441,7 +451,16 @@ pub(crate) async fn start_on_last_port(state: AppState, router: Router, mut cfg:
     }
     let file = data.join(PORT_FILE);
     cfg.bind_port = std::fs::read_to_string(&file).ok().and_then(|p| p.trim().parse().ok()).filter(|p| *p >= 1024);
-    let host = match start_with(state.clone(), router.clone(), &cfg).await {
+    let mut started = start_with(state.clone(), router.clone(), &cfg).await;
+    // The process before this one may still be letting go of it: about a second for that.
+    for _ in 0..PORT_TRIES {
+        if started.is_ok() || cfg.bind_port.is_none() {
+            break;
+        }
+        tokio::time::sleep(PORT_TRY_EVERY).await;
+        started = start_with(state.clone(), router.clone(), &cfg).await;
+    }
+    let host = match started {
         Err(e) if cfg.bind_port.is_some() => {
             tracing::warn!(port = cfg.bind_port, error = %e, "the UDP port of the last start cannot be used; taking another (members that connect without a relay may need to look this host up again)");
             cfg.bind_port = None;

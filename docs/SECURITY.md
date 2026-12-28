@@ -1649,6 +1649,7 @@ itself went back to v2. Rows already in the local cache keep what was stored wit
 | Device-link requests | 10 minutes |
 | Used one-time prekeys | next sweep |
 | Dead invites (expired/revoked) | 7 days after they died |
+| Key backup (ciphertext) under a recovery key that was replaced or retired | 7 days after that key left force; at the next sweep when it was reported compromised |
 | Resolved join requests and abuse reports | 90 days |
 | Local database snapshots (`<data>/snapshots`, SQLite only, unencrypted, 0600 in the 0700 data folder) | daily copies: the newest 7 (one a day while the server runs); the copy taken before a migration: 30 days (until the next version, with no age limit: audit 2026-12-03, L18). Whatever was deleted on the live database, acknowledged sealed mail included, can remain in them that long |
 | Rate-limit keys (IP or node id) | in memory only, ≤ 1 hour, never logged; one exception: a source's share of a crowded mailbox (`sealed_src:<source>:<recipient device>`) is kept 24 hours |
@@ -1779,7 +1780,14 @@ that it runs Skwod**, with the app's user agent, which on macOS includes the ins
 With automatic checks on this happens **once a day** (on the Mac, two such downloads: the feed
 and the signed statement). On Android, with the self-updater in the
 build, opening the app also checks when an hour has passed since the last check, and whenever a
-newer build is already known. Downloading an update is a second request of the same kind.
+newer build is already known. On iPhone and iPad a check runs when the app starts and when it comes back
+to the front after an hour. A copy from the App Store that learns of a newer release also asks Apple
+(`itunes.apple.com/lookup`, with Skwod's own app id and nothing else) whether that version is live there,
+and says nothing until it is. Downloading an update is a second request of the same kind.
+
+**The update window.** The app shows what changed in a window with an Update button, once per version.
+The text comes from the signed statement (`changelog`), so neither GitHub nor a server's host can write
+in it, and nobody's server is asked or told anything.
 
 **Turning it off.** "Check for updates automatically" (Profile on macOS, Settings on Android) is
 on by default; switching it off stops all background contact with GitHub. Nothing is then fetched

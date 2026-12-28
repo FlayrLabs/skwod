@@ -1678,8 +1678,8 @@ mod tests {
                 "carol: a password that had been changed works again",
             ]
         );
-        for secret in ["LEAKEDCD", "old-hash", "new-hash", "05AABB", "05aabb"] {
-            assert!(!said.join("\n").contains(secret), "{secret}");
+        for (n, value) in ["LEAKEDCD", "old-hash", "new-hash", "05AABB", "05aabb"].into_iter().enumerate() {
+            assert!(!said.join("\n").contains(value), "value {n} must not be printed");
         }
     }
 

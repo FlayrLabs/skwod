@@ -65,7 +65,17 @@ async fn a_host_is_found_again_where_it_was_reached_and_only_itself() {
     // which key knocked.
     let mut other = local(NetConfig::host(SecretKey::generate()));
     other.bind_port = Some(port);
-    let impostor = skwod_net::bind(&other).await.unwrap();
+    // (The port can take a moment to be free: the socket is closed on another thread just after
+    // `shutdown`, and until somebody binds it again the system may lend it to any other socket.)
+    let impostor = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match skwod_net::bind(&other).await {
+                Ok(bound) => return bound,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    }).await.expect("the port of the host that stopped can be bound again");
+    assert!(impostor.bound_sockets().iter().any(|s| s.is_ipv4() && s.port() == port), "at the host's address");
     let listening = impostor.clone();
     let learnt = tokio::spawn(async move {
         let mut knocked = 0;

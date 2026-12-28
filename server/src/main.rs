@@ -59,6 +59,8 @@ mod ws;
 mod outbound;
 mod problems;
 #[cfg(test)]
+mod sweep_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod pq_tests;
@@ -558,7 +560,7 @@ async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_
     // Who is in which voice room, from LiveKit's room service (`voice_state.rs`).
     let _voice_states = voice_state::spawn(state.clone());
     // A local copy of the database every day, seven kept (SQLite only; `hostbackup.rs`).
-    let _snapshots = database_url.as_deref().is_none_or(|u| !u.starts_with("postgres")).then(|| hostbackup::spawn_snapshots(data.clone()));
+    let _snapshots = database_url.as_deref().is_none_or(|u| !u.starts_with("postgres")).then(|| hostbackup::spawn_snapshots(data.clone(), state.blob_free_floor_bytes));
 
     let p2p_opts = (!p2p.no_p2p).then_some(p2p::P2pOptions {
         public_fallback: p2p.public_fallback,
@@ -624,9 +626,9 @@ async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_
     tracing::info!(%listen, data = %data.display(), "skwod-server listening (ciphertext-only)");
     // ConnectInfo: the socket peer is needed to decide whether X-Forwarded-For may be believed
     // (client_key.rs). It is used for in-memory rate limiting only and never logged.
-    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>());
+    let serve = serve_api(listener, app, API_HEADER_TIMEOUT, API_MAX_CONNECTIONS);
     tokio::select! {
-        r = serve => r.expect("serve"),
+        () = serve => {}
         _ = shutdown_signal() => {}
         _ = ctl.quit.notified() => {}
     }
@@ -636,6 +638,43 @@ async fn run(data: PathBuf, listen: String, database_url: Option<String>, admin_
     let _ = tokio::time::timeout(std::time::Duration::from_secs(8), ctl.stop(false)).await;
     let _ = std::fs::remove_file(data.join(admin::LAUNCH_FILE));
     ended();
+}
+
+/// How long a connection to the API may take to send a request's head, and may sit idle between
+/// two requests: clearly longer than reverse proxies keep an idle connection (by default nginx
+/// 60 s; Caddy, which the VPS setup uses, 2 minutes), so that they are the ones to close it. A
+/// proxy that sends a request into a connection we are just closing gets an error instead.
+const API_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Connections to the API served at one time. More wait in the system's queue for a place.
+/// (An open WebSocket no longer counts: those are limited per account, `ws.rs`.)
+const API_MAX_CONNECTIONS: usize = 4096;
+
+/// Serve the API on `listener`, for ever. `axum::serve` waits for a request's head without a
+/// limit and takes any number of connections; this serves each one
+/// like a p2p stream (`p2p::serve_http_stream`), with its limits. A body or a WebSocket may
+/// take as long as it needs.
+pub(crate) async fn serve_api(listener: tokio::net::TcpListener, app: axum::Router, header_timeout: std::time::Duration, max_connections: usize) {
+    let places = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
+    loop {
+        let Ok(place) = places.clone().acquire_owned().await else { return };
+        let (io, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // One connection that was gone already is nothing; out of files needs a moment.
+                use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+                if !matches!(e.kind(), ConnectionAborted | ConnectionRefused | ConnectionReset) {
+                    tracing::error!(error = %e, "cannot accept connections");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                continue;
+            }
+        };
+        let app = app.clone().layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+        tokio::spawn(async move {
+            p2p::serve_http_stream(io, app, header_timeout).await;
+            drop(place);
+        });
+    }
 }
 
 async fn shutdown_signal() {
@@ -785,6 +824,15 @@ fn stdin_line() -> String {
     line.trim_end_matches(['\r', '\n']).to_string()
 }
 
+/// After a move or a restore: what `docker compose up` in that folder will do.
+fn say_compose(data: &Path, compose: std::io::Result<Option<String>>) {
+    match compose {
+        Ok(Some(image)) => println!("[skwod] docker compose in {} starts this server with the image {image}. For another version, change SKWOD_IMAGE in the .env file there first.", data.display()),
+        Ok(None) => {}
+        Err(e) => eprintln!("[skwod] WARNING: the .env file for docker compose could not be written ({e}). Before `docker compose up` in {}, put SKWOD_DATA='./' into it: without that line compose starts a new, empty server.", data.display()),
+    }
+}
+
 fn backup_failed(what: &str, e: &hostbackup::BackupError) -> ! {
     eprintln!("[skwod] {what} failed: {e}");
     std::process::exit(1);
@@ -827,7 +875,7 @@ async fn dispatch(command: Command) {
         Command::Restore { input, data, passphrase_file, replace, verify_only, owner_login_out } => {
             let passphrase = backup_passphrase(passphrase_file.as_deref(), false);
             if verify_only {
-                match hostbackup::verify(&input, &passphrase).await {
+                match hostbackup::verify(&input, &passphrase, Some(&data), crate::state::free_floor_bytes()).await {
                     Ok(s) => println!("[skwod] backup is whole: {} files, {} bytes", s.files, s.bytes),
                     Err(e) => backup_failed("verify", &e),
                 }
@@ -835,6 +883,7 @@ async fn dispatch(command: Command) {
             }
             match hostbackup::restore(&input, &data, &passphrase, replace).await {
                 Ok(s) => {
+                    let compose = init::settle_compose(&data, s.replaced.as_deref());
                     if let (Some(path), Some(login)) = (owner_login_out, s.owner_login.as_deref()) {
                         if let Err(e) = hostbackup::write_private(&path, login.as_bytes()) {
                             eprintln!("[skwod] restored, but the owner login could not be written to {}: {e}", path.display());
@@ -842,6 +891,7 @@ async fn dispatch(command: Command) {
                     }
                     println!("[skwod] restored {} files into {}. Start the server: it is the same skwod, at the same address.", s.files, data.display());
                     println!("[skwod] everyone is signed out and signs in again; devices upload fresh one-time keys by themselves.");
+                    say_compose(&data, compose);
                     if !s.reverted.is_empty() {
                         println!("[skwod] WARNING — this backup is older than these changes, which it has UNDONE (also saved as {}):", data.join(hostbackup::RESTORE_REPORT).display());
                         for line in &s.reverted {
@@ -854,7 +904,10 @@ async fn dispatch(command: Command) {
             }
         }
         Command::MoveData { from, to } => match hostbackup::move_data(&from, &to).await {
-            Ok(()) => println!("[skwod] moved to {}", to.display()),
+            Ok(()) => {
+                println!("[skwod] moved to {}", to.display());
+                say_compose(&to, init::settle_compose(&to, None));
+            }
             Err(e) => backup_failed("move", &e),
         },
         Command::AfterRestore { data, database_url } => match after_restore_command(&data, database_url.as_deref()).await {

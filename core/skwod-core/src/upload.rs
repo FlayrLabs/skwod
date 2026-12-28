@@ -40,6 +40,15 @@ fn next_chunk(size: usize, took: Option<std::time::Duration>) -> usize {
     }
 }
 const MAX_TRACKED: usize = 200;
+/// The tag of a message that is an attachment.
+const ATTACH_TAG: &str = "\u{2}skwod/attach|";
+/// Files to delete from the server ([`SkwodClient::blobs_to_delete`]), a JSON array.
+const BLOBS_DUE_KEY: &str = "blobs-due";
+const MAX_BLOBS_DUE: usize = 1_000;
+/// A pass over them ends after this many that the server failed at (the rest: next pass).
+const BLOB_FAILURES: usize = 5;
+/// The list is read and written back under this: a delete is queued while others are on their way.
+static BLOBS_DUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// An attachment encrypted and ready to upload.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -102,6 +111,11 @@ impl State {
 /// The placeholder a not-yet-uploaded attachment is named by inside a queued message.
 pub(crate) fn placeholder(upload_id: &str) -> String {
     format!("{UPLOAD_PREFIX}{upload_id}")
+}
+
+/// Does this message body still name an attachment by its placeholder?
+pub(crate) fn has_placeholder(body: &str) -> bool {
+    body.contains(&format!("\"{UPLOAD_PREFIX}"))
 }
 
 const BAD_BLOB_ID: &str = "the server answered with an attachment id this app does not accept; nothing was sent";
@@ -202,10 +216,73 @@ impl SkwodClient {
         self.set_upload_index(&kept);
     }
 
-    /// The message these uploads belonged to was discarded: drop the local ciphertext. (A blob
-    /// already on the server and never linked to a message is swept by the server.)
-    pub(crate) fn abandon_uploads(&self, upload_ids: &[String]) {
-        self.forget_uploads(upload_ids);
+    /// What of these uploads is on the server, whole or in part.
+    pub(crate) fn uploaded_blobs(&self, upload_ids: &[String]) -> Vec<String> {
+        upload_ids.iter().filter_map(|id| self.upload_state(id)?.blob_id).filter(|id| valid_blob_id(id)).collect()
+    }
+
+    // ---- files of direct messages ----
+    //
+    // The server cannot tell which direct message a file belongs to, or that the message is gone,
+    // so it never sweeps one: this device says when it may go.
+
+    /// The files a direct message of this account carries, and no other one on this device does.
+    /// (Only this device's cache is asked. A forward made on another device of the account that
+    /// has not arrived here is not seen, and its file goes with this message's.)
+    pub(crate) fn blobs_of_dm(&self, scope: &str, message_id: &str) -> Vec<String> {
+        let Some(body) = self.with_cache(|c| c.message(scope, message_id).ok().flatten()).flatten().and_then(|m| m.content) else { return Vec::new() };
+        if !body.starts_with(ATTACH_TAG) {
+            return Vec::new();
+        }
+        let blob = serde_json::from_str::<serde_json::Value>(&body[ATTACH_TAG.len()..]).ok().and_then(|v| v["blobId"].as_str().map(str::to_string));
+        blob.into_iter().filter(|id| valid_blob_id(id) && self.with_cache(|c| c.messages_naming(id).is_ok_and(|n| n <= 1)) == Some(true)).collect()
+    }
+
+    /// Delete these from the server, at this flush or a later one.
+    pub(crate) fn blobs_to_delete(&self, blobs: &[String]) {
+        if blobs.is_empty() {
+            return;
+        }
+        self.change_blobs_due(|due| {
+            due.extend(blobs.iter().filter(|id| valid_blob_id(id)).cloned());
+            due.truncate(MAX_BLOBS_DUE);
+        });
+    }
+
+    fn blobs_due(&self) -> Vec<String> {
+        self.kv(BLOBS_DUE_KEY).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+    }
+
+    fn change_blobs_due(&self, change: impl FnOnce(&mut Vec<String>)) {
+        let _one = BLOBS_DUE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut due = self.blobs_due();
+        change(&mut due);
+        if let Ok(json) = serde_json::to_string(&due) {
+            self.kv_put(BLOBS_DUE_KEY, &json);
+        }
+    }
+
+    /// One try for each file that may go. What the server does not answer for stays due; one it
+    /// fails at goes to the end, so that it does not stand in the way of the others.
+    pub(crate) async fn delete_blobs_due(&self) {
+        let mut failures = 0;
+        for id in self.blobs_due() {
+            match self.api().blob_delete(&id).await {
+                // Gone, or refused for good (not this account's).
+                Ok(()) | Err(ClientError::Status { status: 400 | 403 | 404 | 410, .. } | ClientError::Shape) => self.change_blobs_due(|due| due.retain(|d| *d != id)),
+                Err(ClientError::Status { status: 500..=599, .. }) => {
+                    self.change_blobs_due(|due| {
+                        due.retain(|d| *d != id);
+                        due.push(id.clone());
+                    });
+                    failures += 1;
+                    if failures >= BLOB_FAILURES {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
     }
 
     /// Bring one upload to completion, from wherever it stands. Returns the blob id.
@@ -522,6 +599,78 @@ mod tests {
             size = next_chunk(size, Some(secs(1)));
         }
         assert_eq!(size, MAX_CHUNK);
+    }
+
+    /// A host that notes each file it is asked to delete and answers with `status(file)`.
+    fn host(status: impl Fn(&str) -> u16 + Send + 'static) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (mut head, mut byte) = (Vec::new(), [0u8]);
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let id = head.split_whitespace().nth(1).unwrap_or_default().rsplit('/').next().unwrap_or_default().to_string();
+                let code = status(&id);
+                seen.lock().unwrap().push(id);
+                let _ = write!(stream, "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}");
+            }
+        });
+        (base, asked)
+    }
+
+    fn blob(n: usize) -> String {
+        format!("3f2b8c1e-9a4d-4e6f-8b7a-{n:012x}")
+    }
+
+    /// A file queued while others are on their way out is not forgotten, and one the host fails
+    /// at every time does not keep the ones behind it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_due_go_one_by_one_and_none_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let late: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<SkwodClient>>>> = Default::default();
+        let queue = late.clone();
+        let (base, asked) = host(move |id| {
+            // Another delete is queued while the host works on the first one.
+            if let Some(c) = queue.lock().unwrap().take() {
+                c.blobs_to_delete(&[blob(9)]);
+            }
+            if id == blob(0) { 500 } else { 200 }
+        });
+        let c = SkwodClient::new(base, String::new());
+        c.attach_cache(dir.path().join("c.sqlite3").to_string_lossy().to_string(), "ab".repeat(32)).await.unwrap();
+        c.blobs_to_delete(&[blob(0), blob(1), blob(2)]);
+        *late.lock().unwrap() = Some(c.clone());
+        c.delete_blobs_due().await;
+        assert_eq!(c.blobs_due(), [blob(9), blob(0)], "the new one, and the one the host failed at");
+        c.delete_blobs_due().await;
+        assert_eq!(c.blobs_due(), [blob(0)]);
+        assert!([1, 2, 9].iter().all(|n| asked.lock().unwrap().iter().filter(|id| **id == blob(*n)).count() == 1));
+    }
+
+    /// A host that fails at everything is not asked about all of them in every pass, but it gets
+    /// to each of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_host_is_asked_about_a_few_files_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, asked) = host(|_| 503);
+        let c = SkwodClient::new(base, String::new());
+        c.attach_cache(dir.path().join("c.sqlite3").to_string_lossy().to_string(), "ab".repeat(32)).await.unwrap();
+        c.blobs_to_delete(&(0..12).map(blob).collect::<Vec<_>>());
+        for _ in 0..3 {
+            c.delete_blobs_due().await;
+        }
+        assert_eq!(c.blobs_due().len(), 12);
+        let mut seen = asked.lock().unwrap().clone();
+        seen.dedup();
+        assert_eq!(seen[..12], (0..12).map(blob).collect::<Vec<_>>()[..]);
+        assert!(seen.len() <= 15);
     }
 
     #[test]

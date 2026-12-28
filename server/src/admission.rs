@@ -82,6 +82,8 @@ pub(crate) fn waiting_room_allows(method: &Method, path: &str, user_id: &str) ->
         || path == "/api/dms"
         || path == "/api/blocks"
         || path == "/api/rings"
+        // What became of its own join request; never the list of everyone's (`join-requests`).
+        || path.strip_prefix("/api/servers/").and_then(|rest| rest.strip_suffix("/join-request")).is_some_and(|id| !id.is_empty() && !id.contains('/'))
         || path.strip_prefix("/api/instance/").is_some_and(|name| INSTANCE.contains(&name))
         || path.starts_with("/api/updates/"))
 }
@@ -104,11 +106,15 @@ mod tests {
             (Method::GET, "/api/e2ee/users/u1/devices"),
             (Method::GET, "/api/servers"),
             (Method::GET, "/api/instance/can-create-servers"),
+            (Method::GET, "/api/servers/s1/join-request"),
         ] {
             assert!(waiting_room_allows(&method, path, me), "{method} {path} should be open");
         }
         for (method, path) in [
             (Method::GET, "/api/users/lookup"),
+            (Method::GET, "/api/servers/s1/join-requests"),
+            (Method::GET, "/api/servers/s1/channels/join-request"),
+            (Method::POST, "/api/servers/s1/join-request"),
             (Method::POST, "/api/dms"),
             (Method::POST, "/api/dms/c1/messages"),
             (Method::GET, "/api/e2ee/users/u2/devices"),

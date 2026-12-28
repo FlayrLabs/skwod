@@ -2,20 +2,20 @@
 //! (`SKWOD_TEST_SERVER_BIN`, or a debug build of `../../server`): a member's app creates a bot,
 //! `skwod-bot init` registers it (code and passphrase from the environment), the app approves it,
 //! and `skwod-bot run -- python3 examples/python/echo.py` (then the JavaScript starter, if Node is
-//! installed) answers a message in the bot's channel. Skips if the server can't build.
+//! installed) answers a message in the bot's channel. Skips if the server can't build, but not in CI.
 
 #[path = "../../skwod-core/tests/ports/mod.rs"]
 mod ports;
 
 use std::process::{Child, Command};
-use std::sync::Once;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use skwod_core::cards::{bot_message, BotMessage, BotPress};
 use skwod_core::SkwodClient;
 use skwod_sync::ApiClient;
 
-static BUILD: Once = Once::new();
+static BUILD: OnceLock<bool> = OnceLock::new();
 
 fn server_manifest() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/Cargo.toml")
@@ -24,12 +24,11 @@ fn build_server() -> bool {
     if std::env::var_os("SKWOD_TEST_SERVER_BIN").is_some() {
         return true;
     }
-    let mut ok = true;
-    BUILD.call_once(|| {
+    // (Both tests get the answer, not only the one that built it.)
+    *BUILD.get_or_init(|| {
         let status = Command::new("cargo").args(["build", "--quiet", "--bin", "skwod", "--manifest-path"]).arg(server_manifest()).status();
-        ok = matches!(status, Ok(s) if s.success());
-    });
-    ok
+        matches!(status, Ok(s) if s.success())
+    })
 }
 fn server_bin() -> std::path::PathBuf {
     if let Some(bin) = std::env::var_os("SKWOD_TEST_SERVER_BIN") {
@@ -54,6 +53,7 @@ impl Drop for Server {
 
 async fn start(p2p: bool) -> Option<Server> {
     if !build_server() {
+        assert!(std::env::var_os("CI").is_none(), "could not build skwod-server, and in CI this test must not be skipped");
         eprintln!("SKIP: could not build skwod-server");
         return None;
     }
@@ -106,6 +106,33 @@ async fn wait_for(client: &SkwodClient, channel: &str, me: &str, text: &str) -> 
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     false
+}
+
+/// Start `skwod-bot run` and wait until it has handed its program `event`. After `ready` it has read its
+/// scope and given out its key, and what was in its channels by then is history to it. A message
+/// sent any earlier is never answered, however long one waits (a fixed pause was too short on a
+/// busy machine). The trace is passed on to our own stderr.
+async fn run_until(mut command: Command, event: &str) -> Child {
+    let mut run = command.env("SKWOD_BOT_TRACE", "1").stderr(std::process::Stdio::piped()).spawn().expect("skwod-bot run");
+    let err = run.stderr.take().expect("stderr");
+    let wanted = format!("skwod-bot -> {event} ");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            if line.starts_with(&wanted) {
+                let _ = tx.send(());
+            }
+        }
+    });
+    let ready = tokio::time::timeout(Duration::from_secs(120), rx.recv()).await;
+    if !matches!(ready, Ok(Some(()))) {
+        let _ = run.kill();
+        let _ = run.wait();
+        panic!("skwod-bot was not ready within two minutes, or ended");
+    }
+    run
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -219,7 +246,7 @@ async fn starters_echo(p2p: bool) {
         .env("MY_OWN_PASS", PASS)
         .spawn()
         .unwrap();
-    for _ in 0..30 {
+    for _ in 0..240 {
         if probe.exists() {
             break;
         }
@@ -237,17 +264,10 @@ async fn starters_echo(p2p: bool) {
         eprintln!("SKIP the JavaScript starter: node is not installed");
     }
     for (lang, program) in starters {
-        let mut run = Command::new(bin)
-            .args(["run", "--dir"])
-            .arg(dir.path())
-            .args(["--passphrase-env", "SKWOD_BOT_PASSPHRASE", "--"])
-            .args(&program)
-            .env("SKWOD_BOT_PASSPHRASE", PASS)
-            .env("SKWOD_BOT_TRACE", "1")
-            .spawn()
-            .expect("skwod-bot run");
-        // Let it start, read its scope and hand out its key.
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut run = Command::new(bin);
+        run.args(["run", "--dir"]).arg(dir.path()).args(["--passphrase-env", "SKWOD_BOT_PASSPHRASE", "--"]).args(&program);
+        run.env("SKWOD_BOT_PASSPHRASE", PASS);
+        let mut run = run_until(run, "ready").await;
         alice.sync_channel_membership(general.clone(), server_id.clone(), a.user_id.clone()).await.unwrap();
         let text = format!("hello {lang}");
         alice.send_channel_message(general.clone(), text.clone()).await.unwrap();
@@ -301,18 +321,10 @@ for line in sys.stdin:
 "#,
     )
     .unwrap();
-    let mut run = Command::new(bin)
-        .args(["run", "--dir"])
-        .arg(bot_dir)
-        .args(["--passphrase-env", "SKWOD_BOT_PASSPHRASE", "--", "python3"])
-        .arg(&program)
-        .arg(&log)
-        .arg(&saved)
-        .arg(bot_dir)
-        .env("SKWOD_BOT_PASSPHRASE", PASS)
-        .spawn()
-        .expect("skwod-bot run");
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    let mut run = Command::new(bin);
+    run.args(["run", "--dir"]).arg(bot_dir).args(["--passphrase-env", "SKWOD_BOT_PASSPHRASE", "--", "python3"]);
+    run.arg(&program).arg(&log).arg(&saved).arg(bot_dir).env("SKWOD_BOT_PASSPHRASE", PASS);
+    let mut run = run_until(run, "ready").await;
     // Alice sends a file, as the apps do.
     let src = work.path().join("note.txt");
     let content = "hello file 42";
@@ -386,9 +398,9 @@ async fn cards_and_presses(server: &Server, dir: &std::path::Path, server_id: &s
     let program = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/python/cards.py");
     let mut run = Command::new(env!("CARGO_BIN_EXE_skwod-bot"));
     run.args(["run", "--dir"]).arg(dir).args(["--passphrase-env", "SKWOD_BOT_PASSPHRASE", "--", "python3"]).arg(program);
-    run.env("SKWOD_BOT_PASSPHRASE", PASS).env("SKWOD_BOT_TRACE", "1").env("BOT_CHART", &chart).env("BOT_LOG", &log);
-    let mut run = run.spawn().expect("skwod-bot run");
-    pause(5).await;
+    run.env("SKWOD_BOT_PASSPHRASE", PASS).env("BOT_CHART", &chart).env("BOT_LOG", &log);
+    // (`ok`: its commands are registered; until then "/deploy" is only a message.)
+    let mut run = run_until(run, "ok").await;
     for (c, id) in [(alice, alice_id), (bob, bob_id)] {
         c.list_bots(server_id.to_string()).await.unwrap();
         c.sync_channel_membership(general.to_string(), server_id.to_string(), id.to_string()).await.unwrap();

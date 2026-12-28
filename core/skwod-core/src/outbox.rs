@@ -112,7 +112,8 @@ pub(crate) enum Op {
     ChannelReaction { emoji: String, remove: bool },
     DmSend { peers: Vec<String>, text: String, reply_to_id: Option<String>, uploads: Vec<String> },
     DmEdit { peers: Vec<String>, text: String },
-    DmDelete { peers: Vec<String> },
+    /// `blobs`: the files the message carried, which go from the host once it is deleted.
+    DmDelete { peers: Vec<String>, blobs: Vec<String> },
     DmReaction { peers: Vec<String>, emoji: String, remove: bool },
 }
 
@@ -140,6 +141,19 @@ pub(crate) struct Entry {
     pub confirming: Option<(String, i64)>,
     /// A request for it left this device (or was about to), and nothing says it did not arrive.
     pub tried: bool,
+    /// For an edit or a delete: the row it changed, as it was (absent in older entries).
+    pub before: Option<Before>,
+}
+
+/// What an edit or a delete changed on this device when it was queued, to put back if it is
+/// refused. The server then has nothing new, so no sync would ever bring it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Before {
+    /// Where the row is (`channel:`, `aux:` or `dm:`).
+    pub scope: String,
+    pub content: Option<String>,
+    pub is_edited: bool,
+    pub is_pinned: bool,
 }
 
 fn strings(v: &serde_json::Value) -> Vec<String> {
@@ -178,7 +192,7 @@ impl Entry {
             Op::ChannelReaction { emoji, remove } => ("channel_reaction", serde_json::json!({ "emoji": emoji, "remove": remove })),
             Op::DmSend { peers, text, reply_to_id, uploads } => ("dm_send", serde_json::json!({ "peers": peers, "text": text, "reply_to_id": reply_to_id, "uploads": uploads })),
             Op::DmEdit { peers, text } => ("dm_edit", serde_json::json!({ "peers": peers, "text": text })),
-            Op::DmDelete { peers } => ("dm_delete", serde_json::json!({ "peers": peers })),
+            Op::DmDelete { peers, blobs } => ("dm_delete", serde_json::json!({ "peers": peers, "blobs": blobs })),
             Op::DmReaction { peers, emoji, remove } => ("dm_reaction", serde_json::json!({ "peers": peers, "emoji": emoji, "remove": remove })),
         };
         body["kind"] = kind.into();
@@ -190,6 +204,9 @@ impl Entry {
         body["tried"] = self.tried.into();
         if self.not_before > 0 {
             body["not_before"] = self.not_before.into();
+        }
+        if let Some(b) = &self.before {
+            body["before"] = serde_json::json!({ "scope": b.scope, "content": b.content, "is_edited": b.is_edited, "is_pinned": b.is_pinned });
         }
         if let Some(user) = &self.held {
             body["held_for"] = user.clone().into();
@@ -215,7 +232,7 @@ impl Entry {
             "channel_reaction" => Op::ChannelReaction { emoji: emoji(), remove },
             "dm_send" => Op::DmSend { peers: peers(), text: text(), reply_to_id: s("reply_to_id"), uploads: strings(&v["uploads"]) },
             "dm_edit" => Op::DmEdit { peers: peers(), text: text() },
-            "dm_delete" => Op::DmDelete { peers: peers() },
+            "dm_delete" => Op::DmDelete { peers: peers(), blobs: strings(&v["blobs"]) },
             "dm_reaction" => Op::DmReaction { peers: peers(), emoji: emoji(), remove },
             _ => return None,
         };
@@ -234,6 +251,12 @@ impl Entry {
             confirming: s("confirming_for").map(|u| (u, v["confirming_since"].as_i64().unwrap_or(0))),
             // An entry of an older build that was attempted may have arrived.
             tried: v["tried"].as_bool().unwrap_or(v["attempts"].as_u64().unwrap_or(0) > 0),
+            before: v["before"]["scope"].as_str().map(|scope| Before {
+                scope: scope.to_string(),
+                content: v["before"]["content"].as_str().map(str::to_string),
+                is_edited: v["before"]["is_edited"].as_bool().unwrap_or(false),
+                is_pinned: v["before"]["is_pinned"].as_bool().unwrap_or(false),
+            }),
         })
     }
 }
@@ -361,7 +384,7 @@ pub(crate) const KEY_BLOCKED_FAILURE: &str = "Not sent: you blocked their new se
 /// The contacts a pairwise operation goes to.
 fn dm_peers(op: &Op) -> &[String] {
     match op {
-        Op::DmSend { peers, .. } | Op::DmEdit { peers, .. } | Op::DmDelete { peers } | Op::DmReaction { peers, .. } => peers,
+        Op::DmSend { peers, .. } | Op::DmEdit { peers, .. } | Op::DmDelete { peers, .. } | Op::DmReaction { peers, .. } => peers,
         _ => &[],
     }
 }
@@ -467,7 +490,7 @@ impl SkwodClient {
     fn outbox_save_progress(&self, e: &Entry) {
         let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(now) = self.outbox_entry(&e.local_id) {
-            self.outbox_save(&Entry { op: now.op, ..e.clone() });
+            self.outbox_save(&Entry { op: now.op, before: now.before, ..e.clone() });
         }
     }
 
@@ -537,7 +560,7 @@ impl SkwodClient {
         }
         if send.tried {
             if let Op::ChannelSend { uploads, .. } | Op::DmSend { uploads, .. } = &send.op {
-                self.abandon_uploads(uploads);
+                self.forget_uploads(uploads);
             }
             return false;
         }
@@ -557,6 +580,12 @@ impl SkwodClient {
     /// in one write: an entry that is on disk at all is on disk with its hold. Read back to be
     /// sure; if it is not there as written, it is taken out again and refused (never sent early).
     fn enqueue_at(&self, scope: String, message_id: String, op: Op, not_before: i64) -> Result<Entry, CoreError> {
+        let before = match &op {
+            // As `queue_channel_delete_at`: what is hidden (game state) is kept apart from the chat.
+            Op::ChannelDelete => self.row_before(&scope.replacen("channel:", "aux:", 1), &message_id).or_else(|| self.row_before(&scope, &message_id)),
+            Op::ChannelEdit { .. } | Op::DmEdit { .. } | Op::DmDelete { .. } => self.row_before(&scope, &message_id),
+            _ => None,
+        };
         let entry = Entry {
             local_id: skwod_crypto::new_distribution_id().to_string(),
             scope,
@@ -571,6 +600,7 @@ impl SkwodClient {
             not_before,
             confirming: None,
             tried: false,
+            before,
         };
         self.outbox_changed();
         let stored = self.with_cache(|c| {
@@ -593,6 +623,44 @@ impl SkwodClient {
             // A queue that is not on disk is not a queue.
             None => Err(CoreError::Invalid { detail: "Sending is not ready yet. Try again in a moment.".into() }),
         }
+    }
+
+    /// The row an edit or a delete of `message_id` is about to change, as it is now.
+    fn row_before(&self, scope: &str, message_id: &str) -> Option<Before> {
+        let m = self.with_cache(|c| c.message(scope, message_id).ok().flatten()).flatten()?;
+        // (A placeholder means nothing once the attachment is up; a row the core made is no message.)
+        let plain = m.deleted_at.is_none() && m.kind == skwod_sync::cache::KIND_PLAIN && !m.content.as_deref().is_some_and(crate::upload::has_placeholder);
+        plain.then_some(Before { scope: m.scope, content: m.content, is_edited: m.is_edited, is_pinned: m.is_pinned })
+    }
+
+    /// `e`, an edit or a delete, is given up and reached nobody: the row is what it was. If
+    /// another change of the same message is queued behind it, the row shows that one, and it is
+    /// that one which has this to go back to.
+    fn restore_before(&self, e: &Entry) {
+        let Some(before) = &e.before else { return };
+        let later = self.outbox_all().into_iter().find(|q| {
+            q.scope == e.scope && q.message_id == e.message_id && q.created_at > e.created_at && matches!(q.kind(), "edit" | "delete")
+        });
+        if let Some(mut next) = later {
+            next.before = Some(before.clone());
+            self.outbox_save(&next);
+            return;
+        }
+        let me = self.me();
+        self.with_cache(|c| {
+            let Ok(Some(row)) = c.message(&before.scope, &e.message_id) else { return };
+            // Only what this operation showed is undone, not what arrived since.
+            let as_queued = match &e.op {
+                Op::ChannelEdit { text } | Op::DmEdit { text, .. } => row.deleted_at.is_none() && row.content.as_deref() == Some(text.as_str()),
+                _ => row.deleted_at.is_some(),
+            };
+            if as_queued {
+                let _ = c.upsert_message_as(
+                    &skwod_sync::cache::CachedMessage { content: before.content.clone(), is_edited: before.is_edited, is_pinned: before.is_pinned, deleted_at: None, ..row },
+                    me.as_deref(),
+                );
+            }
+        });
     }
 
     fn message_scope(channel_id: &str, text: &str) -> String {
@@ -660,7 +728,7 @@ impl SkwodClient {
                 Ok(())
             }
             Op::DmEdit { peers, text } => self.engine.lock().await.edit_dm(&target, peers, &e.message_id, text).await,
-            Op::DmDelete { peers } => self.engine.lock().await.delete_dm(&target, peers, &e.message_id).await,
+            Op::DmDelete { peers, .. } => self.engine.lock().await.delete_dm(&target, peers, &e.message_id).await,
             Op::DmReaction { peers, emoji, remove } => self.engine.lock().await.react_dm(&target, peers, &e.message_id, emoji, *remove).await,
         }
     }
@@ -798,6 +866,9 @@ impl SkwodClient {
             }
             match result.as_ref().map_err(|err| judge(e.kind(), err)) {
                 Ok(()) | Err(Verdict::Done) => {
+                    if let Op::DmDelete { blobs, .. } = &e.op {
+                        self.blobs_to_delete(blobs);
+                    }
                     self.outbox_drop(&e.local_id);
                     report.sent += 1;
                 }
@@ -818,6 +889,9 @@ impl SkwodClient {
                     }
                 }
             }
+        }
+        if !offline {
+            self.delete_blobs_due().await;
         }
         self.persist().await;
         (report, next.map(|(_, e)| e).filter(|_| !offline))
@@ -857,15 +931,20 @@ impl SkwodClient {
         match &e.op {
             Op::ChannelSend { text, uploads, .. } => {
                 self.with_cache(|c| c.remove_message(&Self::message_scope(e.target(), text), &e.message_id));
-                self.abandon_uploads(uploads);
+                // (What reached the server and was never linked to a message, it sweeps itself.)
+                self.forget_uploads(uploads);
             }
             Op::DmSend { uploads, .. } => {
                 self.with_cache(|c| c.remove_message(&e.scope, &e.message_id));
-                self.abandon_uploads(uploads);
+                // (One that may have arrived keeps its file: somebody may be looking at it.)
+                if !e.tried {
+                    self.blobs_to_delete(&self.uploaded_blobs(uploads));
+                }
+                self.forget_uploads(uploads);
             }
             Op::DmReaction { emoji, remove, .. } => self.apply_own_dm_reaction(e.target(), &e.message_id, emoji, !*remove),
-            // An edit or delete that never went out: the next sync restores what the server
-            // holds for channels; for DMs the local change stands until then.
+            // One that may have arrived somewhere stays as it may be seen there.
+            Op::ChannelEdit { .. } | Op::ChannelDelete | Op::DmEdit { .. } | Op::DmDelete { .. } if !e.tried => self.restore_before(e),
             _ => {}
         }
     }
@@ -1059,11 +1138,15 @@ impl SkwodClient {
             return Err(CoreError::Invalid { detail: "You can only delete your own messages.".into() });
         }
         let _write = self.outbox_write.lock().unwrap_or_else(|p| p.into_inner());
+        // A send that may have arrived: its row still names the upload, not the file it became.
+        let scope = format!("dm:{conversation_id}");
+        let mut blobs = self.queued_send(&scope, &message_id).map(|e| self.uploaded_blobs(e.uploads())).unwrap_or_default();
         // Never sent: just take it back, as in a channel.
-        if self.withdraw_queued(&format!("dm:{conversation_id}"), &message_id) {
+        if self.withdraw_queued(&scope, &message_id) {
             return Ok(());
         }
-        self.enqueue(format!("dm:{conversation_id}"), message_id.clone(), Op::DmDelete { peers: peer_user_ids })?;
+        blobs.extend(self.blobs_of_dm(&scope, &message_id));
+        self.enqueue(format!("dm:{conversation_id}"), message_id.clone(), Op::DmDelete { peers: peer_user_ids, blobs })?;
         self.apply_own_dm_edit(&conversation_id, &message_id, None);
         Ok(())
     }
@@ -1287,7 +1370,7 @@ mod tests {
             Op::ChannelReaction { emoji: "👍".into(), remove: true },
             Op::DmSend { peers: vec!["p1".into(), "p2".into()], text: "yo".into(), reply_to_id: None, uploads: vec![] },
             Op::DmEdit { peers: vec!["p".into()], text: "t".into() },
-            Op::DmDelete { peers: vec!["p".into()] },
+            Op::DmDelete { peers: vec!["p".into()], blobs: vec!["b".into()] },
             Op::DmReaction { peers: vec!["p".into()], emoji: "❤️".into(), remove: false },
         ];
         for (i, op) in ops.into_iter().enumerate() {
@@ -1305,6 +1388,7 @@ mod tests {
                 not_before: if i % 2 == 1 { 1_000 + i as i64 } else { 0 },
                 confirming: (i % 3 == 2).then(|| ("carol".to_string(), 77)),
                 tried: i % 2 == 1,
+                before: (i % 2 == 0).then(|| Before { scope: "aux:c".into(), content: Some("was".into()), is_edited: true, is_pinned: false }),
             };
             assert_eq!(Entry::from_item(&e.to_item()), Some(e));
         }
@@ -1342,6 +1426,7 @@ mod tests {
             not_before: 0,
             confirming: None,
             tried: false,
+            before: None,
         }
     }
 
@@ -1395,6 +1480,102 @@ mod tests {
         let kept: serde_json::Value = serde_json::from_str(&c.kv("reactions:c").unwrap()).unwrap();
         assert_eq!(kept, serde_json::json!({ "new": [] }));
         assert_eq!(c.kv("cleared-at:c").as_deref(), Some("2000"));
+    }
+
+    fn row(c: &SkwodClient, scope: &str) -> (Option<String>, bool, bool, bool) {
+        let m = c.with_cache(|k| k.message(scope, "m").unwrap().unwrap()).unwrap();
+        (m.content, m.is_edited, m.is_pinned, m.deleted_at.is_some())
+    }
+
+    /// Mark what is queued last as refused by the host, as a flush does, then drop it as both
+    /// apps do as soon as they have shown the reason.
+    async fn refused(c: &SkwodClient) {
+        let mut e = c.outbox_all().pop().unwrap();
+        e.failed = true;
+        c.outbox_save(&e);
+        c.discard_send(e.local_id).await;
+    }
+
+    /// An edit or delete the host refused changed nothing for anybody
+    /// else, so the author's own copy goes back to what everybody sees.
+    #[tokio::test]
+    async fn a_refused_edit_or_delete_is_undone_in_the_authors_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = offline(&dir).await;
+        for scope in ["channel:c", "aux:c", "dm:d"] {
+            c.with_cache(|k| {
+                k.upsert_message(&skwod_sync::cache::CachedMessage {
+                    message_id: "m".into(),
+                    scope: scope.into(),
+                    author_id: Some(SELF_AUTHOR.into()),
+                    content: Some("as sent".into()),
+                    reply_to_id: Some("r".into()),
+                    is_edited: false,
+                    is_pinned: true,
+                    deleted_at: None,
+                    created_at: 5,
+                    updated_at: 5,
+                    kind: skwod_sync::cache::KIND_PLAIN,
+                })
+            });
+        }
+        let sent = (Some("as sent".to_string()), false, true, false);
+
+        c.queue_channel_edit("c".into(), "m".into(), "changed".into()).await.unwrap();
+        assert_eq!(row(&c, "channel:c").0.as_deref(), Some("changed"));
+        refused(&c).await;
+        assert_eq!(row(&c, "channel:c"), sent);
+
+        // Game state and the like is deleted where it is kept.
+        c.queue_channel_delete("c".into(), "m".into()).await.unwrap();
+        assert!(row(&c, "aux:c").3);
+        refused(&c).await;
+        assert_eq!((row(&c, "aux:c"), row(&c, "channel:c")), (sent.clone(), sent.clone()));
+
+        c.queue_dm_edit("d".into(), vec!["bob".into()], "m".into(), "changed".into()).await.unwrap();
+        refused(&c).await;
+        assert_eq!(row(&c, "dm:d"), sent);
+        c.queue_dm_delete("d".into(), vec!["bob".into()], "m".into()).await.unwrap();
+        assert!(row(&c, "dm:d").3);
+        refused(&c).await;
+        assert_eq!(row(&c, "dm:d"), sent);
+
+        // Two edits, the first refused: the second is still on its way, and what it goes back to
+        // is what was there before both.
+        for text in ["one", "two"] {
+            c.queue_dm_edit("d".into(), vec!["bob".into()], "m".into(), text.into()).await.unwrap();
+        }
+        let first = c.outbox_all()[0].local_id.clone();
+        c.discard_send(first).await;
+        assert_eq!(row(&c, "dm:d").0.as_deref(), Some("two"));
+        refused(&c).await;
+        assert_eq!(row(&c, "dm:d"), sent);
+
+        // One that may have reached somebody stays as they may see it.
+        c.queue_dm_delete("d".into(), vec!["bob".into()], "m".into()).await.unwrap();
+        let mut e = c.outbox_all().pop().unwrap();
+        e.tried = true;
+        c.outbox_save(&e);
+        refused(&c).await;
+        assert!(row(&c, "dm:d").3);
+        assert!(c.outbox_all().is_empty());
+    }
+
+    /// A direct message whose answer was lost may have arrived: deleting it deletes the file it
+    /// carried, although the row still names the upload.
+    #[tokio::test]
+    async fn the_file_of_a_send_that_may_have_arrived_goes_with_its_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = offline(&dir).await;
+        let blob = "3f2b8c1e-9a4d-4e6f-8b7a-0c1d2e3f4a5b";
+        c.kv_put("upload:u", &format!(r#"{{"path":"/x","total":1,"token_hash":null,"blob_id":"{blob}","sent":1,"done":true}}"#));
+        let id = c.queue_dm("d".into(), vec!["bob".into()], "\u{2}skwod/attach|{\"blobId\":\"upload:u\"}".into(), None, vec!["u".into()]).await.unwrap();
+        let mut e = c.outbox_all().pop().unwrap();
+        e.tried = true;
+        c.outbox_save(&e);
+        c.queue_dm_delete("d".into(), vec!["bob".into()], id).await.unwrap();
+        let ops: Vec<Op> = c.outbox_all().into_iter().map(|e| e.op).collect();
+        assert!(matches!(&ops[..], [Op::DmDelete { blobs, .. }] if blobs == &[blob.to_string()]), "{ops:?}");
     }
 
     #[test]
@@ -1461,6 +1642,7 @@ mod tests {
             not_before: 0,
             confirming: None,
             tried: false,
+            before: None,
         }
     }
 

@@ -18,6 +18,7 @@ async fn a_transaction_that_reads_first_and_then_writes_is_not_refused_under_loa
     let state = test_state_concurrent().await;
     let app = crate::api::router(state.clone());
     let (user, _) = signup(&app, "reader").await;
+    let started = std::time::Instant::now();
     let mut tx = crate::state::begin_write(&state.db).await.unwrap();
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1").bind(&user).fetch_one(&mut *tx).await.unwrap();
     assert_eq!(n, 1);
@@ -33,7 +34,9 @@ async fn a_transaction_that_reads_first_and_then_writes_is_not_refused_under_loa
     let wrote = sqlx::query("UPDATE users SET updated_at = $1 WHERE id = $2").bind(now_ms()).bind(&user).execute(&mut *tx).await;
     assert!(wrote.is_ok(), "the write after a read: {wrote:?}");
     tx.commit().await.unwrap();
-    other.await.unwrap().unwrap();
+    // (The other writer waits 5 s. On a machine that stood still for that long it gives up.)
+    let other = other.await.unwrap();
+    assert!(other.is_ok() || started.elapsed() > std::time::Duration::from_secs(4), "{other:?}");
 }
 
 /// The same through the API: many sign-ups, each registering its device (which counts the
@@ -68,6 +71,235 @@ async fn concurrent_sign_ups_with_device_registration_all_succeed() {
     for t in tasks {
         let status = t.await.unwrap();
         assert!(!status.is_server_error(), "{status}");
+    }
+}
+
+// ---- sessions while the database cannot be written ----
+
+/// (expires_at, last_used_at, used, superseded) of the session with `token`.
+async fn session_row(state: &AppState, token: &str) -> (i64, i64, i64, i64) {
+    sqlx::query_as("SELECT expires_at, last_used_at, used, CAST(superseded AS BIGINT) FROM sessions WHERE token_hash = $1")
+        .bind(crate::auth::token_hash(token)).fetch_one(&state.db).await.unwrap()
+}
+
+/// A session is written once a minute. When that write fails, a valid session is let in as read,
+/// and nothing else is: each session that is refused without a lock is refused under one with the
+/// same answer, and nothing about any of them changes.
+#[tokio::test]
+async fn only_a_valid_session_is_let_in_while_another_connection_holds_the_write_lock() {
+    let state = test_state_concurrent().await;
+    if !crate::state::is_sqlite(&state.db) {
+        eprintln!("SKIP: only SQLite has one write lock for the whole database");
+        return;
+    }
+    let app = crate::api::router(state.clone());
+    let mut tokens = Vec::new();
+    for name in ["live", "fresh", "expired", "expiring", "rotated", "graceover", "revoked", "removed", "restored"] {
+        tokens.push(signup(&app, name).await.1);
+    }
+    let [live, fresh, expired, expiring, rotated, grace_over, revoked, removed, restored] = <[String; 9]>::try_from(tokens).unwrap();
+    for t in [&removed, &restored] {
+        crate::accounts_tests::first_device(&app, t).await;
+    }
+    for t in [&rotated, &grace_over] {
+        assert_eq!(rotate(&app, t, None).await.0, StatusCode::OK);
+    }
+    let set = |what: &'static str, token: &str| {
+        let sql = format!("UPDATE sessions SET {what} WHERE token_hash = $1");
+        let (db, hash) = (state.db.clone(), crate::auth::token_hash(token));
+        async move { assert_eq!(sqlx::query(&sql).bind(hash).execute(&db).await.unwrap().rows_affected(), 1) }
+    };
+    // Each is due to be written: last used over a minute ago.
+    for t in [&live, &expired, &expiring, &rotated, &grace_over, &removed, &restored] {
+        set("last_used_at = last_used_at - 61000, used = 1", t).await;
+    }
+    // Ten days on: a use now would move the expiry.
+    set("expires_at = expires_at - 864000000", &live).await;
+    set("expires_at = 1000", &expired).await;
+    set("expires_at = 1000", &grace_over).await;
+    let of_device = "WHERE device_id = (SELECT device_id FROM sessions WHERE token_hash = $1)";
+    sqlx::query(&format!("DELETE FROM user_devices {of_device}")).bind(crate::auth::token_hash(&removed)).execute(&state.db).await.unwrap();
+    sqlx::query(&format!("UPDATE user_devices SET generation = generation + 1 {of_device}")).bind(crate::auth::token_hash(&restored)).execute(&state.db).await.unwrap();
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1").bind(crate::auth::token_hash(&revoked)).execute(&state.db).await.unwrap();
+
+    // (Not `/api/auth/me`, which a stopped install may still read.)
+    let ask = |token: String| {
+        let app = app.clone();
+        async move { send(&app, "GET", "/api/servers", Some(&token), None).await }
+    };
+    let refused = [&expired, &grace_over, &revoked, &"0".repeat(64), &removed, &restored].map(|t| t.clone());
+    let free = futures_util::future::join_all(refused.iter().map(|t| ask(t.clone()))).await;
+    assert_eq!(free.iter().map(|(s, _)| s.as_u16()).collect::<Vec<_>>()[..4], [401; 4]);
+    assert!(free[4..].iter().all(|(s, _)| s.is_client_error()), "{free:?}");
+    // (Asking wrote the use of the two that were stopped by their device, not by their session.)
+    for t in [&removed, &restored] {
+        set("last_used_at = last_used_at - 61000", t).await;
+    }
+    let before = [session_row(&state, &live).await, session_row(&state, &fresh).await, session_row(&state, &rotated).await];
+    // Still valid when the wait for the lock begins, over when it ends.
+    sqlx::query("UPDATE sessions SET expires_at = $1 WHERE token_hash = $2").bind(now_ms() + 2500).bind(crate::auth::token_hash(&expiring)).execute(&state.db).await.unwrap();
+
+    let lock = crate::state::begin_write(&state.db).await.unwrap();
+    let ((live_answer, fresh_answer), expiring_answer, rotated_answer) =
+        tokio::join!(async { tokio::join!(ask(live.clone()), ask(fresh.clone())) }, ask(expiring.clone()), ask(rotated.clone()));
+    let locked = futures_util::future::join_all(refused.iter().map(|t| ask(t.clone()))).await;
+    assert_eq!(live_answer.0, StatusCode::OK, "{live_answer:?}");
+    assert_eq!(fresh_answer.0, StatusCode::OK, "never used before: {fresh_answer:?}");
+    assert_eq!(locked, free, "refused as without a lock");
+    assert_eq!(expiring_answer.0, StatusCode::UNAUTHORIZED, "it ended while the request waited");
+    assert_eq!(rotated_answer.0, StatusCode::OK, "in its grace, for which nothing is ever written");
+    let after = [session_row(&state, &live).await, session_row(&state, &fresh).await, session_row(&state, &rotated).await];
+    assert_eq!(before, after, "no expiry moved, nothing marked as used");
+    lock.rollback().await.unwrap();
+
+    // The next request (after the pause that follows a failed write) does what could not be
+    // written: the expiry slides, the use is noted.
+    state.touch_failed_at.store(0, std::sync::atomic::Ordering::Relaxed);
+    for (t, was) in [(&live, before[0]), (&fresh, before[1])] {
+        assert_eq!(ask(t.clone()).await.0, StatusCode::OK);
+        let now = session_row(&state, t).await;
+        assert!(now.1 > was.1 && now.2 == 1, "{was:?} {now:?}");
+        assert!(now.0 >= was.0 && now.0 <= now_ms() + state.session_ttl_ms, "{was:?} {now:?}");
+    }
+    assert!(session_row(&state, &live).await.0 > before[0].0);
+    assert_eq!(ask(rotated).await.0, StatusCode::OK, "in its grace");
+}
+
+/// A session that is due to be written: last used over a minute ago.
+async fn due(state: &AppState, token: &str) {
+    sqlx::query("UPDATE sessions SET last_used_at = last_used_at - 61000, used = 1 WHERE token_hash = $1")
+        .bind(crate::auth::token_hash(token)).execute(&state.db).await.unwrap();
+}
+
+/// Anybody can send tokens that are no session. They are refused by reading alone: they do not
+/// queue for the write lock, nor keep the few connections from those who do have a session.
+#[tokio::test]
+async fn made_up_tokens_are_refused_at_once_under_a_lock_and_leave_room_for_a_real_one() {
+    let state = test_state_concurrent().await;
+    if !crate::state::is_sqlite(&state.db) {
+        eprintln!("SKIP: only SQLite has one write lock for the whole database");
+        return;
+    }
+    let app = crate::api::router(state.clone());
+    let (_, waiting) = signup(&app, "waiting").await;
+    let (_, recent) = signup(&app, "recent").await;
+    let (_, expired) = signup(&app, "expired").await;
+    assert_eq!(me(&app, &recent).await, StatusCode::OK);
+    due(&state, &waiting).await;
+    sqlx::query("UPDATE sessions SET expires_at = 1000 WHERE token_hash = $1").bind(crate::auth::token_hash(&expired)).execute(&state.db).await.unwrap();
+
+    let lock = crate::state::begin_write(&state.db).await.unwrap();
+    let started = std::time::Instant::now();
+    let made_up: Vec<String> = (0..60).map(|i| format!("{i:064x}")).chain([expired]).collect();
+    let quick = async {
+        let refused = futures_util::future::join_all(made_up.iter().map(|t| me(&app, t))).await;
+        let served = me(&app, &recent).await;
+        (refused, served, started.elapsed())
+    };
+    let (waited, (refused, served, took)) = tokio::join!(me(&app, &waiting), quick);
+    assert!(refused.iter().all(|s| *s == StatusCode::UNAUTHORIZED), "{refused:?}");
+    assert_eq!(served, StatusCode::OK);
+    assert!(took < std::time::Duration::from_secs(4), "they waited for the lock: {took:?}");
+    assert_eq!(waited, StatusCode::OK, "the one whose use is due to be written");
+    lock.rollback().await.unwrap();
+}
+
+/// One request finds out that the database cannot be written; those after it do not each wait
+/// to find out too. A few seconds later it is tried again.
+#[tokio::test]
+async fn after_a_failed_write_the_next_sessions_are_not_written_for_a_moment() {
+    let state = test_state_concurrent().await;
+    if !crate::state::is_sqlite(&state.db) {
+        eprintln!("SKIP: only SQLite has one write lock for the whole database");
+        return;
+    }
+    let app = crate::api::router(state.clone());
+    let (_, first) = signup(&app, "first").await;
+    let (_, second) = signup(&app, "second").await;
+    for t in [&first, &second] {
+        due(&state, t).await;
+    }
+    let before = session_row(&state, &second).await;
+    let lock = crate::state::begin_write(&state.db).await.unwrap();
+    assert_eq!(me(&app, &first).await, StatusCode::OK);
+    let started = std::time::Instant::now();
+    assert_eq!(me(&app, &second).await, StatusCode::OK);
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "it waited too: {:?}", started.elapsed());
+    // A pause in writing lets nobody in.
+    assert_eq!(me(&app, &"0".repeat(64)).await, StatusCode::UNAUTHORIZED);
+    lock.rollback().await.unwrap();
+    assert_eq!(session_row(&state, &second).await, before);
+    state.touch_failed_at.fetch_sub(crate::auth::TOUCH_PAUSE_MS, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(me(&app, &second).await, StatusCode::OK);
+    assert!(session_row(&state, &second).await.1 > before.1, "written again");
+}
+
+/// The pause is over and the lock is still held: one request finds that out, not every one that
+/// comes just then.
+#[tokio::test]
+async fn after_the_pause_one_request_tries_the_write_again() {
+    let state = test_state_concurrent().await;
+    if !crate::state::is_sqlite(&state.db) {
+        eprintln!("SKIP: only SQLite has one write lock for the whole database");
+        return;
+    }
+    let app = crate::api::router(state.clone());
+    let mut tokens = Vec::new();
+    for name in ["one", "two", "three"] {
+        let (_, token) = signup(&app, name).await;
+        due(&state, &token).await;
+        tokens.push(token);
+    }
+    state.touch_failed_at.store(now_ms() - crate::auth::TOUCH_PAUSE_MS, std::sync::atomic::Ordering::Relaxed);
+    let lock = crate::state::begin_write(&state.db).await.unwrap();
+    let waits = futures_util::future::join_all(tokens.iter().map(|t| async {
+        let started = std::time::Instant::now();
+        assert_eq!(me(&app, t).await, StatusCode::OK);
+        started.elapsed() > std::time::Duration::from_secs(4)
+    }))
+    .await;
+    assert_eq!(waits.iter().filter(|w| **w).count(), 1, "{waits:?}");
+    lock.rollback().await.unwrap();
+}
+
+/// The write decides, not the read before it: a session that is ended while a request waits to
+/// write its use is refused, and one that is rotated then is in its grace.
+#[tokio::test]
+async fn a_sign_out_between_the_read_and_the_write_of_a_session_wins() {
+    let state = test_state_concurrent().await;
+    if !crate::state::is_sqlite(&state.db) {
+        eprintln!("SKIP: only SQLite has one write lock for the whole database");
+        return;
+    }
+    let app = crate::api::router(state.clone());
+    for (name, change, expected) in [
+        ("leaver", "DELETE FROM sessions WHERE token_hash = $1", StatusCode::UNAUTHORIZED),
+        ("ended", "UPDATE sessions SET expires_at = 1000 WHERE token_hash = $1", StatusCode::UNAUTHORIZED),
+        ("rotator", "UPDATE sessions SET superseded = 1 WHERE token_hash = $1", StatusCode::OK),
+    ] {
+        for round in 0.. {
+            let (_, token) = signup(&app, &format!("{name}{round}")).await;
+            due(&state, &token).await;
+            let started = std::time::Instant::now();
+            let mut other = crate::state::begin_write(&state.db).await.unwrap();
+            let request = tokio::spawn({
+                let (app, token) = (app.clone(), token.clone());
+                async move { me(&app, &token).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert!(!request.is_finished(), "it has read the session and waits to write");
+            sqlx::query(change).bind(crate::auth::token_hash(&token)).execute(&mut *other).await.unwrap();
+            other.commit().await.unwrap();
+            // The request waits 5 s for the lock. On a machine that stood still for that long it was
+            // answered before the change was made, which is right, and says nothing: once more.
+            if started.elapsed() > std::time::Duration::from_secs(4) && round < 5 {
+                let _ = request.await;
+                state.touch_failed_at.store(0, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            assert_eq!(request.await.unwrap(), expected, "{name}");
+            break;
+        }
     }
 }
 

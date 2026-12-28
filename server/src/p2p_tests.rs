@@ -428,6 +428,16 @@ async fn the_udp_port_survives_a_restart() {
     let host = start(None).await;
     assert_eq!(port_of(&host), first);
     host.shutdown().await;
+    // The process before it lets go of the port a moment late: waited for.
+    let late = std::net::UdpSocket::bind(("0.0.0.0", first)).unwrap();
+    let gone = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        drop(late);
+    });
+    let host = start(None).await;
+    assert_eq!(port_of(&host), first);
+    host.shutdown().await;
+    gone.await.unwrap();
     let squatter = std::net::UdpSocket::bind(("0.0.0.0", first)).unwrap();
     let host = start(None).await;
     let second = port_of(&host);

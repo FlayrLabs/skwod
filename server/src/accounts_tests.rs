@@ -1943,3 +1943,43 @@ async fn an_old_build_on_a_legacy_device_is_told_to_update_but_only_about_its_ow
     crate::oldbuilds::seen_current(&state, &user_id, Some("old-device"));
     assert_eq!(send(&app, "GET", inbox, Some(&old_session), None).await.0, StatusCode::OK);
 }
+
+/// A proof that could not be recorded was not judged: the answer is the server's fault (5xx),
+/// not "forbidden", and the proof was not accepted either. It then counts once, as any does.
+#[tokio::test]
+async fn a_proof_that_cannot_be_recorded_is_a_server_error_and_still_counts_once() {
+    let state = crate::tests::test_state_concurrent().await;
+    if !crate::state::is_sqlite(&state.db) {
+        eprintln!("SKIP: only SQLite has one write lock for the whole database");
+        return;
+    }
+    let app = crate::api::router(state.clone());
+    let (user, token) = signup(&app, "alice").await;
+    let (store, _) = first_device(&app, &token).await;
+    let recorded = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM device_op_proofs").fetch_one(&state.db).await.unwrap() };
+    let before = recorded().await;
+
+    let p = proof(&store, "test-op", &user, "target", b"payload");
+    let mut headers = axum::http::HeaderMap::new();
+    let (ec, pq) = p.split_once('|').map_or((p.as_str(), None), |(ec, pq)| (ec, Some(pq)));
+    headers.insert("x-skwod-device-proof", ec.parse().unwrap());
+    if let Some(pq) = pq {
+        headers.insert(crate::keydir::DEVICE_PQ_PROOF_HEADER, pq.parse().unwrap());
+    }
+    let ask = || crate::keydir::device_proof_signer(&state, &headers, &user, "test-op", "target", b"payload");
+
+    // The lock is taken when the proof has been checked and is about to be recorded.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *state.lock_before_proof.lock().unwrap() = Some(tx);
+    let (answer, lock) = tokio::join!(ask(), rx);
+    assert!(matches!(answer, Err(crate::error::ApiError::Internal)), "{answer:?}");
+    lock.unwrap().rollback().await.unwrap();
+    assert_eq!(recorded().await, before, "not recorded, and not accepted");
+
+    // The same proof, once the database can be written: accepted once, never again.
+    let (a, b) = tokio::join!(ask(), ask());
+    let accepted = [a.unwrap(), b.unwrap()].iter().flatten().count();
+    assert_eq!(accepted, 1);
+    assert!(ask().await.unwrap().is_none(), "used");
+    assert_eq!(recorded().await, before + 1);
+}

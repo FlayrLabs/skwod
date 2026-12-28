@@ -46,6 +46,7 @@ pub fn routes() -> Router<AppState> {
         .route("/invites/:code/check", get(check_invite))
         .route("/servers/:server_id/member-approvals", get(list_member_approvals).post(put_member_approval))
         .route("/servers/:server_id/owner-attestation", get(owner_attestation))
+        .route("/servers/:server_id/join-request", get(own_join_request))
         .route("/servers/:server_id/join-requests", get(list_join_requests))
         .route("/servers/:server_id/join-requests/:user_id/approve", post(approve_join_request))
         .route("/servers/:server_id/join-requests/:user_id/deny", post(deny_join_request))
@@ -2875,6 +2876,19 @@ async fn list_members(
     Ok(Json(json!({ "members": members })))
 }
 
+/// Somebody was removed by a moderator: the invites they made that let people in without asking
+/// anyone (one-time links, names) end with them, or they would come straight back on one.
+/// A code stays: a person decides about whoever comes with it.
+async fn revoke_admitting_invites(tx: &mut sqlx::Transaction<'_, sqlx::Any>, server_id: &str, inviter_id: &str) -> Result<(), ApiError> {
+    sqlx::query("UPDATE invites SET status = 'revoked', updated_at = $1 WHERE server_id = $2 AND inviter_id = $3 AND status = 'active' AND standing = 0 AND requires_approval = 0")
+        .bind(now_ms())
+        .bind(server_id)
+        .bind(inviter_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn kick_member(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -2915,6 +2929,10 @@ async fn kick_member(
         .await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::NotFound);
+    }
+    // (Not when somebody leaves by themselves: nobody decided to keep them out.)
+    if user_id != auth.user_id {
+        revoke_admitting_invites(&mut tx, &server_id, &user_id).await?;
     }
     tx.commit().await?;
     forget_member_approvals(&state, &server_id, &user_id).await?;
@@ -3009,6 +3027,7 @@ async fn ban_member(
         .bind(&user_id)
         .execute(&mut *tx)
         .await?;
+    revoke_admitting_invites(&mut tx, &server_id, &user_id).await?;
     // (inside the ban's transaction — see `forget_member_approvals`)
     sqlx::query("DELETE FROM member_approvals WHERE server_id = $1 AND (user_id = $2 OR approver_user_id = $3)")
         .bind(&server_id)
@@ -3378,14 +3397,14 @@ async fn accept_invite(
     state.limiter.check(&format!("accept_invite:user:{}", auth.user_id), 10, crate::limiter::MINUTE)?;
     let now = now_ms();
     let mut tx = crate::state::begin_write(&state.db).await?;
-    let row: Option<(String, String, String, Option<String>, i64, Option<i64>, i64, Option<i64>, String)> = sqlx::query_as(
-        "SELECT id, server_id, kind, reserved_username, requires_approval, max_uses, use_count, expires_at, status
+    let row: Option<(String, String, String, Option<String>, i64, Option<i64>, i64, Option<i64>, String, String)> = sqlx::query_as(
+        "SELECT id, server_id, kind, reserved_username, requires_approval, max_uses, use_count, expires_at, status, inviter_id
          FROM invites WHERE code = $1",
     )
     .bind(&code)
     .fetch_optional(&mut *tx)
     .await?;
-    let (invite_id, server_id, kind, reserved_username, requires_approval, max_uses, use_count, expires_at, status) =
+    let (invite_id, server_id, kind, reserved_username, mut requires_approval, max_uses, use_count, expires_at, status, inviter_id) =
         row.ok_or(ApiError::NotFound)?;
     if status != "active" || expires_at.is_some_and(|t| t < now) || max_uses.is_some_and(|m| use_count >= m) {
         return Err(ApiError::BadRequest("invite is no longer valid"));
@@ -3437,6 +3456,12 @@ async fn accept_invite(
         if reserved_username.as_deref() != Some(my_username.as_str()) {
             return Err(ApiError::Forbidden);
         }
+    }
+
+    // A link or a name admits because whoever made it may let people in. When they no longer may
+    // (demoted, or gone), somebody who may decides, as for a code. (Before anything is written.)
+    if requires_approval == 0 && !may_admit(&mut tx, &server_id, &inviter_id).await? {
+        requires_approval = 1;
     }
 
     // Approval-required (bare code): file a pending request instead of joining.
@@ -3601,6 +3626,16 @@ pub async fn notify_invite_full(state: &AppState, invite_id: &str, waiting: i64)
     }
 }
 
+/// May `inviter_id` (still) let people into the server? A link of somebody who may not any more
+/// admits nobody by itself.
+async fn may_admit(db: &mut sqlx::AnyConnection, server_id: &str, inviter_id: &str) -> Result<bool, ApiError> {
+    match effective_permissions_on(db, server_id, inviter_id, None).await {
+        Ok(p) => Ok(perms::has_permission(p, perms::MANAGE_INVITES)),
+        Err(ApiError::Forbidden | ApiError::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Unauthenticated: "would this invite still let someone in?" — asked BEFORE the friend picks a
 /// name and a password, so an expired link is reported up front instead of after signup.
 /// Answers only valid / not (and, when not, whether it expired) — never which skwod, who made
@@ -3615,8 +3650,15 @@ async fn check_invite(
         return Err(ApiError::BadRequest("invalid code"));
     }
     if crate::join::authorize_join(&state, &code).await? != crate::join::JoinAuth::Invalid {
-        let approval: Option<i64> = sqlx::query_scalar("SELECT requires_approval FROM invites WHERE code = $1").bind(&code).fetch_optional(&state.db).await?;
-        return Ok(Json(json!({ "valid": true, "requires_approval": approval == Some(1) })));
+        let mut db = state.db.acquire().await?;
+        let invite: Option<(i64, String, String)> =
+            sqlx::query_as("SELECT requires_approval, server_id, inviter_id FROM invites WHERE code = $1").bind(&code).fetch_optional(&mut *db).await?;
+        // (No invite: the owner's setup code.) As `accept_invite` decides it.
+        let approval = match invite {
+            Some((asks, server_id, inviter_id)) => asks == 1 || !may_admit(&mut db, &server_id, &inviter_id).await?,
+            None => false,
+        };
+        return Ok(Json(json!({ "valid": true, "requires_approval": approval })));
     }
     let row: Option<(String, Option<i64>, Option<i64>, i64)> = sqlx::query_as("SELECT status, expires_at, max_uses, use_count FROM invites WHERE code = $1")
         .bind(&code)
@@ -3655,6 +3697,23 @@ async fn list_join_requests(
         .map(|(user_id, username, created_at)| json!({ "user_id": user_id, "username": username, "created_at": created_at }))
         .collect();
     Ok(Json(json!({ "requests": requests })))
+}
+
+/// What became of the caller's OWN join request: `pending`, `approved` or `denied`. The answer
+/// is otherwise only an event on their socket, which an app that was closed never hears. Open to
+/// the waiting room (`admission.rs`). 404 when they never asked, whether there is such a server
+/// or not.
+async fn own_join_request(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(server_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM join_requests WHERE server_id = $1 AND user_id = $2")
+        .bind(&server_id)
+        .bind(&auth.user_id)
+        .fetch_optional(&state.db)
+        .await?;
+    Ok(Json(json!({ "server_id": server_id, "status": status.ok_or(ApiError::NotFound)? })))
 }
 
 /// Approve a pending join request (host-only): admit the user as a member.

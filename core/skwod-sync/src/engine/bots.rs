@@ -588,9 +588,7 @@ impl Engine {
     /// already rotates away from).
     pub(super) fn bot_holder_revoked(&self, server_id: &str, channel_id: &str, scope: &str, readers: &BTreeSet<String>) -> bool {
         let local = self.user_id.clone().unwrap_or_default();
-        self.send_keys.get(scope).is_some_and(|k| {
-            k.holders.iter().any(|d| d.user_id != local && !self.accepted_member(server_id, &d.user_id) && !self.bot_gate(server_id, channel_id, d, readers))
-        })
+        self.key_given_to(scope).any(|d| d.user_id != local && !self.accepted_member(server_id, &d.user_id) && !self.bot_gate(server_id, channel_id, d, readers))
     }
 
     /// Tell the host, once per run, that this app understands bot accounts: only then does it
@@ -1044,12 +1042,12 @@ impl Engine {
         let local = self.user_id.clone().unwrap_or_default();
         let stale: Vec<String> = self
             .send_keys
-            .iter()
-            .filter(|(scope, _)| scope.strip_prefix("channel:").is_some_and(|c| self.channel_servers.get(c).is_some_and(|s| s == server_id)))
-            .filter(|(_, k)| {
-                k.holders.iter().any(|d| d.user_id != local && bot.map_or_else(|| !self.accepted_member(server_id, &d.user_id), |b| d.user_id == b))
+            .keys()
+            .filter(|scope| scope.strip_prefix("channel:").is_some_and(|c| self.channel_servers.get(c).is_some_and(|s| s == server_id)))
+            .filter(|scope| {
+                self.key_given_to(scope).any(|d| d.user_id != local && bot.map_or_else(|| !self.accepted_member(server_id, &d.user_id), |b| d.user_id == b))
             })
-            .map(|(s, _)| s.clone())
+            .cloned()
             .collect();
         self.stale_scopes.extend(stale);
     }

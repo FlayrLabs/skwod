@@ -30,6 +30,9 @@ use crate::state::{new_id, now_ms, AppState};
 const SLIDE_SLACK_MS: i64 = 60 * 60 * 1000;
 /// A session's use is written down at most this often.
 const TOUCH_EVERY_MS: i64 = 60 * 1000;
+/// After the use of a session could not be written, none is for this long: with the database
+/// locked, each try takes a connection for 5 seconds.
+pub(crate) const TOUCH_PAUSE_MS: i64 = 5 * 1000;
 /// See [`rotate`].
 pub const ROTATION_KEY_HEADER: &str = "x-skwod-rotation-key";
 /// After a rotation the previous token keeps working this long, for requests already in flight
@@ -140,6 +143,14 @@ async fn delete_user(
         }
     }
     let member_of: Vec<String> = sqlx::query_scalar("SELECT server_id FROM server_members WHERE user_id = $1").bind(&user_id).fetch_all(&state.db).await?;
+    // The servers that go with this account, and who is in them, read before they are gone (as in
+    // `structure::delete_server`): on a deleted server's own topic nobody hears anything.
+    let left_behind: Vec<(String, String)> =
+        sqlx::query_as("SELECT m.server_id, m.user_id FROM server_members m JOIN servers s ON s.id = m.server_id WHERE s.owner_id = $1 AND m.user_id <> $2")
+            .bind(&user_id)
+            .bind(&user_id)
+            .fetch_all(&state.db)
+            .await?;
     // The bots this account made go with it (their accounts, everywhere).
     crate::bots::remove_bots_where(&state, "creator_id", &user_id).await?;
     let ban = q.ban.unwrap_or(0) != 0 && !is_self;
@@ -169,11 +180,21 @@ async fn delete_user(
             .rows_affected()
             > 0;
     }
+    // A server's standing invite is the server's, not of whoever opened it first: its owner's
+    // from now on, or it (and the count of who is waiting on it) would go with this account.
+    sqlx::query("UPDATE invites SET inviter_id = (SELECT owner_id FROM servers WHERE id = invites.server_id) WHERE inviter_id = $1 AND standing = 1")
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
     let res = sqlx::query("DELETE FROM users WHERE id = $1").bind(&user_id).execute(&mut *tx).await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
     tx.commit().await?;
+    for (server_id, member) in &left_behind {
+        state.rt.publish(&crate::rt::user_topic(member), "server_deleted", serde_json::json!({ "server_id": server_id }));
+        state.rt.publish(&crate::rt::user_topic(member), "revoke", serde_json::json!({ "server_id": server_id }));
+    }
     // As when a member is removed: the others' apps drop them and change the keys they held, and
     // what they still have open stops.
     for server_id in &member_of {
@@ -221,29 +242,45 @@ pub(crate) async fn authenticate(state: &AppState, token: &str) -> Result<String
     touch_current_session(state, &token_hash(token)).await?.ok_or(ApiError::Unauthorized)
 }
 
+/// Whose a session is: the user, the device it is bound to and that device's generation then.
+type SessionOf = (String, Option<String>, Option<i64>);
+/// The same, whether the session was ever used, and when last.
+type SessionRead = (String, Option<String>, Option<i64>, i64, i64);
+
 /// Mark the session behind `hash` as used now; returns its user while it is still valid, and
 /// the device the session is bound to (if any). Says nothing about whether that install may
 /// still act: callers go through [`touch_current_session`] or the [`AuthUser`] extractor.
 pub(crate) async fn touch_session_device(state: &AppState, hash: &[u8]) -> Result<Option<(String, Option<String>, Option<i64>)>, ApiError> {
     let now = now_ms();
     let ttl = state.session_ttl_ms;
-    // Used a moment ago: nothing to write (on SQLite every write waits its turn behind all others,
-    // and this runs for every request).
-    let recent: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
-        "SELECT user_id, device_id, device_generation FROM sessions
-          WHERE token_hash = $1 AND expires_at > $2 AND superseded = 0 AND used = 1 AND last_used_at > $3",
+    // Read first. On SQLite every write waits its turn behind all others, also one that changes
+    // nothing, and this runs for every request: a token that is no session must not wait there
+    // (nor hold a connection meanwhile), and neither must a session used a moment ago.
+    let read: Option<SessionRead> = sqlx::query_as(
+        "SELECT user_id, device_id, device_generation, used, last_used_at FROM sessions
+          WHERE token_hash = $1 AND expires_at > $2 AND superseded = 0",
     )
     .bind(hash)
     .bind(now)
-    .bind(now - TOUCH_EVERY_MS.min(ttl / 10))
     .fetch_optional(&state.db)
     .await?;
-    if recent.is_some() {
-        return Ok(recent);
+    let Some((user_id, device_id, generation, used, last_used_at)) = read else {
+        return superseded_user(state, hash, now).await;
+    };
+    if used == 1 && last_used_at > now - TOUCH_EVERY_MS.min(ttl / 10) {
+        return Ok(Some((user_id, device_id, generation)));
     }
+    // Somebody's could not be written a moment ago: this one is not tried. (One time for the whole
+    // host. What was read lets them in, as it does when the write is not due.)
+    if !may_note_use(state, now) {
+        return Ok(Some((user_id, device_id, generation)));
+    }
+    // The write has the same conditions again, and it decides: a session that ended since it was
+    // read is not let in.
+    //
     // new expiry = min(now + ttl, origin + max), and never earlier than the current one (a
     // rotated-away token is left to run out its grace period).
-    let live: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+    let touched: Result<Option<SessionOf>, sqlx::Error> = sqlx::query_as(
         "UPDATE sessions SET last_used_at = $1, used = 1,
                 expires_at = CASE
                     WHEN expires_at - $1 > $2 - $3 THEN expires_at
@@ -258,10 +295,55 @@ pub(crate) async fn touch_session_device(state: &AppState, hash: &[u8]) -> Resul
     .bind(state.session_max_ms)
     .bind(hash)
     .fetch_optional(&state.db)
-    .await?;
-    match live {
-        Some(row) => Ok(Some(row)),
-        None => superseded_user(state, hash, now).await,
+    .await;
+    if touched.is_ok() {
+        use_noted(state);
+    }
+    match touched {
+        Ok(Some(row)) => Ok(Some(row)),
+        Ok(None) => superseded_user(state, hash, now).await,
+        Err(e) => untouched_session(state, hash, e).await,
+    }
+}
+
+/// May the use of a session (or of a bot) be written now? Not for a moment after such a write
+/// failed, and then ONE request tries it: the rest would each wait for the same lock.
+pub(crate) fn may_note_use(state: &AppState, now: i64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let failed_at = state.touch_failed_at.load(Relaxed);
+    failed_at == 0 || (now.abs_diff(failed_at) >= TOUCH_PAUSE_MS as u64 && state.touch_failed_at.compare_exchange(failed_at, now, Relaxed, Relaxed).is_ok())
+}
+
+/// A use was written: the pause is over for everybody.
+pub(crate) fn use_noted(state: &AppState) {
+    state.touch_failed_at.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The use of a session could not be written (`failed`: on SQLite, somebody else's write took
+/// longer than the busy timeout). Whether the session is valid is then READ, on the conditions of
+/// that write, and only what is read lets anybody in; the failure itself says nothing.
+///
+/// Nothing is written, so the expiry stays where it was: never later than it would have been. A
+/// later request tries again.
+async fn untouched_session(state: &AppState, hash: &[u8], failed: sqlx::Error) -> Result<Option<SessionOf>, ApiError> {
+    // The time now, not when the write began: it may have waited for seconds, and a session that
+    // ended meanwhile is over.
+    let now = now_ms();
+    state.touch_failed_at.store(now, std::sync::atomic::Ordering::Relaxed);
+    let live = sqlx::query_as("SELECT user_id, device_id, device_generation FROM sessions WHERE token_hash = $1 AND expires_at > $2 AND superseded = 0")
+        .bind(hash)
+        .bind(now)
+        .fetch_optional(&state.db)
+        .await?;
+    if live.is_some() {
+        tracing::warn!(error = %failed, "the use of a session could not be written; a later request does it");
+        return Ok(live);
+    }
+    // Rotated away since it was read, and in its grace: not let in here. It is not over either
+    // (told so, the app would sign out): the request fails, and is asked again.
+    match superseded_user(state, hash, now).await? {
+        Some(_) => Err(failed.into()),
+        None => Ok(None),
     }
 }
 

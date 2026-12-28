@@ -18,7 +18,7 @@ pub fn is_sqlite(db: &Db) -> bool {
     db.connect_options().database_url.scheme().starts_with("sqlite")
 }
 
-/// Begin a transaction that WRITES (every transaction of this server does).
+/// Begin a transaction that WRITES ([`begin_snapshot`] is for one that only reads).
 ///
 /// On SQLite (WAL) it takes the write lock at once (`BEGIN IMMEDIATE`). A plain `BEGIN` is
 /// deferred: a transaction that reads first gets a snapshot, and when it then writes after
@@ -27,11 +27,30 @@ pub fn is_sqlite(db: &Db) -> bool {
 /// be upgraded. Taken up front, the lock is waited for (busy timeout) instead. On Postgres a
 /// plain `BEGIN`: row locks do this job there.
 pub async fn begin_write(db: &Db) -> Result<sqlx::Transaction<'static, sqlx::Any>, sqlx::Error> {
-    if is_sqlite(db) {
-        db.begin_with("BEGIN IMMEDIATE").await
-    } else {
-        db.begin().await
-    }
+    begin_apart(db, is_sqlite(db).then_some("BEGIN IMMEDIATE")).await
+}
+
+/// Begin a transaction that only READS, all of it from the database as it was at its first
+/// statement: for something that is read in steps, where a change in between would tear it. (On
+/// SQLite a plain `BEGIN` is that; it never waits for a writer, nor a writer for it.)
+pub async fn begin_snapshot(db: &Db) -> Result<sqlx::Transaction<'static, sqlx::Any>, sqlx::Error> {
+    begin_apart(db, (!is_sqlite(db)).then_some("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")).await
+}
+
+/// Begin with `statement` (none: a plain `BEGIN`) in a task of its own, which finishes also when
+/// the caller is dropped, as a request is whose client went away. sqlx (0.8.6) knows of a
+/// transaction only once `BEGIN` has been answered: dropped before that, the connection went back
+/// to the pool inside one, where others then read old data and could write nothing. Finished here,
+/// it is dropped as any transaction nobody commits, and rolled back.
+async fn begin_apart(db: &Db, statement: Option<&'static str>) -> Result<sqlx::Transaction<'static, sqlx::Any>, sqlx::Error> {
+    let db = db.clone();
+    let begun = tokio::spawn(async move {
+        match statement {
+            Some(statement) => db.begin_with(statement).await,
+            None => db.begin().await,
+        }
+    });
+    begun.await.unwrap_or_else(|e| Err(sqlx::Error::Protocol(format!("the transaction did not begin: {e}"))))
 }
 
 #[derive(Clone)]
@@ -99,6 +118,8 @@ pub struct AppState {
     /// Most bytes of message, DM, reaction and attachment-metadata ciphertext one account may
     /// have stored (`SKWOD_MESSAGE_QUOTA_MB`, default 512 MiB; 0 = unlimited). See `storage.rs`.
     pub message_quota_bytes: i64,
+    /// The chunk uploads whose bodies are being read right now (`blobs.rs`).
+    pub uploads: crate::blobs::Uploads,
     /// Per-account stored-bytes counters behind that quota.
     pub usage: crate::storage::Usage,
     /// Refuse a session that is bound to no device once its account has one. On from build 45
@@ -158,10 +179,30 @@ pub struct AppState {
     pub old_devices: crate::oldbuilds::OldDevices,
     /// The post-quantum instance key, once loaded (`pq_instance.rs`).
     pub pq_instance: Arc<tokio::sync::OnceCell<Arc<crate::pq_instance::PqInstance>>>,
+    /// When the use of some session could last not be written (unix ms; `auth::touch_session_device`).
+    pub touch_failed_at: Arc<std::sync::atomic::AtomicI64>,
+    /// Mailbox reads that may do their housekeeping now (`keydir::sealed_inbox`).
+    pub inbox_housekeeping: Arc<tokio::sync::Semaphore>,
     /// Tests only (build 53): the temporary directory behind `blob_dir` (and a test's database
     /// file), removed when the last clone of this state is dropped — a panicking test too.
     #[cfg(test)]
     pub test_dir: Option<Arc<tempfile::TempDir>>,
+    /// Tests only: statements that run once, on another connection, between the two steps of
+    /// reading a page of messages: what somebody else does at that moment.
+    #[cfg(test)]
+    pub mid_page: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Tests only: when set, the write lock is taken once a device proof was checked and before
+    /// it is recorded (`keydir::device_proof_signer`), and handed to the test, which holds it.
+    #[cfg(test)]
+    pub lock_before_proof: LockHandOver,
+}
+
+#[cfg(test)]
+pub type LockHandOver = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<sqlx::Transaction<'static, sqlx::Any>>>>>;
+
+/// The free space the server leaves on the data volume (`SKWOD_BLOB_FREE_FLOOR_MB`, 1 GiB).
+pub fn free_floor_bytes() -> u64 {
+    env_num::<u64>("SKWOD_BLOB_FREE_FLOOR_MB").unwrap_or(1024).saturating_mul(1024 * 1024)
 }
 
 fn env_num<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -211,8 +252,9 @@ impl AppState {
                 std::env::var("SKWOD_PUBLIC_URL").map(|v| v.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default(),
             ),
             blob_quota_bytes: env_num::<i64>("SKWOD_BLOB_QUOTA_MB").unwrap_or(5 * 1024).max(1) * 1024 * 1024,
-            blob_free_floor_bytes: env_num::<u64>("SKWOD_BLOB_FREE_FLOOR_MB").unwrap_or(1024) * 1024 * 1024,
+            blob_free_floor_bytes: free_floor_bytes(),
             message_quota_bytes: env_num::<i64>("SKWOD_MESSAGE_QUOTA_MB").unwrap_or(512).max(0).saturating_mul(1024 * 1024),
+            uploads: Default::default(),
             usage: Default::default(),
             require_device_proofs: env_on_by_default("SKWOD_REQUIRE_DEVICE_PROOFS"),
             qr_pairing: env_off_by_default("SKWOD_QR_PAIRING"),
@@ -225,8 +267,14 @@ impl AppState {
             session_ttl_ms: env_num::<i64>("SKWOD_SESSION_TTL_SECS").unwrap_or(30 * 24 * 60 * 60).max(60) * 1000,
             session_max_ms: env_num::<i64>("SKWOD_SESSION_MAX_SECS").unwrap_or(365 * 24 * 60 * 60).max(60) * 1000,
             p2p_authenticated: Default::default(),
+            touch_failed_at: Arc::default(),
+            inbox_housekeeping: Arc::new(tokio::sync::Semaphore::new(crate::keydir::HOUSEKEEPING_PLACES)),
             #[cfg(test)]
             test_dir: None,
+            #[cfg(test)]
+            mid_page: Arc::default(),
+            #[cfg(test)]
+            lock_before_proof: Arc::default(),
             old_devices: Default::default(),
             pq_instance: Arc::default(),
             ws_ping: std::time::Duration::from_secs(env_num::<u64>("SKWOD_WS_PING_SECS").unwrap_or(20).clamp(1, 120)),

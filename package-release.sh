@@ -41,6 +41,8 @@
 #
 # Environment:
 #   SKWOD_RELEASE_NOTES   one or two plain sentences; goes in the manifest, the appcast and the release text
+#                         (default: this build's lines of apps/CHANGELOG.json)
+#   SKWOD_NO_IPHONE=1     this release has no iPhone build: iPhones are not told about it
 #   SKWOD_TESTFLIGHT_URL  public TestFlight link for the manifest's ios entry
 #   SKWOD_SKIP_CORE=1     dry run: don't rebuild the Rust core / host tools (they must already be
 #                         built). Needs SKWOD_UNVERIFIED_SOURCE=1 too: the output is NOT shippable,
@@ -94,6 +96,17 @@ BUILD=$(grep -E 'CURRENT_PROJECT_VERSION: "[0-9]+"' "$YML" | grep -oE '[0-9]+')
 VERSION=$(grep -E 'MARKETING_VERSION: "[^"]+"' "$YML" | sed -E 's/.*"([^"]+)".*/\1/')
 ANDROID_BUILD=$(grep -oE 'versionCode = [0-9]+' "$GRADLE" | grep -oE '[0-9]+')
 NOTES="${SKWOD_RELEASE_NOTES:-}"
+# What the update window lists (apps/CHANGELOG.json): checked now, not after an hour of building.
+CHANGELOG="$HERE/apps/CHANGELOG.json"
+CHANGELOG_TEXT="$(/usr/bin/python3 - "$CHANGELOG" "$BUILD" "$VERSION" <<'PY'
+import json, sys
+e = next((e for e in json.load(open(sys.argv[1], encoding="utf-8")) if e["build"] == int(sys.argv[2])), None)
+if not e or e["version"] != sys.argv[3] or not e["items"]:
+    sys.exit(1)
+print(" ".join(i["text"] for i in e["items"]))
+PY
+)" || { echo "✗ apps/CHANGELOG.json has no entry for $VERSION ($BUILD): the apps list it in their update window" >&2; exit 1; }
+[ -n "$NOTES" ] || NOTES="$CHANGELOG_TEXT"
 TAG="v$BUILD"
 DOWNLOAD_BASE="https://github.com/$REPO/releases/download/$TAG"
 
@@ -455,7 +468,10 @@ APK_SHA=$(sha256 "$OUT/$APK")
 echo "  ✓ $APK  ($(du -h "$OUT/$APK" | awk '{print $1}'), both ABIs)"
 MANIFEST_ARGS=(--key "$UPDATE_KEY" --build "$BUILD" --version "$VERSION" --apk-file "$APK"
   --apk-url "$DOWNLOAD_BASE/$APK" --apk-sha256 "$APK_SHA" --notes "$NOTES"
-  --valid-days "${SKWOD_MANIFEST_VALID_DAYS:-120}")
+  --valid-days "${SKWOD_MANIFEST_VALID_DAYS:-120}" --changelog "$CHANGELOG")
+# iPhone / iPad: upload the build to TestFlight BEFORE publishing this release, or its update window
+# leads to a build that is not there yet. SKWOD_NO_IPHONE=1: this release has no iPhone build.
+[ "${SKWOD_NO_IPHONE:-0}" = 1 ] || MANIFEST_ARGS+=(--iphone)
 [ -z "${SKWOD_TESTFLIGHT_URL:-}" ] || MANIFEST_ARGS+=(--testflight "$SKWOD_TESTFLIGHT_URL")
 [ "$UNVERIFIED_SOURCE" = "1" ] || MANIFEST_ARGS+=(--commit "$SOURCE_COMMIT")
 if [ "$PQ" = 1 ]; then

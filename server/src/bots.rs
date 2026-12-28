@@ -291,14 +291,27 @@ pub(crate) async fn session_gate(state: &AppState, user_id: &str, method: &Metho
             }
         }
     }
-    // Last seen, at most once a minute.
+    // Last seen, at most once a minute. Read first: on SQLite an UPDATE waits its turn behind all
+    // other writes even when it changes nothing. A note for the bot's manager and nothing else:
+    // one that cannot be written does not refuse the bot, a later request writes it (after the
+    // same pause as for a session: `may_note_use`).
     let now = now_ms();
-    sqlx::query("UPDATE bots SET last_seen_at = $1 WHERE user_id = $2 AND (last_seen_at IS NULL OR last_seen_at < $3)")
-        .bind(now)
-        .bind(user_id)
-        .bind(now - 60_000)
-        .execute(&state.db)
-        .await?;
+    let seen: Option<Option<i64>> = sqlx::query_scalar("SELECT last_seen_at FROM bots WHERE user_id = $1").bind(user_id).fetch_optional(&state.db).await?;
+    if seen.flatten().is_none_or(|at| at < now - 60_000) && crate::auth::may_note_use(state, now) {
+        let noted = sqlx::query("UPDATE bots SET last_seen_at = $1 WHERE user_id = $2 AND (last_seen_at IS NULL OR last_seen_at < $3)")
+            .bind(now)
+            .bind(user_id)
+            .bind(now - 60_000)
+            .execute(&state.db)
+            .await;
+        match noted {
+            Ok(_) => crate::auth::use_noted(state),
+            Err(e) => {
+                state.touch_failed_at.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(error = %e, "a bot's last-seen time could not be written; a later request does it");
+            }
+        }
+    }
     Ok(())
 }
 

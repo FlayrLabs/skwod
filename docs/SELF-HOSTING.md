@@ -116,6 +116,14 @@ docker compose logs skwod     # "One-time admin token: XXXXX-XXXXX-XXXXX-XXXXX"
 
 `SKWOD_IMAGE` is required; the compose file has no default and refuses to start without it.
 `skwod init` writes and starts this same file, so it needs `SKWOD_IMAGE` in its environment too.
+It then says how to open the admin page; the owner code and the invite are shown there, once you
+press **Start server**. The folder, the user and the image are saved in a `.env` file next to
+the compose file, so `docker compose` run there again uses the same ones. To update, put the
+new image's digest in that file too, or run `skwod init` again with it: an older one left there
+would start the older server. `skwod move-data` and `skwod restore` keep the file right: compose
+started in the new folder runs the server that is in it. (A backup does not carry the file. After
+`restore --replace` it is the replaced server's; in a new folder it names no image yet, and
+compose asks for one.)
 
 **Which image, and why by digest.** The server holds its own keys, so the image is as
 trusted as the server itself. Two safe choices:
@@ -370,7 +378,9 @@ address, same invites, same members; nobody has to be invited again.
 - **A daily snapshot of the database**, in `<data>/snapshots/daily-YYYY-MM-DD.db` — a consistent
   copy (`VACUUM INTO`, taken while the server runs), the newest seven kept. It covers "yesterday's
   mistake"; it is on the same disk, so it is not a backup against losing the disk, and it does
-  not include attachments.
+  not include attachments. **A small or nearly full disk gets none**: a snapshot is only written
+  when at least 1 GiB (`SKWOD_BLOB_FREE_FLOOR_MB`) stays free after it. Older ones are kept then,
+  and the server's log says `daily snapshot failed` once an hour. Make backups (below) instead.
 - **A copy before every schema change**: when an update is about to migrate the database, the
   database as it was is kept first, as `snapshots/pre-migrate-v<N>-<date>.db` (newest three). If
   that copy cannot be taken (disk full), the server says so and does not start. It is a safety
@@ -434,13 +444,16 @@ skwod move-data --from <data> --to <new place>    # same skwod, new folder (serv
   their devices prove themselves), drops the one-time prekeys (some were handed out after the
   backup; devices upload fresh ones), and — when it replaces a server whose database can still
   be read — prints what it brought BACK: devices that had been removed, members that had left
-  or been removed, bans that are gone, deleted accounts that exist again, retired recovery
-  keys that are in force again. The same list is saved as `restore-report.txt` in the data
+  or been removed, bans that are gone (from a server or from the whole instance), deleted
+  accounts that exist again, retired recovery keys that are in force again, revoked invites that
+  work again and old passwords that work again. The same list is saved as `restore-report.txt` in the data
   folder. Nothing on it is undone for you (a restore is also how you recover from a mistaken
-  removal): remove, ban and delete again what should stay gone, and tell the people whose
+  removal): remove, ban, revoke and delete again what should stay gone, and tell the people whose
   removed device is listed.
 - `restore --verify-only` streams the archive and writes nothing but a temporary copy of the
-  database (to check it), which it removes.
+  database (to check it), which it removes. The copy is made in the `--data` folder, or in the
+  system's temporary folder if that one does not exist or has no room. It leaves a running server
+  the free space that server needs (1 GiB, `SKWOD_BLOB_FREE_FLOOR_MB`).
 - Not covered: a Postgres database (`--database-url`). Back that up with `pg_dump`; the data
   folder still holds the attachments and keys. What putting a dump back does: see *With Postgres*
   above.

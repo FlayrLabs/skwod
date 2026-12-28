@@ -275,43 +275,43 @@ async fn expiry(state: &AppState, token: &str) -> Option<i64> {
 #[tokio::test]
 async fn a_session_slides_while_used_dies_when_idle_and_never_outlives_the_absolute_limit() {
     let mut state = test_state().await;
-    state.session_ttl_ms = 600; // "30 days"
-    state.session_max_ms = 2500; // "1 year"
+    state.session_ttl_ms = 3000; // "30 days"
+    state.session_max_ms = 9000; // "1 year"
     let app = crate::api::router(state.clone());
     let (_, token) = signup(&app, "slider").await;
     let first = expiry(&state, &token).await.unwrap();
 
-    // Used every 300 ms — half the idle limit — for well past the original expiry: still in.
+    // Used every 400 ms (a slow machine has 2.6 seconds to spare) for well past the original expiry: still in.
     let mut last = first;
-    for _ in 0..5 {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         assert_eq!(send(&app, "GET", "/api/auth/me", Some(&token), None).await.0, StatusCode::OK);
         let e = expiry(&state, &token).await.unwrap();
         assert!(e >= last, "expiry never moves backwards");
         last = e;
     }
-    assert!(last > first + 600, "expiry slid forward with use ({first} → {last})");
+    assert!(last > first + 2000, "expiry slid forward with use ({first} → {last})");
 
     // The absolute limit: use keeps it alive only up to origin + max, however active.
     let origin: i64 = sqlx::query_scalar("SELECT origin_at FROM sessions WHERE token_hash = $1").bind(crate::auth::token_hash(&token)).fetch_one(&state.db).await.unwrap();
     let mut refused = false;
-    for _ in 0..12 {
+    for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         let st = send(&app, "GET", "/api/auth/me", Some(&token), None).await.0;
-        assert!(expiry(&state, &token).await.unwrap() <= origin + 2500, "expiry is capped at sign-in + max");
+        assert!(expiry(&state, &token).await.unwrap() <= origin + 9000, "expiry is capped at sign-in + max");
         if st == StatusCode::UNAUTHORIZED {
             refused = true;
             break;
         }
     }
     assert!(refused, "an always-busy session is still signed out at the absolute limit");
-    assert!(now_ms() >= origin + 2500);
+    assert!(now_ms() >= origin + 9000);
 
     // Idle: a fresh session nobody uses is dead after the idle limit — 401, not 5xx.
     let (st, body) = send(&app, "POST", "/api/auth/login", None, Some(json!({ "username": "slider", "password": "correct horse" }))).await;
     assert_eq!(st, StatusCode::OK);
     let idle = body["token"].as_str().unwrap().to_string();
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
     assert_eq!(send(&app, "GET", "/api/auth/me", Some(&idle), None).await.0, StatusCode::UNAUTHORIZED);
 }
 

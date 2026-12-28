@@ -26,6 +26,7 @@ mod cache_lease;
 pub mod call_url;
 mod bots;
 pub use bots::{bot_register, BotInfo, BotSession, BotSetup, BotsState};
+pub use skwod_sync::KeyTrouble;
 pub mod cards;
 mod channels;
 mod content;
@@ -847,7 +848,7 @@ struct CatchUpWalk {
 
 /// Nothing on a full page could be read here, for want of keys this device never had.
 fn unreadable_page(page: &skwod_sync::ChannelPage) -> bool {
-    page.rows >= skwod_sync::PAGE && page.messages.is_empty() && page.unreadable * 2 >= page.rows
+    page.more && page.messages.is_empty() && page.unreadable * 2 >= page.rows
 }
 
 const ENGINE_STATE_KEY: &str = "engine-state";
@@ -3137,7 +3138,7 @@ impl SkwodClient {
                 }
                 // (Nothing added yet says "this is the beginning" to the app: gone on with for
                 // longer, past a long stretch of game moves, before that is said.)
-                if page.rows < skwod_sync::PAGE || added >= OLDER_CHAT_TARGET || n >= MAX_OLDER_PAGES * if added == 0 { 8 } else { 1 } || page.min_created_at >= before {
+                if !page.more || added >= OLDER_CHAT_TARGET || n >= MAX_OLDER_PAGES * if added == 0 { 8 } else { 1 } || page.min_created_at >= before {
                     break;
                 }
                 before = page.min_created_at;
@@ -4086,7 +4087,7 @@ impl SkwodClient {
                     };
                     self.store_page(channel_id, &page, floor);
                     let next = page.max_updated_at.max(after + 1);
-                    if page.rows < skwod_sync::PAGE || next <= after {
+                    if !page.more || next <= after {
                         break;
                     }
                     after = next;
@@ -4131,7 +4132,7 @@ impl SkwodClient {
                 walk.chat += page.messages.iter().filter(|m| !m.deleted && !skwod_sync::Traffic::of(&m.text).hidden).count() as u32;
                 unreadable = if unreadable_page(&page) { unreadable + 1 } else { 0 };
                 let met_known = page.ids.iter().any(|id| known.contains(id));
-                if page.rows < skwod_sync::PAGE || met_known || walk.chat >= FIRST_SYNC_CHAT_TARGET || unreadable >= MAX_UNREADABLE_PAGES || page.min_created_at >= walk.before {
+                if !page.more || met_known || walk.chat >= FIRST_SYNC_CHAT_TARGET || unreadable >= MAX_UNREADABLE_PAGES || page.min_created_at >= walk.before {
                     break;
                 }
                 walk.before = page.min_created_at;
@@ -4154,7 +4155,7 @@ impl SkwodClient {
             for _ in 0..MAX_CATCHUP_PAGES {
                 let page = engine.channel_page(channel_id, my_user_id, PageCursor::After(cursor)).await?;
                 self.store_page(channel_id, &page, floor);
-                let full = page.rows >= skwod_sync::PAGE;
+                let full = page.more;
                 // A full page whose rows all share one timestamp cannot move the cursor by
                 // itself; step past it rather than fetch it forever.
                 let next = if full && page.max_updated_at <= cursor { cursor + 1 } else { page.max_updated_at.max(cursor) };

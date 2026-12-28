@@ -39,6 +39,8 @@ mod session_pq;
 mod chanchain;
 pub use chanchain::{ChainStore, ChainWrite, Integrity as ChannelIntegrity, CHECKPOINT_PREFIX};
 mod legacy;
+mod resend;
+pub use resend::KeyTrouble;
 mod rest;
 mod retention;
 mod stickers;
@@ -166,6 +168,8 @@ const SECTION_BUILD45: u8 = 0xB5;
 /// Engine-state section holding the siblings a restore brought back that no live sibling (or
 /// the user) has confirmed yet (`Engine::unconfirmed_siblings`, audit M2).
 const SECTION_UNCONFIRMED: u8 = 0xB6;
+/// Engine-state section holding [`KeyLedger`].
+const SECTION_GIVEN: u8 = 0xBC;
 /// Most (channel, sender device) pairs remembered as having moved to v3.
 const MAX_V3_SEEN: usize = 8192;
 /// Most provision requests held over from a notification-extension pass.
@@ -648,9 +652,19 @@ pub struct ChannelPlaintext {
 #[derive(Clone, Serialize, Deserialize)]
 struct SendKey {
     distribution_id: [u8; 16],
-    /// Devices we handed the CURRENT key to. The rotation check compares this with the live
-    /// member-device list; it is cleared whenever the key rotates.
+    /// Devices that took the CURRENT key and still have it: nobody else is handed it again. NOT
+    /// who may be able to read what it seals: that is `Engine::given`.
     holders: BTreeSet<DeviceAddress>,
+}
+
+/// What is saved about our channel keys besides `SendKey` (which can never grow). See the fields
+/// of the same names in `Engine`.
+#[derive(Default, Serialize, Deserialize)]
+struct KeyLedger {
+    given: BTreeMap<String, BTreeSet<DeviceAddress>>,
+    stale: BTreeSet<String>,
+    owed_since: BTreeMap<String, i64>,
+    renew: BTreeSet<String>,
 }
 
 /// Which channel and sender a received distribution id belongs to. A sender-key message is only
@@ -804,8 +818,12 @@ pub struct Reaction {
 #[derive(Debug, Default)]
 pub struct ChannelPage {
     pub messages: Vec<InboundMessage>,
-    /// Rows the server returned (decryptable or not) — a full page means "ask again".
+    /// Rows the server returned (decryptable or not).
     pub rows: usize,
+    /// There is more behind this page: ask again. A page of large messages has fewer rows than
+    /// were asked for, and the server says so; one that says nothing (an older server) has more
+    /// when the page is full.
+    pub more: bool,
     /// Highest `updated_at` among the rows (the next `after` cursor).
     pub max_updated_at: i64,
     /// Lowest `created_at` among the rows (the next `before` cursor).
@@ -1080,6 +1098,17 @@ pub struct Engine {
     peer_delivery: HashMap<String, Vec<u8>>,
     /// Our sender keys per scope (`"channel:<id>"`).
     send_keys: HashMap<String, SendKey>,
+    /// Per scope, every device our CURRENT sender key was ever sent to, whether or not it was
+    /// heard to arrive, and also once it has to be handed over again (`forget_holder`). When one
+    /// of them may not read any more, the key rotates. Emptied by a rotation and by nothing else.
+    given: BTreeMap<String, BTreeSet<DeviceAddress>>,
+    /// Sending side: since when a device that may read a scope (`"<scope>|<device>"`) waits for a
+    /// first key of ours that did not get through. Once it does, the device counts as keyed since
+    /// then: it was let in, and what it missed was meant for it. Ends when it may not read.
+    owed_since: BTreeMap<String, i64>,
+    /// Scopes whose key was made by an earlier build, which did not keep `given`: it rotates
+    /// before anything more is sealed under it (`resend.rs`, `ledger_of_an_earlier_build`).
+    renew: BTreeSet<String>,
     /// Received distributions: distribution id → (scope, sender).
     recv_keys: HashMap<String, RecvKey>,
     /// Users we had a protocol-v1 session with; each gets one "safety number changed" notice.
@@ -1115,12 +1144,12 @@ pub struct Engine {
     participants_unknown: bool,
     /// Who may speak in the channel of the sender key just read could not be looked up (`may_speak`).
     speaker_unknown: bool,
-    /// When a device was last asked for its key for a channel it never gave us one for (`ask_for_key`).
-    key_asked: HashMap<(String, DeviceAddress), Instant>,
     /// Devices whose mailbox stayed full through every try of one delivery, and when.
     full_mailboxes: HashMap<DeviceAddress, Instant>,
     /// Devices a channel key could not be handed to, slowly, and when ([`SLOW_HAND_OFF`]).
     slow_hand_offs: HashMap<DeviceAddress, Instant>,
+    /// Requests to send again, asked and answered (`resend.rs`).
+    resend: resend::Resend,
     /// [`Engine::announce_restore`]: the devices already told, and when to go on with the rest.
     announced: HashSet<DeviceAddress>,
     announce_tries: u32,
@@ -1323,6 +1352,9 @@ impl Engine {
             cert: None,
             peer_delivery: HashMap::new(),
             send_keys: HashMap::new(),
+            given: BTreeMap::new(),
+            owed_since: BTreeMap::new(),
+            renew: BTreeSet::new(),
             recv_keys: HashMap::new(),
             legacy_peers: BTreeSet::new(),
             notices: Vec::new(),
@@ -1337,9 +1369,9 @@ impl Engine {
             postponed: HashMap::new(),
             participants_unknown: false,
             speaker_unknown: false,
-            key_asked: HashMap::new(),
             full_mailboxes: HashMap::new(),
             slow_hand_offs: HashMap::new(),
+            resend: resend::Resend::default(),
             announced: HashSet::new(),
             announce_tries: 0,
             announce_after: None,
@@ -1522,6 +1554,8 @@ impl Engine {
         for (tag, body) in self.bots.export() {
             accounts::write_section(&mut out, tag, &body);
         }
+        // 0.58: who was sent our channel keys, and which rotate (written first, same reason).
+        accounts::write_section(&mut out, SECTION_GIVEN, &postcard::to_stdvec(&self.key_ledger()).expect("engine state serialization is infallible"));
         // 0.57: message history transfers (written first, same reason).
         accounts::write_section(&mut out, history::SECTION_HISTORY, &self.history.export());
         accounts::write_section(&mut out, chanops::SECTION_OWNER_STATEMENTS, &self.chanops.export_statements());
@@ -1673,6 +1707,7 @@ impl Engine {
             self.cert = s.cert;
             self.peer_delivery = s.peer_delivery;
             self.send_keys = s.send_keys;
+            let ledger = section(SECTION_GIVEN).and_then(|body| postcard::from_bytes::<KeyLedger>(body).ok());
             self.recv_keys = s.recv_keys;
             self.legacy_peers = s.legacy_peers;
             self.notices = s.notices;
@@ -1686,6 +1721,7 @@ impl Engine {
             // Placeholders an earlier build left for a device it did not accept (once).
             self.sweep_refused_asks();
             self.reset_session_bookkeeping();
+            self.load_key_ledger(ledger);
             // Review 0.54 M3: what was held is kept within its age and byte budgets from the
             // start, whatever wrote the state.
             self.prune_held();
@@ -4072,6 +4108,10 @@ impl Engine {
         }
         self.sync_siblings().await;
         self.retry_deliveries(false).await;
+        // Channel messages: requests to send again, both ways, and keys that did not arrive.
+        self.answer_later().await;
+        self.repeat_asks().await;
+        self.hand_over_owed_keys().await;
         // Post-quantum session proofs: challenges due again, and holds past their age.
         self.spq_maintain().await;
         // Channel checkpoints due.
@@ -4395,6 +4435,8 @@ impl Engine {
         verdict
     }
 
+    /// `peer` lost what we handed it: our keys go to it again. (It still counts as a device they
+    /// were given to: `given`.)
     fn forget_holder(&mut self, peer: &DeviceAddress) {
         for key in self.send_keys.values_mut() {
             key.holders.remove(peer);
@@ -4889,8 +4931,19 @@ impl Engine {
         let id = skwod_crypto::new_distribution_id();
         self.store.create_distribution(&local, id)?;
         self.send_keys.insert(scope.to_string(), SendKey { distribution_id: *id.as_bytes(), holders: BTreeSet::new() });
+        self.given.remove(scope);
+        self.renew.remove(scope);
         self.stale_scopes.remove(scope);
         Ok(())
+    }
+
+    /// Every device that may hold our current sender key for `scope`: whoever it was ever sent
+    /// to. THE set for "must it rotate" and "who is dropped by it"; `holders` is only for who
+    /// still needs it.
+    fn key_given_to<'a>(&'a self, scope: &str) -> impl Iterator<Item = &'a DeviceAddress> + use<'a> {
+        let holders = self.send_keys.get(scope).map(|k| &k.holders);
+        let given = holders.and_then(|_| self.given.get(scope));
+        holders.into_iter().chain(given).flatten()
     }
 
     fn ensure_send_key(&mut self, scope: &str) -> Result<Uuid, EngineError> {
@@ -4908,13 +4961,13 @@ impl Engine {
         self.roster_remove(server_id, user_id);
         // They also hold our mailbox delivery key (every member is handed it): replace it.
         self.delivery_key_exposed();
-        for (scope, key) in &self.send_keys {
+        for scope in self.send_keys.keys() {
             let in_server = scope
                 .strip_prefix("channel:")
                 .and_then(|c| self.channel_servers.get(c))
                 // Unknown channel → assume it may belong to this server (over-rotating is safe).
                 .is_none_or(|s| s == server_id);
-            if in_server && key.holders.iter().any(|d| d.user_id == user_id) {
+            if in_server && self.key_given_to(scope).any(|d| d.user_id == user_id) {
                 self.stale_scopes.insert(scope.clone());
             }
         }
@@ -4944,10 +4997,8 @@ impl Engine {
     /// device holding the CURRENT key is no longer a member device (its user was kicked, banned or
     /// left — or that device was removed from their account), or a removal was reported.
     fn membership_rotation_needed(&self, scope: &str, devices: &BTreeSet<DeviceAddress>) -> bool {
-        match self.send_keys.get(scope) {
-            None => false, // no key ⇒ nothing distributed ⇒ nothing to protect
-            Some(key) => self.stale_scopes.contains(scope) || key.holders.iter().any(|d| !devices.contains(d)),
-        }
+        // (No key ⇒ nothing distributed ⇒ nothing to protect.)
+        self.send_keys.contains_key(scope) && (self.stale_scopes.contains(scope) || self.key_given_to(scope).any(|d| !devices.contains(d)))
     }
 
     /// Enforce the membership boundary on our sender key for one channel and make sure **every
@@ -4979,10 +5030,7 @@ impl Engine {
         // (Computed against what the SERVER lists; who may receive the key is decided below.)
         let current_users: HashSet<&str> = devices.iter().map(|d| d.user_id.as_str()).collect();
         let gone_users: BTreeSet<String> = self
-            .send_keys
-            .get(&scope)
-            .into_iter()
-            .flat_map(|k| k.holders.iter())
+            .key_given_to(&scope)
             .filter(|d| !current_users.contains(d.user_id.as_str()) && d.user_id != local.user_id)
             .map(|d| d.user_id.clone())
             .collect();
@@ -5007,27 +5055,17 @@ impl Engine {
         // narrowed or gone, creator no longer a reader) is rotated away from, whatever the host
         // still lists.
         let readers: BTreeSet<String> = devices.iter().map(|d| d.user_id.clone()).collect();
-        if self.send_keys.get(&scope).is_some_and(|k| k.holders.iter().any(|d| d.user_id != local.user_id && !self.accepted_member(server_id, &d.user_id))) {
+        if self.key_given_to(&scope).any(|d| d.user_id != local.user_id && !self.accepted_member(server_id, &d.user_id)) {
             let _ = self.sync_bots(server_id, false).await;
         }
         let bot_revoked = self.bot_holder_revoked(server_id, channel_id, &scope, &readers);
+        // Devices that may not read now, whether or not they hold the current key: when they were
+        // keyed no longer counts. Should they be let back in, a retry request from them reaches
+        // back only to their new key, never into the time they could not read
+        // (`on_retry_request`).
+        self.forget_key_times(server_id, channel_id, &scope, &devices, &readers);
         let rotated = self.membership_rotation_needed(&scope, &devices) || bot_revoked;
         if rotated {
-            // Devices that held the old key and are not readers now: when they were keyed no
-            // longer counts. Should they be let back in, a retry request from them reaches back
-            // only to their new key, never into the time they could not read
-            // (`on_retry_request`).
-            let dropped: Vec<String> = self
-                .send_keys
-                .get(&scope)
-                .into_iter()
-                .flat_map(|k| k.holders.iter())
-                .filter(|d| !devices.contains(d) || (!self.accepted_member(server_id, &d.user_id) && d.user_id != local.user_id && !self.bot_gate(server_id, channel_id, d, &readers)))
-                .filter_map(|d| d.name().ok())
-                .collect();
-            for name in dropped {
-                self.acct.keyed_at.remove(&format!("{scope}|{name}"));
-            }
             self.create_group_session(&scope)?;
         }
         let id = self.ensure_send_key(&scope)?;
@@ -5040,12 +5078,16 @@ impl Engine {
         // either way; trying it again before EVERY message made each one take as long ("all my
         // messages just say sending…", after a member whose device could not be reached joined).
         self.slow_hand_offs.retain(|_, at| at.elapsed() < SLOW_HAND_OFF_PAUSE);
-        let need: Vec<DeviceAddress> = admitted.into_iter().filter(|d| !holders.contains(d) && !self.slow_hand_offs.contains_key(d)).collect();
+        let without: Vec<DeviceAddress> = admitted.into_iter().filter(|d| !holders.contains(d)).collect();
+        let need: Vec<DeviceAddress> = without.iter().filter(|d| !self.slow_hand_offs.contains_key(d)).cloned().collect();
         if !need.is_empty() {
             let skdm = self.store.create_distribution(&local, id)?;
             let content = Content::SenderKey { channel_id: channel_id.to_string(), skdm };
             let started = Instant::now();
-            let sent = self.send_content(&need, &content).await;
+            // From here on they may have it, whatever is heard of the hand-off.
+            self.given.entry(scope.clone()).or_default().extend(need.iter().cloned());
+            self.note_owed_since(&scope, &need);
+            let sent = self.hand_off(&need, &content).await;
             // Only where somebody has this key: with nobody reached at all (just rotated, the
             // connection gone) it is not those devices that are slow, and passing them over would
             // send a message nobody can read.
@@ -5057,7 +5099,9 @@ impl Engine {
                 let now = now_ms() as i64;
                 for device in &delivered {
                     if let Ok(name) = device.name() {
-                        self.acct.keyed_at.entry(format!("{scope}|{name}")).or_insert(now);
+                        let key = format!("{scope}|{name}");
+                        let since = self.owed_since.remove(&key).unwrap_or(now);
+                        self.acct.keyed_at.entry(key).or_insert(since);
                     }
                 }
                 if let Some(key) = self.send_keys.get_mut(&scope) {
@@ -5065,6 +5109,8 @@ impl Engine {
                 }
             }
         }
+        let missed = self.send_keys.get(&scope).is_some_and(|k| without.iter().any(|d| !k.holders.contains(d)));
+        self.note_owed_key(channel_id, missed);
         Ok(rotated)
     }
 
@@ -5092,9 +5138,14 @@ impl Engine {
         Err(failed.map_or(EngineError::Protocol("unknown channel"), EngineError::Client))
     }
 
-    /// [`Self::sync_channel_key`] for whichever server the channel belongs to.
+    /// [`Self::sync_channel_key`] for whichever server the channel belongs to: before every
+    /// message and edit. A key of an earlier build is not used for it any more.
     async fn ensure_current_group_key(&mut self, channel_id: &str) -> Result<bool, EngineError> {
         let server_id = self.channel_server(channel_id).await?;
+        let scope = format!("channel:{channel_id}");
+        if self.renew.contains(&scope) {
+            self.stale_scopes.insert(scope);
+        }
         self.sync_channel_key(channel_id, &server_id).await
     }
 
@@ -5423,11 +5474,10 @@ impl Engine {
         // passed on: nothing is purged on a server field. A clear reaches a device as a sealed
         // message from the pinned owner, checked against the confirmed placement of the
         // channel (`guard::on_channel_clear`, `take_channel_clears`).
-        let mut page = ChannelPage { rows: msgs.len(), min_created_at: i64::MAX, cleared_at: None, ..Default::default() };
+        let more = resp["more"].as_bool().unwrap_or(msgs.len() >= PAGE);
+        let mut page = ChannelPage { rows: msgs.len(), more, min_created_at: i64::MAX, cleared_at: None, ..Default::default() };
         // What we could not decrypt, per author device: asked for again after the loop.
         let mut missing: BTreeMap<DeviceAddress, Vec<String>> = BTreeMap::new();
-        // Devices we accept that never gave us a key here, with the newest row of each.
-        let mut keyless: BTreeMap<DeviceAddress, String> = BTreeMap::new();
         // This device was let in here by the time the first key from anyone reached it.
         let let_in = self.acct.first_key_at.range(format!("{scope}|")..).take_while(|(k, _)| k.starts_with(&format!("{scope}|"))).map(|(_, at)| *at).min();
         // Rows opened on this page: the author device decryption confirmed for each.
@@ -5505,21 +5555,20 @@ impl Engine {
                         && !matches!(&e, EngineError::Crypto(why) if why == "duplicate message") =>
                 {
                     let created_at = m["created_at"].as_i64().unwrap_or_default();
-                    if self.should_ask_again(&scope, &peer, created_at) {
+                    // Ours to read: they gave us a key before it was written, or it was written
+                    // after we were let in here (by the time ANY key reached us) by a device we
+                    // accept, whose key was lost on the way. Asking gets nothing that was not
+                    // ours: its author sends again only what it wrote while we held its key.
+                    let after_let_in = let_in.is_some_and(|at| created_at >= at) && self.accepts_device(&peer);
+                    if after_let_in || self.should_ask_again(&scope, &peer, created_at) {
                         page.messages.push(Self::channel_placeholder(&mid, author, created_at));
                         missing.entry(peer).or_default().push(mid);
                         continue;
                     }
                     page.unreadable += 1;
-                    if self.accepts_device(&peer) {
-                        // No key of theirs ever reached us here: written before we were let in,
-                        // or the key was sent while this device did not know them. No placeholder
-                        // (it may never have been ours to read). If it is from after we were let
-                        // in, the device is asked once, and hands its key over if we may have it.
-                        if let_in.is_some_and(|at| created_at >= at) {
-                            keyless.insert(peer, mid);
-                        }
-                    } else if self.holds_channel_row_from(&peer) {
+                    // From before we were let in, by a device we accept: nothing is shown and
+                    // nobody is asked (it was never ours to read).
+                    if self.holds_channel_row_from(&peer) {
                         // Written by a device this one does not accept (yet): a contact's new key
                         // nobody accepted here, a device nobody vouched for. Not "couldn't
                         // decrypt": its sender key is held with whatever else it sent, and
@@ -5538,6 +5587,8 @@ impl Engine {
                 continue;
             }
             let Some((reply_to_id, is_edited)) = Self::row_metadata(&mid, pt.meta) else { continue };
+            // Readable now (an edit, a key that came late): nobody is asked for it any more.
+            self.acct.retry_asked.remove(&format!("ch:{channel_id}:{mid}"));
             // The body names this row: into what this device read from its author.
             if self.cc_commit_read(channel_id, &mid, &peer) {
                 opened_by.insert(mid.clone(), peer.clone());
@@ -5557,7 +5608,6 @@ impl Engine {
         if !missing.is_empty() {
             self.ask_channel_again(channel_id, missing).await;
         }
-        self.ask_for_key(channel_id, keyless).await;
         // Removed or reordered against the authors' checkpoints: only on a page of rows as
         // written (oldest first, as sorted above), never on a catch-up page of changed rows.
         if matches!(cursor, PageCursor::Before(_)) {

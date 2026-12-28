@@ -25,7 +25,7 @@
 //! (`limits.rs`); a per-account byte quota and creation rate; a free-space floor on the data volume; and a sweep ([`sweep`]) that
 //! removes uploads never finished or never attached to anything within 24 hours.
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -33,7 +33,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Digest;
+use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio_util::io::ReaderStream;
 
 use crate::auth::AuthUser;
@@ -44,6 +47,105 @@ use crate::state::{new_id, now_ms, AppState};
 pub const MAX_CHUNK: usize = 16 * 1024 * 1024;
 /// 2 GiB per blob (matches the original app's file cap).
 pub const MAX_BLOB: i64 = 2 * 1024 * 1024 * 1024;
+
+/// Bodies of chunk uploads one account may have open at a time. The apps send one after the
+/// other; this leaves room for several devices and attachments at once.
+const UPLOADS_PER_ACCOUNT: usize = 16;
+/// A chunk whose sender goes silent for this long is given up…
+const CHUNK_IDLE: Duration = Duration::from_secs(60);
+/// …and so is one that is not through after this long (a full 16 MiB at about 15 kB/s; the apps
+/// send at most 1 MiB, and less on a slow connection).
+const CHUNK_TOTAL: Duration = Duration::from_secs(20 * 60);
+/// How much of a chunk is held in memory before it is written out.
+const WRITE_PIECE: usize = 64 * 1024;
+
+/// The chunk uploads being read: (account, blob) and what ends each.
+///
+/// Every request at the right offset used to be buffered whole (up to 16 MiB), however many an
+/// account opened and however long each took.
+#[derive(Clone, Default)]
+pub struct Uploads(Arc<Mutex<OpenChunks>>);
+
+type OpenChunks = HashMap<String, (String, Arc<tokio::sync::Notify>)>;
+
+/// One upload's place in [`Uploads`], given back when the request ends.
+struct Upload {
+    all: Uploads,
+    blob_id: String,
+    replaced: Arc<tokio::sync::Notify>,
+}
+
+impl Uploads {
+    /// Start reading a chunk of `blob_id`. An earlier request for the same blob ends: the app
+    /// gave up on it and is sending the chunk again.
+    fn begin(&self, user_id: &str, blob_id: &str) -> Result<Upload, ApiError> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(blob_id) && map.values().filter(|(user, _)| user == user_id).count() >= UPLOADS_PER_ACCOUNT {
+            return Err(ApiError::RateLimited);
+        }
+        let replaced = Arc::new(tokio::sync::Notify::new());
+        if let Some((_, earlier)) = map.insert(blob_id.to_string(), (user_id.to_string(), replaced.clone())) {
+            earlier.notify_one();
+        }
+        Ok(Upload { all: self.clone(), blob_id: blob_id.to_string(), replaced })
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let mut map = self.all.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.blob_id).is_some_and(|(_, current)| Arc::ptr_eq(current, &self.replaced)) {
+            map.remove(&self.blob_id);
+        }
+    }
+}
+
+/// Write `body` into the file at `path` from `offset` on, a piece at a time: at most `room`
+/// bytes. Returns how many. Nothing counts as received until the blob's row says so, so a body
+/// that ends early or is refused leaves only bytes that are written over later.
+async fn write_chunk(path: std::path::PathBuf, offset: u64, body: Body, room: usize) -> Result<i64, ApiError> {
+    use futures_util::StreamExt;
+    let blocking = |r: Result<std::io::Result<std::fs::File>, tokio::task::JoinError>| r.map_err(|_| ApiError::Internal)?.map_err(|_| ApiError::Internal);
+    let mut file = blocking(
+        tokio::task::spawn_blocking(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+            f.seek(SeekFrom::Start(offset))?;
+            Ok(f)
+        })
+        .await,
+    )?;
+    let mut stream = body.into_data_stream();
+    let mut held: Vec<u8> = Vec::new();
+    let mut written = 0;
+    loop {
+        let next = tokio::time::timeout(CHUNK_IDLE, stream.next()).await.map_err(|_| ApiError::BadRequest("the chunk stopped arriving"))?;
+        let end = next.is_none();
+        if let Some(bytes) = next {
+            let bytes = bytes.map_err(|_| ApiError::BadRequest("the chunk could not be read"))?;
+            written += bytes.len();
+            if written > room {
+                return Err(ApiError::BadRequest("chunk exceeds declared total_size"));
+            }
+            held.extend_from_slice(&bytes);
+        }
+        if held.len() >= WRITE_PIECE || (end && written > 0) {
+            let piece = std::mem::take(&mut held);
+            file = blocking(
+                tokio::task::spawn_blocking(move || {
+                    file.write_all(&piece)?;
+                    if end {
+                        file.sync_all()?;
+                    }
+                    Ok(file)
+                })
+                .await,
+            )?;
+        }
+        if end {
+            return Ok(written as i64);
+        }
+    }
+}
 
 pub fn routes() -> Router<AppState> {
     use axum::extract::DefaultBodyLimit;
@@ -235,22 +337,21 @@ async fn upload_chunk(
             return Err(ApiError::InsufficientStorage(DISK_FULL));
         }
     }
-    let body: Bytes = axum::body::to_bytes(body, room).await.map_err(|_| ApiError::BadRequest("chunk exceeds declared total_size"))?;
-    if body.is_empty() {
+    let path = blob_path(&state, &blob_id)?;
+    let upload = state.uploads.begin(&auth.user_id, &blob_id)?;
+    let body_len = tokio::select! {
+        done = tokio::time::timeout(CHUNK_TOTAL, write_chunk(path, offset as u64, body, room)) => {
+            done.map_err(|_| ApiError::BadRequest("the chunk took too long"))??
+        }
+        // The same chunk is being sent again: that request is the one that counts.
+        _ = upload.replaced.notified() => {
+            return Ok((StatusCode::CONFLICT, [("upload-offset", received.to_string())]).into_response());
+        }
+    };
+    drop(upload);
+    if body_len == 0 {
         return Err(ApiError::BadRequest("chunk must be 1 byte to 16 MiB"));
     }
-
-    let path = blob_path(&state, &blob_id)?;
-    let body_len = body.len() as i64;
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
-        f.seek(SeekFrom::Start(offset as u64))?;
-        f.write_all(&body)?;
-        f.sync_all()
-    })
-    .await
-    .map_err(|_| ApiError::Internal)?
-    .map_err(|_| ApiError::Internal)?;
 
     let new_received = received + body_len;
     let complete = (new_received == total) as i64;
@@ -299,6 +400,22 @@ async fn delete_blob(
     Path(blob_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     owned_blob(&state, &auth.user_id, &blob_id).await?;
+    // A file behind a channel message is deleted only by somebody still in that skwod: an author
+    // who was removed must not take away what a moderator kept (their messages they can no longer
+    // edit or delete either). A file attached to nothing, or in no channel any more, is its
+    // owner's alone.
+    let servers: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT c.server_id FROM message_attachments a
+         JOIN messages m ON m.id = a.message_id
+         JOIN channels c ON c.id = m.channel_id
+         WHERE a.storage_path = $1",
+    )
+    .bind(&blob_id)
+    .fetch_all(&state.db)
+    .await?;
+    for server_id in &servers {
+        crate::structure::effective_permissions(&state, server_id, &auth.user_id, None).await?;
+    }
     sqlx::query("DELETE FROM blobs WHERE id = $1").bind(&blob_id).execute(&state.db).await?;
     let _ = std::fs::remove_file(blob_path(&state, &blob_id)?);
     Ok(Json(json!({ "success": true })))

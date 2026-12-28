@@ -267,6 +267,10 @@ impl HostControl {
     pub async fn stop(&self, remember: bool) {
         let mut running = self.running.lock().await;
         self.state.serving.store(false, Ordering::SeqCst);
+        // The copy the API reads the home relay from. An endpoint's sockets are closed with its last
+        // copy: kept, this one held the UDP port, and the next start could not have it. (Starts and
+        // stops take turns on `running`: it is never the endpoint of a later start.)
+        *self.state.p2p_endpoint.lock().expect("p2p endpoint lock") = None;
         if let Some(host) = running.p2p.take() {
             host.shutdown().await;
         }
@@ -350,5 +354,93 @@ impl HostControl {
     pub async fn turn_off_standing_invite(&self) -> Result<(), &'static str> {
         let (_, space) = self.owner_space().await?;
         crate::structure::turn_off_standing_code(&self.state, &space).await.map_err(|_| "could not turn the invite link off")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host on a UDP port its operator chose, with the call server left out: hosting is "on",
+    /// and [`HostControl::retry_p2p`] brings the endpoint up as the timer in `main` does.
+    async fn hosting() -> (HostControl, u16, tempfile::TempDir) {
+        let state = crate::tests::test_state_concurrent().await;
+        let data = tempfile::tempdir().unwrap();
+        // A port that is free for both address families right now.
+        let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        let opts = P2pOptions { public_fallback: false, port: Some(port), external_addrs: Vec::new(), local_discovery: false };
+        let ctl = HostControl::new(state.clone(), crate::api::router(state), data.path().to_path_buf(), Some(opts));
+        (ctl, port, data)
+    }
+
+    /// On again; the endpoint is up within `main`'s and [`HostControl::start`]'s first tries.
+    async fn up(ctl: &HostControl) -> bool {
+        ctl.set(|s| s.phase = Phase::Running);
+        for _ in 0..20 {
+            if ctl.retry_p2p().await {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    fn port_now(ctl: &HostControl) -> Option<u16> {
+        let endpoint = ctl.state.p2p_endpoint.lock().unwrap().clone()?;
+        let port = endpoint.bound_sockets().iter().find(|s| s.is_ipv4()).map(|s| s.port());
+        port
+    }
+
+    /// Stop and Start in the same process, on a fixed port, with a member connected: the port is
+    /// free again. (A copy of the stopped endpoint used to be kept, and with it its sockets: no
+    /// later start could have the port until the process ended.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_on_a_fixed_port_starts_again_after_it_was_stopped() {
+        let (ctl, port, _data) = hosting().await;
+        for round in 0..3 {
+            assert!(up(&ctl).await, "start {round}");
+            assert_eq!(port_now(&ctl), Some(port));
+            let at = ctl.running.lock().await.p2p.as_ref().unwrap().loopback_addr();
+            let mut cfg = skwod_net::NetConfig::member();
+            (cfg.public_fallback, cfg.discovery) = (false, skwod_net::Discovery::None);
+            let member = skwod_net::Member::connect(&cfg, at).await.unwrap();
+            ctl.stop(false).await;
+            member.close().await;
+        }
+        assert!(port_now(&ctl).is_none(), "nothing of the stopped endpoint is kept");
+    }
+
+    /// Stop and start take turns: a second stop at the same time finds nothing left to do, and
+    /// what a stop clears is never the endpoint of a start after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stops_and_starts_at_once_leave_one_consistent_state() {
+        let (ctl, port, _data) = hosting().await;
+        let ctl = std::sync::Arc::new(ctl);
+        for _ in 0..5 {
+            assert!(up(&ctl).await);
+            // (Readers meanwhile, as the invite and status requests are.)
+            let reader = tokio::spawn({
+                let ctl = ctl.clone();
+                async move {
+                    for _ in 0..200 {
+                        let _ = (port_now(&ctl), ctl.invite(None));
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            tokio::join!(ctl.stop(false), ctl.stop(false), ctl.retry_p2p());
+            reader.await.unwrap();
+            // Whatever the order was: stopped, and the timer does not bring it back.
+            assert!(port_now(&ctl).is_none() && !ctl.status().p2p && ctl.running.lock().await.p2p.is_none());
+            assert!(!ctl.retry_p2p().await);
+            // A stop that waits its turn while a start is under way ends that start's endpoint;
+            // a start that waits for a stop keeps its own.
+            ctl.set(|s| s.phase = Phase::Running);
+            tokio::join!(ctl.retry_p2p(), ctl.stop(false));
+            tokio::join!(ctl.stop(false), up(&ctl));
+            let running = ctl.running.lock().await.p2p.is_some();
+            assert_eq!(port_now(&ctl), running.then_some(port), "the endpoint kept is the one that runs");
+            ctl.stop(false).await;
+        }
     }
 }

@@ -2723,11 +2723,16 @@ mod ws {
                 break;
             }
         }
-        let frames = assert_no_event(&mut w.member_ws, 400).await;
-        assert!(
-            frames.iter().any(|f| f["type"] == "unsubscribed" && f["topic"] == channel.as_str() && f["reason"] == "revoked"),
-            "member should be told the channel topic was revoked: {frames:?}"
-        );
+        // (Up to 5 seconds for the notice, on a machine that is busy; no event before it, nor
+        // for a while after it.)
+        loop {
+            let f = recv_frame(&mut w.member_ws).await;
+            assert_ne!(f["type"], "event", "removed member received an event: {f}");
+            if f["type"] == "unsubscribed" && f["topic"] == channel.as_str() && f["reason"] == "revoked" {
+                break;
+            }
+        }
+        assert_no_event(&mut w.member_ws, 400).await;
         // A fresh socket cannot re-subscribe.
         let mut again = connect(&w.url, &w.member).await;
         send_frame(&mut again, json!({ "type": "subscribe", "topic": channel })).await;
